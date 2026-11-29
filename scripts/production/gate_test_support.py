@@ -62,6 +62,12 @@ MAC_GATE_TEST_SETTINGS = (
     "admission_client_command=" + shlex.join((sys.executable, "-c", "raise SystemExit(125)"))
     + "\n# range: 5e-324..\nterminate_grace_seconds=3\n"
 )
+# copies.py run and a first step export these to their command. The fixture has its own runs.
+CALLER_RUN_VARIABLES = (
+    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN",
+    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
+    "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR",
+)
 
 
 def install_test_runner(checkout: Path) -> Path:
@@ -408,7 +414,9 @@ class MergeGateFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         configuration = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="gate-config-", dir="/tmp")))
         environment = fixture_git_environment(configuration)
-        for key in ("BASH_ENV", "STAFF_CONFIG"):
+        # A test run inside copies.py run or a queue placement inherits that run's gate targets,
+        # prepared copy and placement. A gate under test then asks the caller's queue for a placement.
+        for key in ("BASH_ENV", "STAFF_CONFIG", *CALLER_RUN_VARIABLES):
             _ = environment.pop(key, None)
         environment.update(cls.fixture_configuration(configuration))
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
