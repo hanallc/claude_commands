@@ -1,0 +1,57 @@
+"""The main checkout of a repo word comes from its main_checkout key, the claude alias, or ~/rust."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import cast, override
+from unittest import mock
+
+from scripts.lib import conf
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.worktree import worktree_records
+
+REPOSITORY_CONFIG = Path(__file__).resolve().parents[2] / "config/build_folders.conf"
+
+
+class MainCheckoutPathTests(unittest.TestCase):
+    root: Path = Path()
+    checkout: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.checkout = self.root / "etc/nixos"
+        _ = (self.root / "build_folders.conf").write_text("\n".join((
+            "repo_word.claude_commands=claude", "main_checkout.nixos=~/nixos",
+            f"main_checkout.nixos.fixturehost={self.checkout}", "")))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_git_environment(self.root), "CONF_DIR": str(self.root), "HOME": str(self.root)})))
+
+    def test_a_main_checkout_key_selects_the_folder_with_its_host_override(self) -> None:
+        self.assertEqual(worktree_records.main_checkout_path("nixos"), self.root / "nixos")
+        with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
+            self.assertEqual(worktree_records.main_checkout_path("nixos"), self.checkout)
+        self.assertEqual(worktree_records.main_checkout_path("claude"), self.root / ".claude")
+        self.assertEqual(worktree_records.main_checkout_path("hana"), self.root / "rust/hana")
+
+    def test_the_word_finds_a_main_checkout_outside_rust(self) -> None:
+        self.checkout.mkdir(parents=True)
+        for command in (("init", "-q", "--initial-branch=main"),
+                        ("remote", "add", "origin", "git@github.com:hanallc/nixos")):
+            _ = subprocess.run(["git", "-C", str(self.checkout), *command], check=True, capture_output=True)
+        with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
+            self.assertEqual(worktree_records.main_checkout_for_word("nixos"), self.checkout)
+
+    def test_the_repository_config_names_the_nixos_checkout_of_each_machine(self) -> None:
+        settings = conf.settings(REPOSITORY_CONFIG.read_text())
+        values = {host: settings[conf.effective_key(settings, "main_checkout.nixos", host_name=host)].value
+                  for host in ("natedev", "nates-macbook-pro-2023")}
+        self.assertEqual(values, {"natedev": "/etc/nixos", "nates-macbook-pro-2023": "~/nixos"})
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
