@@ -37,7 +37,7 @@ from scripts.lib import process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.production import staff
+from scripts.production import fake_ssh, staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import pane_record, remote
@@ -647,48 +647,23 @@ def isolated_source_readers() -> Generator[None]:
 
 # Execute the real CLI against a different temp file: this is the owner, not a
 # canned response, so remote reads, writes, and error mapping must all agree.
-FAKE_SSH = """import json, os, runpy, shlex, sys
+FAKE_SSH = """import os, runpy, sys
 from pathlib import Path
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
 from scripts.lib import process_group
-from scripts.lib.atomic_file import write_text_atomic
-arguments = sys.argv[1:]
-log = Path(os.environ['STAFF_TEST_SSH_LOG'])
-previous = log.read_text() if log.exists() else ''
-write_text_atomic(log, previous + json.dumps(arguments) + '\\n')
-if os.environ.get('STAFF_TEST_SSH_FAIL'):
-    reason = os.environ.get('STAFF_TEST_SSH_REASON', 'ssh: connection refused')
-    if reason:
-        print(reason, file=sys.stderr)
-    raise SystemExit(int(os.environ.get('STAFF_TEST_SSH_EXIT', '255')))
-if len(arguments) < 4 or arguments[:3] != ['-o', 'BatchMode=yes', 'natedev']:
-    raise SystemExit('unexpected SSH target or options')
-command = arguments[3:]
-if len(command) == 1:
-    command = shlex.split(command[0])
-if command[:2] != ['~/.claude/scripts/lib/py', '~/.claude/scripts/production/staff.py']:
-    raise SystemExit('unexpected remote Python or staff script')
-if '--json' not in command[2:]:
-    raise SystemExit('remote staff call requires --json')
-if os.environ.get('STAFF_TEST_OWNER_PORT') and not os.environ.get('STAFF_TEST_LOCK_NOTICE'):
-    import socket
-    request = dict(arguments=[os.environ['STAFF_TEST_SCRIPT'], *command[2:]], environment=dict(os.environ),
-                   directory=os.getcwd(), stdin=sys.stdin.read())
-    with socket.create_connection(('127.0.0.1', int(os.environ['STAFF_TEST_OWNER_PORT']))) as connection:
-        with connection.makefile('rwb') as channel:
-            channel.write(json.dumps(request).encode() + b'\\n')
-            channel.flush()
-            result = json.loads(channel.readline())
-    sys.stdout.write(result['stdout'])
-    sys.stderr.write(result['stderr'])
-    raise SystemExit(result['status'])
+from scripts.production.fake_ssh import ColdOwnerCall, answer
+reply = answer(sys.argv[1:], os.environ, os.getcwd(), sys.stdin.read)
+if not isinstance(reply, ColdOwnerCall):
+    sys.stdout.write(reply.stdout)
+    sys.stderr.write(reply.stderr)
+    raise SystemExit(reply.status)
 from scripts.production.staff_test_support import source_environment
 os.environ['STAFF_FILE'] = os.environ['STAFF_TEST_OWNER_FILE']
 source = Path(os.environ['STAFF_TEST_OWNER_SOURCE'])
 os.environ.update(source_environment(source))
 sys.platform = 'linux'
-sys.argv = [os.environ['STAFF_TEST_SCRIPT'], *command[2:]]
+sys.argv = [os.environ['STAFF_TEST_SCRIPT'], *reply.arguments]
 from scripts.production.staff_test_support import isolated_source_readers, observe_operation_lock
 from scripts.production import staff_sources
 observe_operation_lock()
@@ -840,6 +815,31 @@ with notices, wake:
 '''
 
 
+def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProcess[str]]) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Answer an owner call of the fake ssh in this process when the warm owner takes it; start each other command.
+
+    The answer is the one that the fake ssh program gives. The warm owner still runs the staff command in its own child.
+    """
+    def route(args: object, *positional: object, **options: object) -> subprocess.CompletedProcess[str]:
+        stdin = options.get("stdin")
+        text = options.get("input")
+        if (not positional and isinstance(args, list) and args[:1] == ["ssh"]
+                and options.get("capture_output") is True and options.get("text") is True and not options.get("check")
+                and options.get("env") is None and options.get("cwd") is None
+                and (isinstance(text, str) or (text is None and stdin == subprocess.DEVNULL))
+                and fake_ssh.owner_forwarded(os.environ) and shutil.which("ssh") == str(fake)):
+            command = [str(item) for item in cast(list[object], args)]
+            timeout = options.get("timeout")
+            reply = fake_ssh.answer(command[1:], os.environ, os.getcwd(), lambda: text if isinstance(text, str) else "",
+                                    float(timeout) if isinstance(timeout, (int, float)) else None)
+            if isinstance(reply, fake_ssh.ColdOwnerCall):
+                raise AssertionError("the warm owner takes every forwarded call")
+            return subprocess.CompletedProcess(command, reply.status, reply.stdout, reply.stderr)
+        return run(args, *positional, **options)
+
+    return route
+
+
 class SharedStaffOwner:
     """Own one lazy import cache and all request children for a test."""
 
@@ -942,6 +942,7 @@ class StaffTestCase(unittest.TestCase):
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}))
         _ = self.enterContext(self.machine("natedev"))
+        _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
     @property
     def source_root(self) -> Path:
