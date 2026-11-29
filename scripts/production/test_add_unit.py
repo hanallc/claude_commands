@@ -1326,7 +1326,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                     self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
                     self.assertIn("unit alpha runs its brief in session brief-host; end that session, then run",
                                   result.stderr)
-                    self.assertIn(f"--plan {plan}", result.stderr)
+                    self.assertIn(f"alpha {plan}", result.stderr)
                     self.assertEqual(self.repository_state(), repository)
                     self.assertEqual(self.git("log", "--format=%H:%s", "build-followups"), history)
                     self.assertEqual(self.git("status", "--porcelain", cwd=worktree), worktree_status)

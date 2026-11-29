@@ -2361,8 +2361,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
     def assert_resumed(self, code: int, output: str) -> None:
         self.assertEqual(code, 0, output)
         self.assertEqual(self.calls[-1], ["add_unit.py", "--production", "alpha", "alpha", "--resume", DIRECTOR,
-                                          "--cwd", str(self.worktree), "--join-recovery-locks",
-                                          "docs/plans/alpha.md"])
+                                          "--cwd", str(self.worktree), "--join-recovery-locks"])
         self.assertEqual(git(self.worktree, "branch", "--show-current"), "alpha")
         self.assertEqual(git(self.worktree, "rev-parse", "HEAD"), git(self.checkout, "rev-parse", "main"))
         self.assertIn("alpha resumed", output)
@@ -2645,7 +2644,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assert_resumed(*self.resume())
         self.assertEqual(build_folders.build_folder_state(self.worktree), "free")
 
-    def test_retired_as_built_without_a_header_is_passed_to_the_resume_launch(self) -> None:
+    def test_retired_as_built_without_a_header_resumes_from_its_restored_config(self) -> None:
         plan = "docs/as-built/alpha.md"
         path = self.checkout / plan
         path.parent.mkdir(parents=True)
@@ -2658,8 +2657,10 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
 
         self.assertEqual(code, 0, output)
         self.assertEqual(self.calls, [["add_unit.py", "--production", "alpha", "alpha",
-                                      "--resume", DIRECTOR, "--cwd", str(self.worktree), "--join-recovery-locks",
-                                      plan]])
+                                      "--resume", DIRECTOR, "--cwd", str(self.worktree), "--join-recovery-locks"]])
+        restored = unit_config.read(self.worktree, cleanup=False)
+        assert isinstance(restored, unit_config.UnitConfig), restored
+        self.assertEqual(restored.plan, unit_config.PlanFile(Path(plan)))
 
     def test_a_transcript_under_another_account_resumes(self) -> None:
         # The units account moved since the retire: the transcript is under the other config dir.
