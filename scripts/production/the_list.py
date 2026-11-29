@@ -6068,7 +6068,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             return
         words_retry = retry_words and feedback.carries_action_words
         if not (feedback.state == "pending"
-                or (feedback.state == "alerted" and (feedback.action is ReportVerdict.NOT_FIXED
+                or (feedback.state == "alerted" and (feedback.action in ("tell", ReportVerdict.NOT_FIXED)
                                                      or feedback.studio_save_notice or words_retry))
                 or (words_retry and feedback.action_words_unconfirmed)):
             return

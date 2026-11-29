@@ -2359,7 +2359,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
             origin=the_list.PageNoticeOrigin.STUDIO))
         _mark_seen_update_read(keeper, item, saved.read_update)
-        return ListFeedbackDelivery(keeper, identity, request) if saved.state == "pending" else change_page.NoMessageDelivery()
+        return ListFeedbackDelivery(keeper, identity, request) if saved.state != "sent" else change_page.NoMessageDelivery()
     else:
         recipient = keeper if prefix.recipient is the_list.LegacyFeedbackRecipient.KEEPER else prefix.recipient
         raise question_record.AnswerRefused(f"Enter words for {owner_name(staff.snapshot(), recipient)}.")
@@ -2380,13 +2380,15 @@ def _with_action_words(keeper: staff.StaffId, item: the_list.ListItem, request: 
 
 def _notice_delivery(keeper: staff.StaffId, item: the_list.ListItem, request: str,
                      status: change_page.DeliveryStatus) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
-    """Send the notice that an item action saved, if it is still pending."""
+    """Select a saved notice that needs a send or a delivery check."""
     notice = the_list.feedback_requests(item).get(request)
     if notice is None or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
     if notice.studio_save_notice:
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
-    return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
+    if notice.state == "pending" or notice.action == "tell":
+        return ListFeedbackDelivery(keeper, item.id, request)
+    return change_page.NoMessageDelivery()
 
 
 def alert_showrunners(item: the_list.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -2477,7 +2479,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
-        if feedback.state == "sent":
+        if feedback.state == "sent" or (feedback.state == "alerted" and feedback.action == "tell"):
             return feedback
         owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id not in recipients)
         reached = change_page.alert_delivery_failures(failures, tries, source=source, row=item.id, message=message,
@@ -2742,7 +2744,7 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: the_list.Pag
 
 
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver) -> None:
-    """Retry pending notices and unconfirmed words at server start."""
+    """Retry pending notices, alerted Tells, and unconfirmed words at server start."""
     status = change_page.DeliveryStatus(ledger)
     for entry in records(include_closed=True):
         for feedback in the_list.feedback_requests(entry.item).values():
@@ -2753,8 +2755,9 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                     if not isinstance(notice, the_list.PageFeedback):
                         continue
                     feedback = notice
-                if (feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                                     or feedback.state == "alerted" and feedback.studio_save_notice)
+                if (feedback.can_deliver()
+                        and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                             or (feedback.state == "alerted" and (feedback.studio_save_notice or feedback.action == "tell")))
                         and not _go_sends_notice(ledger, entry.keeper, feedback)):
                     if feedback.action_words_unconfirmed:
                         _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)

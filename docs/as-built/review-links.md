@@ -2158,6 +2158,7 @@ The Go ledger marks each failed recipient as reported after the sender confirms 
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+Resubmission and server startup retry an alerted Tell with its original delivery key.
 The sender saves a delivery receipt next to the List record after it confirms a Tell.
 Only a Tell with this receipt can put the item in Producer answering.
 An older Tell without a receipt shows delivery as unconfirmed.

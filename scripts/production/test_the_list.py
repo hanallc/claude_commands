@@ -4027,6 +4027,24 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.feedback_requests(sent)["request"].read_update, target)
         self.assertEqual(the_list.unread_update(sent), target)
 
+    def test_deliver_feedback_retries_an_alerted_tell_once(self) -> None:
+        item = self.add()
+        feedback = the_list.PageFeedback("tell", "Check the result.", recipient=BOB.id)
+        _ = the_list.save_feedback(MORTY.id, item.id, feedback)
+        alerted = replace(feedback, state="alerted", alerted_to=OWNER.name)
+        the_list.deliver_feedback(MORTY.id, item.id, feedback.request, lambda _item, _notice: alerted)
+        saved = the_list.load(MORTY.id, item.id)
+        sent = replace(feedback, state="sent")
+        send = Mock(return_value=sent)
+
+        the_list.deliver_feedback(MORTY.id, item.id, feedback.request, send)
+        the_list.deliver_feedback(MORTY.id, item.id, feedback.request, send)
+
+        send.assert_called_once_with(saved, alerted)
+        updated = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.feedback_requests(updated)[feedback.request], sent)
+        self.assertEqual(updated.log[:-1], saved.log)
+
     def test_mark_read_keeps_the_answer_read_after_the_clock_moves_back(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         status = change_page.DeliveryStatus(self.root / "reviews")

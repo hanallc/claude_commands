@@ -15619,6 +15619,47 @@ async function until(condition,message){
         saved = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[fields["request"]]
         self.assertEqual((saved.state, saved.words, saved.alerted_to), ("alerted", "Keep these words.", OWNER.name))
 
+    def test_alerted_tell_checks_for_confirmation_on_retry_and_restart(self) -> None:
+        root = self.root / "reviews"
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        queued = send_result.OutcomeHeader("queued", "The transport queued the words.", "")
+        confirmed = send_result.OutcomeHeader("skipped", "postmaster confirmed delivery of entry fixture", "")
+        for restart in (True, False):
+            with self.subTest(restart=restart):
+                item = self.add("Check this task", the_list.ItemState.PAUSED)
+                fields = self.fields(item, "tell", words="Check the result.")
+                body = urlencode(fields)
+                request = fields["request"]
+                proof = list_page.tell_proof_path(MORTY.id, item.id, request)
+                with (patch.object(unrouted_alert, "message_outcome",
+                                   return_value=(send_result.ConfirmedSendOutcome(queued), queued.detail)) as send,
+                      patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+                    list_page.deliver(list_page.submit(root, body))
+                    send.assert_called_once()
+                    alert.assert_called_once()
+                    first = send.call_args
+                    send.reset_mock()
+                    list_page.deliver(list_page.submit(root, body))
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args, first)
+                    alert.assert_called_once()
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(the_list.feedback_requests(saved)[request].state, "alerted")
+                self.assertFalse(proof.exists())
+
+                with patch.object(unrouted_alert, "message_outcome", return_value=(
+                        send_result.ConfirmedSendOutcome(confirmed), confirmed.detail)) as send:
+                    if restart:
+                        list_page.recover_pending(root)
+                    else:
+                        list_page.deliver(list_page.submit(root, body))
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args, first)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(the_list.feedback_requests(saved)[request].state, "sent")
+                self.assertTrue(proof.is_file())
+                self.assertTrue(list_page.saved_action_state(MORTY.id, item.id)["tell_delivered"])
+
     def test_tell_marks_an_unread_update_read_once_and_saves_feedback(self) -> None:
         item = self.add("Read the update before sending feedback")
         fields = self.fields(item, "tell", words="Keep this result.")
