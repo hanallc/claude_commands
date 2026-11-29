@@ -1677,6 +1677,20 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
         self.assertNotIsInstance(failures[0], change_page.UnconfirmedDeliveryFailure)
 
+    def test_a_busy_key_stays_unconfirmed_without_an_alert(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        busy = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "key has a delivery in progress", ""))
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", return_value=(busy, ""))):
+            failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
+        self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(runner.id, "The sender has not confirmed delivery.")])
+        with patch.object(change_page, "send_to_staff") as alert:
+            self.assertFalse(change_page.alert_delivery_failures(
+                failures, 1, source=self.review_list, row="C1", message="Saved answer",
+                recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"))
+        alert.assert_not_called()
+
     def test_server_start_delivers_a_legacy_pending_verdict_without_page_context(self) -> None:
         self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
         status = change_page.DeliveryStatus(self.root)
@@ -3918,6 +3932,19 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(transport.call_args_list, sends[:len(delivery.recipients)])
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          replace(question, delivery=change_page.NoDelivery()))
+
+    def test_review_question_alerts_after_a_refusal_before_transport(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=refused),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            change_page.deliver(delivery, status)
+        failures = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
+        self.assertEqual({failure.error for failure in failures}, {"send.py: the roster entry cannot receive messages"})
+        self.assertFalse(status.has_deferred_questions())
 
     def test_review_question_configuration_refusal_releases_its_claim(self) -> None:
         status = change_page.DeliveryStatus(self.root)

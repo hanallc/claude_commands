@@ -1884,10 +1884,7 @@ def confirmed_skip(message: Message, repeat: timedelta | None, at: datetime, *,
 
 
 def record_acceptance(message: Message, at: datetime) -> None:
-    """Only a confirmed transport or recoverable queue handoff enters the repeat window.
-
-    A kept copy waits in the review hold, which owns its key until the release records it.
-    """
+    """Only a confirmed transport or recoverable queue/kept handoff enters the repeat window."""
     if message.key is not None:
         with key_states() as states:
             state = states.setdefault(message.key, {"last": {}})
@@ -6418,7 +6415,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             and not isinstance(route, CodexPaneRecipient)):
         if (not refused and held is None and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, RecordedDeliveryAcceptance)
-                and result.outcome in {"sent", "queued", "replaced", "skipped"}):
+                and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
             record_acceptance(identity, started)
     elif not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.

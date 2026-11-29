@@ -7318,7 +7318,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         item = self.add("The item with four questions")
         cases = (("Already answered?", question_outcome()), ("Sent to the owner?", question_outcome()),
                  ("The owner refused?", question_outcome("refused", "The owner is offline.")),
-                 ("What happened?", (send_result.UnconfirmedSendOutcome(), "The response is missing.")))
+                 ("What happened?", question_outcome("retry", "Another sender owns the key.")))
         for words, outcome in cases:
             current = the_list.load(MORTY.id, item.id)
             delivery = list_page.submit(root, urlencode(self.fields(current, "question", words=words)), status)

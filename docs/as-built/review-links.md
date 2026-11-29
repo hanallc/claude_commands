@@ -1882,6 +1882,8 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so they pass a session's review hold.
 A kept message and a repeat skip without delivery proof leave delivery unconfirmed.
+A send that waits for another sender of the same key also stays unconfirmed and sends no alert.
+A send with no result header, such as a refusal before transport, is a failure and alerts.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
 Remove hides the item at once and closes it when the save succeeds.

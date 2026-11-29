@@ -816,6 +816,9 @@ def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
             return replace(result, state=QuestionSendState.QUEUED, receipt=QuestionSendReceipt("queued", header.detail))
         if header.outcome in ("failed", "refused", "replaced"):
             return replace(result, state=QuestionSendState.FAILED, error=error)
+    if isinstance(outcome, send_result.UnconfirmedSendOutcome):
+        # No result header: the sender refused before transport or stopped.
+        return replace(result, state=QuestionSendState.FAILED, error=error)
     return replace(result, state=QuestionSendState.UNKNOWN, error=error)
 
 
@@ -2316,7 +2319,7 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
 
 
 class UnconfirmedSend(RuntimeError):
-    """The sender could not confirm whether the recipient accepted the message."""
+    """The sender gave no result header, for example after a refusal before transport. It counts as a failed send."""
 
 
 class FinalSendFailure(RuntimeError):
@@ -2340,7 +2343,8 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
         raise UnconfirmedSend(error)
     result = outcome.header.outcome
     if result == "retry":
-        raise UnconfirmedSend(error)
+        # Another sender owns the key and can still deliver the message.
+        return "pending"
     if result in ("skipped", "pending"):
         return result
     if result == "queued" and purpose == "console words":
@@ -2874,8 +2878,6 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             return DeliveryFailure(recipient, "no showrunner to send to")
         try:
             outcome = send_to_staff(recipient, SENDER, outbound.text, key=key)
-        except UnconfirmedSend:
-            return QuestionSendState.UNKNOWN
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
         return QuestionSendState.UNKNOWN if outcome == "pending" else QuestionSendState.SENT
