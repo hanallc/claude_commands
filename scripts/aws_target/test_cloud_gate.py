@@ -1979,9 +1979,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 request = {**self.request, 'attempt': attempt}
                 cloud_gate.save(folder / 'request.json', request)
                 cloud_gate.save(folder / 'deployment.json', self.deployment)
+                # The hang guard timer is the only other thread; it takes this lock before it stops trials.
                 reply = forked_main(killed_worker_main, ['cloud-gate-worker', str(folder), str(self.state),
                     str(self.settings), str(self.now), str(number), str(int(during_launch))], dict(os.environ),
-                    Path.cwd(), timeout=TEST_HANG_GUARD_SECS)
+                    Path.cwd(), timeout=TEST_HANG_GUARD_SECS, fork_guard=self.watchdog.trials_lock)
                 self.assertEqual(reply.returncode, -number, reply.stderr)
                 reservation = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertIsInstance(reservation.owner, ledger.GateWorkerOwner)
