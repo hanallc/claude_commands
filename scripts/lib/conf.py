@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+import functools
 import math
 import os
 from pathlib import Path
@@ -423,6 +424,13 @@ def _repository_path(stem: str) -> Path:
 
 
 def _parse(source: str) -> dict[str, Setting]:
+    """Return the settings of a config text in a new dict, so a caller can change it."""
+    return dict(_parsed(source))
+
+
+@functools.lru_cache(maxsize=128)
+def _parsed(source: str) -> dict[str, Setting]:
+    """Parse each distinct text once; the key is the full text, so an edited file parses again."""
     settings: dict[str, Setting] = {}
     previous = ""
     for index, raw in enumerate(source.splitlines()):
