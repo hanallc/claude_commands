@@ -233,6 +233,25 @@ def forked_migration(arguments: list[str], folder: Path, environment: dict[str, 
     return forked_main(worktrees.main, ["-c", *tail], environment, folder, timeout=timeout, prepare=prepare)
 
 
+# setUp patches the process folder; a new interpreter starts with this value.
+NEW_INTERPRETER_PROC_DIR = tmp_sweep.PROC_DIR
+
+
+def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, str],
+                     timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run `python3 worktrees.py ...` in a forked child instead of a new interpreter.
+
+    The child gets the process folder of a new interpreter and the changes of the script's own start.
+    """
+    def prepare() -> None:
+        tmp_sweep.PROC_DIR = NEW_INTERPRETER_PROC_DIR
+        if "--dry-run" in arguments:
+            sys.dont_write_bytecode = True
+            _ = os.environ.pop("CONF_READ_LOG", None)
+
+    return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
+
+
 class WorktreeLifecycleTests(unittest.TestCase):
     helper_tree: ClassVar[Path]
     fixture_base: ClassVar[Path]
@@ -349,6 +368,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def command(self, folder: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         if arguments[:3] == [sys.executable, "-c", MIGRATE_WORKTREES]:
             return forked_migration(arguments, folder, self.environment, timeout=20)
+        # cleanup_result keeps a real start: it runs worktrees.py through scripts/lib/py.
+        if arguments[:2] == [sys.executable, str(WORKTREES)]:
+            return forked_worktrees(arguments[1:], folder, self.environment, timeout=20)
         return subprocess.run(arguments, cwd=folder, env=self.environment,
                               capture_output=True, text=True, check=False, timeout=20)
 
@@ -3665,6 +3687,21 @@ raise SystemExit(2)
             self.assertEqual(tree.stat().st_ino, inode)
         self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
         self.assertEqual((tree / "target").readlink(), self.root / "build/origin/demo/probe")
+
+    def test_make_refuses_a_branch_name_that_origin_holds_at_another_commit(self) -> None:
+        self.layout_fixture()
+        source = worktrees.FrozenWorktreeSource(self.repository, self.base)
+        # rca 261129-3: an old branch with the same name, which the new base does not contain.
+        other = self.git(self.repository, "commit-tree", f"{self.base}^{{tree}}", "-m", "Old branch work")
+        _ = self.git(self.repository, "push", "-q", "origin",
+                     f"{other}:refs/heads/demo-taken", f"{self.base}:refs/heads/demo-kept")
+        with patch.dict(os.environ, self.environment, clear=True):
+            with self.assertRaisesRegex(worktrees.Refused,
+                                        f"make_worktree: branch demo-taken already exists on origin at {other[:10]}"):
+                _ = worktrees.make("origin", "demo", "taken", source)
+            self.assertFalse(os.path.lexists(self.trees / "origin/demo/taken"))
+            kept = worktrees.make("origin", "demo", "kept", source)
+        self.assertEqual(self.git(kept, "branch", "--show-current"), "demo-kept")
 
     def test_remove_keeps_the_checkout_and_output_when_mounts_cannot_be_verified(self) -> None:
         self.layout_fixture()
