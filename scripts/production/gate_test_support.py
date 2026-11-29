@@ -452,13 +452,33 @@ class MergeGateFixture(unittest.TestCase):
     @override
     def setUp(self) -> None:
         from scripts.message import session_send
+        import resource
 
+        def cpu() -> tuple[float, float]:
+            own = resource.getrusage(resource.RUSAGE_SELF)
+            kids = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return own.ru_utime + own.ru_stime, kids.ru_utime + kids.ru_stime
+
+        marks: list[tuple[str, tuple[float, float]]] = [("start", cpu())]
+
+        def write_marks() -> None:
+            marks.append(("end", cpu()))
+            row = {"test": self.id(), "marks": [[name, own, kids] for name, (own, kids) in marks]}
+            with (Path(__file__).resolve().parents[2] / "gtt-measure.jsonl").open("a") as stream:
+                _ = stream.write(json.dumps(row) + "\n")
+
+        self.addCleanup(write_marks)
         _ = self.enterContext(LauncherHangGuard(self.id()).protect())
+        self.addCleanup(lambda: marks.append(("rmtree done", cpu())))
         self.addCleanup(remove_tree, self.fixture_root)
+        marks.append(("guard", cpu()))
         self.restore_fixture(suites_for_case(self))
+        marks.append(("restore_fixture", cpu()))
         _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", self.bin / "send.py"))
         self.admission = caller_admission(self, self.root, self.environment)
         self.admission_started = True
+        marks.append(("caller_admission", cpu()))
+        self.addCleanup(lambda: marks.append(("test and its cleanups", cpu())))
 
     def restore_fixture(self, folders: tuple[str, ...]) -> None:
         """Restore a clean private tree with only the test folders this case needs."""
@@ -469,6 +489,7 @@ class MergeGateFixture(unittest.TestCase):
             remove_tree(self.fixture_root)
         self.suites = folders
         if folders not in self.fixture_seeds:
+            print("GTT-MEASURE build_fixture", folders, file=sys.stderr)
             self.fixture_root.mkdir()
             self.build_fixture(self.fixture_root)
             snapshot = self.fixture_snapshot / str(len(self.fixture_seeds))
