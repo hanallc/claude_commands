@@ -2596,6 +2596,15 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
         self.assertEqual(publish.call_args_list, [mock.call(sidecar, counter)
             for counter in (started_counter, finished_counter, finished_counter)])
 
+    def test_request_publishes_module_count_before_the_box_starts(self) -> None:
+        sidecar = self.root / 'first-counter.cgroup'
+        cloud_gate.publish_first_counter(sidecar, {'modules': ['scripts/a/test_a.py', 'scripts/b/test_b.py']})
+        self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 2))
+        retry = progress_profile.ProgressCounter('modules', 1, 2)
+        progress_profile.publish_counter(sidecar, retry)
+        cloud_gate.publish_first_counter(sidecar, {'modules': ['scripts/a/test_a.py', 'scripts/b/test_b.py']})
+        self.assertEqual(progress_profile.read_counter(sidecar), retry)
+
     def test_module_progress_counts_each_module_once(self) -> None:
         text = ('Runner: 2 modules, whole machine, 16 CPUs\n'
                 + 'fixture/test_one.py exit=1 seconds=1.00\n'

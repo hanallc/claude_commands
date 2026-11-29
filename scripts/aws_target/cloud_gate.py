@@ -1622,6 +1622,20 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
     return sorted(modules, key=lambda name: Path(name).parts)
 
 
+def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
+    """Give the Builds page row a module count from the start, as a natedev run has.
+
+    A retry keeps the count that the earlier box published. A failed write does not stop the run.
+    """
+    modules = request.get('modules')
+    if not isinstance(modules, list) or not modules or not isinstance(progress_profile.read_counter(sidecar), progress_profile.NoCounter):
+        return
+    try:
+        progress_profile.publish_counter(sidecar, progress_profile.ProgressCounter('modules', 0, len(cast(list[str], modules))))
+    except OSError as error:
+        print('Cloud gate module count was not written: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
+
+
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
                     selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
@@ -2062,6 +2076,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['retry_launch'] = retry_launch
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
+                    publish_first_counter(reservation.sidecar, request)
                     save(folder / 'request.json', request)
                     save(saved_deployment, attempt_deployment)
                     if isinstance(dispatch, AssignedCloudGate):
