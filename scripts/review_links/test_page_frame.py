@@ -611,8 +611,10 @@ class PageStatusTests(unittest.TestCase):
  await queue.add(attempt,report,failure);
  const admission=await queue.beginDelivery(report,()=>true);
  if(!admission) throw new Error('Delivery did not reserve an admission.');
- const stored=localStorage.getItem(key),database=owner.saveRetryDatabase;
- owner.saveRetryDatabase=Promise.resolve({transaction(){throw new DOMException('Database closed.','InvalidStateError');}});
+ const stored=localStorage.getItem(key),database=await owner.saveRetryDatabase;
+ const open=owner.indexedDB.open;
+ database.close();
+ owner.indexedDB.open=()=>{throw new DOMException('Database unavailable.','InvalidStateError');};
  try{
   receipt={outcome:'saved',words_saved:true};
   await queue.endDelivery(report,admission).catch(()=>{});
@@ -620,9 +622,53 @@ class PageStatusTests(unittest.TestCase):
   check(visible.at(-1)?.outcome==='saved' && !visible.at(-1)?.send_failure,
    'Check the receipt after the local POST ends and apply its result.');
   check(localStorage.getItem(key)===stored,'Receipt recovery keeps the persisted admission.');
- }finally{owner.saveRetryDatabase=database;}
+ }finally{owner.indexedDB.open=open;}
  await queue.flush();
  check(!localStorage.getItem(key),'After IndexedDB recovers, the owner can complete cleanup.');
+''')
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check retry cancellation.')
+    def test_retry_cancellation_before_post_checks_the_stored_version(self) -> None:
+        self.assert_save_report_probe(r'''
+ for(const changedInOtherWindow of [false,true]){
+ const attempt='a'.repeat(32),scope='cancel-before-post-'+changedInOtherWindow,prefix='review-save-report:'+scope+':';
+ const pointer='review-save-successor:'+scope+':'+attempt;
+ const missing={outcome:'missing',retry:'save',bug:{label:'Bug 12',href:'/console/studio.html#L12'}};
+ const checks=[];
+ const queue=createPageSaveReports(new Map(),()=>AbortSignal.timeout(500),()=>{},{
+  scope,send:async(_url,{body})=>{checks.push(body.get('failure_attempt'));return Response.json(missing);}
+ });
+ const body=new URLSearchParams({page:'studio',action:'read',item:request.item,token:'proof',
+  words_kind:'words',words:request.words.text,failure_attempt:attempt});
+ await queue.add(attempt,pageSaveReport(body),missing);
+ const next='b'.repeat(32),nextBody=new URLSearchParams(body);
+ nextBody.set('failure_attempt',next);
+ const open=owner.indexedDB.open;
+ let reserved;
+ try{
+  await queue.retry(attempt,()=>true,{save:async(source,valid)=>{
+   if(!await queue.beginRetry({...pageSaveReport(nextBody),retryOf:source.attempt},valid))
+    throw new Error('Retry did not reserve a successor.');
+   reserved=localStorage.getItem(prefix+next);
+   (await owner.saveRetryDatabase).close();
+   owner.indexedDB.open=()=>{throw new DOMException('Database unavailable.','InvalidStateError');};
+   await queue.cancelRetry(next);
+  }});
+  check(reserved && localStorage.getItem(prefix+next)===reserved && localStorage.getItem(pointer)===next,
+   'A cancellation before POST keeps the shared admission while the lock fails.');
+ }finally{owner.indexedDB.open=open;}
+ const changed=changedInOtherWindow ? JSON.stringify({...JSON.parse(reserved),result:missing}) : null;
+ if(changedInOtherWindow){
+  const frame=document.createElement('iframe');
+  document.body.append(frame);
+  frame.contentWindow.localStorage.setItem(prefix+next,changed);
+ }
+ await queue.flush();
+ check(localStorage.getItem(prefix+next)===changed && localStorage.getItem(pointer)===(changedInOtherWindow ? next : null),
+  changedInOtherWindow ? 'Cancellation cannot remove the record changed by another window.' :
+  'Cancellation removes the successor before its deadline when the lock recovers.');
+ check(!checks.includes(next),'Cancellation does not check a staged successor before its POST.');
+ }
 ''')
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required to check simultaneous retries.')
