@@ -1066,6 +1066,9 @@ class MacLinuxRouteTests(unittest.TestCase):
         (binaries / 'chromium').symlink_to(sys.executable)
         self.executable(binaries / 'basedpyright', f'#!{sys.executable} -B\n' + TYPE_CHECK_FIXTURE)
         (binaries / 'uv').symlink_to(sys.executable)
+        # The real dbus-run-session starts a bus daemon for each gate; test_valid_guest_reply_uses_completed_run_once
+        # keeps the real one.
+        self.executable(binaries / 'dbus-run-session', '#!/bin/sh\n[ "$1" = -- ] && shift\nexec "$@"\n')
         config = self.root / 'config'
         config.mkdir()
         self.registry = config / 'build_targets.conf'
@@ -1417,6 +1420,7 @@ fi
         self.assertEqual(errors.getvalue(), 'Mac Linux guest completion report failed: no answer in 1 s\n')
 
     def test_valid_guest_reply_uses_completed_run_once(self) -> None:
+        (self.root / 'bin/dbus-run-session').unlink()
         with patch.object(mac_linux, 'completed_run', wraps=mac_linux.completed_run) as validate:
             result = self.route()
         assert isinstance(result, GateRun), result
