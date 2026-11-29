@@ -15,12 +15,14 @@ from unittest.mock import patch
 from scripts.accounts.accounts import ALWAYS_LINKED, SHARED, NamedAccount
 from scripts.agents import remote
 from scripts.herdr import herdr
+from scripts.hooks.codex_hooks import SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.hooks.test_showrunner_guard import (
     AGENT_REASON,
     CLAUDE_COMMANDS,
     CLAUDE_MATCHER,
     CODEX_COMMANDS,
+    CODEX_MATCHER,
     ROOT,
     GuardReadinessFixture,
     guard_group,
@@ -136,8 +138,8 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         _ = self.git("commit", "-m", "Register the fixture guard")
         self.revision = self.git("rev-parse", "HEAD")
         _ = (self.codex_home / "hooks.json").write_text(json.dumps({"hooks": {
-            event: [guard_group(tool, command) for tool in CODEX_TOOLS] + [OTHER_CODEX]
-            for event, command in CODEX_COMMANDS.items()
+            guard.event: [guard_group(guard.matcher, guard.command), OTHER_CODEX]
+            for guard in (SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST)
         }}))
         self.prepare_app_server(STUB)
         self.trust_registrations((self.codex_home,))
@@ -182,7 +184,8 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             for folder in (self.main, self.account) for event, command in CLAUDE_COMMANDS.items()
         ])
         self.assertCountEqual(cast(list[object], proof["codex"]), [
-            {"codex_home": str(self.codex_home), "event": event, "tool": tool, "command": command}
+            {"codex_home": str(self.codex_home), "event": event, "tool": tool,
+             "matcher": CODEX_MATCHER, "command": command}
             for event, command in CODEX_COMMANDS.items() for tool in CODEX_TOOLS
         ])
 
@@ -304,6 +307,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             with self.subTest(proof=proof):
                 if proof == "valid":
                     self.record_fixture_ready()
+                    self.assertIsInstance(production_doc.read_guard_ready(), production_doc.GuardReady)
                 elif proof == "cleared":
                     self.recover()
                 allows = proof == "valid"
@@ -346,7 +350,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         before = json_object(cast(object, json.loads(state.read_text())))
         before_trust = json_object(before["trust"])
         stem = str(self.codex_home / "hooks.json")
-        expected_trust = {f"{stem}:{event}:0:0": before_trust[f"{stem}:{event}:2:0"]
+        expected_trust = {f"{stem}:{event}:0:0": before_trust[f"{stem}:{event}:1:0"]
                           for event in ("pre_tool_use", "post_tool_use")}
         self.recover()
         for file in ("settings.json", "scripts/hooks/hook_dispatch.py"):
