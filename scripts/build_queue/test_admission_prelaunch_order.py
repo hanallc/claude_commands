@@ -4,7 +4,7 @@ from dataclasses import replace
 import unittest
 
 from scripts.build_queue import admission_protocol as wire, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture,
     assignment_for,
     local_candidate,
