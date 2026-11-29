@@ -668,8 +668,11 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {lock_end}
     done
 }}
+# The pusher gets its own process group, so the stop also ends an upload that runs.
+set -m
 push_logs &
 log_push_pid=$!
+set +m
 '''
 
 
@@ -687,7 +690,10 @@ def boot_trap(cold: str, warm: str, *, production: bool, private_tools: bool = F
     status=$?
     set +e
     trap - EXIT
-    if [ -n "${{log_push_pid:-}}" ]; then kill "$log_push_pid" 2>/dev/null || :; fi
+    if [ -n "${{log_push_pid:-}}" ]; then
+        kill -- "-$log_push_pid" 2>/dev/null || :
+        wait "$log_push_pid" 2>/dev/null || :
+    fi
     if [ "$status" -ne 0 ]; then
         {destination}
         {log_upload(retry=False)}
