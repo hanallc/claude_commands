@@ -21,9 +21,11 @@ staff.initial_snapshot = staff.snapshot
 staff.local_snapshot = staff.snapshot
 """
 # Each call runs the script as __main__ in a fork of one interpreter that has already imported its modules.
-BATCH_RUNNER = STAFF_SETUP + """import io, os, traceback
+BATCH_RUNNER = STAFF_SETUP + """import importlib, io, os, traceback
 script = sys.argv[1]
 runpy.run_path(script, run_name='staff_child_batch')
+for name in json.loads(sys.argv[2]):
+    importlib.import_module(name)
 results = []
 for arguments in json.load(sys.stdin):
     reader, writer = os.pipe()
@@ -64,10 +66,13 @@ def staff_child_command(script: Path, rows: list[staff.StaffRow], *arguments: st
 
 
 def run_staff_children(script: Path, rows: list[staff.StaffRow], calls: Sequence[Sequence[str]],
-                       env: Mapping[str, str]) -> list[subprocess.CompletedProcess[str]]:
-    """Run the script once for each argument list, as staff_child_command does, from one interpreter start."""
+                       env: Mapping[str, str], preload: Sequence[str] = ()) -> list[subprocess.CompletedProcess[str]]:
+    """Run the script once for each argument list, as staff_child_command does, from one interpreter start.
+
+    The batch imports the preload modules once, under the same environment, before the first call.
+    """
     result = subprocess.run(["/bin/bash", str(LAUNCHER), "-c", BATCH_RUNNER,
-                             json.dumps([row.to_json() for row in rows]), str(script)],
+                             json.dumps([row.to_json() for row in rows]), str(script), json.dumps(list(preload))],
                             input=json.dumps([list(arguments) for arguments in calls]), env=dict(env),
                             capture_output=True, text=True, check=False)
     if (result.returncode, result.stderr) != (0, ""):

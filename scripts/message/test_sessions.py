@@ -93,7 +93,8 @@ class SessionLookupTests(ShutdownTestCase):
     def run_clis(self, *calls: tuple[str, ...]) -> list[subprocess.CompletedProcess[str]]:
         """Run each sessions.py call as run_cli does, from one interpreter start."""
         return run_staff_children(SCRIPT, list(self.members.values()), calls,
-                                  {**os.environ, "NOTIFIER_SESSIONS_DIR": str(self.sessions)})
+                                  {**os.environ, "NOTIFIER_SESSIONS_DIR": str(self.sessions)},
+                                  preload=("scripts.message.send",))
 
     def test_transcript_lookup_keeps_account_paths_and_newest_mtime(self) -> None:
         projects = self.root / ".claude/projects"
