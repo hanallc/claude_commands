@@ -142,7 +142,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
@@ -4205,16 +4205,24 @@ _CLAUDE_RELAY_OPENER = rf"[{_CLAUDE_RELAY_OPENERS}](?!\\)"
 _CLAUDE_RELAY_TAG_BOUNDARY = rf"(?![{_CLAUDE_RELAY_NAME_CHARS}])"
 _CLAUDE_RELAY_TAG_FILLER = _CLAUDE_RELAY_NAME_CHARS + _CLAUDE_RELAY_OPENERS + _CLAUDE_RELAY_CLOSERS
 _CLAUDE_RELAY_FOLDED_TAGS = "|".join(_claude_relay_tag_pattern(tag, folded=True) for tag in _CLAUDE_RELAY_TAG_NAMES)
-_CLAUDE_RELAY_FIRST_ESCAPE = re.compile(
-    _CLAUDE_RELAY_OPENER
-    + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}]*?(?:{_CLAUDE_RELAY_FOLDED_TAGS}){_CLAUDE_RELAY_TAG_BOUNDARY})"
-)
 _CLAUDE_RELAY_CLOSE_NAME = _claude_relay_tag_pattern(_CLAUDE_RELAY_TAG_NAMES[0], folded=False)
-_CLAUDE_RELAY_CLOSE_ESCAPE = re.compile(
-    _CLAUDE_RELAY_OPENER
-    + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}{_CLAUDE_RELAY_SLASHES}]*+[{_CLAUDE_RELAY_SLASHES}]"
-    + rf"[^{_CLAUDE_RELAY_TAG_FILLER}]*+{_CLAUDE_RELAY_CLOSE_NAME}{_CLAUDE_RELAY_TAG_BOUNDARY})"
-)
+
+
+@cache
+def _claude_relay_escapes() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Compile the opening and closing tag escapes on first use; together they cost about 30 ms of CPU."""
+    first = re.compile(
+        _CLAUDE_RELAY_OPENER
+        + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}]*?(?:{_CLAUDE_RELAY_FOLDED_TAGS}){_CLAUDE_RELAY_TAG_BOUNDARY})"
+    )
+    close = re.compile(
+        _CLAUDE_RELAY_OPENER
+        + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}{_CLAUDE_RELAY_SLASHES}]*+[{_CLAUDE_RELAY_SLASHES}]"
+        + rf"[^{_CLAUDE_RELAY_TAG_FILLER}]*+{_CLAUDE_RELAY_CLOSE_NAME}{_CLAUDE_RELAY_TAG_BOUNDARY})"
+    )
+    return first, close
+
+
 _CLAUDE_RELAY_ANY_OPENER = re.compile(f"[{_CLAUDE_RELAY_OPENERS}]")
 
 
@@ -4222,13 +4230,14 @@ def _encode_claude_relay_body(text: str) -> str:
     """Match the message body escape in Claude Code 2.1.319."""
     if _CLAUDE_RELAY_ANY_OPENER.search(text) is None:
         return text
+    first_escape, close_escape = _claude_relay_escapes()
 
     # Find message tags in the folded reading. Replace only the opener in the original text.
     reading = text.translate(_CLAUDE_RELAY_READING)
     expanded = len(reading) != len(text)
     parts: list[str] = []
     start = position = offset = 0
-    for match in _CLAUDE_RELAY_FIRST_ESCAPE.finditer(reading):
+    for match in first_escape.finditer(reading):
         if expanded:
             while offset < match.start():
                 char = text[position]
@@ -4241,7 +4250,7 @@ def _encode_claude_relay_body(text: str) -> str:
     parts.append(text[start:])
 
     # The envelope also escapes closing cross-session tags in the original spelling.
-    return _CLAUDE_RELAY_CLOSE_ESCAPE.sub(r"<\\", "".join(parts))
+    return close_escape.sub(r"<\\", "".join(parts))
 
 
 def _matched_relay_payload(wire: bytearray, expected: str) -> str | RefusedRelayRequest:
