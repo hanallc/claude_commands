@@ -151,7 +151,12 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
 
 ### Account usage rate
 
-- `scripts/whoami/run_out.py`: `Reading(at, used_percent)`, `read_readings`, and `weighted_rate(readings, end) -> float | None`: percent used per second by `end`, each rise between consecutive readings weighted by 0.5^(age / `HALF_LIFE`, 12 h). A drop (a weekly refill or a redeemed reset), time at 100% and a gap over `MAX_GAP` (15 min: the account sat logged out) are skipped, so rises before a refill still count. None until the counted time, weighted, reaches `MIN_SPAN` (1 h).
+- `scripts/whoami/run_out.py` provides `Reading(at, used_percent)`, `read_readings`, and `hourly_usage_rate`.
+  The setting `rate.lookback_minutes` sets the window length.
+  The function needs a reading at or before the window start and a latest reading at most `MAX_GAP` old.
+  It divides the usage rise by the observed hours.
+  It skips refills, gaps over `MAX_GAP`, spans that start at 100%, and spans with two readings at 0%.
+  It returns `NoUsageRate` if the remaining spans show no rise.
 
 ### Showrunner settings and stall watcher
 
