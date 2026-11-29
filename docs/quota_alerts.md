@@ -208,13 +208,13 @@ If the last check fails, it sends SIGCONT and reports the failure.
 It skips Claude processes and processes from other users.
 Each eligible quota pass retries the stop.
 It reports each signal and each process read, signal, or exit check failure.
-It waits for exit up to `kill_grace_seconds`.
+One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
 Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
 It retains each available worker lock from capture through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
-It starts cleanup after it confirms that the processes from that stop have exited.
+Each worker's cleanup can start once its recorded processes have exited.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
-An unknown backend keeps the cleanup request open.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup records its own completion. The quota pass retries cleanup until it completes.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.

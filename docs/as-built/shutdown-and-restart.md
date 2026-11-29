@@ -713,12 +713,13 @@ It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It checks the pinned process before SIGSTOP and again before SIGKILL.
+One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
-The cleanup starts after it confirms that the processes from that stop have exited.
+Each worker's cleanup can start once its recorded processes have exited.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
-An unknown backend keeps the cleanup request open.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;

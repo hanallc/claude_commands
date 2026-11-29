@@ -5,6 +5,7 @@ import os
 import select
 import signal
 import tempfile
+import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -139,47 +140,82 @@ class CodexHardStopTests(unittest.TestCase):
                 self.assertEqual(signals, [] if change_after == "pin" else [signal.SIGSTOP, signal.SIGCONT])
 
     def test_pinned_stop_signals_only_the_matching_process_and_checks_its_exit(self) -> None:
-        root = self.enterContext(isolated_hard_stop())
-        target, other = 12001, 12002
-        home, other_home = root / "target", root / "other"
-        home.mkdir()
-        other_home.mkdir()
-        session = "65729842-68a2-440e-bf69-4a665691de89"
-        command = b"/opt/codex\0resume\0" + session.encode()
-        _ = write_process(root, target, 1, command, b"CODEX_HOME=" + os.fsencode(home))
-        _ = write_process(root, other, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(other_home))
-        thread = root / str(target) / "task" / str(target)
-        thread.mkdir(parents=True)
-        signals: list[tuple[int, signal.Signals]] = []
-        received: list[tuple[ProcessLifetime, ...]] = []
-        pinned = ProcessLifetime(target, str(target))
-        descriptor = 7
+        for expires in (False, True):
+            with self.subTest(expires=expires), isolated_hard_stop() as root:
+                target, other, blocked, skipped = 12001, 12002, 12003, 12004
+                home, other_home = root / "target", root / "other"
+                home.mkdir()
+                other_home.mkdir()
+                session = "65729842-68a2-440e-bf69-4a665691de89"
+                command = b"/opt/codex\0resume\0" + session.encode()
+                environment = b"CODEX_HOME=" + os.fsencode(home)
+                if expires:
+                    _ = write_process(root, skipped, 1, command, environment)
+                    _ = write_process(root, blocked, skipped, b"/usr/bin/python3", environment)
+                    blocked_thread = root / str(blocked) / "task" / str(blocked)
+                    blocked_thread.mkdir(parents=True)
+                    _ = (blocked_thread / "status").write_text("State:\tD (disk sleep)\n")
+                _ = write_process(root, target, blocked if expires else 1,
+                                  b"/usr/bin/git" if expires else command, environment)
+                _ = write_process(root, other, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(other_home))
+                thread = root / str(target) / "task" / str(target)
+                thread.mkdir(parents=True)
+                signals: list[tuple[int, signal.Signals]] = []
+                received: list[tuple[ProcessLifetime, ...]] = []
+                pinned = ProcessLifetime(target, str(target))
+                blocked_lifetime = ProcessLifetime(blocked, str(blocked))
+                descriptor = 7
+                blocked_descriptor = 8
+                now = 0.0
+                pauses: list[float] = []
 
-        @contextmanager
-        def pin(process: ProcessLifetime) -> Generator[int]:
-            self.assertEqual(process, pinned)
-            yield descriptor
+                def save(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
+                    received.append(tuple(process.member.lifetime for process in processes))
 
-        def signal_process(fd: int, sent: signal.Signals) -> None:
-            self.assertEqual(received, [(pinned,)])
-            signals.append((fd, sent))
-            if sent is signal.SIGSTOP:
-                _ = (thread / "status").write_text("State:\tT (stopped)\n")
+                @contextmanager
+                def pin(process: ProcessLifetime) -> Generator[int]:
+                    self.assertIn(process, (pinned, blocked_lifetime) if expires else (pinned,))
+                    yield descriptor if process == pinned else blocked_descriptor
 
-        register = mock.Mock()
-        unregister = mock.Mock()
-        observer = mock.Mock(spec=select.poll, register=register, unregister=unregister,
-                             poll=mock.Mock(return_value=[(descriptor, select.POLLIN)]))
-        with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin) as pins,
-              mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
-              mock.patch.object(select, "poll", return_value=observer)):
-            report = codex_hard_stop.stop_live(home, before_signal=received.append)
+                def signal_process(fd: int, sent: signal.Signals) -> None:
+                    self.assertEqual(len(received), 1)
+                    self.assertCountEqual(received[0], [pinned, blocked_lifetime, ProcessLifetime(skipped, str(skipped))]
+                                          if expires else [pinned])
+                    signals.append((fd, sent))
+                    if fd == descriptor and sent is signal.SIGSTOP:
+                        _ = (thread / "status").write_text("State:\tT (stopped)\n")
 
-        pins.assert_called_once_with(pinned)
-        self.assertEqual(signals, [(descriptor, signal.SIGSTOP), (descriptor, signal.SIGKILL)])
-        self.assertEqual(report.killed, (target,))
-        self.assertEqual(report.failures, ())
-        self.assertEqual(report.awaiting_exit, ())
-        self.assertEqual(received, [(pinned,)])
-        register.assert_called_once_with(descriptor, select.POLLIN)
-        unregister.assert_called_once_with(descriptor)
+                def sleep(seconds: float) -> None:
+                    nonlocal now
+                    pauses.append(seconds)
+                    now += 100
+
+                register = mock.Mock()
+                unregister = mock.Mock()
+                poll = mock.Mock(return_value=[(descriptor, select.POLLIN)])
+                observer = mock.Mock(spec=select.poll, register=register, unregister=unregister, poll=poll)
+                with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin) as pins,
+                      mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
+                      mock.patch.object(select, "poll", return_value=observer),
+                      mock.patch.object(time, "monotonic", side_effect=lambda: now),
+                      mock.patch.object(time, "sleep", side_effect=sleep)):
+                    report = codex_hard_stop.stop_live(home, before_signal=save)
+
+                self.assertEqual(report.killed, (target,))
+                self.assertEqual(report.awaiting_exit, ())
+                register.assert_called_once_with(descriptor, select.POLLIN)
+                unregister.assert_called_once_with(descriptor)
+                expected_signals = [(descriptor, signal.SIGSTOP), (descriptor, signal.SIGKILL)]
+                if expires:
+                    self.assertEqual(len(pauses), 1)
+                    self.assertEqual(pins.call_args_list, [mock.call(pinned), mock.call(blocked_lifetime)])
+                    self.assertEqual([failure.pid for failure in report.failures], [blocked, skipped])
+                    self.assertIn("the account stop deadline expired", report.failures[1].reason)
+                    self.assertEqual(signals, [*expected_signals, (blocked_descriptor, signal.SIGSTOP),
+                                               (blocked_descriptor, signal.SIGCONT)])
+                    poll.assert_called_once_with(0)
+                else:
+                    pins.assert_called_once_with(pinned)
+                    self.assertEqual(signals, expected_signals)
+                    self.assertEqual(report.failures, ())
+                    self.assertEqual(received, [(pinned,)])

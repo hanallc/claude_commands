@@ -469,13 +469,13 @@ If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
 It checks each pinned process before SIGSTOP and again before SIGKILL.
 It sends SIGCONT when the final check fails. It skips Claude processes and other users.
 It reports every signal and each process read, signal, or exit check failure.
-It waits up to `kill_grace_seconds` for exit.
+One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
-It starts cleanup after it confirms that the processes from that stop have exited.
+Each worker's cleanup can start once its recorded processes have exited.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
-An unknown backend keeps the cleanup request open.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
 The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
