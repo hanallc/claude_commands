@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
@@ -133,6 +133,18 @@ class SetTests(unittest.TestCase):
                               check=True, timeout=TEST_HANG_GUARD_SECS).stdout
 
     def run_zone(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run the zone command in this process with the command line's environment.
+
+        Each child of the command captures its own output or sends it nowhere, so the two streams hold all of it.
+        """
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(user_zone, "CONF", self.env["USER_ZONE_CONF"]), \
+                redirect_stdout(output), redirect_stderr(errors):
+            status = zone.main(list(arguments))
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())
+
+    def run_zone_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(SCRIPT), *arguments], env=self.env, capture_output=True,
                               text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
@@ -299,7 +311,8 @@ class SetTests(unittest.TestCase):
 
     def test_the_same_zone_again_makes_no_commit(self) -> None:
         head = self.git(self.checkout, "rev-parse", "HEAD")
-        result = self.run_zone("set", INITIAL_ZONE)
+        # This check starts the script itself, so the command line start keeps its test.
+        result = self.run_zone_line("set", INITIAL_ZONE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("was: the same; nothing to change", result.stdout)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)

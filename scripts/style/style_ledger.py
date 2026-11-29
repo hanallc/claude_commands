@@ -3134,6 +3134,8 @@ class Ledger:
         self._reader_missing_blobs: set[str] = set()
         self._search_domains: dict[tuple[str, tuple[str, ...]], SearchDomain] = {}
         self._commit_files: dict[tuple[str, str], bytes | Folder | MissingFile] = {}
+        # The same bytes by blob id, so a file that no commit changed is read once for every commit.
+        self._blob_bytes: dict[str, bytes] = {}
         self._binding_proofs: dict[tuple[str, str, str], BindingProof] = {}
         self._parsed_files: dict[tuple[str, str], DeclaredFile] = {}
         self._declared_blobs: dict[str, DeclaredFile] = {}
@@ -4940,7 +4942,10 @@ class Ledger:
         """
         if not ticket["base"]:
             raise LedgerError(f"{ticket['id']}: changed paths require a ticket base")
-        style_tip = self._style_branch_tip()[1]
+        return self._ticket_changed_paths(ticket, end, self._style_branch_tip()[1])
+
+    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
+        """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
         peers = cast(list[tuple[str]], self._connection.execute(
             "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer "
             + "ON peer.id=CASE WHEN p.ticket=? THEN p.predecessor ELSE p.ticket END "
@@ -4988,8 +4993,9 @@ class Ledger:
             crates = tuple(sorted({crate for commit in trees for crate in self._tip(commit).crate_dirs}, key=len, reverse=True))
             prior, current = (self._reserve_references(self.open_ticket_reservation(ticket), trees)
                               for ticket in (predecessor, successor))
-            waiting = prior.paths | self.ticket_changed_paths(predecessor, ends[0])
-            selected = current.paths | self.ticket_changed_paths(successor, ends[1])
+            # The branch check below refuses the pair if the style tip moved after this read.
+            waiting = prior.paths | self._ticket_changed_paths(predecessor, ends[0], style_tip)
+            selected = current.paths | self._ticket_changed_paths(successor, ends[1], style_tip)
             overlap = ((waiting & protected_ticket_files(selected, crates))
                        | (selected & protected_ticket_files(waiting, crates))
                        | prior.crate_overlap(current, waiting, selected))
@@ -6954,7 +6960,13 @@ class Ledger:
             if blob:
                 self._finding_objects.add(blob)
         if key not in self._commit_files:
-            self._commit_files[key] = self._file_at(commit, path)
+            blob = self._tip(commit).blobs.get(path, "")
+            content = self._blob_bytes.get(blob) if blob else None
+            if content is None:
+                content = self._file_at(commit, path)
+                if blob and isinstance(content, bytes):
+                    self._blob_bytes[blob] = content
+            self._commit_files[key] = content
         return self._commit_files[key]
 
     def _declared_blob(self, blob: str, source: str) -> DeclaredFile:
@@ -7903,6 +7915,7 @@ class Ledger:
                     if not self._judgment_objects_available((blob,)):
                         _ = _git_bytes(self.repo, "cat-file", "blob", blob)
         for blob, content in contents:
+            self._blob_bytes[blob] = content
             for key in coordinates[blob]:
                 self._commit_files[key] = content
             try:
@@ -8525,6 +8538,8 @@ class Ledger:
     def _release_declaration_commit(self, commit: str) -> None:
         """Release historical bytes and comparison data after their findings finish."""
         self._commit_files = {key: value for key, value in self._commit_files.items() if key[0] != commit}
+        kept = {id(value) for value in self._commit_files.values()}
+        self._blob_bytes = {blob: value for blob, value in self._blob_bytes.items() if id(value) in kept}
         self._item_bodies = {key: value for key, value in self._item_bodies.items() if key[0] != commit}
         self._name_sites = {key: value for key, value in self._name_sites.items() if key[0] != commit}
         self._outside_bodies = {key: value for key, value in self._outside_bodies.items() if key[0] != commit and key[2] != commit}
@@ -8548,6 +8563,7 @@ class Ledger:
             self._declared_blobs.clear()
             self._active_declarations.clear()
             self._commit_files.clear()
+            self._blob_bytes.clear()
             self._item_bodies.clear()
             self._name_sites.clear()
             self._outside_diffs.clear()
@@ -10236,8 +10252,10 @@ def _wake_sync_waiters(repo: Path, ticket_id: str) -> None:
         print("style_ledger: wake: " + " ".join(str(error).splitlines()))
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+@lru_cache(maxsize=None)
+def _parser(prog: str) -> argparse.ArgumentParser:
+    """Build the command parser once per program name; parsing does not change it."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     migrate = commands.add_parser("migrate-staff-ids")
     _ = migrate.add_argument("--repo", required=True)
@@ -10356,6 +10374,11 @@ def main() -> None:
                     actor = command.add_mutually_exclusive_group(required=True)
                     _ = actor.add_argument("--ticket", default="")
                     _ = actor.add_argument("--person", default=None)
+    return parser
+
+
+def main() -> None:
+    parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(namespace=LedgerArguments())
     if not args.repo:
         parser.error("--repo is required")

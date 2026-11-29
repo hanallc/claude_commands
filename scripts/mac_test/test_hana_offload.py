@@ -27,7 +27,7 @@ from scripts.aws_target.ledger_test_support import install_hana_spending_setting
 from scripts.build_hold import override_guard
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, placement
-from scripts.build_queue import test_placement as queue_fixtures
+from scripts.build_queue import placement_test_support as queue_fixtures
 from scripts.build_targets import target_config
 from scripts.buildlog import record, store, treekey
 from scripts.copies import copies

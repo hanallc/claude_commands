@@ -40,7 +40,9 @@ def setUpModule() -> None:
         "server_port=8765\nsnapshot_allocation_tries=10\n")
     _ = write_config_fixture(configuration / "change_review.conf",
         "review_links_directory=~/.local/share/review-links\n")
-    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+    # A private showrunner state root keeps server startup recovery off the live List.
+    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, {
+        "CONF_DIR": str(configuration), "SHOWRUNNER_STATE_DIR": str(configuration / "showrunner-state")})))
 
 
 class ReviewPage(HTMLParser):
