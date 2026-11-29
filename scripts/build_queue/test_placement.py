@@ -474,6 +474,46 @@ class AwsGatePlacementTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 self.assertIn(second.episode, fixture.server.current_assignments)
 
+    def test_natedev_waits_for_the_first_aws_answer_up_to_the_aws_call_limit(self) -> None:
+        """claude-aws comes before natedev, so a free natedev waits while the AWS reading or spending answer is due."""
+        for pending in ("reading", "spending"):
+            for answer in ("aws", "limit"):
+                with self.subTest(pending=pending, answer=answer), PlacementFixture() as fixture, mock.patch.dict(
+                        os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                                     "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                    fixture.configure(cloud_gate_slots=2)
+                    reader = ManualSpendingReader()
+                    fixture.server.scaler_reader = reader
+                    request = aws_gate_request(fixture)
+                    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n# range: 1..\napi_timeout_s=30\n")
+                    scaler, = request.constraints.candidates
+                    local = local_candidate(fixture)
+                    request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                                      constraints=replace(request.constraints, candidates=(scaler, local)))
+                    if pending == "spending":
+                        _ = read_aws_gate_evidence(fixture, request)
+
+                    waiting, = fixture.server.handle_request(request)
+                    self.assertIsInstance(waiting, wire.PlacementWait)
+                    fixture.clock.advance(29)
+                    _ = fixture.run_pass()
+                    self.assertEqual(fixture.server.current_assignments, {})
+                    self.assertNotIn(request.episode, fixture.server.reservations)
+
+                    if answer == "aws":
+                        if pending == "reading":
+                            _ = read_aws_gate_evidence(fixture, request)
+                            _ = fixture.run_pass()
+                        _, check = reader.checks[-1]
+                        check.set_result(ALLOWED_HOST)
+                        expected = scaler.destination
+                    else:
+                        fixture.clock.advance(1)
+                        expected = local.destination
+                    _ = fixture.run_pass()
+                    key = fixture.server.current_assignments[request.episode]
+                    self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
+
     def test_the_spending_child_gives_the_answer_of_the_service_process(self) -> None:
         from scripts.build_queue.scaler_reading import SPENDING_UNAVAILABLE, ScalerChild, aws_gate_spending
 
