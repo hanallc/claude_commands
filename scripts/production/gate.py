@@ -81,15 +81,14 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO,
 from scripts.agents import remote
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
-from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders, cancellation, conf, main_push_lock, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
+from scripts.lib.copy_record import CopyError
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
-from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
 from scripts.production import (  # noqa: E402
     affected_modules, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
@@ -114,19 +113,14 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import scratch  # noqa: E402
 from scripts.test_times import gate_record
-from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
-from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
-from scripts.build_queue.admission_client import (  # noqa: E402
-    AdmissionHoldCheck, OuterReservation, cpu_pool_path, outer_reservation, step_identity,
-)
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
-from scripts.build_queue.queue_place import (  # noqa: E402
-    HeldReservation, QueuePlace, QueuePlaceRefused, no_hold_wait, queue_place, release_place, suite_scope_prefix,
-)
 
 if TYPE_CHECKING:
     # Only some gate paths use these modules, so each such function imports them; tests that load gate skip the cost.
+    # The queue modules cost about 0.15 s; the copies gate argument check imports gate and needs none of them.
+    from scripts.build_queue import admission_wire, placement
+    from scripts.build_queue.queue_place import QueuePlace
     from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
@@ -239,6 +233,8 @@ class LocalGateAssignment:
     sidecar: Path
 
     def suite_place(self) -> QueuePlace:
+        from scripts.build_queue import admission_records
+        from scripts.build_queue.queue_place import HeldReservation, QueuePlace
         try:
             configuration = admission_records.read_memory_config()
         except conf.Unusable as error:
@@ -247,6 +243,8 @@ class LocalGateAssignment:
                           configuration=configuration, reservation=HeldReservation(self.grant))
 
     def mark_children(self, environment: dict[str, str]) -> None:
+        from scripts.build_queue import admission_client, admission_wire
+        from scripts.build_queue.admission_client import cpu_pool_path
         directory = Path(self.grant.max_path).parent.resolve()
         socket_path = admission_wire.admission_socket_path().resolve()
         environment[admission_client.RESERVED_STEP_ENV] = (
@@ -443,6 +441,7 @@ def shared_cpu_pool() -> Generator[SharedCPUPool | NoSharedCPU]:
 
 @contextmanager
 def _shared_cpu_pool() -> Generator[SharedCPUPool | NoSharedCPU]:
+    from scripts.build_queue.admission_client import cpu_pool_path
     path = cpu_pool_path()
     try:
         descriptor = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -508,6 +507,9 @@ class NoBuildHoldCheck:
 def gate_reservation(repo: Path, temporary: Path, hold: BuildHoldWait | NoBuildHoldCheck, *,
                      type_dirs: Sequence[str] = (),
                      mode: SuiteMode = SuiteMode.GATE) -> Generator[QueuePlace]:
+    from scripts.build_queue import admission_wire
+    from scripts.build_queue.admission_client import AdmissionHoldCheck
+    from scripts.build_queue.queue_place import QueuePlaceRefused, no_hold_wait, queue_place
     if not temporary.is_dir():
         raise GateRefused(f"gate temporary directory is missing: {temporary}")
     try:
@@ -572,6 +574,7 @@ def fetch_branches(repo: Path, *branches: str) -> None:
 
 
 def command(arguments: Sequence[str], repo: Path) -> subprocess.CompletedProcess[str]:
+    from scripts.copies import copies
     with ExitStack() as cleanup:
         recovery = ACTIVE_GATE_RECOVERY.get()
         process: subprocess.Popen[str] | None = None
@@ -742,6 +745,7 @@ class GateRecovery:
 
     def recover(self) -> None:
         """Stop recorded groups, return tokens, and undo the merge."""
+        from scripts.build_queue import admission_records
         if self.finished:
             return
         stopping: set[int] = set()
@@ -824,7 +828,7 @@ class GateRecovery:
                                    recorded_merge=self.rollback_head, recovery=self)
                     self.rollback = ""
                     self.save()
-            except (GateRefused, admission_records.CopyError, scratch.ScratchError, OSError, subprocess.SubprocessError) as error:
+            except (GateRefused, CopyError, scratch.ScratchError, OSError, subprocess.SubprocessError) as error:
                 if self.groups or self.tokens:
                     raise
                 raise RollbackRecoveryRefused(f"gate recovery kept {self.path} for {repo}: {error}") from error
@@ -1166,6 +1170,7 @@ def kill_job_group(job: RunningGateJob) -> None:
 
 def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
     """Stop all groups with one deadline, then reap their leaders."""
+    from scripts.build_queue import admission_records
     config = admission_records.read_memory_config()
     deadline = time.monotonic() + config.program_stop_seconds
     for job in jobs:
@@ -1268,6 +1273,7 @@ def _gate_job_environment(environment: Mapping[str, str], leases: tuple[int, ...
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
                    kind: GateJobKind = GateJobKind.TEST_MODULE) -> RunningGateJob:
+    from scripts.copies import copies
     module = test_module_name(repo, suite, path)
     output = log.open("w+")
     started = time.monotonic()
@@ -1322,6 +1328,7 @@ def compile_bytecode(repo: Path, folder: Path) -> None:
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
     """Give a module a private build log and tripwires for tools and live memory."""
+    from scripts.build_queue import admission_records
     root = root.absolute()
     buildlog = root / "buildlog"
     buildlog.mkdir()
@@ -1917,6 +1924,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 machine: SharedMachine | HoldExemptNamedModuleMachine | WholeMachine,
                 local_grant: LocalGateAssignment | NoLocalGateGrant, selected: AllModules | SelectedModules | NamedModules,
                 time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit) -> GateRun:
+    from scripts.build_queue.admission_client import OuterReservation, outer_reservation
+    from scripts.build_queue.queue_place import suite_scope_prefix
     shared = not isinstance(machine, WholeMachine)
     rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
     named = isinstance(selected, NamedModules)
@@ -2668,6 +2677,7 @@ def promote_mac(args: GateArguments, main_repo: Path, published: promotion.Publi
 @contextmanager
 def hold_rollback_head(repo: Path, baseline: str, head: str) -> Generator[None]:
     """Prepare the ref change and commit it after the tree update."""
+    from scripts.copies import copies
     operation = f"verify HEAD {baseline}" if head == baseline else f"update HEAD {baseline} {head}"
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors:
         with subprocess.Popen(["git", "update-ref", "-m", "gate rollback", "--stdin"], cwd=repo, stdin=subprocess.PIPE,
@@ -2797,6 +2807,7 @@ def merge_for_gate(repo: Path, checkpoint: str, message: str) -> str:
 
 
 def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
+    from scripts.build_queue import admission_records
     from scripts.production import behavior_check, change_review, promotion
     hold = BuildHoldWait()
     hold.wait_until_free()
@@ -2995,6 +3006,7 @@ def record_changes(repo: Path, review_list: Path, production: Path, merge_branch
 
 
 def nightly_owner(args: GateArguments) -> str:
+    from scripts.copies import copies
     from scripts.production import change_review
     try:
         doc = change_review.production_doc(args.production)
@@ -3517,6 +3529,7 @@ def nightly_git(repo: Path, *arguments: str) -> str:
 
 def _nightly_unit(args: GateArguments) -> str:
     """Use the production's merge unit or the nightly role."""
+    from scripts.build_queue import admission_records
     if args.unit:
         return admission_records.checked_owner(args.unit)
     if not args.production:
@@ -3538,6 +3551,7 @@ def _nightly_unit(args: GateArguments) -> str:
 
 
 def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
+    from scripts.copies import copies
     from scripts.build_queue import first_step
     unit = _nightly_unit(args)
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
@@ -3680,6 +3694,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]
 @contextmanager
 def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget]:
     """Keep the placement for the test checkout until the suites end."""
+    from scripts.build_queue import admission_client, admission_wire
     from scripts.build_queue import first_step
     if not isinstance(target, NoGateAssignment):
         yield target
@@ -3739,6 +3754,7 @@ def placement_target(
         placed: admission_wire.Assignment | admission_wire.LocalPlacementGranted | NoGateAssignment,
 ) -> GateTarget:
     """Return the target of a checked placement."""
+    from scripts.build_queue import admission_wire
     if isinstance(placed, NoGateAssignment):
         return placed
     if placed.assignment.destination.target == "mac-linux":
@@ -3754,6 +3770,8 @@ def placement_target(
 
 
 def release_local_gate(assignment: LocalGateAssignment, status: int) -> None:
+    from scripts.build_queue import admission_wire
+    from scripts.build_queue.queue_place import release_place
     grant = assignment.grant
     try:
         ended = release_place(grant.reservation, status, grant.cleanup_timing)
@@ -3766,6 +3784,7 @@ def release_local_gate(assignment: LocalGateAssignment, status: int) -> None:
 def current_gate_placement(mode: SuiteMode, gate_job: StepJob | GateJobNotRecorded, *, source: Path | None = None
                            ) -> admission_wire.Assignment | admission_wire.LocalPlacementGranted | NoGateAssignment:
     """Return the queue assignment for this gate after the queue confirms it. This changes no queue state."""
+    from scripts.build_queue import admission_client, admission_wire, placement
     from scripts.build_hold import build_hold
     from scripts.build_queue import first_step
     path = os.environ.get("BUILDLOG_PLACEMENT_FILE")
@@ -3908,6 +3927,7 @@ def guest_has_type_tools(guest: MacLinuxGateRoute) -> bool:
 
 def write_gate_claim_failure(failure: admission_wire.ClaimFailure) -> None:
     """Write the claim failure beside the assignment file."""
+    from scripts.build_queue import admission_wire
     path = Path(os.environ["BUILDLOG_PLACEMENT_FILE"])
     write_text_atomic(path.with_name(path.name + CLAIM_FAILURE_SUFFIX), admission_wire.encode_request(failure))
 
@@ -3935,6 +3955,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         return combine_gate_runs(outcome, local, seconds=outcome.seconds + local.seconds)
 
     def run_cloud(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection) -> GateRun:
+        from scripts.build_queue import admission_wire, placement
         try:
             outcome = cloud.route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                                   selected=selection, gate_job=gate_job, assignment=assignment)
@@ -3950,6 +3971,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         return finish_remote(outcome)
 
     def run_guest(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection) -> GateRun:
+        from scripts.build_queue import admission_wire
+        from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
         guest = cast(MacLinuxGateRoute, cast(object, import_module("scripts.build_targets.mac_linux")))
         local_types = nightly_types and bool(type_dirs) and not guest_has_type_tools(guest)
         try:
@@ -4107,6 +4130,9 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     The unit identity is not proof against a session that claims to be that unit.
     It is the same trust that the run limit exemption uses, and builds accepts it.
     """
+    from scripts.build_queue import admission_records
+    from scripts.build_queue.admission_client import step_identity
+    from scripts.lint import memory_admit
     try:
         exempt_unit = admission_records.read_memory_config().policy.repository_runs.exempt_unit
     except conf.Unusable as error:
@@ -4125,6 +4151,8 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
 
 
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
+    from scripts.build_queue import admission_records
+    from scripts.copies import copies
     try:
         repo = Path(args.repo).expanduser().resolve()
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
@@ -4140,7 +4168,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise
-    except (admission_records.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    except (CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1
 
@@ -4260,7 +4288,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
     if args.nightly and args.unit:
         try:
             _ = _nightly_unit(args)
-        except admission_records.CopyError as error:
+        except CopyError as error:
             print(f"REFUSED: {error}", file=sys.stderr, flush=True)
             raise SystemExit(1) from None
     if not args.modules:
@@ -4275,6 +4303,8 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from scripts.build_queue.admission_client import OuterReservation, outer_reservation
+    from scripts.copies import copies
     from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
     handed_off = copies.take_prepared_gate_handoff()
@@ -4330,6 +4360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def run_gate_command(args: GateArguments, target: GateTarget) -> int:
+    from scripts.build_queue import admission_records
     if args.affected or args.tests_only:
         source = Path(args.repo).expanduser().resolve()
         check_named_modules(source, args.modules)
@@ -4360,7 +4391,7 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
             return 0
     except GatePlacementIncomplete:
         raise
-    except (admission_records.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    except (CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1
 
