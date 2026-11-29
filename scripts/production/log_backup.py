@@ -37,7 +37,9 @@ from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, BACKU
 
 SNAPSHOT_FOLDERS = (BACKUP_DOCUMENT_DIRECTORY, "log", "notes")
 BACKUP_BRANCH = "refs/heads/main"
-SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes")
+# A peer that stops answering ends ssh in about a minute, so the backup lock never stays held.
+SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
+               "-o", "ServerAliveCountMax=4")
 BACKUP_MARKER = ".production-backup"
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
@@ -361,23 +363,30 @@ def main(arguments: list[str]) -> int:
     if arguments != ["--hourly"]:
         return run(arguments)
     late = False
+    alerted = False
+
+    def alert_once() -> None:
+        nonlocal alerted
+        if not alerted:
+            alerted = True
+            alert_failure()
 
     def time_limit(_signal: int, _frame: FrameType | None) -> None:
         # The notifier sends TERM at its time limit and waits. Alert now and let the run finish:
         # a killed git or ssh step can leave a lock or a half-made checkout for the next run.
         nonlocal late
-        if not late:
-            late = True
-            print("log_backup: the run passed the notifier time limit", file=sys.stderr, flush=True)
-            alert_failure()
+        late = True
+        _ = os.write(sys.stderr.fileno(), b"log_backup: the run passed the notifier time limit\n")
+        alert_once()
 
+    # The handler stays through the failure alert, so a TERM cannot end the process before the alert.
     previous = signal.signal(signal.SIGTERM, time_limit)
     try:
         failed = run(arguments)
+        if failed:
+            alert_once()
     finally:
         _ = signal.signal(signal.SIGTERM, previous)
-    if failed and not late:
-        alert_failure()
     return int(failed != 0 or late)
 
 

@@ -301,11 +301,24 @@ class MirrorSetupTests(unittest.TestCase):
         for status in (0, 1):
             finished.clear()
             with (self.subTest(status=status), patch.object(log_backup, "run", side_effect=late),
-                  patch.object(log_backup, "alert_failure") as alert, redirect_stderr(io.StringIO())):
+                  patch.object(log_backup, "alert_failure") as alert, patch("os.write") as write):
                 self.assertEqual(log_backup.main(["--hourly"]), 1)
                 alert.assert_called_once_with()
                 self.assertEqual(finished, [status])
                 self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+                self.assertEqual(write.call_count, 2)
+
+    def test_a_term_during_the_failure_alert_keeps_the_alert(self) -> None:
+        reached: list[str] = []
+
+        def alert() -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            reached.append("after TERM")
+
+        with (patch.object(log_backup, "run", return_value=1), patch.object(log_backup, "alert_failure", side_effect=alert),
+              patch("os.write")):
+            self.assertEqual(log_backup.main(["--hourly"]), 1)
+        self.assertEqual(reached, ["after TERM"])
 
     def test_the_failure_alert_follows_the_config_and_a_config_fault_keeps_the_failure(self) -> None:
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
