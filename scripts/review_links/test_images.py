@@ -1295,7 +1295,8 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertEqual(console.news(self.root, pages, 'changes'), ())
 
                 def answer_during_delivery(recipient: str, sender: str, message: str, *,
-                                           key: str, recipient_key: str) -> None:
+                                           key: str, recipient_key: str, urgent: bool = False) -> None:
+                    self.assertFalse(urgent)
                     self.assertTrue(key.startswith("review:"))
                     self.assertEqual(recipient_key, self.owner_id())
                     images.answer_question(self.root, record['id'], 'Q1', 'The gate passed.')

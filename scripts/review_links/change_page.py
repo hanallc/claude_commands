@@ -2264,25 +2264,30 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str) -> None: .
 
 
 @overload
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str) -> Literal["skipped", "pending"] | None: ...
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str,
+                  urgent: bool = False) -> Literal["skipped", "pending"] | None: ...
 
 
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "") -> Literal["skipped", "pending"] | None:
-    """Resolve the current conversation immediately before each send."""
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "",
+                  urgent: bool = False) -> Literal["skipped", "pending"] | None:
+    """Resolve the current conversation immediately before each send.
+
+    An urgent keyed send passes the recipient's review hold at once.
+    """
     member = staff.snapshot().by_id(identity)
     if member is None:
         raise RuntimeError(f"no staff record for {identity}")
     address = f"session:{member.current_session}"
     if key:
-        return send_message(address, sender, message, key=key, recipient_key=identity)
+        return send_message(address, sender, message, key=key, recipient_key=identity, urgent=urgent)
     _ = send_message(address, sender, message)
     return None
 
 
-def review_send_options(key: str, recipient_key: str) -> tuple[str, ...]:
+def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000")
+            "--repeat-minutes", "52560000", *(("--urgent",) if urgent else ()))
 
 
 class UnconfirmedSend(RuntimeError):
@@ -2294,11 +2299,12 @@ class FinalSendFailure(RuntimeError):
 
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
-                 recipient_key: str = "") -> Literal["skipped", "pending"] | None:
+                 recipient_key: str = "", urgent: bool = False) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
-    outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    outcome, error = unrouted_alert.message_outcome(recipient, sender, message,
+                                                    *review_send_options(key, recipient_key, urgent=urgent))
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):
         raise UnconfirmedSend(error)
     result = outcome.header.outcome
@@ -2662,7 +2668,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pause: float, *, key: str,
                       skipped: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
-                      confirm: bool = False) -> list[DeliveryFailure]:
+                      confirm: bool = False, urgent: bool = False) -> list[DeliveryFailure]:
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
     remaining = recipients
     failures: list[DeliveryFailure] = []
@@ -2672,7 +2678,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         failures = []
         for target in remaining:
             try:
-                result = send_to_staff(target, sender, message, key=key)
+                result = send_to_staff(target, sender, message, key=key, urgent=urgent)
                 if result == "pending" and confirm:
                     failures.append(DeliveryFailure(target, "The sender has not confirmed delivery."))
                 if result == "skipped" and skipped is not None:
@@ -2920,7 +2926,8 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         return deliver_page_question(delivery, status)
     tracked_review = False
     page = delivery.page
-    confirm = isinstance(page, ReviewMessagePage) and bool(page.saved.get("submission_request"))
+    # A question, bug or item that nate files passes the review hold at once.
+    submission = isinstance(page, ReviewMessagePage) and bool(page.saved.get("submission_request"))
     tries, pause = 0, 0.0
     with status.locked():
         slots = status.slots(delivery.page, delivery.row)
@@ -2962,7 +2969,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     else:
         key = review_delivery_key(page.review_list, delivery.row, delivery.attempt)
         failures = (send_with_retries(SENDER, delivery.recipients, outbound.text, tries, pause,
-                                       key=key, confirm=confirm) if delivery.recipients
+                                       key=key, confirm=submission, urgent=submission) if delivery.recipients
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
     result = (FailedDelivery(delivery.attempt, delivery.page.review_list, delivery.row, failures[-1].error)
@@ -2980,7 +2987,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     try:
         status.record(delivery, result, alerts=alerts)
     except (OSError, ValueError) as error:
-        if not confirm or not isinstance(result, FailedDelivery):
+        if not submission or not isinstance(result, FailedDelivery):
             raise
         print(f"review-links delivery result {delivery.row}: {error}", file=sys.stderr)
         return result
