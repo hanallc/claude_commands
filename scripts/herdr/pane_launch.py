@@ -377,7 +377,11 @@ def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> CurrentLau
     if isinstance(reference, NativeLaunchReference):
         if "session_id" not in entry:
             raise ValueError(f"{reference.session}: staff member is unavailable")
-        return cast(CurrentLaunch, entry.copy())
+        from scripts.worktree.worktree_records import resolve_saved_path
+
+        current = cast(CurrentLaunch, entry.copy())
+        current["cwd"] = str(resolve_saved_path(Path(current["cwd"])))
+        return current
     owner = record.by_id(reference.id)
     if owner is None:
         raise ValueError(f"{reference.id}: staff member is unavailable")

@@ -85,6 +85,9 @@ The tooltip shows **Whole last hour**, **Partial data**, or **Last known good**.
 After a role changes accounts, the page can use the last known rate from the previous account.
 As readings arrive, the page gives more weight to the measured rate.
 The **empty at** cell uses the displayed rate and a current weekly balance.
+When paid credits are enabled and Codex has a current weekly balance of 0%, both forecast columns use credits.
+If the forecast reaches or passes the weekly reset, the date stays visible.
+The tooltip says which balance lasts until the reset.
 
 In a terminal:
 
