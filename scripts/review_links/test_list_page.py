@@ -11800,7 +11800,7 @@ window.fetch=async(_url,options)=>{
 """, add_item=False, reduced_motion=True, in_frame=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_open_needs_me_answer_stays_unread_after_refresh(self) -> None:
+    def test_open_answer_stays_unread_after_refresh(self) -> None:
         root = self.root / "reviews"
         item = self.add("Check the result")
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
@@ -11813,7 +11813,7 @@ window.fetch=async(_url,options)=>{
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update from morty."}, source="morty")
         refreshed = list_page.render(root, include_counts=False).decode()
         setup = r"""<script>
-history.replaceState(null,'','#show=needs-me');
+history.replaceState(null,'','#show=answers');
 const snapshot=SNAPSHOT,reads=[];
 window.fetch=async(_url,options)=>{
  if(options?.method==='POST'){
@@ -11839,13 +11839,13 @@ window.fetch=async(_url,options)=>{
   });
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   check(shown.isIntersecting && reads.length===0,'Opening a visible answer sends no read.');
-  const needsMe=()=>document.getElementById('filter-show-needs-me');
+  const answers=()=>document.getElementById('filter-show-answers');
   const count=()=>document.querySelector('[data-list-count]').textContent;
   const checkUnread=()=>{
    check(!row().hidden && recordIsOpen(row()) && detail().querySelector('.question-unread') &&
-    detail().querySelector('[value="read"]')?.textContent==='Mark read','Needs me keeps the open unread answer.');
-   check(needsMe().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 1 need you'),
-    'The Needs me count and status agree with the visible row.');
+    detail().querySelector('[value="read"]')?.textContent==='Mark read','Answers keeps the open unread answer.');
+   check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 1 need you'),
+    'The Answers count and status agree with the visible row.');
   };
   checkUnread();
   const list=document.querySelector('[data-list]');
@@ -12016,11 +12016,11 @@ const change=async path=>{
   check(/(?:EST|EDT)$/.test(waitingQuestion?.querySelector('time[datetime]')?.textContent),
    'the waiting question shows the asked time in the user zone');
   await change('/answer');
-  await open('needs-me','','1');
+  await open('answers','','1');
   const unreadQuestion=recordDetails(row()).querySelector('.list-panel [data-question="Q1"]');
   check(!row().hidden && hasDot() && unreadQuestion?.textContent.includes('Which check passed?') &&
    unreadQuestion.textContent.includes('The gate passed.') && !row().querySelector('[data-open-question-note]'),
-   'Needs me with Unread only shows the answer in the panel and clears the question note.');
+   'Answers with Unread only shows the answer in the panel and clears the question note.');
   check(unreadQuestion?.querySelectorAll('time[datetime]').length===2 &&
    unreadQuestion.querySelector('.question-unread')?.textContent==='Unread',
    'the unread answer shows both times and the Unread mark');
@@ -12050,7 +12050,7 @@ const change=async path=>{
   check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row()),
    'a direct link shows both the waiting question and the first answer in the log');
   const {loggedAt}=await change('/second-answer');
-  await open('needs-me');
+  await open('answers');
   const original=row(), doc=frame.contentDocument,win=frame.contentWindow;
   const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
   const askedAt=Date.parse(panelQuestion.querySelector('time').dateTime);
@@ -12060,12 +12060,12 @@ const change=async path=>{
    if(options?.method==='POST') posts++;
    return fetchList(url,options);
   };
-  const checkNeedsMe=message=>{
+  const checkAnswers=message=>{
    const current=row(),currentDoc=frame.contentDocument;
    const detail=recordDetails(current),button=detail.querySelector('[value="read"]');
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
-    currentDoc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
+    currentDoc.getElementById('filter-show-answers').dataset.filterCount==='1' &&
     currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 1 need you · 2 unread',message);
   };
   original.querySelector('.list-toggle').click();
@@ -12075,22 +12075,22 @@ const change=async path=>{
    const observer=new win.IntersectionObserver(([entry])=>{observer.disconnect();resolve(entry.isIntersecting);});
    observer.observe(answer);
   }).then(visible=>check(visible,'The answer appears in the viewport.'));
-  checkNeedsMe('Opening the item keeps it unread in Needs me and shows Mark read.');
+  checkAnswers('Opening the item keeps it unread in Answers and shows Mark read.');
   doc.dispatchEvent(new win.Event('visibilitychange'));
   await new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve)));
   check(row()===original,'The open row keeps its DOM during refresh.');
   check(posts===0,'Opening and refreshing the item sends no write.');
-  checkNeedsMe('Refresh keeps the item unread in Needs me and shows Mark read.');
+  checkAnswers('Refresh keeps the item unread in Answers and shows Mark read.');
   doc.getElementById('filter-show-all').click();
-  doc.getElementById('filter-show-needs-me').click();
-  checkNeedsMe('Changing the Show filter keeps the unread item in Needs me.');
-  await open('needs-me',key);
-  checkNeedsMe('Reloading the open item keeps it unread in Needs me.');
+  doc.getElementById('filter-show-answers').click();
+  checkAnswers('Changing the Show filter keeps the unread item in Answers.');
+  await open('answers',key);
+  checkAnswers('Reloading the open item keeps it unread in Answers.');
   check(await act('read')==='','Mark read saves without action status.');
   check(row().hidden && !hasDot() &&
-   frame.contentDocument.getElementById('filter-show-needs-me').dataset.filterCount==='0' &&
+   frame.contentDocument.getElementById('filter-show-answers').dataset.filterCount==='0' &&
    frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you · 1 unread',
-   'Mark read removes the item from Needs me and updates the counts.');
+   'Mark read removes the item from Answers and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
    'Mark read moves the answer to the log.');
@@ -12156,6 +12156,59 @@ const change=async path=>{
                 complete.set()
                 server.shutdown()
                 thread.join()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_open_go_and_approval_keep_filed_replies_in_needs_me(self) -> None:
+        root = self.root / "reviews"
+        for number, kind in enumerate((the_list.AskKind.GO, the_list.AskKind.APPROVAL), 1):
+            item = self.add(f"Check the {kind.value} result", number=number)
+            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Confirm the result.",
+                                 why="The result needs confirmation.", config=False, requester=MORTY.id, source="morty")
+            with (patch.object(change_page, "send_question", return_value=question_outcome()),
+                  patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+                  redirect_stdout(io.StringIO())):
+                fields = self.fields(item, "question", words="Which check passed?")
+                list_page.deliver(list_page.submit(root, urlencode(fields)))
+                self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The gate passed."]), 0)
+        markup = list_page.render(root, include_counts=False, query="show=needs-me").decode()
+        self.assertIn('data-filter-value="needs-me" aria-pressed="true" data-filter-count="2"', markup)
+        self.assertIn('data-filter-value="answers" aria-pressed="false" data-filter-count="0"', markup)
+        self.browser_action_sequence(r"""
+ const rows=[...document.querySelectorAll('[data-list-item]')];
+ check(rows.length===2 && rows.every(item=>item.dataset.filedAnswer==='true' && item.dataset.openAsk==='true'),
+  'Both rows have a filed unread reply and an open ask.');
+ show('answers');
+ check(rows.every(item=>item.hidden),'Answers excludes both rows.');
+ show('needs-me');
+ check(rows.every(item=>!item.hidden),'Needs me shows both rows.');
+ check(document.getElementById('filter-show-needs-me').dataset.filterCount==='2' &&
+  document.getElementById('filter-show-answers').dataset.filterCount==='0','Both counts match the rows.');
+""", add_item=False, reduced_motion=True, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_open_go_and_approval_keep_ordinary_scheduled_items_in_scheduled(self) -> None:
+        for number, kind in enumerate((the_list.AskKind.GO, the_list.AskKind.APPROVAL), 1):
+            item = the_list.add(MORTY.id, f"Check the scheduled {kind.value} result", owner=OWNER.id,
+                                source="nate", number=number, changes={
+                                    "state": the_list.ItemState.SCHEDULED,
+                                    "schedule": the_list.ScheduledRun(NOW + timedelta(days=1), "Check the result."),
+                                })
+            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Confirm the result.",
+                                 why="The result needs confirmation.", config=False, requester=MORTY.id, source="morty")
+        markup = list_page.render(self.root / "reviews", include_counts=False, query="show=scheduled").decode()
+        self.assertIn('data-filter-value="scheduled" aria-pressed="true" data-filter-count="2"', markup)
+        self.assertIn('data-filter-value="needs-me" aria-pressed="false" data-filter-count="0"', markup)
+        self.browser_action_sequence(r"""
+ const rows=[...document.querySelectorAll('[data-list-item]')];
+ check(rows.length===2 && rows.every(item=>item.dataset.openAsk==='true' && item.dataset.hasFiledExchange==='false'),
+  'Both rows have an open ask and no filed exchanges.');
+ show('needs-me');
+ check(rows.every(item=>item.hidden),'Needs me excludes both rows.');
+ show('scheduled');
+ check(rows.every(item=>!item.hidden),'Scheduled shows both rows.');
+ check(document.getElementById('filter-show-scheduled').dataset.filterCount==='2' &&
+  document.getElementById('filter-show-needs-me').dataset.filterCount==='0','Both counts match the rows.');
+""", add_item=False, reduced_motion=True, markup=markup)
 
     def test_go_box_role_text_log_line_and_hidden_boxes(self) -> None:
         merge = staff.StaffRow(staff.StaffId("6c0c0a8e-3c1f-4d8e-9e43-0d51f0a7c2b1"), "unit", "natemerge",

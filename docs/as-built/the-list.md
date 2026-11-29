@@ -32,4 +32,32 @@ Run `the_list.py move-review-waits` from the Morty session to move open Waiting 
 The command retains the native record and adds `moved to List item <n>` to its log.
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
+The move assigns new Question reports to the question's producer.
+For Nate's questions, it assigns the configured List keeper, morty.
+It also assigns the owner when the existing row shows **Not recorded**.
 Native replies appear with the List report and stay out of Review counts and `/next`.
+
+## Questions and answers
+
+The Studio shows open questions for Nate under **Questions**.
+It shows filed replies to Nate under **Answers** until he uses **Mark read**.
+An open Go or Approval request puts an item with filed exchanges in **Needs me**.
+A Scheduled item with an open Go or Approval request keeps its **Scheduled** chip only if it has no filed question or reply.
+
+Filing keeps an existing item and adds each follow-up to its history.
+For a question without an item, the writer files one row for the source question.
+The writer uses the answerer's owner and producer route for a new answer row.
+Historical and new exchanges use the same writer.
+Review hides a filed reply after the List save and receipt are complete.
+
+Use `python -m scripts.review_links.answer_sources migrate --state-root STATE` to preview the migration.
+Add `--apply` to save the rows.
+The preview lists each planned owner repair as `Owner repair: KEEPER/LNUMBER -> OWNER`.
+Apply sets each identified owner once. It preserves the other fields.
+If the original Question report source is unavailable, the migration checks the asker in its filed exchanges.
+For a saved staff asker, the migration uses the saved producer. For Nate, it uses morty.
+If the saved exchanges give no unique asker, the preview prints `Owner unknown: KEEPER/LNUMBER (<reason>)`.
+Apply leaves that owner unchanged.
+The `reply-repairs` count shows missing unread log entries for filed picture replies.
+The preview lists conflicting picture replies separately. Apply excludes them from repairs.
+A repeat run with the same source records creates no rows or unread log entries.

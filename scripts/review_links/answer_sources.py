@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
+from scripts.lib import file_lock
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -1734,15 +1736,25 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
     yield from _list_exchanges(list_page.ListRecord(keeper, item), members, zone)
 
 
-def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
-    try:
-        current = image_store.read_record(images.images_root(root) / identity)
-    except FileNotFoundError:
-        return
-    keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
-    for entry in _strict_list_entries():
-        keepers[entry.item.number].append(entry.keeper)
-    yield from _picture_exchanges(root, keepers, zone, (current,))
+@dataclass(frozen=True)
+class PictureExchangeSource:
+    root: Path
+    identity: str
+    zone: ZoneInfo
+
+    @property
+    def lock_path(self) -> Path:
+        return images.images_root(self.root) / image_store.LOCK
+
+    def __call__(self) -> Iterator[Exchange]:
+        try:
+            current = image_store.read_record(self.lock_path.parent / self.identity)
+        except FileNotFoundError:
+            return
+        keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
+        for entry in _strict_list_entries():
+            keepers[entry.item.number].append(entry.keeper)
+        yield from _picture_exchanges(self.root, keepers, self.zone, (current,))
 
 
 def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInventory:
@@ -1801,7 +1813,7 @@ def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
     for record in images.records(root):
         candidates = tuple(_picture_exchanges(root, keepers, zone, (record,)))
         if candidates:
-            reload[candidates[0].source_key] = partial(_reload_picture, root, record["id"], zone)
+            reload[candidates[0].source_key] = PictureExchangeSource(root, record["id"], zone)
             exchanges.extend(candidates)
     ordered = sorted(exchanges, key=lambda exchange: (exchange.source, exchange.source_key, exchange.exchange_id))
     return ExchangeInventory(tuple(ordered), frozenset(list_items), filed, reload, tuple(sorted(unresolved)),
@@ -1887,6 +1899,9 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             _, owner, _ = key.split("/", 2)
             path = update_registration.outstanding_path_for_owner(staff.StaffId(owner))
             _ = locks.enter_context(update_registration.outstanding_lock(path))
+        if isinstance(reload, PictureExchangeSource):
+            # Images takes this lock before it writes to the List.
+            _ = locks.enter_context(file_lock.exclusive(reload.lock_path))
         source = locks.enter_context(the_list.lock_exchange_source(key))
         current = reload()
         exchanges = tuple(exchange for exchange in current
@@ -1983,6 +1998,12 @@ def _migration_list_records() -> tuple[list[list_page.ListRecord], ReviewListLin
     return entries, links
 
 
+def _moved_question_owner(record: update_registration.QuestionRecord, route: the_list.ReportRoute) -> staff.StaffId:
+    if record.asker == Nate.USER or "review_submission" in record.item:
+        return route.keeper
+    return route.producer
+
+
 def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot,
                        owner: staff.StaffId) -> investigation.ListDestination | investigation.NoListDestination:
     """File a Question report under the same locks as exchange filing."""
@@ -2003,7 +2024,7 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
                 return investigation.NoListDestination.ABSENT
             if the_list.exchange_reservation(origin.source_key) is not the_list.NextNumber.AVAILABLE:
                 return investigation.NoListDestination.ABSENT
-            route = the_list.report_route(current.owner, members)
+            route = the_list.report_route(record.owner or record.asker, members)
             keeper = route.keeper
             target: investigation.ListDestination | the_list.NewReportItem = the_list.NewReportItem.ALLOCATE
             if isinstance(resolved, ResolvedQuestionDestination):
@@ -2022,7 +2043,7 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
             report = the_list.ListReport(the_list.ReportKind.QUESTION, current.key, record.item["text"])
             destination = the_list.file_report(
                 keeper, report,
-                ' '.join(current.title.split()), owner=current.owner or the_list.UnassignedOwner.NOT_RECORDED,
+                ' '.join(current.title.split()), owner=_moved_question_owner(record, route),
                 producer=route.producer, unit=route.unit, source='moved from Review',
                 state=the_list.ItemState.WORKING, reservation=target)
             the_list.verify_report_destination(destination, report)
@@ -2163,7 +2184,7 @@ def file_saved_list(keeper: staff.StaffId, item: the_list.ListItem) -> None:
 
 def file_saved_picture(root: Path, identity: str) -> None:
     with review_items.after_store_write(f"image/{identity}"):
-        _file_live(partial(_reload_picture, root, identity, user_zone()), staff.snapshot(), f"image/{identity}")
+        _file_live(PictureExchangeSource(root, identity, user_zone()), staff.snapshot(), f"image/{identity}")
 
 
 def _moved_report(item: review_items.ReviewItem, candidates: Iterable[list_page.ListRecord],
@@ -2305,19 +2326,87 @@ def unresolved_question_lines(keys: Iterable[str], keyless: Iterable[KeylessQues
         yield f"  {row}: cannot resolve the original question source"
 
 
-def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
-    if apply:
+def _project_picture_filing(plan: FilingPlan, rows: dict[tuple[Path, int], the_list.ListItem],
+                            members: staff.StaffSnapshot,
+                            incoming: tuple[list_exchange.FiledExchange, ...]
+                            ) -> tuple[the_list.ExchangeFilingProjection, int]:
+    key = plan.exchanges[0].source_key
+    item = (rows.get(the_list.destination_key(destination)) if len(plan.destinations) == 1
+            and isinstance(destination := plan.destinations[0], investigation.ListDestination) else None)
+    history = (tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+               if item is not None else ())
+    projection = the_list.project_exchange_filing(history, the_list.pending_exchanges(key), incoming, members)
+    if item is None:
+        return projection, 0
+    eligible = (exchange for exchange in incoming if exchange.exchange_id not in projection.conflicts)
+    return projection, len(the_list.picture_reply_repairs(item, eligible))
+
+
+def _saved_report_asker(item: the_list.ListItem, report: the_list.ListReport
+                        ) -> staff.StaffId | Nate | the_list.OwnerRepair:
+    addresses = (report.evidence_key, report.submission_scope)
+    keys = set(addresses)
+    origins = map(the_list.question_origin_from_link, addresses)
+    keys.update(origin.source_key for origin in origins if isinstance(origin, the_list.NativeQuestionItem))
+    askers = {exchange.asker for exchange in item.filed_exchanges if exchange.source_key in keys
+              and exchange.asker and (
+                  (kind := the_list.native_question_kind(exchange)) is the_list.QuestionItemKind.FROM_NATE
+                  or (kind is the_list.QuestionItemKind.TO_NATE
+                      and exchange.exchange_id == "initial" and exchange.direction is Direction.QUESTION_TO_NATE))}
+    return next(iter(askers)) if len(askers) == 1 else the_list.OwnerRepair.ASKER_UNKNOWN
+
+
+def _repair_owners(entries: Iterable[list_page.ListRecord], inventory: ExchangeInventory,
+                   members: staff.StaffSnapshot, *, apply: bool) -> int:
+    questions = {review_items.question_record_key(record): record for record in inventory.question_records.values()}
+
+    def resolve(item: the_list.ListItem) -> staff.StaffId | the_list.OwnerRepair:
+        report = item.report
+        if isinstance(report, the_list.ListReport) and report.kind is the_list.ReportKind.QUESTION:
+            if (record := questions.get(report.evidence_key)) is not None:
+                route = the_list.report_route(record.owner or record.asker, members)
+                return _moved_question_owner(record, route)
+            asker = _saved_report_asker(item, report)
+            if isinstance(asker, the_list.OwnerRepair):
+                return asker
+            if asker == Nate.USER:
+                return the_list.report_route(staff.StaffId(""), members).keeper
+            return item.producer
+        if the_list.QuestionItemKind.FROM_NATE in (item.question_kind, item.keyless_question_kind):
+            return the_list.report_route(staff.StaffId(""), members).keeper
+        return item.producer
+
+    failures = 0
+    for entry in entries:
+        if entry.item.owner is not the_list.UnassignedOwner.NOT_RECORDED:
+            continue
         try:
-            _ = _migration_list_records()
-        except the_list.IncompleteListScan as error:
-            print(f"List migration: {error}", file=sys.stderr)
-            return 1
+            owner = (the_list.repair_unrecorded_owner(entry.keeper, entry.item.id, resolve) if apply
+                     else resolve(entry.item))
+        except (OSError, ValueError) as error:
+            failures += 1
+            print(f"Owner repair for {entry.key}: {error}", file=sys.stderr)
+            continue
+        if owner is the_list.OwnerRepair.ASKER_UNKNOWN:
+            print(f"Owner unknown: {entry.key} ({owner.value})")
+        elif owner is not the_list.OwnerRepair.ALREADY_ASSIGNED:
+            print(f"Owner repair: {entry.key} -> {owner}")
+    return failures
+
+
+def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
+    try:
+        entries = _strict_list_entries()
+    except the_list.IncompleteListScan as error:
+        print(f"List migration: {error}", file=sys.stderr)
+        return 1
+    rows = {the_list.destination_key(entry.destination): entry.item for entry in entries}
     groups: dict[tuple[str, investigation.ListDestination], list[list_exchange.FiledExchange]] = defaultdict(list)
     for destination, exchange in inventory.filed:
         groups[exchange.source_key, destination].append(exchange)
     saved = {exchange for (key, destination), group in groups.items()
              for exchange in the_list.confirmed_exchanges(key, destination, group)}
-    failures = 0
+    failures = _repair_owners(entries, inventory, members, apply=apply)
     unresolved: set[str] = set()
     unresolved_rows: list[KeylessQuestionMigration] = []
     for migration in inventory.keyless:
@@ -2347,10 +2436,37 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                 unresolved.add(key)
             else:
                 plans.append(plan)
-        pending = tuple(plan for plan in plans if not all(list_exchange.FiledExchange.from_exchange(exchange) in saved for exchange in plan.exchanges))
-        print(f"{source}: sources={len(pending)} exchanges={sum(len(plan.exchanges) for plan in pending)} "
+        pending: list[FilingPlan] = []
+        exchange_count = unchanged = reply_repairs = 0
+        reply_conflicts: dict[str, frozenset[str]] = {}
+        for plan in plans:
+            key = plan.exchanges[0].source_key
+            candidates = tuple(map(list_exchange.FiledExchange.from_exchange, plan.exchanges))
+            repairs = 0
+            if source is Source.PICTURE:
+                try:
+                    projection, repairs = _project_picture_filing(plan, rows, members, candidates)
+                except (OSError, ValueError) as error:
+                    failures += 1
+                    print(f"  {key}: {error}", file=sys.stderr)
+                    continue
+                candidates = projection.accepted
+                reply_repairs += repairs
+                if projection.conflicts:
+                    reply_conflicts[key] = projection.conflicts
+            if repairs or any(exchange not in saved for exchange in candidates):
+                pending.append(plan)
+                exchange_count += len(candidates)
+            elif key not in reply_conflicts:
+                unchanged += 1
+        repair_count = f" reply-repairs={reply_repairs}" if source is Source.PICTURE else ""
+        conflict_count = f" reply-conflicts={sum(map(len, reply_conflicts.values()))}" if reply_conflicts else ""
+        print(f"{source}: sources={len(pending)} exchanges={exchange_count} "
               + f"linked={sum(bool(plan.destinations) for plan in pending)} "
-              + f"new-rows={sum(not plan.destinations for plan in pending)} unchanged={len(plans) - len(pending)}")
+              + f"new-rows={sum(not plan.destinations for plan in pending)} unchanged={unchanged}"
+              + repair_count + conflict_count)
+        for key, conflicts in reply_conflicts.items():
+            print(f"  Reply conflict: {key} ({', '.join(sorted(conflicts))})")
         if not apply:
             continue
         for plan in pending:
@@ -2398,23 +2514,57 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
 class MigrationArguments(argparse.Namespace):
     command: str = ""
     apply: bool = False
+    state_root: Path | None = None
+    review_root: Path | None = None
+    changes_root: Path | None = None
+    staff_file: Path | None = None
+    config_root: Path | None = None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=("count", "migrate"))
     _ = parser.add_argument("--apply", action="store_true", help="Save the migration to the List.")
+    _ = parser.add_argument("--state-root", type=Path, help="Showrunner state (or SHOWRUNNER_STATE_DIR).")
+    _ = parser.add_argument("--review-root", type=Path, help="Review and Images records (or REVIEW_LINKS_ROOT).")
+    _ = parser.add_argument("--changes-root", type=Path, help="Change lists (or CHANGE_REVIEW_DIR).")
+    _ = parser.add_argument("--staff-file", type=Path, help="Staff record (or STAFF_FILE).")
+    _ = parser.add_argument("--config-root", type=Path, help="Configuration (or CONF_DIR).")
     args = parser.parse_args(namespace=MigrationArguments())
     if args.apply and args.command != "migrate":
         parser.error("--apply requires migrate")
-    members = staff.snapshot()
-    root = change_routing.review_root()
-    zone = user_zone()
-    reviews = review_items.read(root, members=members, kinds=_REVIEW_SOURCE_KINDS, zone=zone,
-                                sources=[], include_filed=True)
+    state = args.state_root
+    if state is None:
+        if not (configured := os.environ.get("SHOWRUNNER_STATE_DIR")):
+            parser.error("Set --state-root or SHOWRUNNER_STATE_DIR.")
+        state = Path(configured)
+    state = state.expanduser().resolve()
+    locations = (
+        ("SHOWRUNNER_STATE_DIR", state, state),
+        ("REVIEW_LINKS_ROOT", args.review_root, state / "review"),
+        ("CHANGE_REVIEW_DIR", args.changes_root, state / "changes"),
+        ("STAFF_FILE", args.staff_file, state / "staff.json"),
+        ("CONF_DIR", args.config_root, state / "config"),
+    )
+    previous = {name: os.environ.get(name) for name, _, _ in locations}
     try:
-        inventory = _read_exchanges(root, members, zone, reviews)
-    except the_list.IncompleteListScan as error:
+        for name, override, default in locations:
+            path = override or Path(previous[name] or default)
+            os.environ[name] = str(path.expanduser().resolve())
+        return _run_inventory(args, Path(os.environ["REVIEW_LINKS_ROOT"]))
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                _ = os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _run_inventory(args: MigrationArguments, root: Path) -> int:
+    try:
+        members = staff.snapshot()
+        inventory = read_exchanges(root, members=members)
+    except (OSError, ValueError) as error:
         print(f"List inventory: {error}", file=sys.stderr)
         return 1
     if args.command == "migrate":

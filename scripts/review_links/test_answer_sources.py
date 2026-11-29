@@ -22,9 +22,10 @@ from typing import override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.agents import pane_record
 from scripts.console_text import check as console_text
-from scripts.lib import atomic_file
-from scripts.lib.file_lock import exclusive
+from scripts.lib import atomic_file, conf
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import (
@@ -78,29 +79,32 @@ class AnswerSourceTests(unittest.TestCase):
         self.review = self.root / "review"
         config = self.root / "config"
         config.mkdir()
-        for name in ("production", "review_links", "the_list", "statusline"):
+        for name in ("production", "the_list", "statusline"):
             _ = write_config_fixture(config / f"{name}.conf")
+        _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         (config / "producer_map.conf").touch()
         _ = (config / "change_review.conf").write_text(f"lists_directory={self.root / 'changes'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={KEEPER.id}\n")
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in MEMBERS.rows]}),
                                   encoding="utf-8")
+        _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "panes"))
         self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.state),
             "REVIEW_LINKS_ROOT": str(self.review), "USER_ZONE": "UTC", "CONF_DIR": str(config),
+            "CHANGE_REVIEW_DIR": str(self.root / "changes"), "XDG_CONFIG_HOME": str(config),
             "STAFF_FILE": str(staff_file)}))
 
     def native(self, name: str, fields: update_registration.OutstandingItem, *,
-               asker: staff.StaffId = ASKER.id, status: str = "open") -> str:
-        path = record_store.default_question_folder(OWNER.id) / f"{name}.md"
+               asker: staff.StaffId = ASKER.id, owner: staff.StaffId = OWNER.id, status: str = "open") -> str:
+        path = record_store.default_question_folder(owner) / f"{name}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         registration = {**fields, "asked_by": asker}
         _ = path.write_text("\n".join((
             "---", "record_type: question", "tags: [question]", f"status: {status}",
-            f"production_id: {OWNER.id}", f"asked_by: {asker}",
+            f"production_id: {owner}", f"asked_by: {asker}",
             "registration: " + json.dumps(registration), "---", "", "# Fixture", "",
         )), encoding="utf-8")
-        return f"question/{OWNER.id}/{path.name}"
+        return f"question/{owner}/{path.name}"
 
     def picture(self, identity: str, **link: str) -> None:
         folder = images.images_root(self.review) / identity
@@ -228,6 +232,192 @@ class AnswerSourceTests(unittest.TestCase):
         with patch.object(sys, "argv", args), redirect_stdout(out):
             result = answer_sources.main()
         return result, out.getvalue()
+
+    def test_migration_cli_requires_caller_state_and_defaults_to_preview(self) -> None:
+        _ = self.native("preview", {"since": FILED, "text": "Select a plan", "question": "Which plan?"})
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        with patch.dict(os.environ, {"USER_ZONE": "UTC"}, clear=True):
+            with patch.object(sys, "argv", ["answer_sources", "migrate", "--apply"]), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as stopped:
+                    _ = answer_sources.main()
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn("Set --state-root", errors.getvalue())
+            args = ["answer_sources", "migrate", "--state-root", str(self.state), "--review-root", str(self.review),
+                    "--staff-file", str(self.root / "staff.json"), "--config-root", str(self.root / "config")]
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(answer_sources.main(), 0)
+            self.assertNotIn("SHOWRUNNER_STATE_DIR", os.environ)
+        self.assertIn("staff-question: sources=1 exchanges=1 linked=0 new-rows=1 unchanged=0", output.getvalue())
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+
+    def test_migrated_answer_on_an_existing_item_leaves_review_and_clears_on_read(self) -> None:
+        with (patch.object(console_text, "require"),
+              patch.object(the_list, "file_exchanges", side_effect=OSError("The List save stopped."))):
+            report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
+            report = investigation.answer(OWNER.id, report.id, "Use the north route.")
+        key = review_items.investigation_record_key(report)
+        self.assertEqual([item.key for item in review_items.read(self.review, members=MEMBERS, show="open")], [key])
+        item = the_list.add(KEEPER.id, "Route plan", owner=OWNER.id, source="nate", changes={})
+        item = the_list.link(KEEPER.id, item.id, (key,), source="nate")
+
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        saved, = the_list.records(KEEPER.id)
+        self.assertEqual((saved.id, saved.owner, saved.producer, saved.state),
+                         (item.id, item.owner, item.producer, item.state))
+        self.assertEqual(review_items.read(self.review, members=MEMBERS, show="open"), [])
+        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        self.assertTrue(b'data-filter-value="answers" aria-pressed="true" data-filter-count="1"' in page,
+                        "The existing item appears under Answers.")
+        self.assertTrue(b'value="read">Mark read</button>' in page, "The item uses the existing Mark read button.")
+
+        request, token = list_page.signed_item_request(list_page.ListRecord(KEEPER.id, saved),
+                                                       list_page.form_secret(self.review))
+        body = urlencode({"keeper": KEEPER.id, "id": saved.id, "request": request, "token": token,
+                          "action": "read", "words": "", "until": ""})
+        _ = list_page.save_action(self.review, body)
+        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        self.assertTrue(b'data-filter-value="answers" aria-pressed="true" data-filter-count="0"' in page,
+                        "Mark read removes the item from Answers.")
+        self.assertEqual(the_list.load(KEEPER.id, saved.id).filed_exchanges, saved.filed_exchanges)
+
+    def test_migration_keeps_unread_picture_replies_visible_in_answers(self) -> None:
+        self.picture("000000000001")
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        row, = the_list.records(KEEPER.id)
+        self.assertEqual(the_list.unread_answer_ids(row), {the_list.ReturnedAnswerId("image/000000000001", "Q2")})
+        self.assertEqual((row.owner, row.producer), (OWNER.id, OWNER.id))
+        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        self.assertTrue(b'data-filter-value="answers" aria-pressed="true" data-filter-count="1"' in page,
+                        "The unread picture reply appears under Answers.")
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        self.assertEqual(the_list.records(KEEPER.id), [row])
+
+    def file_legacy_pictures(self, *identities: str) -> None:
+        for identity in identities:
+            self.picture(identity)
+
+        def omit_reply_log(item: the_list.ListItem, _replies: list[the_list.ItemChange]) -> the_list.ListItem:
+            return item
+
+        with patch.object(the_list, "_append_returned_answers", new=omit_reply_log):
+            for identity in identities:
+                answer_sources.file_saved_picture(self.review, identity)
+
+    def test_migration_restores_an_unread_reply_from_an_already_filed_picture(self) -> None:
+        unread_picture = "000000000001"
+        read_picture = "000000000002"
+        self.file_legacy_pictures(unread_picture, read_picture)
+        before = {row.filed_exchanges[0].source_key: row for row in the_list.records(KEEPER.id)}
+        unread_key, read_key = f"image/{unread_picture}", f"image/{read_picture}"
+        unread, read = before[unread_key], before[read_key]
+        for key, row in before.items():
+            self.assertEqual(the_list.confirmed_exchanges(
+                key, investigation.ListDestination(KEEPER.id, row.number), row.filed_exchanges),
+                frozenset(row.filed_exchanges))
+            self.assertFalse(the_list.unread_answer_ids(row))
+        with patch.object(the_list, "now", return_value=max(the_list.now(), SECOND_REPLY) + timedelta(hours=1)):
+            _ = the_list.update(KEEPER.id, read.id, {"latest_status": "The picture check is complete."}, source=OWNER.name)
+            read = the_list.mark_read(KEEPER.id, read.id, source="nate")
+        self.assertIsInstance(read.log[-1].what, the_list.MarkedRead)
+
+        result, summary = self.migrate(apply=True)
+        self.assertEqual(result, 0)
+        self.assertIn("picture: sources=1 exchanges=2 linked=1 new-rows=0 unchanged=1 reply-repairs=1", summary)
+        saved = the_list.load(KEEPER.id, unread.id)
+        self.assertEqual(saved.filed_exchanges, unread.filed_exchanges)
+        self.assertEqual(the_list.unread_answer_ids(saved), {the_list.ReturnedAnswerId(unread_key, "Q2")})
+        self.assertEqual(the_list.load(KEEPER.id, read.id), read)
+        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        self.assertIn(b'data-filter-value="answers" aria-pressed="true" data-filter-count="1"', page)
+
+        folder = the_list.folder(KEEPER.id)
+        row_paths = [folder / f"{row.id}.md" for row in before.values()]
+        saved_rows = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in row_paths}
+        repeated_result, repeated = self.migrate(apply=True)
+        self.assertEqual(repeated_result, 0)
+        self.assertIn("picture: sources=0 exchanges=0 linked=0 new-rows=0 unchanged=2 reply-repairs=0", repeated)
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in row_paths}, saved_rows)
+
+    def test_migration_preview_counts_the_same_picture_repair_as_apply(self) -> None:
+        self.file_legacy_pictures("000000000001")
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        result, preview = self.migrate(apply=False)
+        self.assertEqual(result, 0)
+        self.assertIn("picture: sources=1 exchanges=2 linked=1 new-rows=0 unchanged=0 reply-repairs=1", preview)
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        result, applied = self.migrate(apply=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(next(line for line in applied.splitlines() if line.startswith("picture:")),
+                         next(line for line in preview.splitlines() if line.startswith("picture:")))
+        row, = the_list.records(KEEPER.id)
+        self.assertTrue(the_list.unread_answer_ids(row))
+
+    def test_migration_reports_a_conflicting_picture_reply_without_a_repair(self) -> None:
+        identity = "000000000001"
+        self.file_legacy_pictures(identity)
+        row, = the_list.records(KEEPER.id)
+        self.assertEqual(tuple(exchange.exchange_id for exchange in row.filed_exchanges), ("Q1", "Q2"))
+        folder = images.images_root(self.review) / identity
+        record = image_store.read_record(folder)
+        duplicate = replace(answered_question("Q2", SECOND_ASK, SECOND_REPLY),
+                            question_id="Q4", words="A second claim for the reply?")
+        record["questions"] = [*record.get("questions", ()), question_record.stored(duplicate)]
+        image_store.write_record(folder, record)
+
+        path = the_list.folder(KEEPER.id) / f"{row.id}.md"
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                result, summary = self.migrate(apply=apply)
+                self.assertEqual(result, 0)
+                self.assertIn("picture: sources=0 exchanges=0 linked=0 new-rows=0 unchanged=0 "
+                              + "reply-repairs=0 reply-conflicts=2", summary)
+                self.assertIn(f"Reply conflict: image/{identity} (Q2, Q4)", summary)
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+                self.assertFalse(the_list.unread_answer_ids(the_list.load(KEEPER.id, row.id)))
+
+    def test_migration_repairs_a_picture_reply_with_no_updated_time(self) -> None:
+        self.file_legacy_pictures("000000000001")
+        row, = the_list.records(KEEPER.id)
+        path = the_list.folder(KEEPER.id) / f"{row.id}.md"
+        lines = path.read_text().splitlines(keepends=True)
+        _ = path.write_text("".join('updated: ""\n' if line.startswith("updated: ") else line for line in lines))
+        self.assertIs(the_list.load(KEEPER.id, row.id).updated, the_list.NoTimestamp.UNSET)
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        saved = the_list.load(KEEPER.id, row.id)
+        self.assertEqual((saved.updated, saved.unread_since), (SECOND_REPLY, SECOND_REPLY))
+        self.assertEqual(the_list.unread_answer_ids(saved), {the_list.ReturnedAnswerId("image/000000000001", "Q2")})
+
+    def test_migration_rechecks_picture_read_state_under_lock_after_inventory(self) -> None:
+        identity = "000000000001"
+        self.file_legacy_pictures(identity)
+        inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
+        planned = next(exchange.answer for exchange in inventory.exchanges if exchange.exchange_id == "Q2")
+        self.assertEqual(planned, answer_sources.ExchangeAnswer("Answer Q2.", SECOND_REPLY, answer_sources.AnswerRead.UNREAD))
+        directory = images.images_root(self.review)
+        lock = directory / image_store.LOCK
+        with exclusive(lock):
+            attempts = image_store.read_answers(directory, identity)
+            attempt = attempts["attempts"]["pending"]
+            attempt["confirmed"] = list(attempt["recipients"])
+            image_store.write_answers(directory, attempts)
+
+        read_answers = image_store.read_answers
+
+        def read_locked_picture(root: Path, picture: str) -> image_store.ImageAnswers:
+            with exclusive(lock, wait=False) as result:
+                self.assertIs(result, LockResult.BUSY)
+            return read_answers(root, picture)
+
+        with (patch.object(image_store, "read_answers", side_effect=read_locked_picture) as reread,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(answer_sources.migrate(inventory, MEMBERS, apply=True), 0)
+        reread.assert_called_once_with(directory, identity)
+        saved, = the_list.records(KEEPER.id)
+        self.assertFalse(the_list.unread_answer_ids(saved))
+        self.assertFalse(any(isinstance(entry.what, the_list.ReturnedAnswer) for entry in saved.log))
+        reply = next(exchange.answer for exchange in saved.filed_exchanges if exchange.exchange_id == "Q2")
+        self.assertEqual(reply, list_exchange.ExchangeAnswer("Answer Q2.", SECOND_REPLY, list_exchange.AnswerRead.READ))
 
     def test_migration_apply_refuses_an_invalid_row_after_planning(self) -> None:
         key = self.native("unreadable-list", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
@@ -1777,6 +1967,126 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((filed.number, filed.report, filed.state), (item.number, saved, item.state))
         self.assertIs(filed.question_kind, the_list.NoQuestionItem.ORDINARY)
         self.assertEqual([row.source_key for row in filed.filed_exchanges], [key])
+
+    def test_moved_staff_question_gets_its_producer(self) -> None:
+        _ = conf.path("producer_map").write_text(f"{ASKER.id} = {OWNER.id}\n", encoding="utf-8")
+        for previous in ("none", "linked", "filed"):
+            with self.subTest(previous=previous):
+                title = "Choose the staff plan"
+                key = self.native(f"staff-assignment-{previous}", {
+                    "since": FILED, "text": title, "question": "Which staff plan?",
+                    "followup": {"text": "Which staff plan?", "sent": FILED},
+                }, owner=ASKER.id)
+                number = the_list.NextNumber.AVAILABLE
+                if previous == "linked":
+                    item = the_list.add(KEEPER.id, title, owner=the_list.UnassignedOwner.NOT_RECORDED,
+                                        source="nate", changes={})
+                    _ = the_list.link(KEEPER.id, item.id, (key,), source="nate")
+                    number = item.number
+                elif previous == "filed":
+                    report = the_list.ListReport(the_list.ReportKind.QUESTION, key, title)
+                    original = the_list.file_report(KEEPER.id, report, title, owner=the_list.UnassignedOwner.NOT_RECORDED,
+                                                    producer=OWNER.id, unit="", source="moved from Review")
+                    number = original.number
+                destination, = the_list.move_review_waits(self.review, MEMBERS)
+                row = the_list.load(destination.keeper, f"L{destination.number}")
+                self.assertEqual((row.owner, row.producer), (OWNER.id, KEEPER.id if previous == "linked" else OWNER.id))
+                if isinstance(number, int):
+                    self.assertEqual(row.number, number)
+
+    def test_moved_nate_question_gets_morty(self) -> None:
+        _ = self.native("nate-assignment", {
+            "since": FILED, "text": "Choose Nate's plan", "question": "Which plan?",
+            "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin("nate-assignment")),
+            "followup": {"text": "Which plan?", "sent": FILED},
+        }, asker=OWNER.id)
+        destination, = the_list.move_review_waits(self.review, MEMBERS)
+        row = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertEqual((row.owner, row.producer), (KEEPER.id, OWNER.id))
+
+    def test_migration_previews_and_repairs_not_recorded_owners_once(self) -> None:
+        _ = conf.path("producer_map").write_text(f"{ASKER.id} = {OWNER.id}\n", encoding="utf-8")
+        staff_key = self.native("old-staff-owner", {
+            "since": FILED, "text": "Old staff plan", "question": "Which staff plan?",
+        }, owner=ASKER.id, status="closed")
+        nate_key = self.native("old-nate-owner", {
+            "since": FILED, "text": "Old Nate plan", "question": "Which plan?",
+            "review_id": "Q1",
+            "review_submission": new_item_dialog.stored_submission(origin("old-nate-owner")),
+        }, asker=OWNER.id, status="closed")
+
+        for key in (staff_key, nate_key):
+            report = the_list.ListReport(the_list.ReportKind.QUESTION, key, "Keep the original words.")
+            _ = the_list.file_report(KEEPER.id, report, "Old question", owner=the_list.UnassignedOwner.NOT_RECORDED,
+                                     producer=OWNER.id, unit="", source="moved from Review")
+        _ = the_list.add(KEEPER.id, "Old List item", owner=the_list.UnassignedOwner.NOT_RECORDED,
+                         source="nate", changes={"producer": OWNER.id})
+        _ = the_list.add(KEEPER.id, "Assigned List item", owner=the_list.UnassignedOwner.NATE,
+                         source="nate", changes={"producer": OWNER.id})
+        owners = (OWNER.id, KEEPER.id, OWNER.id)
+        lines = [f"Owner repair: {KEEPER.id}/L{number} -> {owner}" for number, owner in enumerate(owners, 1)]
+        before = the_list.records(KEEPER.id)
+        paths = tuple(the_list.folder(KEEPER.id) / f"{row.id}.md" for row in before)
+        saved = tuple(path.read_bytes() for path in paths)
+        status, preview = self.migrate(apply=False)
+        self.assertEqual(status, 0)
+        self.assertEqual([line for line in preview.splitlines() if line.startswith("Owner repair:")], lines)
+        self.assertEqual(tuple(path.read_bytes() for path in paths), saved)
+
+        status, applied = self.migrate(apply=True)
+        self.assertEqual(status, 0)
+        self.assertEqual([line for line in applied.splitlines() if line.startswith("Owner repair:")], lines)
+        repaired = [replace(row, owner=owner) for row, owner in zip(before, owners)]
+        self.assertEqual(the_list.records(KEEPER.id), [*repaired, before[-1]])
+
+        after = tuple((path.stat().st_mtime_ns, path.read_bytes()) for path in paths)
+        status, repeated = self.migrate(apply=True)
+        self.assertEqual(status, 0)
+        self.assertNotIn("Owner repair:", repeated)
+        self.assertEqual(tuple((path.stat().st_mtime_ns, path.read_bytes()) for path in paths), after)
+
+    def test_migration_requires_saved_asker_for_a_question_report_without_its_source(self) -> None:
+        request = f"r6-{'3' * 32}-question-{OWNER.id}"
+        scope = new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION, OWNER.id, "Q1", request)
+        sent = list_exchange.FiledExchange(list_exchange.Source.SCOPED_REPLY, f"submission/question/{request}", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which approach?", START, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        staff_key = f"question/{ASKER.id}/orphan-staff.md"
+        staff_question = list_exchange.FiledExchange(list_exchange.Source.STAFF_QUESTION, staff_key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which approach?", START, ASKER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        unrelated = replace(sent, source_key=f"submission/question/r6-{'4' * 32}-question-{OWNER.id}")
+        reports = (
+            the_list.ListReport(the_list.ReportKind.QUESTION, f"question/{OWNER.id}/orphan-nate.md",
+                                "Which approach?", scope),
+            the_list.ListReport(the_list.ReportKind.QUESTION, staff_key, "Which approach?"),
+            the_list.ListReport(the_list.ReportKind.QUESTION, f"question/{OWNER.id}/orphan-unknown.md",
+                                "Which approach?"),
+        )
+        store = list_draft.list_records(KEEPER.id, the_list.ListError)
+        for report, exchange in zip(reports, (sent, staff_question, unrelated), strict=True):
+            destination = the_list.file_report(KEEPER.id, report, report.words,
+                owner=the_list.UnassignedOwner.NOT_RECORDED, producer=OWNER.id, unit="", source="moved from Review")
+            identity = f"L{destination.number}"
+            with store.locked():
+                fields, body = store.read(identity)
+                fields["filed_exchanges"] = list_exchange.encode((exchange,))
+                store.write(identity, fields, body)
+
+        before = [(store.path(row).read_bytes(), store.path(row).stat().st_mtime_ns) for row in ("L1", "L2", "L3")]
+        result, preview = self.migrate(apply=False)
+        self.assertEqual(result, 0)
+        self.assertIn(f"Owner repair: {KEEPER.id}/L1 -> {KEEPER.id}", preview)
+        self.assertIn(f"Owner repair: {KEEPER.id}/L2 -> {OWNER.id}", preview)
+        self.assertIn(f"Owner unknown: {KEEPER.id}/L3 (no unique saved asker for the Question report)", preview)
+        self.assertNotIn(f"Owner repair: {KEEPER.id}/L3", preview)
+        self.assertEqual([(store.path(row).read_bytes(), store.path(row).stat().st_mtime_ns)
+                          for row in ("L1", "L2", "L3")], before)
+
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        self.assertEqual([row.owner for row in the_list.records(KEEPER.id)],
+                         [KEEPER.id, OWNER.id, the_list.UnassignedOwner.NOT_RECORDED])
+        self.assertEqual((store.path("L3").read_bytes(), store.path("L3").stat().st_mtime_ns), before[2])
 
     def test_keyless_question_without_a_native_record_shows_as_an_ordinary_list_item(self) -> None:
         item = the_list.add(KEEPER.id, "Visible legacy row", owner=OWNER.id, source="nate", changes={})

@@ -211,12 +211,17 @@ SHOW_ALIASES = show_aliases()
 
 def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
               unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False,
-              report: bool = False, question_item: bool = False, open_followup: bool = False) -> ListChip:
+              report: bool = False, question_item: bool = False, open_followup: bool = False,
+              filed_question: bool = False, filed_answer: bool = False, has_filed_exchange: bool = False) -> ListChip:
     """Find the one status chip for this item."""
-    if open_followup:
-        return ListChip.QUESTIONS
-    if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
+    if open_ask and has_filed_exchange:
+        return ListChip.NEEDS_ME
+    if filed_answer or question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
+    if filed_question:
+        return ListChip.QUESTIONS
+    if open_followup:
+        return ListChip.PRODUCER_ANSWERING
     if state is the_list.ItemState.SCHEDULED:
         return ListChip.SCHEDULED
     if state == the_list.ItemState.REPAIRED:
@@ -230,6 +235,23 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
     queue = question_path.queue(base, unread_answer=unread_answer or open_ask, later=parked,
                                 unread_delivery=unread_delivery, waiting_for_answer=open_question)
     return CHIP_BY_QUEUE[queue]
+
+
+def _filed_question_waits(item: the_list.ListItem, *, parked: bool) -> bool:
+    return not parked and item.state is not the_list.ItemState.CLOSED and any(
+        exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in item.filed_exchanges)
+
+
+def _filed_answer_is_unread(item: the_list.ListItem, unread: frozenset[the_list.UnreadAnswerId]) -> bool:
+    return bool(unread) and any(
+        (exchange.exchange_id if exchange.source is list_exchange.Source.LIST
+         else the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)) in unread
+        for exchange in item.filed_exchanges if exchange.direction is list_exchange.Direction.ANSWER_TO_NATE)
+
+
+def _answer_needs_read(item: the_list.ListItem, unread: frozenset[the_list.UnreadAnswerId]) -> bool:
+    return the_list.question_can_mark_read(item, unread) or _filed_answer_is_unread(item, unread)
 
 
 class ListRecord(NamedTuple):
@@ -302,7 +324,7 @@ def waiting_updates(_request: console.NewsRequest) -> frozenset[str]:
     for entry in records(include_closed=True):
         item = entry.item
         replies = the_list.unread_answer_ids(item)
-        if isinstance(item.native_question, the_list.NativeQuestionItem) and replies:
+        if replies and _answer_needs_read(item, replies):
             if isinstance(moment := item.unread_at, datetime):
                 updates.add(f"{entry.key}/{moment.isoformat()}")
         elif (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
@@ -1438,6 +1460,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "open-question": str(open_question).lower(), "unread-delivery": str(the_list.unread_delivery(item)).lower(),
         "open-followup": str(open_followup).lower(),
         "unread-answer": str(bool(unread_answers)).lower(), "open-ask": str(open_ask).lower(),
+        "filed-question": str(_filed_question_waits(item, parked=parked)).lower(),
+        "filed-answer": str(_filed_answer_is_unread(item, unread_answers)).lower(),
+        "has-filed-exchange": str(bool(item.filed_exchanges)).lower(),
         "title": search_text.title, "owner-name": search_text.owner, "request-words": search_text.request,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
@@ -1576,6 +1601,9 @@ class SavedActionState(TypedDict):
     open_ask: str
     unread_delivery: NotRequired[str]
     unread_answer: NotRequired[str]
+    filed_question: NotRequired[str]
+    filed_answer: NotRequired[str]
+    has_filed_exchange: NotRequired[str]
     waiting_details_html: NotRequired[str]
     review_summary_html: NotRequired[str]
     park_request_saved: NotRequired[bool]
@@ -1638,7 +1666,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "open_followup": str(the_list.has_open_followup(item)).lower(),
                                "open_ask": str(open_ask).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
-                               "unread_answer": str(bool(unread_answers)).lower()}
+                               "unread_answer": str(bool(unread_answers)).lower(),
+                               "filed_question": str(_filed_question_waits(item, parked=parked)).lower(),
+                               "filed_answer": str(_filed_answer_is_unread(item, unread_answers)).lower(),
+                               "has_filed_exchange": str(bool(item.filed_exchanges)).lower()}
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
@@ -1681,7 +1712,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         saved["next_step_sort"] = progress.next_step.casefold()
     if read_closed_detail and saved.get("detail_closed"):
         entry = ListRecord(owner, item)
-        can_read = the_list.question_can_mark_read(item, unread_answers)
+        can_read = _answer_needs_read(item, unread_answers)
         sections = ''
         if can_read:
             sections = panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
@@ -2409,8 +2440,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
     closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED
-              and not (isinstance(entry.item.native_question, the_list.NativeQuestionItem)
-                       and the_list.unread_answer_ids(entry.item))]
+              and not _answer_needs_read(entry.item, the_list.unread_answer_ids(entry.item))]
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
@@ -2472,6 +2502,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         chip = list_chip(entry.item.state, parked=parked, open_question=open_question, open_ask=open_ask,
                          open_followup=the_list.has_open_followup(entry.item),
+                         filed_question=_filed_question_waits(entry.item, parked=parked),
+                         filed_answer=_filed_answer_is_unread(entry.item, unread_answers),
+                         has_filed_exchange=bool(entry.item.filed_exchanges),
                          report=isinstance(entry.item.report, the_list.ListReport),
                          question_item=the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY,
                          unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers))
@@ -2876,10 +2909,13 @@ const deliveryParking=''' + json.dumps(the_list.ParkUntilDelivered.DELIVERED) + 
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
+const answerNeedsRead=data=>data.filedAnswer==='true' || questionNeedsRead(data);
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.openFollowup==='true') return 'questions';
- if(questionNeedsRead(data)) return 'answers';
+ if(data.openAsk==='true' && data.hasFiledExchange==='true') return 'needs-me';
+ if(answerNeedsRead(data)) return 'answers';
+ if(data.filedQuestion==='true') return 'questions';
+ if(data.openFollowup==='true') return 'producer-answering';
  if(data.state==='Closed') return;
  if(data.state==='Repaired') return 'needs-me';
  if(data.state==='Scheduled') return 'scheduled';
@@ -3337,7 +3373,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  filterFacets,
  counts:(items,count,{counts})=>{
-  const open=items.filter(item=>item.dataset.state!=='Closed' || questionNeedsRead(item.dataset));
+  const open=items.filter(item=>item.dataset.state!=='Closed' || answerNeedsRead(item.dataset));
   const needYou=['needs-me','questions','answers'].reduce((total,chip)=>total+(counts.show[chip] ?? 0),0);
   return count+' of '+open.length+' items shown · '+needYou+' need you · '+
    open.filter(item=>item.dataset.unread==='true').length+' unread';
@@ -3776,6 +3812,9 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(['true','false'].includes(result.open_question)) item.dataset.openQuestion=result.open_question;
    if(['true','false'].includes(result.open_followup)) item.dataset.openFollowup=result.open_followup;
+   if(['true','false'].includes(result.filed_question)) item.dataset.filedQuestion=result.filed_question;
+   if(['true','false'].includes(result.filed_answer)) item.dataset.filedAnswer=result.filed_answer;
+   if(['true','false'].includes(result.has_filed_exchange)) item.dataset.hasFiledExchange=result.has_filed_exchange;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    const questionNote=item.querySelector('[data-open-question-note]');
    if(item.dataset.openQuestion==='true' && item.dataset.openFollowup!=='true'){

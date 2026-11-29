@@ -1473,8 +1473,10 @@ The List ignores form text that the browser restores without an input event.
 The chip order is All, Needs me, Producer answering, Working, Blocked, Parked, and Scheduled.
 The List excludes Closed records from rows, filters, and counts.
 Parked includes items with an active park, no unread answer, and no open Go request.
-Needs me includes each item with an unread answer or an open Go request.
-It also includes each unparked item with an unread delivery release.
+An open Go or Approval request puts an item with filed exchanges in Needs me.
+Without filed exchanges, Scheduled keeps its priority over an open Go or Approval request.
+An unread inline reply without a filed exchange keeps an ordinary item in Needs me.
+Needs me also includes each unparked item with an unread delivery release.
 Producer answering includes other unparked items with an open question.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
@@ -2258,7 +2260,7 @@ The Studio uses the List status age limit and has no `status.studio` key.
 
 #### Question and answer inventory
 
-Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
+Run `./scripts/lib/py -m scripts.review_links.answer_sources count --state-root STATE` to count saved questions and answers.
 The command reads staff Questions, sent Question and scoped replies, inline List answers, and picture answers.
 For each source, it prints the number of records, exchanges, read and unread answers to Nate, and records with and without List links.
 It checks each List link against the saved List items and prints each broken link.
@@ -2269,7 +2271,12 @@ Follow-ups share the source key of their original Question.
 The reader preserves missing times and reports answers whose read state is unknown.
 The command reads the existing stores and reserves no List numbers.
 
-Run `./scripts/lib/py -m scripts.review_links.answer_sources migrate` to preview List filing by source.
+Run `./scripts/lib/py -m scripts.review_links.answer_sources migrate --state-root STATE` to preview List filing by source.
+Set `--state-root` or `SHOWRUNNER_STATE_DIR` for either command.
+Set `--review-root`, `--changes-root`, `--staff-file`, and `--config-root` for stores outside that root.
+The same paths can come from `REVIEW_LINKS_ROOT`, `CHANGE_REVIEW_DIR`, `STAFF_FILE`, and `CONF_DIR`.
+The fallback paths under `STATE` are `review`, `changes`, `staff.json`, and `config`.
+The preview gives the source, exchange, linked item, new item, and unchanged counts for each store.
 Add `--apply` to file the exchanges and print their List numbers.
 Each source question has one List item.
 Follow-ups use that item and keep their own read state.
@@ -2296,6 +2303,9 @@ A submitted question's native receipt counts as history during migration.
 Live filing can still use the current link or file a new item for an untransferred submission.
 An ambiguous link or a move without verified proof leaves the question unresolved.
 A Question report filed by `move-review-waits` keeps its ordinary List workflow.
+The move uses the question's producer as the owner of a new List row.
+The move uses the configured List keeper, morty, for Nate's questions.
+The move also sets the owner when it reuses a row with **Not recorded**.
 
 - `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
 - `_reload_review` uses that path again during apply and live Review filing.
@@ -2424,8 +2434,12 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Answers** while the reply mark remains.
-An ordinary item uses **Needs me**.
+The Studio shows a filed unread answer under **Answers**, including on an existing ordinary item.
+The picture migration counts missing unread log entries in `reply-repairs` before it saves any.
+The preview and apply use the same reply conflict check.
+The preview lists the picture source and each conflicting question ID.
+While it holds the Images lock, the writer checks that Images still shows the reply as unread.
+An open filed question for Nate appears under **Questions** when it is due and has no unread answer.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
 A retry uses the recorded destination and pending exchanges.

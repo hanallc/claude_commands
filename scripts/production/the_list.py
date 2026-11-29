@@ -2932,6 +2932,56 @@ def project_question_migration(item: ListItem, exchanges: tuple[list_exchange.Fi
     return item
 
 
+def _returned_answer(exchange: list_exchange.FiledExchange, time: datetime, text: str) -> ItemChange:
+    author = exchange.answerer
+    source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
+    return ItemChange(time, ReturnedAnswer(ReturnedAnswerId(exchange.source_key, exchange.exchange_id), text), source)
+
+
+def _append_returned_answers(item: ListItem, replies: list[ItemChange]) -> ListItem:
+    if not replies:
+        return item
+    replies.sort(key=lambda entry: entry.time)
+    latest = replies[-1].time
+    unread_since = max(item.unread_since, latest) if isinstance(item.unread_since, datetime) else latest
+    updated = max(item.updated, latest) if isinstance(item.updated, datetime) else latest
+    return replace(item, log=(*item.log, *replies), updated=updated, unread_since=unread_since)
+
+
+def picture_reply_repairs(item: ListItem, current: Iterable[list_exchange.FiledExchange]) -> list[ItemChange]:
+    """Find missing unread log entries for replies that Images still shows as unread."""
+    pictures = {(exchange.source_key, exchange.exchange_id): exchange for exchange in current
+                if exchange.source is list_exchange.Source.PICTURE}
+    if not pictures:
+        return []
+    recorded = item.legacy_read_replies | {
+        entry.what.identity for entry in item.log if isinstance(entry.what, ReturnedAnswer)}
+    question = isinstance(item.native_question, NativeQuestionItem)
+    read_times: list[datetime] = []
+    for entry in item.log:
+        content = entry.what
+        if question and entry.source == _IMAGE_ANSWER_SOURCE:
+            continue
+        if isinstance(content, MarkedRead) or content == "Marked read":
+            read_times.append(entry.time)
+        elif not question and (isinstance(content, Reopened) or content == "Reopened"
+                               or isinstance(content, FieldChange) and content.action == "Closed"
+                               or _park_marks_read(content)):
+            read_times.append(entry.time)
+    return [
+        _returned_answer(exchange, answer.time, answer.text)
+        for saved in item.filed_exchanges
+        if isinstance(saved.answer, list_exchange.ExchangeAnswer)
+        and (exchange := pictures.get((saved.source_key, saved.exchange_id))) is not None
+        and saved.updated(exchange) == exchange
+        and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+        and ReturnedAnswerId(exchange.source_key, exchange.exchange_id) not in recorded
+        and isinstance(answer := exchange.answer, list_exchange.ExchangeAnswer)
+        and answer.read is list_exchange.AnswerRead.UNREAD
+        and isinstance(answer.time, datetime) and question_path.answer_is_unread(answer.time, read_times)
+    ]
+
+
 def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledExchange, ...],
                           filing: QuestionFiling,
                           submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY) -> ListItem:
@@ -2943,20 +2993,13 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         current = previous.updated(exchange) if previous is not None else exchange
         saved[key] = current
         answer = current.answer
-        if (current.source in (list_exchange.Source.SCOPED_REPLY, list_exchange.Source.STAFF_QUESTION)
+        if (current.source is not list_exchange.Source.LIST
                 and current.direction is list_exchange.Direction.ANSWER_TO_NATE
                 and isinstance(answer, list_exchange.ExchangeAnswer) and answer.read is list_exchange.AnswerRead.UNREAD
                 and isinstance(answer.time, datetime)
                 and (previous is None or isinstance(previous.answer, list_exchange.QuestionWithoutAnswer))):
-            author = current.answerer
-            source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
-            returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
-    changed = replace(item, filed_exchanges=tuple(saved.values()))
-    if returns:
-        returns.sort(key=lambda entry: entry.time)
-        latest = returns[-1].time
-        unread_since = max(item.unread_since, latest) if isinstance(item.unread_since, datetime) else latest
-        changed = replace(changed, log=(*item.log, *returns), updated=max(item.updated, latest), unread_since=unread_since)
+            returns.append(_returned_answer(current, answer.time, answer.text))
+    changed = _append_returned_answers(replace(item, filed_exchanges=tuple(saved.values())), returns)
     origin = item.native_question
     if origin is NoQuestionItem.ORDINARY:
         return _file_question_kind(changed, item, filing, submission_question)
@@ -3193,6 +3236,24 @@ def _reserve_exchange_number(store: record_store.NumberedRecords, reservation: P
 _NO_UNRESOLVED_REPLIES: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class ExchangeFilingProjection:
+    accepted: tuple[list_exchange.FiledExchange, ...]
+    conflicts: frozenset[str]
+
+
+def project_exchange_filing(history: tuple[list_exchange.FiledExchange, ...],
+                            pending: tuple[list_exchange.FiledExchange, ...],
+                            incoming: tuple[list_exchange.FiledExchange, ...],
+                            members: staff.StaffSnapshot,
+                            unresolved_reply_ids: frozenset[str] = _NO_UNRESOLVED_REPLIES) -> ExchangeFilingProjection:
+    """Apply the same reply claims to the preview and the locked write."""
+    candidate = combine_exchange_history(combine_exchange_history(history, pending), incoming)
+    conflicts = list_exchange.conflicting_reply_ids(candidate, members) | unresolved_reply_ids
+    return ExchangeFilingProjection(tuple(exchange for exchange in candidate if exchange.exchange_id not in conflicts),
+                                    conflicts)
+
+
 def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> tuple[investigation.ListDestination, ...]:
     return tuple(row.destination for row in rows if (
         any(exchange.source_key == key for exchange in row.item.filed_exchanges)
@@ -3260,9 +3321,8 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     if isinstance(reserved, NextNumber):
         if record_store.saved_path_exists(reservation.with_suffix(".saved")):
             raise ListError("The exchange has a save receipt without a verified List destination.")
-        proposed = combine_exchange_history(_read_pending_exchanges(reservation), filed)
-        conflicts = list_exchange.conflicting_reply_ids(proposed, members) | unresolved_reply_ids
-        if all(exchange.exchange_id in conflicts for exchange in proposed):
+        proposed = project_exchange_filing((), _read_pending_exchanges(reservation), filed, members, unresolved_reply_ids)
+        if not proposed.accepted:
             raise ConflictingExchangeReplies("The exchanges claim the same reply.")
         route = report_route(owner, members)
         reserved = _reserve_exchange_number(_store(route.keeper), reservation)
@@ -3280,9 +3340,8 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
                 raise ListError(f"{identity} holds a different source.")
         pending_path = reservation.with_suffix(".pending")
         pending = _read_pending_exchanges(reservation)
-        candidate = combine_exchange_history(combine_exchange_history(history, pending), filed)
-        conflicts = list_exchange.conflicting_reply_ids(candidate, members) | unresolved_reply_ids
-        candidate = tuple(exchange for exchange in candidate if exchange.exchange_id not in conflicts)
+        projection = project_exchange_filing(history, pending, filed, members, unresolved_reply_ids)
+        candidate, conflicts = projection.accepted, projection.conflicts
         if not candidate:
             raise ConflictingExchangeReplies("The exchanges claim the same reply.")
         if isinstance(submission_question, NativeQuestionItem):
@@ -3299,7 +3358,10 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
             item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
                                        candidate, question_filing)
         else:
-            item = _save_linked_exchanges(store, item, candidate, question_filing, submission_question)
+            picture_replies = (tuple(exchange for exchange in filed if exchange.exchange_id not in conflicts)
+                               if question_filing is QuestionFiling.HISTORY and filed[0].source is list_exchange.Source.PICTURE
+                               else ())
+            item = _save_linked_exchanges(store, item, candidate, question_filing, submission_question, picture_replies)
         saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
         confirmed = confirmed_exchanges(key, destination, saved)
         receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
@@ -3316,8 +3378,11 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
 
 def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem,
                           exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
-                          submission_question: NativeQuestionItem | NoQuestionItem) -> ListItem:
+                          submission_question: NativeQuestionItem | NoQuestionItem,
+                          picture_replies: tuple[list_exchange.FiledExchange, ...]) -> ListItem:
     changed = _with_filed_exchanges(item, exchanges, filing, submission_question)
+    if picture_replies:
+        changed = _append_returned_answers(changed, picture_reply_repairs(item, picture_replies))
     if changed != item:
         with record_store.keep_file_on_error(store.path(item.id)):
             _save(store, changed)
@@ -3386,6 +3451,30 @@ def migrate_question_item(keeper: staff.StaffId, identity: str, origin: NativeQu
         if changed != item:
             with record_store.keep_file_on_error(store.path(identity)):
                 _save(store, changed)
+
+
+class OwnerRepair(Enum):
+    ALREADY_ASSIGNED = "The item has an owner."
+    ASKER_UNKNOWN = "no unique saved asker for the Question report"
+
+
+def repair_unrecorded_owner(keeper: staff.StaffId, identity: str,
+                            resolve: Callable[[ListItem], staff.StaffId | OwnerRepair]) -> staff.StaffId | OwnerRepair:
+    """Set the owner under the lock and preserve the other fields."""
+    store = _store(keeper)
+    with store.locked():
+        fields, body = store.read(identity)
+        item = _read_item(store, identity, fields, body)
+        if item.owner is not UnassignedOwner.NOT_RECORDED:
+            return OwnerRepair.ALREADY_ASSIGNED
+        owner = resolve(item)
+        if isinstance(owner, OwnerRepair):
+            return owner
+        fields["owner"] = staff_id(owner, "owner")
+        store.record_list_publication()
+        with record_store.keep_file_on_error(store.path(identity)):
+            store.write(identity, fields, body)
+        return owner
 
 
 def investigation_report_kind(record: investigation.Investigation) -> ReportKind | NoListReport:
@@ -3618,27 +3707,33 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             candidates = tuple(load(keeper, candidate.id) for candidate in candidates)
         linked = next((item for item in candidates if isinstance(item.report, NoListReport)
                        and item.state != ItemState.CLOSED and report.evidence_key in item.reviews), None)
+        assign_question_owner = report.kind is ReportKind.QUESTION and not isinstance(owner, UnassignedOwner)
         for item in candidates:
-            if isinstance(item.report, ListReport) and (
-                    item.report.evidence_key == report.evidence_key
-                    or report.submission_scope and item.report.submission_scope == report.submission_scope):
+            if isinstance(saved := item.report, ListReport) and (
+                    saved.evidence_key == report.evidence_key
+                    or report.submission_scope and saved.submission_scope == report.submission_scope):
                 destination = investigation.ListDestination(keeper, item.number)
                 if isinstance(reservation, Path):
                     destination = _save_review_reservation(reservation, destination)
                 if before_write is not None:
                     before_write(destination)
-                if (retry is ReportRetry.UPDATE and item.report.kind is report.kind
-                        and item.report.evidence_key == report.evidence_key):
-                    updated_report = replace(item.report, words=report.words, validation_log=report.validation_log)
-                    if updated_report != item.report:
-                        _save(store, replace(item, report=updated_report, updated=now()))
+                updated = item
+                if assign_question_owner and item.owner is UnassignedOwner.NOT_RECORDED:
+                    updated = replace(item, owner=owner)
+                if retry is ReportRetry.UPDATE and saved.kind is report.kind and saved.evidence_key == report.evidence_key:
+                    updated_report = replace(saved, words=report.words, validation_log=report.validation_log)
+                    if updated_report != saved:
+                        updated = replace(updated, report=updated_report, updated=now())
+                if updated != item:
+                    _save(store, updated)
                 sync_folder(store.folder())
                 return destination
         if linked is not None:
             reviews = (linked.reviews if not report.evidence_key.startswith('investigation/')
                        else tuple(key for key in linked.reviews if key != report.evidence_key))
             changes: ItemChanges = {}
-            if report.kind is ReportKind.VALIDATION and linked.owner != owner:
+            if ((report.kind is ReportKind.VALIDATION and linked.owner != owner)
+                    or (assign_question_owner and linked.owner is UnassignedOwner.NOT_RECORDED)):
                 changes['owner'] = owner
             if linked.state not in (ItemState.NEW, ItemState.WORKING):
                 changes['state'] = ItemState.WORKING
@@ -4877,6 +4972,12 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
                 yield change
 
 
+def _park_marks_read(content: LogContent) -> bool:
+    return (isinstance(content, FieldChange) and content.action == "Parked"
+            and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
+            or isinstance(content, PageRequest) and content.action == "park")
+
+
 def unread_answer_ids(item: ListItem) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
     question = isinstance(item.native_question, NativeQuestionItem)
@@ -4888,9 +4989,7 @@ def unread_answer_ids(item: ListItem) -> frozenset[UnreadAnswerId]:
         if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             if question_path.answer_is_unread(change.time, read_times):
                 answers.add(content.question_id if isinstance(content, QuestionAnswered) else content.identity)
-        elif (isinstance(content, FieldChange) and content.action == "Parked"
-              and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
-              or isinstance(content, PageRequest) and content.action == "park"):
+        elif _park_marks_read(content):
             read_times.append(change.time)
     return frozenset(answers)
 
