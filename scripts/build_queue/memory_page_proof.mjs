@@ -688,9 +688,13 @@ try {
           pending.set(next, {resolve,reject});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
-        ({targetId} = await send('Target.createTarget', {url:'about:blank'}));
+        // A tab behind another tab in its window is hidden, and its animation frames never run.
+        // Its own window keeps the proof tab in front of the startup tab and of any other proof's tab.
+        ({targetId} = await send('Target.createTarget', {url:'about:blank',newWindow:true}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
+        // Only one window has the input focus; the focus checks need it in this window.
+        await call('Emulation.setFocusEmulationEnabled', {enabled:true});
         const evaluate = async expression => {
           const result = await call('Runtime.evaluate', {expression,returnByValue:true,awaitPromise:true});
           if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
