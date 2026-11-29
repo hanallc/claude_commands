@@ -492,6 +492,13 @@ class AwsGatePlacementTests(unittest.TestCase):
                         self.assertEqual(child.spending((), now, woken.set).result(timeout=TEST_HANG_GUARD_SECS),
                                          expected)
                         self.assertTrue(woken.wait(TEST_HANG_GUARD_SECS))
+                        # A request that does not pickle refuses the AWS gate, and the next request gets its answer.
+                        unpicklable = cast("tuple[aws_ledger.GateDispatchBinding, ...]", (threading.Lock(),))
+                        refused = child.spending(unpicklable, now, lambda: None).result(timeout=TEST_HANG_GUARD_SECS)
+                        assert isinstance(refused, placement.TemporaryExclusion), refused
+                        self.assertTrue(refused.reason.startswith(SPENDING_UNAVAILABLE), refused)
+                        self.assertEqual(child.spending((), now, lambda: None).result(timeout=TEST_HANG_GUARD_SECS),
+                                         expected)
                     finally:
                         child.close()
         # A child that ends before its answer refuses the AWS gate.

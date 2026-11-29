@@ -115,7 +115,8 @@ class _Child:
                 pickle.dump(request, cast(IO[bytes], process.stdin))
                 cast(IO[bytes], process.stdin).flush()
                 answer = cast(Eligibility | _Failure, pickle.load(cast(IO[bytes], process.stdout)))
-            except (OSError, ValueError, EOFError, pickle.UnpicklingError) as error:
+            except Exception as error:
+                # After any fault the pipe can hold a part of a request, so the child ends.
                 _end(process)
                 raise ScalerReadingFailed(str(error) or "the AWS process ended") from error
         if isinstance(answer, _Failure):
@@ -152,9 +153,9 @@ class ScalerChild:
     def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
         try:
             return self.spending_child.ask(_SpendingRequest(bindings, now))
-        except ScalerReadingFailed as error:
-            # No answer refuses the AWS gate; it never permits one without the check.
-            return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error}")
+        except Exception as error:
+            # Each fault refuses the AWS gate, so the loop thread never gets an exception from the answer.
+            return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error or type(error).__name__}")
 
     def close(self) -> None:
         """End both children at once; a request that waits on one then fails."""
