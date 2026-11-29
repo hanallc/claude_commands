@@ -29,35 +29,20 @@ INSTALLER = Path(__file__).with_name("codex_hooks.py")
 # Run the registered policy script once for many payloads. The script is the
 # copy_guard module, so the driver imports it once and runs each payload in a forked child.
 POLICY_DRIVER = r"""
-import io, json, os, sys, traceback
+import io, json, os, sys
 from pathlib import Path
 from scripts.copies import copy_guard
-assert Path(sys.argv[1]).resolve() == Path(copy_guard.__file__).resolve(), sys.argv[1]
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+script = sys.argv[1]
+assert Path(script).resolve() == Path(copy_guard.__file__).resolve(), script
 results = []
 for payload in json.load(sys.stdin):
-    read, write = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(read)
-        stdout, stderr = io.StringIO(), io.StringIO()
-        sys.stdin, sys.stdout, sys.stderr = io.StringIO(payload), stdout, stderr
-        try:
-            copy_guard.main()
-            code = 0
-        except SystemExit as error:
-            code = error.code if isinstance(error.code, int) else 0 if error.code is None else 1
-            if not isinstance(error.code, int) and error.code is not None:
-                print(error.code, file=stderr)
-        except BaseException:
-            traceback.print_exc()
-            code = 1
-        with os.fdopen(write, "w") as report:
-            json.dump([code, stdout.getvalue(), stderr.getvalue()], report)
-        os._exit(0)
-    os.close(write)
-    with os.fdopen(read) as report:
-        results.append(json.load(report))
-    _ = os.waitpid(pid, 0)
+    def payload_input(text=payload):
+        sys.stdin = io.StringIO(text)
+    result = forked_main(copy_guard.main, [script], dict(os.environ), Path.cwd(), timeout=TEST_HANG_GUARD_SECS,
+                         prepare=payload_input)
+    results.append([result.returncode, result.stdout, result.stderr])
 print(json.dumps(results))
 """
 FN_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-fn-length.py"'
