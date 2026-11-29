@@ -20,65 +20,146 @@ from types import FrameType
 # A real hang must fail well before the gate's 1800-second module limit.
 # Lifecycle deadlines use the test clock; this is only a wall-clock escape hatch.
 TEST_HANG_GUARD_SECS = 600
+PROC_ROOT = Path("/proc")
 
 
-def write_process_tree(name: str) -> None:
-    """Write the process tree of this test process to stderr before a hang fails the test.
+@dataclass(frozen=True)
+class ProcessStat:
+    pid: int
+    parent: int
+    group: int
+    started_ticks: int
+    state: str
+    cpu_ticks: int
+    name: str
 
-    Each line gives pid, parent, process group, state, age and CPU in seconds, write calls and command.
-    CPU and write calls show a process that spins with no output. The scan reads /proc and starts no process.
-    A process outside the tree that shares a process group with it is listed after the tree: an orphan
-    of a stopped step can keep the step's group, and its pipes, alive.
-    """
-    proc = Path("/proc")
-    if not (proc / "uptime").is_file():
-        print(f"{name}: no /proc on this machine, so no process tree", file=sys.stderr, flush=True)
-        return
-    ticks = os.sysconf("SC_CLK_TCK")
-    uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
-    rows: dict[int, tuple[int, int, str, float, float, str, str]] = {}
+    def same_owner(self, other: ProcessStat) -> bool:
+        return (self.pid, self.parent, self.group, self.started_ticks) == (
+            other.pid, other.parent, other.group, other.started_ticks)
+
+
+@dataclass(frozen=True)
+class ProcessRow:
+    process: ProcessStat
+    age_seconds: float
+    cpu_seconds: float
+    write_calls: str
+    command: str
+
+    def line(self) -> str:
+        process = self.process
+        return (f"{process.pid} {process.parent} {process.group} {process.state} {self.age_seconds:.0f} "
+                f"{self.cpu_seconds:.2f} {self.write_calls} {self.command[:300]}")
+
+
+def _read_process_stat(entry: Path) -> ProcessStat:
+    raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+    start, end = raw.index("("), raw.rindex(")")
+    fields = raw[end + 2:].split()
+    return ProcessStat(pid=int(raw[:start]), parent=int(fields[1]), group=int(fields[2]),
+                       started_ticks=int(fields[19]), state=fields[0],
+                       cpu_ticks=int(fields[11]) + int(fields[12]), name=raw[start + 1:end])
+
+
+def _process_stats(proc: Path) -> dict[int, ProcessStat]:
+    processes: dict[int, ProcessStat] = {}
     for entry in proc.iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdecimal():
             continue
         try:
-            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-            command = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue  # The process ended during the scan.
+            process = _read_process_stat(entry)
+        except (OSError, ValueError, IndexError):
+            continue
+        processes[process.pid] = process
+    return processes
+
+
+@contextmanager
+def _open_process(entry: Path, owner: ProcessStat) -> Generator[Path]:
+    """Pin the process directory so PID reuse cannot redirect the reads."""
+    descriptor = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        pinned = Path("/proc/self/fd") / str(descriptor)
+        if not owner.same_owner(_read_process_stat(pinned)):
+            raise ProcessLookupError
+        yield pinned
+        if not owner.same_owner(_read_process_stat(pinned)):
+            raise ProcessLookupError
+    finally:
+        os.close(descriptor)
+
+
+def _process_row(proc: Path, owner: ProcessStat, uptime: float, ticks: int) -> ProcessRow:
+    with _open_process(proc / str(owner.pid), owner) as entry:
+        command = (entry / "cmdline").read_bytes()
         try:
             io = (entry / "io").read_text(encoding="ascii")
             writes = next((line.split()[1] for line in io.splitlines() if line.startswith("syscw:")), "-")
         except OSError:
-            writes = "-"  # Another user's process, or the process ended.
-        fields = stat[stat.rindex(")") + 2:].split()
-        text = command.replace(b"\0", b" ").decode(errors="replace").strip() or stat[stat.index("(") + 1:stat.rindex(")")]
-        cpu = (int(fields[11]) + int(fields[12])) / ticks
-        rows[int(entry.name)] = (int(fields[1]), int(fields[2]), fields[0], uptime - int(fields[19]) / ticks, cpu, writes, text)
+            writes = "-"
+    text = command.replace(b"\0", b" ").decode(errors="replace").strip()
+    return ProcessRow(owner, uptime - owner.started_ticks / ticks, owner.cpu_ticks / ticks, writes, text or owner.name)
+
+
+def _tree_depths(processes: dict[int, ProcessStat], root: int) -> dict[int, int]:
     children: dict[int, list[int]] = {}
-    for pid, (parent, *_) in rows.items():
-        children.setdefault(parent, []).append(pid)
-    lines = [f"{name}: process tree before the hang fails the test (pid parent pgid state age_s cpu_s syscw command)"]
-    tree: set[int] = set()
-    pending = [(os.getpid(), 0)]
+    for process in processes.values():
+        children.setdefault(process.parent, []).append(process.pid)
+    tree: dict[int, int] = {}
+    pending = [(root, 0)]
     while pending:
         pid, depth = pending.pop()
-        if (row := rows.get(pid)) is None:
+        if pid not in processes or pid in tree:
             continue
-        tree.add(pid)
-        lines.append(f"{'  ' * depth}{_process_row(pid, row)}")
+        tree[pid] = depth
         pending.extend((child, depth + 1) for child in sorted(children.get(pid, []), reverse=True))
-    # The test process shares its group with the runner, so only the groups of its descendants count.
-    groups = {rows[pid][1] for pid in tree} - {os.getpgrp()}
-    outside = sorted(pid for pid, row in rows.items() if pid not in tree and row[1] in groups)
+    return tree
+
+
+def _process_tree(name: str) -> str:
+    proc = PROC_ROOT
+    if not (proc / "uptime").is_file():
+        return f"{name}: no /proc on this machine, so no process tree"
+    ticks = os.sysconf("SC_CLK_TCK")
+    uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
+    processes = _process_stats(proc)
+    root = os.getpid()
+    tree = _tree_depths(processes, root)
+    lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s syscw command)"]
+    verified: set[int] = set()
+    for pid, depth in tree.items():
+        owner = processes[pid]
+        if pid != root and owner.parent not in verified:
+            continue
+        try:
+            row = _process_row(proc, owner, uptime, ticks)
+        except (OSError, ValueError, IndexError):
+            continue
+        verified.add(pid)
+        lines.append(f"{'  ' * depth}{row.line()}")
+    # A verified descendant must lead the group. The runner can share the test process group.
+    groups = {pid for pid in verified if pid == processes[pid].group} - {os.getpgrp()}
+    outside: list[str] = []
+    for pid in sorted(processes.keys() - tree.keys()):
+        owner = processes[pid]
+        if owner.group not in groups:
+            continue
+        leader = processes[owner.group]
+        try:
+            with _open_process(proc / str(leader.pid), leader):
+                row = _process_row(proc, owner, uptime, ticks)
+        except (OSError, ValueError, IndexError):
+            continue
+        outside.append(row.line())
     if outside:
         lines.append(f"{name}: processes outside the tree in a group of the tree")
-        lines.extend(_process_row(pid, rows[pid]) for pid in outside)
-    print("\n".join(lines), file=sys.stderr, flush=True)
+        lines.extend(outside)
+    return "\n".join(lines)
 
 
-def _process_row(pid: int, row: tuple[int, int, str, float, float, str, str]) -> str:
-    parent, group, state, age, cpu, writes, text = row
-    return f"{pid} {parent} {group} {state} {age:.0f} {cpu:.2f} {writes} {text[:300]}"
+def write_process_tree(name: str) -> None:
+    """Write process details for the test tree and the groups its descendants lead."""
+    print(_process_tree(name), file=sys.stderr, flush=True)
 
 
 class FixtureHang(BaseException):
@@ -126,8 +207,12 @@ class LauncherHangGuard:
             # escape that boundary so recovery cannot silently consume it.
             site = (f" at {_frame.f_code.co_filename}:{_frame.f_lineno} ({_frame.f_code.co_name})"
                     if _frame is not None else "")
-            write_process_tree(self.name)
-            raise FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
+            failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
+            # The traceback reports the diagnostic. The handler does not write to stderr.
+            try:
+                failure.add_note(_process_tree(self.name))
+            finally:
+                raise failure from None
 
         handler = signal.signal(signal.SIGALRM, expired)
         previous = signal.setitimer(signal.ITIMER_REAL, self.remaining())
