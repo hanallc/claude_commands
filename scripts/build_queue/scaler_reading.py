@@ -22,7 +22,7 @@ from scripts.build_queue import placement
 from scripts.production.gate_routes import SuiteMode
 
 if TYPE_CHECKING:
-    from scripts.aws_target.ledger import GateDispatchBinding
+    from scripts.aws_target.gate_dispatch import GateDispatchBinding
 
 PROVIDER_MODULE = "scripts.aws_target.cloud_gate"
 UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
@@ -59,7 +59,7 @@ class ScalerReadingFailed(Exception):
 
 def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
     """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book."""
-    from scripts.aws_target import ledger as aws_ledger
+    from scripts.aws_target import gate_dispatch, ledger as aws_ledger
     from scripts.aws_target.config import account_settings_path
     from scripts.build_targets import target_config
     from scripts.lib import conf
@@ -72,7 +72,7 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int) -> El
         offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
         for binding in bindings:
             try:
-                record = aws_ledger.GateDispatchJournal(binding.journal).read()
+                record = gate_dispatch.GateDispatchJournal(binding.journal).read()
             except FileNotFoundError:
                 pass
             else:

@@ -12,7 +12,7 @@ import time
 from typing import cast, override
 from unittest import mock
 
-from scripts.aws_target import hana_placement as hana, ledger as aws_ledger
+from scripts.aws_target import gate_dispatch, hana_placement as hana, ledger as aws_ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
@@ -190,14 +190,14 @@ def scaler_gate_request(fixture: PlacementFixture) -> wire.PlacementRequest:
 
 
 def scaler_launch(fixture: PlacementFixture, request: wire.PlacementRequest,
-                  assignment: placement.PlacementAssignment) -> tuple[aws_ledger.GateDispatchBinding, Path]:
+                  assignment: placement.PlacementAssignment) -> tuple[gate_dispatch.GateDispatchBinding, Path]:
     """Record the caller and a worker whose launch remains unconfirmed."""
     local = request.local
     assert isinstance(local, wire.LocalAdmissionContext)
-    binding = aws_ledger.GateDispatchBinding.read(aws_ledger.gate_dispatch_binding_path(Path(local.sidecar)))
+    binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(Path(local.sidecar)))
     assert binding.claim == placement.assigned_claim_reference(assignment)
     holder = coordinator_holder(assignment)
-    journal = aws_ledger.GateDispatchJournal(binding.journal)
+    journal = gate_dispatch.GateDispatchJournal(binding.journal)
     journal.begin(binding, holder)
     folder = fixture.root / assignment.attempt
     folder.mkdir()
@@ -210,7 +210,7 @@ def scaler_launch(fixture: PlacementFixture, request: wire.PlacementRequest,
     return binding, folder
 
 
-def confirm_scaler_absent(binding: aws_ledger.GateDispatchBinding, folder: Path, now: float) -> None:
+def confirm_scaler_absent(binding: gate_dispatch.GateDispatchBinding, folder: Path, now: float) -> None:
     aws_ledger.CostLedger(binding.directory).resolve_gate(folder.name, aws_ledger.GateAbsent(int(now)))
 
 

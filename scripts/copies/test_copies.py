@@ -289,8 +289,7 @@ source_check_seconds=1
     def test_run_keeps_a_numbered_copy_with_the_childs_reason(self) -> None:
         reason = "checkout exit is unconfirmed"
         result = self.run_cli(command=(
-            sys.executable, "-c",
-            "import os, pathlib, sys; pathlib.Path(os.environ['COPIES_KEEP_FILE']).write_text(sys.argv[1])",
+            "sh", "-euc", 'printf %s "$1" > "$COPIES_KEEP_FILE"', "writer",
             reason,
         ))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -306,7 +305,7 @@ source_check_seconds=1
             self.assertIsInstance(lease, build_folders.RefusedRemovalLease)
         location = self.base / "command-location"
         next_run = self.run_cli(command=(
-            sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(str(pathlib.Path.cwd()))",
+            "sh", "-euc", 'printf %s "$(pwd -P)" > "$1"', "writer",
             str(location),
         ))
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
@@ -315,9 +314,9 @@ source_check_seconds=1
 
     def test_run_reuses_a_numbered_copy_when_the_child_leaves_no_reason(self) -> None:
         result = self.run_cli(command=(
-            sys.executable, "-c",
-            "import os, pathlib; path = pathlib.Path(os.environ['COPIES_KEEP_FILE']); "
-            + "assert path.is_absolute() and not path.exists(); path.touch(); raise SystemExit(7)",
+            "sh", "-euc",
+            'case $COPIES_KEEP_FILE in /*) ;; *) exit 1 ;; esac; test ! -e "$COPIES_KEEP_FILE"; '
+            + 'touch "$COPIES_KEEP_FILE"; exit 7',
         ))
         self.assertEqual(result.returncode, 7, result.stderr)
         first = self.gates / "1"
@@ -326,7 +325,7 @@ source_check_seconds=1
         self.assertIs(build_folders.folder_lease_fields(first)["released"], True)
         location = self.base / "command-location"
         next_run = self.run_cli(command=(
-            sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(str(pathlib.Path.cwd()))",
+            "sh", "-euc", 'printf %s "$(pwd -P)" > "$1"', "writer",
             str(location),
         ))
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
@@ -344,9 +343,7 @@ source_check_seconds=1
                     continue
                 location = self.base / "command-location"
                 result = self.run_cli(command=(
-                    sys.executable, "-c",
-                    "import json,os,sys; from pathlib import Path; "
-                    + "Path(sys.argv[1]).write_text(json.dumps([str(Path.cwd()), os.environ['COPIES_STEP_OWNER']]))",
+                    "sh", "-euc", """printf '["%s", "%s"]' "$(pwd -P)" "$COPIES_STEP_OWNER" > "$1\"""", "writer",
                     str(location),
                 ))
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1334,7 +1331,7 @@ with patch.object(subprocess, 'run', pause_clone):
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         receive = ("mirror-receive", "--path", str(tree), "--owner", "verify",
-                   "--repository", "hana", "--session", "writer", "--", sys.executable, "-c", "pass")
+                   "--repository", "hana", "--session", "writer", "--", "true")
         with floor_claims.mirror_lock_path(tree).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             refused = self.cli(*receive)
@@ -2467,16 +2464,12 @@ with patch.object(subprocess, 'run', pause_clone):
 
     def test_run_publishes_identical_bytes_after_a_repeat_build(self) -> None:
         program = dedent("""\
-            import os
-            import sys
-            from pathlib import Path
-
-            path = Path(os.environ["CARGO_TARGET_DIR"]) / "debug/artifact"
-            content = b"same artifact"
-            if sys.argv[1] == "repeat":
-                assert path.read_bytes() == content
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+            path=$CARGO_TARGET_DIR/debug/artifact
+            if [ "$1" = repeat ]; then
+                printf 'same artifact' | cmp -s - "$path"
+            fi
+            mkdir -p "${path%/*}"
+            printf 'same artifact' > "$path"
             """)
         cargo = self.base / "cargo"
         _ = cargo.write_text('#!/bin/sh\nexec "$@"\n')
@@ -2484,7 +2477,7 @@ with patch.object(subprocess, 'run', pause_clone):
         for build in ("first", "repeat"):
             with self.subTest(build=build):
                 result = self.run_cli("--publish", "target/debug/artifact",
-                                      command=(str(cargo), sys.executable, "-c", program, build))
+                                      command=(str(cargo), "sh", "-euc", program, "writer", build))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = [line for line in result.stdout.splitlines() if line.startswith("published: ")]
                 self.assertEqual(len(lines), 1, result.stderr)
@@ -2801,31 +2794,28 @@ with patch.object(subprocess, 'run', pause_clone):
     def test_run_uses_tree_cwd_substitution_and_command_exit_status(self) -> None:
         output = self.base / "command-result.json"
         evidence = self.base / "build-evidence.json"
-        program = "\n".join([
-            "import json,os,subprocess,sys; from pathlib import Path",
-            "Path(sys.argv[1]).write_text(json.dumps([os.getcwd(),sys.argv[2]]))",
-            "for relative, content, mode in [('target/debug/x', b'binary\\x00x', 0o751), "
-            + "('target/release/y', b'binary\\x00y', 0o705)]:",
-            "    path = Path(relative)",
-            "    path.parent.mkdir(parents=True, exist_ok=True)",
-            "    path.write_bytes(content)",
-            "    path.chmod(mode)",
-            "Path('target/debug/broken').mkdir(exist_ok=True)",
-            "Path(sys.argv[3]).write_text(json.dumps(["
-            + "subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), "
-            + "str(Path('target').resolve())]))",
-            "sys.exit(int(sys.argv[4]))",
-        ])
+        # A shell writer starts no Python process, so each case costs one start less.
+        program = dedent("""\
+            printf '["%s", "%s"]' "$(pwd -P)" "$2" > "$1"
+            built=target
+            mkdir -p "$built/debug" "$built/release"
+            printf 'binary\\000x' > "$built/debug/x"
+            chmod 751 "$built/debug/x"
+            printf 'binary\\000y' > "$built/release/y"
+            chmod 705 "$built/release/y"
+            mkdir -p "$built/debug/broken"
+            printf '["%s", "%s"]' "$(git rev-parse HEAD)" "$(pwd -P)/target" > "$3"
+            exit "$4"
+            """)
         verifier = self.base / "verify.sh"
         _ = verifier.write_text(dedent("""\
-            python=$1 script=$2
-            shift 2
+            python=$1 script=$2 program=$3
+            shift 3
             tree=$(git write-tree)
             exec "$python" "$script" hold --repo "$COPIES_STEP_SOURCE" --tree "$tree" \
-                -- "$python" -c "$@"
+                -- sh -euc "$program" writer "$@"
             """))
-        copy_write = program.replace("Path(relative)", "Path(os.environ['CARGO_TARGET_DIR']) / Path(relative).relative_to('target')").replace(
-            "Path('target/debug/broken')", "(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/broken')")
+        copy_write = program.replace("built=target", 'built="$CARGO_TARGET_DIR"')
         cases = (
             ("plain", (), 7, False),
             ("published", ("target/debug/x", "target/release/y"), 0, False),
@@ -2865,20 +2855,18 @@ with patch.object(subprocess, 'run', pause_clone):
                             loop = old.with_name("loop")
                             loop.unlink(missing_ok=True)
                             loop.symlink_to(loop.name)
-                    touch = "from pathlib import Path\nPath('target/debug/x').touch()\n"
+                    touch = "touch target/debug/x\n"
                     copy_command = copy_write
                     if label == "touched-copy-file":
                         copy_command = touch + copy_write
                     elif label == "metadata-only":
                         copy_command = touch
                     elif label == "copy-symlink-loop":
-                        copy_command = "from pathlib import Path\nPath('report.txt').write_text('step report\\n')"
+                        copy_command = "printf 'step report\\n' > report.txt"
                     elif label == "replaced-copy-symlink-loop":
-                        copy_command = dedent("""
-                            from pathlib import Path
-                            path = Path("target/debug/loop")
-                            path.unlink()
-                            path.write_bytes(b"replacement")
+                        copy_command = dedent("""\
+                            rm target/debug/loop
+                            printf replacement > target/debug/loop
                             """)
                     result = self.run_cli(*options, command=(
                         "sh", "-eu", str(verifier), sys.executable,
@@ -2906,20 +2894,18 @@ with patch.object(subprocess, 'run', pause_clone):
                     stale = inherited / "debug/x"
                     stale.parent.mkdir(parents=True)
                     _ = stale.write_bytes(b"stale inherited binary")
-                    target_program = program.replace(
-                        "Path(relative)", "Path(sys.argv[-1]) / Path(relative).relative_to('target')",
-                    ).replace("Path('target/debug/broken')", "(Path(sys.argv[-1]) / 'debug/broken')")
+                    # The last argument names the target folder, after "--target-dir".
+                    target_program = program.replace("built=target", 'built="$6"')
                     target_directory = "target"
                     if label == "two-changed-target-dirs":
                         target_directory = "target/override"
-                        target_program = ("import os; from pathlib import Path\n"
-                            + "path = Path(os.environ['CARGO_TARGET_DIR'], 'debug/x')\n"
-                            + "path.parent.mkdir(parents=True, exist_ok=True)\n"
-                            + "path.write_bytes(b'new default binary')\n"
+                        target_program = (
+                            'mkdir -p "$CARGO_TARGET_DIR/debug"\n'
+                            + "printf 'new default binary' > \"$CARGO_TARGET_DIR/debug/x\"\n"
                             + target_program)
                     with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(inherited)}):
                         result = self.run_cli(*options, command=(
-                            sys.executable, "-c", target_program, *arguments, "--target-dir", target_directory,
+                            "sh", "-euc", target_program, "writer", *arguments, "--target-dir", target_directory,
                         ))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     published = [Path(line.removeprefix("published: ").rsplit(" ", 1)[0])
@@ -2928,7 +2914,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     self.assertEqual(published[0].read_bytes(), b"binary\x00x")
                     self.assertEqual(stale.read_bytes(), b"stale inherited binary")
                     continue
-                result = self.run_cli(*options, command=(sys.executable, "-c", program, *arguments))
+                result = self.run_cli(*options, command=("sh", "-euc", program, "writer", *arguments))
                 self.assertEqual(result.returncode, command_exit, result.stderr)
                 row = cast(list[str], json.loads(output.read_text()))
                 checkout = Path(row[0])
@@ -3494,9 +3480,8 @@ with patch.object(subprocess, 'run', pause_clone):
             parent=next(row.id for row in staff.local_snapshot().rows if row.kind == "showrunner"))
         result_file = self.base / "command-owner"
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": member.current_session, "CODEX_THREAD_ID": ""}):
-            result = self.run_cli(command=(sys.executable, "-c",
-                "import json,os,sys; from pathlib import Path; " +
-                "Path(sys.argv[1]).write_text(json.dumps([os.environ['COPIES_STEP_OWNER'], os.getcwd()]))",
+            result = self.run_cli(command=(
+                "sh", "-euc", """printf '["%s", "%s"]' "$COPIES_STEP_OWNER" "$(pwd -P)" > "$1\"""", "writer",
                 str(result_file)))
         self.assertEqual(result.returncode, 0, result.stderr)
         owner, checkout = cast(list[str], json.loads(result_file.read_text()))

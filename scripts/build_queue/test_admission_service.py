@@ -5376,7 +5376,7 @@ class CloudAdmissionTests(unittest.TestCase):
 
     def test_aws_grants_count_against_daily_room_until_the_worker_books(self) -> None:
         from decimal import Decimal
-        from scripts.aws_target import ledger
+        from scripts.aws_target import gate_dispatch, ledger
         from scripts.aws_target.ledger_test_support import override_fixture_settings
         from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request, read_aws_gate_evidence
 
@@ -5398,9 +5398,9 @@ class CloudAdmissionTests(unittest.TestCase):
                 self.assertEqual(blocked.eligibility, placement.TemporaryExclusion("daily_limit"))
 
                 assert isinstance(first.local, wire.LocalAdmissionContext)
-                binding = ledger.GateDispatchBinding.read(ledger.gate_dispatch_binding_path(Path(first.local.sidecar)))
+                binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(Path(first.local.sidecar)))
                 holder = placement.ClaimHolderIdentity(first.owner.host, first.owner.pid, first.owner.start_time)
-                journal = ledger.GateDispatchJournal(binding.journal)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
                 journal.begin(binding, holder)
                 permission, = fixture.server.handle_request(wire.ConsumePermission("consume", reply.assignment, binding.claim, holder))
                 self.assertIsInstance(permission, wire.FirstAuthorization)

@@ -1222,9 +1222,23 @@ def _decode_mount_path(value: bytes) -> Path:
     return Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), value)))
 
 
+# The last mount table text and its parse. A removal reads the table three times, and the text rarely changes.
+_last_mount_table: tuple[bytes, tuple[LinuxMount, ...]] = (b"", ())
+
+
 def linux_mounts() -> tuple[LinuxMount, ...]:
+    global _last_mount_table
+    table = Path("/proc/self/mountinfo").read_bytes()
+    if table and table == _last_mount_table[0]:
+        return _last_mount_table[1]
+    parsed = _parse_linux_mounts(table)
+    _last_mount_table = (table, parsed)
+    return parsed
+
+
+def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
     mounts: list[LinuxMount] = []
-    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+    for line in table.splitlines():
         fields = line.split()
         if len(fields) < 10 or b"-" not in fields[6:]:
             raise ValueError("invalid Linux mount table entry")
