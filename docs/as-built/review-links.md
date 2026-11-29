@@ -2423,6 +2423,14 @@ The old List path accepts the same POST actions, item-state reads and count read
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
+The counts request reads the Question stores and checks their List handoffs in one pass.
+If that pass fails, the server reads each showrunner separately to keep counts from readable stores.
+The linked updates use the published Review records when their sources still match and they contain every requested key.
+A missing key or stale source uses the full Review projection.
+The server reuses that projection while its files, folders, staff and time zone match.
+An incomplete projection uses the existing disk read and is not saved for reuse.
+If a source changes during the read, the server returns the result and checks the sources again on the next request.
+
 Each producer can name one top priority item with the `top_item` List number in its staff row.
 `top_item_revision` identifies the current assignment.
 A tool call that sets the current item keeps its revision.

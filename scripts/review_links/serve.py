@@ -43,6 +43,7 @@ from scripts.build_queue import admission_client, admission_protocol as admissio
 from scripts.lib import atomic_file, conf, scratch, session_folder
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
+from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
@@ -3605,7 +3606,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(server.root, members, server.list_review_records())
+                    content += list_page.render_review_updates(
+                        server.root, members, server.list_review_records(fresh_for=members),
+                        disk_cache=server.list_review_cache)
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -4225,11 +4228,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
 
 class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
-    def linked_records(self) -> list_page.ImmediateReviewRecords:
+    def linked_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         """Return the published records without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
         if isinstance(snapshot, review_page.SnapshotUnavailable):
+            return list_page.LinkedReviewRead.FROM_DISK
+        if fresh_for is not None and (
+                snapshot.members != fresh_for or snapshot.zone != user_zone()
+                or not list_page.review_sources_current(snapshot.source_stamps)):
             return list_page.LinkedReviewRead.FROM_DISK
         return snapshot.records
 
@@ -4276,6 +4283,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope)
+        self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
@@ -4453,10 +4461,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if done is not None:
             _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
 
-    def list_review_records(self) -> list_page.ImmediateReviewRecords:
+    def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
         if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
-            return cache.linked_records()
+            return cache.linked_records(fresh_for=fresh_for)
         return list_page.LinkedReviewRead.FROM_DISK
 
     def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture) -> bool:

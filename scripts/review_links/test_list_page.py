@@ -7269,7 +7269,7 @@ document.body.append(result);
               patch.object(list_page, "change_counts", return_value={"sdlc": 1}),
               patch.object(accounts, "role_colors",
                            wraps=accounts.role_colors) as colors,
-              patch.object(counts_row, "question_counts", return_value=(0, ""))):
+              patch.object(review_items, "question_counts_by_owner", return_value={})):
             body = list_page.render(self.root / "reviews").decode()
         colors.assert_called_once()
         chip = body.split('<span class="list-count-chip">', 1)[1].split('<a ', 1)[0]
@@ -7528,7 +7528,8 @@ window.fetch=(url,options)=>{
         with listings[0].open('a') as output:
             _ = output.write(f'| C4 | A change for builds | Read it | {OTHER.id} |\n')
         _ = self.add("A valid List row")
-        with (patch.object(counts_row, "question_counts", return_value=(2, "")) as questions,
+        with (patch.object(review_items, "question_counts_by_owner",
+                           return_value={owner.id: 2 for owner in owners}) as questions,
               patch.object(staff, "snapshot", return_value=members),
               patch.object(showrunners, "timer_docs", return_value={owner.name: owner.doc.path
                   for owner in owners if isinstance(owner.doc, staff.LiveDoc)}),
@@ -7538,9 +7539,7 @@ window.fetch=(url,options)=>{
               patch.object(session_staff, "member_sources", side_effect=ValueError("Invalid pane record")) as panes,
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer(("mac",), False)) as rebuilds):
             body = list_page.counts_strip(members, staff_names.StaffNames(members))
-            self.assertEqual(questions.call_count, 2)
-            self.assertEqual(questions.call_args_list[0].args[0], owners[1])
-            self.assertEqual(questions.call_args_list[1].args[0], owners[0])
+            questions.assert_called_once_with((owners[1], owners[0]), members)
             self.assertCountEqual([call.args[0] for call in read.call_args_list], listings)
             routing.assert_called_once()
             panes.assert_not_called()
@@ -7565,9 +7564,10 @@ window.fetch=(url,options)=>{
                             chip = without_role_colors(chips).split(name + ' · ', 1)[1].split('</span>', 1)[0]
                             self.assertIn(f'<b>{count}</b> changes', chip)
             for reader, label in (("questions", "questions"), ("changes", "changes"), ("rebuilds", "rebuild")):
-                target = (counts_row if reader == "questions" else list_page if reader == "changes" else rebuild_row)
-                function = {"questions": "question_counts", "changes": "change_counts", "rebuilds": "read"}[reader]
+                target = (review_items if reader == "questions" else list_page if reader == "changes" else rebuild_row)
+                function = {"questions": "question_counts_by_owner", "changes": "change_counts", "rebuilds": "read"}[reader]
                 with (self.subTest(failed_count=reader), patch.object(target, function, side_effect=OSError("Unavailable")),
+                      patch.object(counts_row, "question_counts", side_effect=OSError("Unavailable")),
                       patch.object(staff, "snapshot", return_value=members)):
                     available = list_page.render(self.root / "reviews").decode()
                     self.assertIn('<strong>A valid List row</strong>', available)
@@ -7583,6 +7583,39 @@ window.fetch=(url,options)=>{
             self.assertIn(text, body)
         self.assertNotIn("proposals", body)
         self.assertNotIn("efficiencies", body)
+
+    def test_studio_question_counts_match_a_cold_read_of_each_owner(self) -> None:
+        folder = self.root / "shared-questions"
+        folder.mkdir()
+        owners: list[staff.StaffRow] = []
+        for owner in (OWNER, OTHER):
+            path = self.root / (owner.name + ".md")
+            _ = path.write_text(f"# Production\n- **Proposals:** `{folder}`\n")
+            owners.append(replace(owner, doc=staff.LiveDoc(local_machine(), path)))
+        members = staff.StaffSnapshot(tuple(owners))
+        identities = QuestionStaff(members, session_staff.MemberSources(()))
+
+        def write(name: str, owner: staff.StaffId, *, status: str = "open") -> None:
+            item = update_registration.OutstandingItem(since="2026-11-12T12:00", text=f"Check {name}",
+                                                       question="Which check passed?", asked_by=MORTY.id)
+            update_registration.write_question_record(
+                update_registration.QuestionRecord(folder / f"{name}.md", owner, MORTY.id, item, status))
+
+        def check(expected: dict[staff.StaffId, int]) -> None:
+            with (patch.object(record_store, "read_header", wraps=record_store.read_header) as read,
+                  patch.object(review_items, "apply_list_handoffs", wraps=review_items.apply_list_handoffs) as handoffs):
+                self.assertEqual(review_items.question_counts_by_owner(tuple(owners), members), expected)
+                paths = [path for call in read.call_args_list if (path := cast(Path, call.args[0])).parent == folder]
+                self.assertCountEqual(paths, list(folder.glob("*.md")))
+                handoffs.assert_called_once()
+            self.assertEqual({owner.id: counts_row.question_counts(owner, user_zone(), identities, None)[0]
+                              for owner in owners}, expected)
+
+        write("legacy", staff.StaffId(""))
+        write("owned", OWNER.id)
+        check({OWNER.id: 2, OTHER.id: 1})
+        write("owned", OWNER.id, status="closed")
+        check({OWNER.id: 1, OTHER.id: 1})
 
     def fields(self, item: the_list.ListItem, action: str, **changes: str) -> dict[str, str]:
         folder = change_page.console_folder(self.root / "reviews")

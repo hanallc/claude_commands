@@ -12871,6 +12871,59 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
 
+    def test_studio_reuses_linked_review_projection_until_a_source_changes(self) -> None:
+        case = self.review_fixture(changes=1)
+        members = staff.snapshot()
+        change, = list_page.read_linked_reviews(case.root, members=members)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Read the linked review", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = the_list.link(owner, item.id, (change.key,), source="nate")
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        disk = list_page.LinkedReviewRead.FROM_DISK
+        with (patch.object(self.server, "root", case.root),
+              patch.object(list_page, "counts_strip", return_value=""),
+              patch.object(self.server, "list_review_records", return_value=disk),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            cold = self.request(path)
+            self.assertEqual(cold.status, 200)
+            self.assertIn(b"1 change for you", cold.body)
+            self.assertEqual(self.request(path).body, cold.body)
+            read.assert_called_once()
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            _ = delivery.write_text(json.dumps({"validation": {"attempt": "recorded", "state": "pending",
+                                                               "feedback": "Check it"}}), encoding="utf-8")
+            fresh = self.request(path)
+            self.assertEqual(fresh.status, 200)
+            self.assertEqual(read.call_count, 2)
+            self.assertNotEqual(fresh.body, cold.body)
+        self.assertEqual(fresh.body, list_page.render_review_updates(case.root, staff.snapshot(), disk).encode())
+
+    def test_studio_checks_published_review_sources_before_reusing_links(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Read the linked review", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = the_list.link(owner, item.id, (change.key,), source="nate")
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
+              patch.object(list_page, "counts_strip", return_value=""),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            first = self.request(path)
+            self.assertEqual(first.status, 200)
+            self.assertIn(b"1 change for you", first.body)
+            read.assert_not_called()
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            _ = delivery.write_text(json.dumps({"validation": {"attempt": "recorded", "state": "pending",
+                                                               "feedback": "Check it"}}), encoding="utf-8")
+            second = self.request(path)
+            self.assertEqual(second.status, 200)
+            self.assertNotEqual(second.body, first.body)
+            read.assert_called_once()
+
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
         owner = fixture_member("producer", name="morty").id

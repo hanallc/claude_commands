@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
@@ -24,7 +25,7 @@ from scripts.accounts import accounts
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import investigation, list_exchange
+from scripts.production import investigation, list_exchange, record_store
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
@@ -1367,16 +1368,71 @@ def has_all_linked_reviews(item: the_list.ListItem, reviews: ReviewRecords) -> b
     return all(identity in reviews for identity in linked_review_keys(item))
 
 
-def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot) -> list[review_items.ReviewItem]:
+def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None
+                        ) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
-    return review_items.read(root, members=members)
+    return review_items.read(root, members=members, sources=sources)
+
+
+def review_sources_current(stamps: Mapping[Path, record_store.FileStamp]) -> bool:
+    """Check the files and directories read by the projection."""
+    try:
+        return all(record_store.file_stamp(path) == stamp for path, stamp in stamps.items())
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True)
+class LinkedReviewProjection:
+    root: Path
+    members: staff.StaffSnapshot
+    zone: ZoneInfo
+    stamps: Mapping[Path, record_store.FileStamp]
+    records: ReviewRecords
+
+
+class LinkedReviewCache:
+    """Reuse a full disk projection while its sources match."""
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
+
+    def read(self, root: Path, members: staff.StaffSnapshot) -> ReviewRecords:
+        with self._lock:
+            projection = self.projection
+            zone = user_zone()
+            if (isinstance(projection, LinkedReviewProjection) and projection.root == root
+                    and projection.members == members and projection.zone == zone
+                    and review_sources_current(projection.stamps)):
+                return projection.records
+
+            self.projection = LinkedReviewRead.FROM_DISK
+            sources = review_items.LinkedReviewSourceStamps()
+            sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+            try:
+                items = read_linked_reviews(root, members=members, sources=sources)
+            except change_review.ChangeReviewError:
+                raise
+            except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
+                pass
+            else:
+                if not sources.notices:
+                    reviews = {item.key: item for item in items}
+                    if review_sources_current(sources.before_read):
+                        self.projection = LinkedReviewProjection(root, members, zone, sources.before_read, reviews)
+                    return reviews
+
+            return {item.key: item for item in read_linked_reviews(root, members=members)}
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
-                   items: Iterable[the_list.ListItem], *, defer_missing: bool = False) -> ReviewRecords:
+                   items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
+                   disk_cache: LinkedReviewCache | None = None) -> ReviewRecords:
     if (records is LinkedReviewRead.FROM_DISK
             or (not defer_missing and any(not has_all_linked_reviews(item, records) for item in items))):
-        return {review.key: review for review in read_linked_reviews(root, members=members)}
+        return (disk_cache.read(root, members) if disk_cache is not None
+                else {review.key: review for review in read_linked_reviews(root, members=members)})
     return records
 
 
@@ -1395,12 +1451,13 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
     return '<div data-list-review-links>' + links + '</div>'
 
 
-def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
+def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords, *,
+                          disk_cache: LinkedReviewCache | None = None) -> str:
     """Render only the linked Review fields for items on the List."""
     entries = [entry for entry in records() if linked_review_keys(entry.item)]
     if not entries:
         return ""
-    reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries))
+    reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries), disk_cache=disk_cache)
     today = the_list.now()
     return ''.join(
         f'<template data-list-review-key="{record_table.identity_attribute(entry.key)}"'
@@ -2699,10 +2756,9 @@ def count_link(page: str, place: str, text: str) -> str:
 
 def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) -> str:
     """Use the status line readers for the counts beside their existing pages."""
-    identities = QuestionStaff(members, session_staff.MemberSources(()))
     chips: list[str] = []
-    owners = sorted((owner for owner in staff.active(members, "showrunner") if isinstance(owner.doc, staff.LiveDoc)),
-                    key=lambda member: member.name.casefold())
+    owners = tuple(sorted((owner for owner in staff.active(members, "showrunner") if isinstance(owner.doc, staff.LiveDoc)),
+                          key=lambda member: member.name.casefold()))
     errors = (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure)
     changes: dict[str, int] = {}
     if owners:
@@ -2710,13 +2766,20 @@ def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) ->
             changes = change_counts()
         except errors:
             pass
+    try:
+        question_counts = review_items.question_counts_by_owner(owners, members)
+    except errors:
+        # Keep counts from other owners when one question store fails.
+        question_counts: dict[staff.StaffId, int] = {}
+        identities = QuestionStaff(members, session_staff.MemberSources(()))
+        for owner in owners:
+            try:
+                question_counts[owner.id], _ = counts_row.question_counts(owner, user_zone(), identities, None)
+            except errors:
+                pass
     for owner in owners:
-        try:
-            questions, _ = counts_row.question_counts(owner, user_zone(), identities, None)
-        except errors:
-            questions = 0
         parts: list[str] = []
-        for count, label, path in ((questions, "question", "/console/changes.html?type=questions"),
+        for count, label, path in ((question_counts.get(owner.id, 0), "question", "/console/changes.html?type=questions"),
                                    (changes.get(owner.name, 0), "change", "/console/changes.html")):
             if not count:
                 continue
