@@ -2269,6 +2269,7 @@ def _current_notice(label: str, notice: ZeroEpisodeNotice, credit_accounts: froz
 
 
 def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: Callable[[], datetime]) -> list[str]:
+    from scripts.accounts import accounts
     from scripts.notify.push_texts import render
 
     del config
@@ -2304,6 +2305,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         if not existing_episode and not at_zero:
             return log
         setting = agent_accounts.CreditsOn() if label in credit_accounts else agent_accounts.CreditsOff()
+
         if not existing_episode:
             assert reset is not None
             notice = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
@@ -2356,7 +2358,9 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         if episode["phone"] == "due":
             episode["notice"] = _current_notice(label, episode["notice"], credit_accounts)
             notice = _current_notice(label, episode["notice"], credit_accounts, workers_queued=workers_queued)
-            pushes.append((QuotaNote(label, render(notice["id"], **notice["values"])), "phone", episode["since"]))
+            if notice["id"] != "quota.codex_refused" or (
+                    not workers_queued and isinstance(accounts.pick("codex", now), accounts.NoAccountWithRoom)):
+                pushes.append((QuotaNote(label, render(notice["id"], **notice["values"])), "phone", episode["since"]))
         if at_zero and episode["credits"] == "on" and now - datetime.fromisoformat(episode["forecast_at"]) >= timedelta(hours=1):
             notice = _credits_forecast_notice(label, report, now)
             current = _current_notice(label, notice, credit_accounts, workers_queued=workers_queued)
@@ -2429,20 +2433,15 @@ def weekly_forecast(readings: list[run_out.Reading], now: datetime,
         return None
     readings = [reading for reading in readings
                 if (start is None or start <= reading.at) and reading.at < current.at] + [current]
-    # A refill can start a new window before the scheduled reset.
-    for end in range(len(readings) - 1, 0, -1):
-        if readings[end].used_percent < readings[end - 1].used_percent:
-            readings = readings[end:]
-            break
-    rate = run_out.weighted_rate(readings, current.at.timestamp())
-    if rate is None or not math.isfinite(rate) or rate <= 0:
+    rate = run_out.hourly_usage_rate(readings, now)
+    if isinstance(rate, run_out.NoUsageRate):
         return None
-    seconds = (100 - current.used_percent) / rate
+    hours = (100 - current.used_percent) / rate.points_per_hour
     empty_at = None
-    lasts_to_deadline = reset is not None and seconds >= (reset - current.at).total_seconds()
-    if reset is not None and not lasts_to_deadline and (now - current.at).total_seconds() < seconds:
-        empty_at = current.at + timedelta(seconds=seconds)
-    return WeeklyForecast(rate * 3600, empty_at, lasts_to_deadline)
+    lasts_to_deadline = reset is not None and hours >= (reset - now).total_seconds() / 3600
+    if reset is not None and not lasts_to_deadline:
+        empty_at = now + timedelta(hours=hours)
+    return WeeklyForecast(rate.points_per_hour, empty_at, lasts_to_deadline)
 
 
 def _expiry_current_reading(note: AgentNote, readings: list[run_out.Reading],
@@ -2845,6 +2844,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                       else "an account whose worker selection is unknown")
     transition_line = ""
     no_room = ""
+    no_codex_destination = False
     with state_file() as state:
         if "pending_switch" in state:
             _ = _complete_pending_claude_switch(state, state["pending_switch"])
@@ -2900,6 +2900,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                         transition_line = f"workers moved from {name} to {chosen.label}: {reason}"
                         outcome = WorkersMoved(chosen.label)
                 else:
+                    no_codex_destination = True
                     closed = {entry["move_id"] for entry in entries if entry["kind"] == "room again"}
                     pending = any(entry["tool"] == "codex" and entry["subject"] == "workers" and entry["kind"] == "no room"
                                   and entry["move_id"] not in closed for entry in entries)
@@ -2947,6 +2948,8 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
             if owns_role:
                 failed = notice.get("switch_failed") or (episode.get("switch_failed") if episode is not None else None)
                 push = refusal_push(note, fallback, failed, already)
+                if isinstance(push, UserPush) and not no_codex_destination:
+                    return RoutedRefusal(log, outcome)
             else:
                 text = f"Codex refused work on {name}, {account_status}. Nothing switched to Claude."
                 status = QuotaStatusNote(name, text)

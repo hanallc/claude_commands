@@ -23,8 +23,15 @@ A known recovery or reset closes it silently.
 
 Natedev sends both Claude quota pushes.
 The quota check forecasts when each in-use Claude account will run out of weekly usage.
-It divides the weekly percentage left by the recent rate and adds that duration to the reading's time.
-The forecast needs a positive rate, a recent reading, and a known future reset.
+It divides the weekly percentage left by the hourly usage rate and adds that duration to the current time.
+The rate divides the total usage rise by the observed hours in the window.
+The setting `rate.lookback_minutes` defaults to 60 minutes.
+The window ends at the current time.
+The rate needs a reading at or before the window start and a newest reading at most 15 minutes old.
+The reading at or before the window start can be any age.
+The rate skips refills and gaps over 15 minutes, including gaps that cross the window start.
+It also skips spans that start at 100% used or have two readings at 0% used.
+The alert needs a positive rate and a known future reset.
 The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
@@ -217,7 +224,9 @@ When the role map cannot be read or has no units account, the line says `the uni
 With credits off and a workers entry queued, the stop also applies at weekly zero.
 A queued entry can leave a worker running and spending credits before the move.
 The entry stays queued and the line is `<account> is empty; workers wait for their queued move`.
-When the switch to Claude fails, the notice is `quota.codex_refused`.
+A failed switch to Claude can send `quota.codex_refused`.
+The picker must find no Codex account that can take work before the sender attempts this push.
+The existing Claude hold and retry rules still apply.
 An episode saved with the older values (`reset`, `reason`, `fallback`) renders with only its account and outcome.
 Old outcome words change to the new ones: “work moves to Claude” becomes the self-actualize line, “workers wait for their next entry” becomes “workers wait for their queued move”, and “work could not move” sends `quota.codex_refused`.
 The fallback remains until that refill or the selected account recovers.

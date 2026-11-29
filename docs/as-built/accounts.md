@@ -74,9 +74,9 @@ A measurement at or below the limit clears the crossing and permits a new notice
 
 Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
-It divides the remaining percentage by the weighted use rate from `run_out.py`.
-It adds that duration to the time of the reading.
-The newest reading must be within the rate code's maximum gap.
+It divides the remaining percentage by the hourly usage rate from `run_out.py`.
+It adds that duration to the current time.
+The newest saved reading must be at most 15 minutes old.
 An in-use Claude account qualifies only if the forecast falls before its weekly reset and within the configured lead time.
 The lead time check uses a strict limit.
 Both pushes use the same scheduled move coverage rule.
@@ -410,7 +410,10 @@ An unavailable target remains queued and blocks later entries.
 A changed head loses its old hold and notice state.
 `FixedHold` carries a duration; `HalfPointHold` requests a pace-based duration.
 `ResolvedHold` keeps the duration and its source.
-The half-point estimate uses the selected account's history, including other groups that share it.
+The half-point hold uses the selected account's rate from the Accounts page.
+The rate includes usage from all groups on that account.
+It can use partial readings after a weekly reset or an account move.
+It can also use the last known rate from a moved role's prior account.
 The default estimate is 40 minutes when no usable pace exists.
 The duration stays with the started hold rather than changing on each pass.
 
@@ -659,13 +662,47 @@ Each role on an account has a row with its color swatch.
 When rows for one account are next to each other, the first row shows the account details.
 When sorting separates those rows, the account details appear at the start of each group.
 An account without a role has an empty role cell.
-The page and the Claude expiry push use `quota_alert.weekly_forecast` with the same usage history.
-The page starts its forecast from the displayed weekly reading.
-It excludes history before the current weekly window or the last refill.
-It shows the hourly rate for Claude and Codex when recent history gives a rate.
-If the rate is missing, both forecast cells show a dash with an explanation.
-If the quota lasts until the reset, the run-out cell shows a dash with that explanation.
-The page shows forecast times in the user's time zone.
+The page uses the remaining quota from the displayed weekly reading.
+The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
+The page measures from the later of the weekly window start and the newest role selection that changed the account.
+The role history sets the time even if the role has no members or the members fail to restart.
+A later member move does not change that time.
+When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
+The move reason supplies the source label when it names a numbered account.
+Otherwise, the role map uses the previous selection, including a resolved legacy Claude selection.
+The group selection also stores the source label for history recovery.
+Recovery uses the original selection time when the group selection has it.
+The page uses the journal's source label first.
+For an older entry with no source label, the page checks the journal's move reason for the source account.
+Then it checks the first valid source account from a matching batch.
+The batch must start at or after the selection and before the next selection of the same role.
+Otherwise, the previous role selection supplies the source account.
+For the first explicit producers selection, the fallback is the showrunners account before that journal entry.
+An unknown prior account supplies no rate.
+
+The **used / hour** tooltip shows the source of the rate:
+
+- **Whole last hour** lists the first and last readings that count in the lookback.
+- **Partial data** lists the minutes that count since the move or reset. This rate mixes with the last known good rate when available.
+- **Last known good** lists the prior account, rate, and move time for each role with a known rate.
+
+The weight of the measured rate is the minutes that count divided by the lookback.
+The last known good rate is the sum of the rates on the accounts that recent roles left.
+Each prior rate uses the lookback that ends at the move.
+Its readings must belong to the weekly window that contains the move.
+If that window starts during the lookback, the prior rate uses the valid spans after the reset.
+The page carries rates only between accounts of the same tool.
+The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
+An otherwise valid span can end at 100% used.
+The whole-window rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
+Saved reading pairs can supply a partial rate when the weekly balance is stale.
+The last known good rate can appear while the current weekly balance is unavailable.
+The **empty at** cell needs a current weekly balance and uses the displayed rate.
+An empty account with a current reading shows a dash and the tooltip **The weekly quota is used up.**
+If the rate is missing, both cells show a dash with an explanation.
+If the quota lasts until the reset, **empty at** shows a dash with that explanation.
+The page shows times in the user's time zone.
+The Claude expiry push still uses the whole-window rate.
 
 The Roles table has one row per role.
 It shows the selected account for each role.
