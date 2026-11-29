@@ -2498,6 +2498,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links delivery status: {error}", file=sys.stderr)
                 outcome = change_page.DeliveryUnconfirmed()
             reply.update(held_delivery_result(outcome, not pending))
+            if action == "tell" and isinstance(delivery, list_page.ListFeedbackDelivery):
+                if not isinstance(outcome, change_page.DeliveryConfirmed):
+                    reply["state"] = "saved"
+                try:
+                    with server.list_store_access(), server.staff_read_scope():
+                        item = list_page.saved_action_state(delivery.keeper, delivery.identity, status=server.delivery_status)
+                    reply.update({"tell_delivered": item["tell_delivered"], "tell_note_html": item["tell_note_html"]})
+                except (OSError, ValueError) as error:
+                    print(f"review-links Tell status: {error}", file=sys.stderr)
             reply["delivery_pending"] = False
             self.json_response(200, reply)
             return

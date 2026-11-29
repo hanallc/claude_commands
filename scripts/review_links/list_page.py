@@ -133,12 +133,13 @@ SHOW_ALIASES = show_aliases()
 
 
 def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
-              unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False) -> ListChip:
+              unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False,
+              tell_delivered: bool = False) -> ListChip:
     """Find the one status chip for this item."""
     if state is the_list.ItemState.SCHEDULED:
         return ListChip.SCHEDULED
     queue = question_path.queue(QUEUE_BY_STATE[state], unread_answer=unread_answer or open_ask, later=parked,
-                                unread_delivery=unread_delivery, waiting_for_answer=open_question)
+                                unread_delivery=unread_delivery, waiting_for_answer=open_question or tell_delivered)
     return CHIP_BY_QUEUE[queue]
 
 
@@ -710,6 +711,45 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
     return f'<small data-open-question-note>{label} answering</small>'
 
 
+class TellDelivery(NamedTuple):
+    feedback: the_list.PageFeedback
+    time: datetime
+
+    @property
+    def delivered(self) -> bool:
+        return self.feedback.state == "sent"
+
+    def note(self, keeper: staff.StaffId, names: staff_names.StaffNames, today: datetime) -> str:
+        identity = self.feedback.recipient_id(keeper)
+        recipient = names.html(identity, owner_name(names.members, identity))
+        if self.delivered:
+            text = f"{recipient} has your words"
+        elif self.feedback.state == "alerted":
+            text = f"Delivery to {recipient} failed. Alert requested for {names.html(self.feedback.alerted_to)}"
+        else:
+            text = f"Delivery to {recipient} unconfirmed"
+        return f'<small data-tell-delivery-note>{text}, {html.escape(list_time(self.time, today))}</small>'
+
+
+class NoCurrentTell(Enum):
+    ABSENT = "no Tell since the last update"
+
+
+def current_tell(item: the_list.ListItem) -> TellDelivery | NoCurrentTell:
+    """Read the latest Tell and its result since the last producer update."""
+    results: dict[str, TellDelivery] = {}
+    for entry in reversed(item.log):
+        if the_list.source_without_clock(entry.source).partition(" via ")[0].casefold() != "nate":
+            break
+        feedback = entry.what
+        if entry.source != the_list.PAGE_SOURCE or not isinstance(feedback, the_list.PageFeedback) or feedback.action != "tell":
+            continue
+        if feedback.state == "pending":
+            return results.get(feedback.request, TellDelivery(feedback, entry.time))
+        _ = results.setdefault(feedback.request, TellDelivery(feedback, entry.time))
+    return NoCurrentTell.ABSENT
+
+
 def question_time_html(stamp: str, today: datetime) -> str:
     return time_html(datetime.fromisoformat(stamp), today)
 
@@ -910,7 +950,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[str],
-              schedule: DisplayedSchedule, mark: TopPriorityMark, hidden: bool = False) -> str:
+              schedule: DisplayedSchedule, mark: TopPriorityMark, tell: TellDelivery | NoCurrentTell,
+              hidden: bool = False) -> str:
     item = entry.item
     producer = owner_name(names.members, item.producer)
     unread = isinstance(item.unread_since, datetime)
@@ -929,6 +970,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "keeper-produces": str(item.producer == entry.keeper).lower(), "state": item.state.value,
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "unread-delivery": str(the_list.unread_delivery(item)).lower(),
+        "tell-delivered": str(isinstance(tell, TellDelivery) and tell.delivered).lower(),
         "unread-answer": str(bool(unread_answers)).lower(), "open-ask": str(open_ask).lower(),
         "title": search_text.title, "owner-name": search_text.owner, "request-words": search_text.request,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
@@ -956,6 +998,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     state = f'<span class="list-state {tone}">' + field_html("state", item.state, today, names) + '</span>'
     if open_question:
         state += producer_answering_note(names)
+    if isinstance(tell, TellDelivery):
+        state += tell.note(entry.keeper, names, today)
     state += check_row_html(item.next_check, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
@@ -974,7 +1018,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     sent = the_list.feedback_notice_time(item)
     if isinstance(sent, datetime):
         feedback = tuple(the_list.feedback_requests(item).values())[-1]
-        if feedback.state == "alerted":
+        if feedback.state == "alerted" and (feedback.action != "tell" or tell is NoCurrentTell.ABSENT):
             recipient_id = feedback.recipient_id(entry.keeper)
             recipient = names.html(recipient_id, owner_name(names.members, recipient_id))
             alert = names.html(feedback.alerted_to) + " told" if feedback.alerted_to else "no showrunner for alert"
@@ -1053,6 +1097,8 @@ class SavedActionState(TypedDict):
     waiting_for_answer: str
     open_question: str
     open_ask: str
+    tell_delivered: bool
+    tell_note_html: str
     unread_delivery: NotRequired[str]
     unread_answer: NotRequired[str]
     waiting_details_html: NotRequired[str]
@@ -1099,7 +1145,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     open_question = not scheduled and item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
     visibility = the_list.QuestionAttention() if scheduled else the_list.question_visibility(owner, item, reading)
     waiting = open_question and isinstance(visibility, the_list.WaitingForAnswer)
-    open_ask = bool(the_list.answerable_asks(item, staff.snapshot()))
+    members = staff.snapshot()
+    names = staff_names.StaffNames(members)
+    open_ask = bool(the_list.answerable_asks(item, members))
+    tell = current_tell(item)
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -1108,6 +1157,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
                                "open_ask": str(open_ask).lower(),
+                               "tell_delivered": isinstance(tell, TellDelivery) and tell.delivered,
+                               "tell_note_html": tell.note(owner, names, local_today) if isinstance(tell, TellDelivery) else "",
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(unread_answers)).lower()}
     if scheduled:
@@ -1131,8 +1182,6 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         notice = the_list.feedback_requests(item).get(park_request)
         saved["remove_request_saved"] = notice is not None and notice.action == "remove"
     if waiting or include_detail and item.state != the_list.ItemState.CLOSED:
-        members = staff.snapshot()
-        names = staff_names.StaffNames(members)
         reviews: ReviewRecords = {}
         if item.reviews:
             try:
@@ -1421,6 +1470,8 @@ def deliver_with_outcome(submission: ListActionSubmission) -> change_page.Delive
         if not failures:
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent")
+        if isinstance(failures[-1], change_page.UnconfirmedDeliveryFailure):
+            return feedback
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
         owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id != recipient)
         reached = change_page.alert_delivery_failures(failures, tries, source=source, row=item.id, message=message,
@@ -1878,8 +1929,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                       else the_list.question_visibility(entry.keeper, entry.item, status))
         unread_answers = the_list.unread_answer_ids(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
+        tell = current_tell(entry.item)
         chip = list_chip(entry.item.state, parked=parked, open_question=open_question, open_ask=open_ask,
-                         unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers))
+                         unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers),
+                         tell_delivered=isinstance(tell, TellDelivery) and tell.delivered)
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(original_request_words(entry.item)))
@@ -1898,7 +1951,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             deferred_links = True
         row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, open_question=open_question, open_ask=open_ask, visibility=visibility,
-                        unread_answers=unread_answers, schedule=schedule, mark=mark, hidden=not (visible or linked))
+                        unread_answers=unread_answers, schedule=schedule, mark=mark, tell=tell, hidden=not (visible or linked))
         if linked:
             linked_row = row
         else:
@@ -2230,7 +2283,7 @@ const chipFor=data=>{
  if(data.state==='Scheduled') return 'scheduled';
  const parked=isParked(data);
  return chipsByQueue[questionQueue(queuesByState[data.state],data.openAsk==='true' || data.unread==='true' && data.unreadAnswer==='true',
-  parked,data.unreadDelivery==='true',data.openQuestion==='true')];
+  parked,data.unreadDelivery==='true',data.openQuestion==='true' || data.tellDelivered==='true')];
 };
 let content=document.querySelector('[data-list]');
 function decodeListKeys(list){
@@ -2852,11 +2905,17 @@ function bindFeedbackForm(form){
    if(item.dataset.openQuestion==='true'){
     if(!questionNote) state.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
    }else questionNote?.remove();
+   if(typeof result.tell_delivered==='boolean') item.dataset.tellDelivered=String(result.tell_delivered);
+   if(typeof result.tell_note_html==='string'){
+    item.querySelector('[data-tell-delivery-note]')?.remove();
+    (item.querySelector('[data-open-question-note]') ?? state).insertAdjacentHTML('afterend',result.tell_note_html);
+   }
    if(typeof result.check_html==='string'){
     const check=item.querySelector('[data-list-check]');
     if(check) check.outerHTML=result.check_html;
     else if(result.check_html)
-     (item.querySelector('[data-open-question-note]') ?? state).insertAdjacentHTML('afterend',result.check_html);
+     (item.querySelector('[data-tell-delivery-note]') ?? item.querySelector('[data-open-question-note]') ?? state)
+      .insertAdjacentHTML('afterend',result.check_html);
    }
    const waiting=result.waiting_for_answer==='true';
    if(typeof result.waiting_for_answer==='string') item.dataset.waitingForAnswer=result.waiting_for_answer;
@@ -3112,8 +3171,10 @@ function bindFeedbackForm(form){
      if(action==='unpark'){
       showUnparkResult(result);
      }else if(action==='tell'){
-      const message='sent to '+attempt.recipientName+(result.unread==='true' ? '; update remains unread' : '');
-      tableView.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message});
+      const message=result.send_failure || (result.delivery_pending ? 'Delivery pending.' :
+       'sent to '+attempt.recipientName+(result.unread==='true' ? '; update remains unread' : ''));
+      tableView.showActionResult(item,submission,'Item #'+item.dataset.number,
+       {kind:result.send_failure ? 'failure' : 'success',message});
      }else tableView.applyAction();
      if(wasVisible && item.hidden && tableView.opened.has(key)){
       const focus=document.activeElement;

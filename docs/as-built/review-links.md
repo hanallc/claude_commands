@@ -962,6 +962,8 @@ Each new item or wait gets a random nonce.
 Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
 The note stores only the nonce and the SHA-256 hash for this token.
 The reply command hashes its token and compares the hashes in constant time.
+A record with no reply proof accepts no token.
+Review skips a record with an invalid reply token hash and logs its path and the error.
 Either machine can verify a reply from the note alone.
 
 Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
@@ -1402,7 +1404,8 @@ The List excludes Closed records from rows, filters, and counts.
 Parked includes items with an active park, no unread answer, and no open Go request.
 Needs me includes each item with an unread answer or an open Go request.
 It also includes each unparked item with an unread delivery release.
-Producer answering includes other unparked items with an open question.
+Producer answering includes other unparked items with an open question or a delivered Tell.
+The Tell stays in Producer answering until a producer update appears in the item log.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
@@ -1663,7 +1666,9 @@ Mark read, Park, and Remove release the link to the item.
 If the item stops matching the filters, it starts to fade as soon as the user submits the action.
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
-Tell shows `sent to <producer>` and reports whether the update remains unread.
+Tell shows pending delivery while the server sends the saved words.
+The row shows who has the words and the delivery time in the user zone after confirmation.
+If the sender cannot confirm delivery, the row reports unconfirmed delivery.
 Tell applies the current filters. A read item leaves the view when Unread only is on.
 Tell with empty words changes no record.
 Ask question saves an open question in the item record under the List lock.
@@ -1880,6 +1885,8 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+Tell, Ask question, answers, and Go use the urgent send route to pass a session's review hold.
+A kept message and a repeat skip without delivery proof leave delivery unconfirmed.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
 Remove hides the item at once and closes it when the save succeeds.

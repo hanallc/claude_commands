@@ -100,6 +100,10 @@ def guard_source(path: Path, sources: list[Path] | None, *,
         yield
     except Exception as error:
         source = error.path if isinstance(error, change_routing.ProductionPathUnreadable) else path
+        if isinstance(error, (update_registration.InputError, investigation.InvestigationError)):
+            diagnostic = str(error)
+            if diagnostic.endswith(": Invalid reply token hash."):
+                error = record_store.SubmissionError("Invalid reply token hash.")
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(source, entry, error)
         elif change_list and isinstance(error, (change_review.ChangeReviewError, OSError, UnicodeError)):
@@ -879,7 +883,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             for path in store_paths((folder,), sources):
                 paths.setdefault(path, []).extend(identities_in_folder)
     for path, identities_in_path in paths.items():
-        with guard_source(path, sources, skip=(FileNotFoundError,)):
+        with guard_source(path, sources, skip=(FileNotFoundError, update_registration.InputError,
+                                               record_store.SubmissionError)):
             allowed = tuple(dict.fromkeys(identities_in_path))
             legacy_owner = allowed[0] if len(allowed) == 1 else ''
             for record in update_registration.selected_question_records(
@@ -920,7 +925,8 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
             for path in paths:
                 if sources is not None and not isinstance(sources, ReviewSourceStamps):
                     sources.append(path)
-                with guard_source(path, sources, skip=(FileNotFoundError, investigation.InvestigationError)):
+                with guard_source(path, sources, skip=(FileNotFoundError, investigation.InvestigationError,
+                                                       record_store.SubmissionError)):
                     if not path.is_file():
                         continue
                     if ReviewState.DONE not in states:

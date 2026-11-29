@@ -1193,6 +1193,25 @@ window.fetch=(url,options)=>{
         update_registration.write_question_record(record, assign_id=True)
         self.assertEqual(review_page.build_snapshot(self.root).records[filed].id, 'page-owner/Q2')
 
+    def test_review_read_skips_a_question_with_a_bad_reply_hash(self) -> None:
+        good = self.question("Keep this question.")
+        bad = self.question("Skip this question.")
+        folder = update_registration.question_folder(self.fixture.production, update_registration.QuestionStaff.read())
+        assert isinstance(folder, update_registration.QuestionFolder)
+        path = folder.path / bad.rsplit("/", 1)[-1]
+        text = path.read_text()
+        registration = re.search(r"^registration: (.+)$", text, re.MULTILINE)
+        assert registration is not None
+        fields = cast(dict[str, object], json.loads(registration[1]))
+        fields["review_submission"] = {"images": [], "reply_token_sha256": "bad hash"}
+        _ = path.write_text(text[:registration.start(1)] + json.dumps(fields) + text[registration.end(1):])
+
+        with self.assertLogs(review_items.__name__, level="WARNING") as logged:
+            keys = {item.key for item in review_items.read(self.root)}
+        self.assertIn(good, keys)
+        self.assertNotIn(bad, keys)
+        self.assertEqual(logged.output, [f"WARNING:{review_items.__name__}:Review source {path}: Invalid reply token hash."])
+
     def test_snapshot_isolates_bad_sources_and_records_until_they_are_repaired(self) -> None:
         proposal, efficiency = self.decisions()
         good = self.question()

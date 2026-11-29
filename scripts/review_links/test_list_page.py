@@ -9653,6 +9653,106 @@ window.fetch=async(path,options={})=>{
                 with self.subTest(body=body), self.assertRaises(ValueError):
                     _ = list_page.submit(root, body)
 
+    def test_kept_tell_stays_unconfirmed(self) -> None:
+        item = self.add("Wait for the result", the_list.ItemState.PAUSED)
+        root = self.root / "reviews"
+        fields = self.fields(item, "tell", words="Check the result.")
+        delivery = list_page.submit(root, urlencode(fields))
+        reports = (
+            send_result.OutcomeHeader("kept", "The recipient is in a review.", ""),
+            send_result.OutcomeHeader("skipped", "The key is already held for the recipient.", ""),
+            send_result.OutcomeHeader("skipped", "key last sent inside its repeat window", ""),
+        )
+        for header in reports:
+            with (self.subTest(outcome=header.outcome, detail=header.detail),
+                  patch.object(unrouted_alert, "message_outcome",
+                               return_value=(send_result.ConfirmedSendOutcome(header), header.detail))):
+                self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.DeliveryUnconfirmed)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].state, "pending")
+                state = list_page.action_state(MORTY.id, saved)
+                self.assertFalse(state["tell_delivered"])
+                self.assertIn("unconfirmed", state["tell_note_html"])
+
+    def test_page_tell_uses_the_urgent_route_during_review(self) -> None:
+        item = self.add("Check this task")
+        fields = self.fields(item, "tell", words="Check the result.")
+        delivery = list_page.submit(self.root / "reviews", urlencode(fields))
+
+        def send(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            result = "SENT: delivered to the session" if "--urgent" in command else "KEPT: review hold"
+            return subprocess.CompletedProcess(command, 0, result, "")
+
+        with patch.object(subprocess, "run", side_effect=send) as sender:
+            self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.DeliveryConfirmed)
+        sender.assert_called_once()
+        command = cast(list[str], sender.call_args.args[0])
+        self.assertIn("--urgent", command)
+        self.assertIn("--review-delivery", command)
+        self.assertEqual(command[command.index("--to") + 1], f"session:{MORTY.current_session}")
+
+    def test_delivered_tell_shows_the_recipient_and_changes_the_chip_until_an_update(self) -> None:
+        _ = self.studio_avatars(DWIGHT.id)
+        root = self.root / "reviews"
+        item = self.add("Check this task", the_list.ItemState.PAUSED)
+        item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        fields = self.fields(item, "tell", words="Check the result.")
+        delivery = list_page.submit(root, urlencode(fields))
+        with patch.object(change_page, "send_to_staff", return_value=None):
+            list_page.deliver(delivery)
+
+        def chips() -> tuple[str, str]:
+            page = list_page.render(root, include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+            self.assertIn('data-state="Paused"', page)
+            answering = re.search(r'id="filter-show-producer-answering"[^>]*data-filter-count="(\d+)"', page)
+            blocked = re.search(r'id="filter-show-blocked"[^>]*data-filter-count="(\d+)"', page)
+            assert answering is not None and blocked is not None
+            return answering[1], blocked[1]
+
+        delivered = list_page.saved_action_state(MORTY.id, item.id)
+        self.assertTrue(delivered["tell_delivered"])
+        self.assertIn("dwight has your words, 13:00 EST", without_role_colors(delivered["tell_note_html"]))
+        self.assertEqual(chips(), ("1", "0"))
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "Read the result."}, source="nate")
+        self.assertEqual(chips(), ("1", "0"))
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The check passed."}, source="dwight")
+        self.assertEqual(chips(), ("0", "1"))
+        self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["tell_note_html"], "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_refresh_keeps_a_delivered_tell_in_producer_answering(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        root = self.root / "reviews"
+        item = self.add("Check this task", the_list.ItemState.PAUSED, number=1)
+        initial = list_page.render(root, include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+        delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Check the result.")))
+        with patch.object(change_page, "send_to_staff", return_value=None):
+            list_page.deliver(delivery)
+        result = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        fresh = list_page.render(root, include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+        steps = r"""
+ const chip=name=>document.getElementById('filter-show-'+name);
+ const checkCounts=()=>chip('blocked').dataset.filterCount==='0' &&
+   chip('producer-answering').dataset.filterCount==='1';
+ form.elements.words.value='Check the result.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ finishPost(SAVED_STATE);await flush();
+ check(checkCounts() && row.dataset.tellDelivered==='true','The Tell reply moves the row to Producer answering.');
+ show('producer-answering');
+ const previous=document.querySelector('[data-list]');
+ refreshMarkup=FRESH_PAGE;
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();
+ const current=document.querySelector('[data-number="1"]');
+ check(previous!==document.querySelector('[data-list]') && checkCounts() && !current.hidden,
+       'The refresh keeps the row in Producer answering.');
+ check(current.querySelector('[data-tell-delivery-note]')?.textContent==='morty has your words, 13:00 EST',
+       'The refreshed row shows the recipient and time.');
+""".replace("SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace(
+            "FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
     def test_tell_accepts_a_stored_producer_id_with_a_period(self) -> None:
         root = self.root / "reviews"
         producer = staff.StaffId("producer." + "a" * 32)

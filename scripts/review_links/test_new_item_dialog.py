@@ -2232,6 +2232,20 @@ window.fetch = (path, options) => {
                 probe = script.replace("__LIST__", json.dumps(page == "list"))
                 self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
 
+    def test_missing_reply_proof_matches_no_token_and_a_bad_hash_is_refused(self) -> None:
+        token = "a" * 43
+        details = new_item_dialog.ReviewSubmission("fixture", "b" * 64, new_item_dialog.NoEvidence(), (),
+                                                  reply_tokens.digest(token))
+        fields = new_item_dialog.stored_submission(details)
+        del fields["reply_token_sha256"]
+        restored = new_item_dialog.read_submission(fields)
+        self.assertNotIn("reply_token_sha256", new_item_dialog.stored_submission(restored))
+        with self.assertRaises(record_store.SubmissionError):
+            new_item_dialog.require_reply_token(restored, token)
+        for invalid in ("bad hash", None):
+            with self.subTest(hash=invalid), self.assertRaisesRegex(record_store.SubmissionError, "Invalid reply token hash"):
+                _ = new_item_dialog.read_submission(fields | {"reply_token_sha256": invalid, "reply_token": token})
+
     def test_legacy_reply_token_has_the_same_digest_as_the_stored_proof(self) -> None:
         token = "a" * 43
         details = new_item_dialog.ReviewSubmission("fixture", "b" * 64, new_item_dialog.NoEvidence(), (),
