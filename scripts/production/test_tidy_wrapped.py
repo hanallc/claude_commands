@@ -23,7 +23,6 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from scripts.lib import atomic_file, copy_record, models_registry, unit_runs
-from scripts.lib import conf as tunables
 from scripts.lib.showrunner_state import state_root
 from scripts.buildlog import record as buildlog_record
 from scripts.notify import review as notify_review
@@ -52,7 +51,6 @@ def process_paths(environment: Mapping[str, str]) -> Generator[None]:
     """Bind the import-time paths that a new tidy_wrapped.py process reads from `environment`."""
     home = Path(environment["HOME"])
     with mock.patch.dict(os.environ, environment):
-        showrunners_config = Path(environment.get("SHOWRUNNERS_CONFIG") or tunables.path("showrunners"))
         showrunner_state = state_root()
     run_root = Path(environment.get("SCRATCH_ROOT") or "/tmp/claude/scratch").parent / "unit"
     notifier = Path(environment.get("NOTIFIER_STATE_DIR") or home / ".local/state/notifier")
@@ -60,7 +58,6 @@ def process_paths(environment: Mapping[str, str]) -> Generator[None]:
         for module, name, value in (
             (tidy_wrapped, "STATE_DIR", Path(environment.get("SHOWRUNNER_STATE_DIR") or home / ".local/state/showrunner")),
             (tidy_wrapped, "NOTIFIER_STATE_DIR", notifier),
-            (showrunners, "CONFIG", showrunners_config),
             (showrunners, "NOTIFIER_STATE_DIR", notifier),
             (showrunners, "SHOWRUNNER_STATE_DIR", showrunner_state),
             (unit_runs, "RUN_ROOT", run_root),

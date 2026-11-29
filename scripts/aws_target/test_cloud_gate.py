@@ -4154,6 +4154,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
         copy_runtime(self.repo)
         _ = write_config_fixture(self.repo / 'config/gate.conf', 'rerun.max_failed_modules=0\n')
         _ = write_config_fixture(self.repo / 'config/build_folders.conf', f'roots.gate={gate_jobs}\n')
+        _ = write_config_fixture(self.repo / 'config/cloud_gate.conf', 'result_margin_s=60\n')
         install_cost_settings(self.repo / 'config/aws_target.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         attempt = self.root / 'fixture-rerun'
@@ -4175,6 +4176,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
         result_file = box / 'result.json'
         cloud_gate.save(box / 'links.json', {
             'production': True, 'step': 'size', 'attempt': 'candidate-rerun-limit',
+            'expires': str(int(time.time()) + 1200),
             'commit': commit, 'tree': tree, 'origin': str(self.repo),
             'mode': gate.SuiteMode.TARGETED.wire, 'module_time_limit_s': 10,
             'log': str(box / 'uploaded.log'), 'result': str(result_file),
