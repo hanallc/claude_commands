@@ -809,7 +809,12 @@ def admission_socket_path() -> Path:
 
 def encode_record(value: object) -> str:
     """State and message payloads have exactly the domain codec's representation."""
-    return json.dumps(codec.snapshot_value(value), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return _encode_plain(codec.snapshot_value(value))
+
+
+def _encode_plain(value: object) -> str:
+    """Encode a value that the domain codec already converted."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _read_wire_record(record: dict[str, object]) -> dict[str, object]:
@@ -898,10 +903,9 @@ def encode_envelope(value: object, variants: dict[str, type], version: int = VER
         raise ValueError("unknown admission message")
     if version < 3 and type(value) in _PLACEMENT_TYPES:
         raise ValueError("placement requires version 3")
+    # The codec converts the payload one time; a second walk of the plain result gives the same value.
     data = _write_wire_record(codec.snapshot_value(value))
-    # The data is already in codec form, so a second codec walk changes nothing.
-    return json.dumps({"v": version, "type": name, "data": data}, separators=(",", ":"), ensure_ascii=False,
-                      allow_nan=False) + "\n"
+    return _encode_plain({"v": version, "type": name, "data": data}) + "\n"
 
 
 def parse_envelope(line: str | bytes, variants: dict[str, type]) -> tuple[int, object]:
