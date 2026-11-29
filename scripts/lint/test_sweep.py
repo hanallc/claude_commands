@@ -45,6 +45,7 @@ from scripts.lib import atomic_file, build_folders, conf, copy_record, removal_g
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, floor_claims, mac_test
@@ -8224,7 +8225,9 @@ class MacFloorTests(SweepCase):
             return cls._floor_startup_seconds
         guard = LauncherHangGuard("floor fixture startup measure")
         package_root = str(Path(__file__).resolve().parents[2])
-        env = {**os.environ, "FLOOR_TEST_PACKAGE_ROOT": package_root}
+        # The startup hook gives the fixture starts the dataclass code cache, as scripts/lib/py does.
+        env = {**os.environ, "FLOOR_TEST_PACKAGE_ROOT": package_root,
+               "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", ""))}
         samples: list[float] = []
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory) / "sweep_fixture.py"
@@ -8546,7 +8549,8 @@ with (mock.patch.object(sweep, "__file__", __file__),
                         stdin=slave_stream, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                         start_new_session=True, env={**os.environ, "SSH_TTY": os.ttyname(slave),
                                                      "FLOOR_TEST_MODE": mode,
-                                                     "FLOOR_TEST_PACKAGE_ROOT": package_root})
+                                                     "FLOOR_TEST_PACKAGE_ROOT": package_root,
+                                                     "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", ""))})
                 try:
                     if mode == "delayed startup":
                         remainder, _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
