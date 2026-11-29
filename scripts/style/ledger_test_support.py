@@ -243,6 +243,8 @@ class LedgerTestCase(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        # One oracle serves the class: no test changes its binary or the selected reader.
+        _ = cls.enterClassContext(oracle_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
@@ -273,7 +275,6 @@ class LedgerTestCase(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(oracle_reader())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
