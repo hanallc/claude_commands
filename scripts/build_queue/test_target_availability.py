@@ -18,7 +18,7 @@ from scripts.build_queue import target_availability
 from scripts.build_queue.admission_records import PackageNotRecorded
 from scripts.build_targets import build_targets, targets, target_config
 from scripts.build_targets.target_config import ConfigError, ExcludedTarget, LocalTarget, SshTarget
-from scripts.mac_test import claim_state, eligibility, mac_test
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test
 from scripts.lib import process_start as process_identity
 from scripts.message import unit_labels
 from scripts.build_queue.admission_records import NeedsMemory, WaitingStep
@@ -46,15 +46,15 @@ def snapshot(target: SshTarget | LocalTarget, *states: targets.TargetState,
     return targets.TargetSnapshot(target, states, claims, backoff)
 
 
-def claim(scope: claim_state.ClaimScope, what: str) -> mac_test.HeldClaim:
+def claim(scope: claim_scope.ClaimScope, what: str) -> mac_test.HeldClaim:
     record: claim_state.ProcessBoundClaim = {
         "claim_id": "c-" + what, "episode": "e", "attempt": "a", "submitting_session": "s", "pid": 4242,
         "proc_start": "1", "what": what, "worktree": "/fixture", "since": SINCE.isoformat()}
     return mac_test.HeldClaim(scope, Path("/fixture/claims") / (what + ".json"), record)
 
 
-def scope_of(scopes: Mapping[str, claim_state.ClaimScope]) -> Callable[[claim_state.StatePaths, str], claim_state.ClaimScope]:
-    def find(_paths: claim_state.StatePaths, folder: str) -> claim_state.ClaimScope:
+def scope_of(scopes: Mapping[str, claim_scope.ClaimScope]) -> Callable[[claim_state.StatePaths, str], claim_scope.ClaimScope]:
+    def find(_paths: claim_state.StatePaths, folder: str) -> claim_scope.ClaimScope:
         return scopes[folder]
     return find
 
@@ -191,9 +191,9 @@ class MacRouteTests(unittest.TestCase):
 
     def test_a_busy_mac_holds_a_repository_only_with_its_own_claims(self) -> None:
         self.use_target_config()
-        cargo_liner = claim_state.RepositoryScope("cargo-liner", "github.com/natepiano/cargo-liner")
-        hana = claim_state.RepositoryScope("hana", "github.com/hanallc/hana")
-        organon = claim_state.RepositoryScope("organon", "github.com/natepiano/organon")
+        cargo_liner = claim_scope.RepositoryScope("cargo-liner", "github.com/natepiano/cargo-liner")
+        hana = claim_scope.RepositoryScope("hana", "github.com/hanallc/hana")
+        organon = claim_scope.RepositoryScope("organon", "github.com/natepiano/organon")
         claims = (claim(hana, "nextest hana"), claim(cargo_liner, "check cargo-handler"))
         scopes = {"/fixture/cargo-liner-tile": cargo_liner, "/fixture/organon": organon}
         job = targets.RunningJob("nextest hana", SINCE, targets.NotSeenIdle())
@@ -208,8 +208,8 @@ class MacRouteTests(unittest.TestCase):
 
     def test_a_guest_claim_keeps_its_repository_off_a_free_mac_and_names_its_step(self) -> None:
         self.use_target_config()
-        hana = claim_state.RepositoryScope("hana", "github.com/hanallc/hana")
-        organon = claim_state.RepositoryScope("organon", "github.com/natepiano/organon")
+        hana = claim_scope.RepositoryScope("hana", "github.com/hanallc/hana")
+        organon = claim_scope.RepositoryScope("organon", "github.com/natepiano/organon")
         # The Mac state leaves out a guest claim, but the claim folder still holds it.
         guest = claim(hana, "mac-linux test-affected")
         routes = target_availability.MacRoutes(
@@ -224,7 +224,7 @@ class MacRouteTests(unittest.TestCase):
                              target_availability.Allowed("busy with mac-linux test-affected"))
 
     def test_a_running_mac_names_its_mirror_job_and_its_guest_step(self) -> None:
-        hana = claim_state.RepositoryScope("hana", "github.com/hanallc/hana")
+        hana = claim_scope.RepositoryScope("hana", "github.com/hanallc/hana")
         mirror, guest = claim(hana, "nextest hana"), claim(hana, "mac-linux test-affected")
         # The Running state holds only the mirror job; the claim folder holds both.
         running = targets.Running((targets.running_job(mirror),))
@@ -240,7 +240,7 @@ class MacRouteTests(unittest.TestCase):
             "claim_id": "kept", "episode": "e", "attempt": "a", "submitting_session": "s", "pid": 4243,
             "proc_start": "old-start", "what": "dead check", "worktree": "/fixture/hana", "since": SINCE.isoformat(),
             "remote_host": "fixture-mac"}
-        hana = claim_state.RepositoryScope("hana")
+        hana = claim_scope.RepositoryScope("hana")
         for claims in ((), (mac_test.HeldClaim(hana, Path("/fixture/claims/hana.json"), kept),)):
             routes = target_availability.MacRoutes((snapshot(MAC, targets.Free(), claims=claims),), LABELS, UTC)
             with self.subTest(claims=len(claims)), \
@@ -253,8 +253,8 @@ class MacRouteTests(unittest.TestCase):
 
     def test_a_kept_claim_does_not_hold_its_repository_while_another_runs(self) -> None:
         self.use_target_config()
-        first = claim_state.RepositoryScope("first")
-        second = claim_state.RepositoryScope("second")
+        first = claim_scope.RepositoryScope("first")
+        second = claim_scope.RepositoryScope("second")
         live = claim(second, "live check")
         kept_record: claim_state.RemoteJobClaim = {
             "claim_id": "kept", "episode": "e", "attempt": "a", "submitting_session": "s",
@@ -335,9 +335,9 @@ class MacRouteTests(unittest.TestCase):
 
     def test_a_whole_mac_claim_or_an_unknown_repository_holds_with_every_live_claim(self) -> None:
         self.use_target_config()
-        cargo_liner = claim_state.RepositoryScope("cargo-liner")
+        cargo_liner = claim_scope.RepositoryScope("cargo-liner")
         claims = (claim(claim_state.WHOLE_MAC, "mac setup"), claim(cargo_liner, "check cargo-handler"),
-                  claim(claim_state.RepositoryScope("hana"), "nextest hana"))
+                  claim(claim_scope.RepositoryScope("hana"), "nextest hana"))
         job = targets.RunningJob("mac setup", SINCE, targets.NotSeenIdle())
         routes = target_availability.MacRoutes(
             (snapshot(MAC, targets.Running((job,)), claims=claims), snapshot(NATEDEV, targets.Free())), LABELS, UTC)
@@ -375,7 +375,7 @@ class MacRouteTests(unittest.TestCase):
     def test_recorded_route_precedes_the_live_mac_state(self) -> None:
         waiter = WaitingStep(42, "", "", "build", "/fixture/handler", 0, 0, NeedsMemory(), package="handler")
         # A running Mac reading has its claim in the claim folder too.
-        hana = claim(claim_state.RepositoryScope("hana"), "nextest hana")
+        hana = claim(claim_scope.RepositoryScope("hana"), "nextest hana")
         job = targets.running_job(hana)
         cases: tuple[tuple[str, target_config.StepRoute, str], ...] = (
             ("build", target_config.ANY_ELIGIBLE_TARGET, "Mac: busy with nextest hana"),

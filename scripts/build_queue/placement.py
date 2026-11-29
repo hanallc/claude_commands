@@ -8,7 +8,7 @@ from typing import Literal
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.mac_test.claim_state import ClaimScope
+from scripts.mac_test.claim_scope import ClaimScope
 
 SubmittingSession = OwningSession | NoOwningSession
 

@@ -33,7 +33,7 @@ from scripts.buildlog import machine_facts, repository, store
 from scripts.lib import conf, process_start
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.mac_test import claim_state, eligibility, mac_test
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
 
@@ -306,7 +306,7 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(two_html.count(kept_mark), 2)
 
         def hana_row(limit: int, *uses: limits_view.MacClaimUse) -> tuple[limits_view.Cell, str, str]:
-            claims = tuple(limits_view.MacClaim(claim_state.RepositoryScope("hana"), limit, "", use) for use in uses)
+            claims = tuple(limits_view.MacClaim(claim_scope.RepositoryScope("hana"), limit, "", use) for use in uses)
             mac = limits_view.MacReading(claims, {"hana": limit}, claims_readable=True)
             shown = limits_view.build_limits(head_reading(), (), (), {}, {}, background, UTC, mac=mac)
             cell = next(row.mac for row in shown.repositories if row.name == "hana")
@@ -348,7 +348,7 @@ class BuildLimitsTests(unittest.TestCase):
         shown = limits_view.build_limits(base, (), (), {}, {}, saved, UTC, mac=mac)
         row = next(item for item in shown.repositories if item.name == "claude_commands")
         self.assertEqual((row.name, row.mac.used, row.mac.limit), ("claude_commands", 0, 1))
-        claim = limits_view.MacClaim(claim_state.RepositoryScope(".claude"), 1, "")
+        claim = limits_view.MacClaim(claim_scope.RepositoryScope(".claude"), 1, "")
         wait = limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Mac step")
         shown = limits_view.build_limits(base, (), (wait,), {}, {}, saved, UTC, mac=replace(mac, claims=(claim,)))
         self.assertNotIn(".claude", {item.name for item in shown.repositories})
@@ -899,7 +899,7 @@ class BuildLimitsTests(unittest.TestCase):
             "remote_host": transport.host, "submitting_session": "", "pid": 5, "proc_start": "start",
             "what": "check", "since": "", "repo_name": "hana", "repo_key": origin, "worktree": "",
             "instance_generation": generation}
-        claim = claim_state.HeldClaim(claim_state.RepositoryScope("hana", origin), Path("claim"), record)
+        claim = claim_state.HeldClaim(claim_scope.RepositoryScope("hana", origin), Path("claim"), record)
         controller = mock.Mock(spec=hana_box.HanaController, read_saved_lifecycle=mock.Mock(return_value=lifecycle))
         with (mock.patch.object(hana_placement, "controller_for", return_value=controller),
               mock.patch.object(claim_state, "state_paths"),

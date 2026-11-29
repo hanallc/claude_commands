@@ -20,7 +20,7 @@ from unittest import mock
 from scripts.build_queue import admission_protocol as wire, execution_identity, placement
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
 from scripts.mac_test.offload_test_support import OffloadCommandFixture, RemoteClaimRecord
 
@@ -79,8 +79,8 @@ class MacReturnTests(OffloadCommandFixture):
             self.assertEqual(claim_state.read_lost_mac_fences(paths), (fence,))
             self.assertTrue(pending.exists())
         self.assertEqual(fence.path.name, self.claim_file.name)
-        self.assertIsInstance(fence.scope, claim_state.RepositoryScope)
-        assert isinstance(fence.scope, claim_state.RepositoryScope)
+        self.assertIsInstance(fence.scope, claim_scope.RepositoryScope)
+        assert isinstance(fence.scope, claim_scope.RepositoryScope)
         self.assertEqual(fence.scope.name, "hana")
 
     def test_native_lost_run_keeps_a_claim_after_takeover(self) -> None:

@@ -26,7 +26,7 @@ from scripts.lib import build_folders, process_stat
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_scope import RepositoryScope
 from scripts.production import checkpoint_gate
 from scripts.production.production_doc import ProductionDocument
 

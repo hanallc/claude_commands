@@ -15,7 +15,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import placement
 from scripts.mac_test import eligibility, nextest_log, offload
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_scope import RepositoryScope
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture
 from scripts.lib import conf, test_hang_guard

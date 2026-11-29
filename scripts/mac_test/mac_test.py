@@ -34,6 +34,9 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
+from scripts.mac_test.claim_scope import (
+    ClaimScope as ClaimScope, RepositoryScope as RepositoryScope, WholeMacScope as WholeMacScope,
+)
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.mac_test.claim_state import (
     WaitClaimCheck,
@@ -66,9 +69,6 @@ from scripts.mac_test.claim_state import (
     ProcessBoundClaim as ProcessBoundClaim,
     RemoteJobClaim as RemoteJobClaim,
     RunRecord as RunRecord,
-    RepositoryScope as RepositoryScope,
-    WholeMacScope as WholeMacScope,
-    ClaimScope as ClaimScope,
     WHOLE_MAC as WHOLE_MAC,
     HeldClaim as HeldClaim,
     NoRun as NoRun,

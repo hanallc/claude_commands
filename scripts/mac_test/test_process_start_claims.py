@@ -17,7 +17,7 @@ import sys
 
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test, offload
 from scripts.lib import process_start as identity
 from scripts.build_queue import placement, admission_protocol as wire
 from scripts.build_queue.placement_test_support import (
@@ -252,7 +252,7 @@ class ClaimProcessStartTests(unittest.TestCase):
     def test_assigned_claims_keep_provider_overlap_rules(self) -> None:
         hana = mac_test.RepositoryScope("hana", "https://fixture.invalid/team/hana")
         other = mac_test.RepositoryScope("other", "https://fixture.invalid/team/other")
-        cases: tuple[tuple[Literal["mac", "ssh"], claim_state.ClaimScope, claim_state.ClaimScope, list[int], int], ...] = (
+        cases: tuple[tuple[Literal["mac", "ssh"], claim_scope.ClaimScope, claim_scope.ClaimScope, list[int], int], ...] = (
             ("mac", hana, hana, [0, 11], 1),
             ("mac", hana, other, [0, 0], 2),
             ("mac", mac_test.WHOLE_MAC, hana, [0, 11], 0),
@@ -315,7 +315,7 @@ class ClaimProcessStartTests(unittest.TestCase):
                     with redirect_stdout(output):
                         adopted_status = mac_test.command_claim(args, paths, watch_claim=False,
                             session=assigned.session, assignment=assigned)
-                    if provider == "mac" and isinstance(claim.scope, claim_state.WholeMacScope):
+                    if provider == "mac" and isinstance(claim.scope, claim_scope.WholeMacScope):
                         self.assertEqual(adopted_status, 12)
                         self.assertEqual(output.getvalue().strip(),
                             "the Mac reservation needs retirement under the execution lease")

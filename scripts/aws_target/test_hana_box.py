@@ -238,7 +238,7 @@ class HanaBoxTests(CostFixture):
     def test_assigned_execution_guard_keeps_a_ready_claim_until_durable_settlement(self) -> None:
         from scripts.aws_target import hana_execution
         from scripts.build_queue import placement
-        from scripts.mac_test.claim_state import RepositoryScope
+        from scripts.mac_test.claim_scope import RepositoryScope
 
         self.ready()
         self.controller.bind_execution('execution-one')

@@ -15,7 +15,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, consume_permission, placement_request, publish_candidate,
 )
-from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
+from scripts.mac_test.claim_scope import RepositoryScope, WholeMacScope
 from scripts.direct.verify_mac_memory_retry_test_support import VerifyMacMemoryRetryFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture

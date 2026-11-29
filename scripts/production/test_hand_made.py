@@ -31,7 +31,7 @@ from scripts.lib import build_steps, conf, conf_reads, models_registry, nix_env
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lint.memory_test_support import shifted_config_lines
 from scripts.notify import review
-from scripts.mac_test.claim_state import WholeMacScope
+from scripts.mac_test.claim_scope import WholeMacScope
 from scripts.production import hand_made, hand_made_limit
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, Machine, MachineRun, Output, Placed, Program,
                                                 ProgramPlace, Refused)

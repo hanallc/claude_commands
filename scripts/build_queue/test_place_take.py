@@ -13,7 +13,7 @@ from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
 from scripts.build_queue.placement_test_support import (PlacementFixture, adopt_assignment, assignment_for,
     consume_permission, placement_request, publish_candidate)
-from scripts.mac_test.claim_state import WholeMacScope
+from scripts.mac_test.claim_scope import WholeMacScope
 from scripts.lint import memory_admit as gate
 
 UNIT = "queue"

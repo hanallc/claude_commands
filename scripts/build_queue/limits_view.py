@@ -23,7 +23,7 @@ from scripts.build_targets.execution_transport import HanaControlTransport, Hana
 from scripts.buildlog import charts, machine_facts, repository, store
 from scripts.lib import conf, git_files
 from scripts.lint.memory_admit import gpu_test_reservation, repository_run_owner, reserved_repository_runs
-from scripts.mac_test import claim_state, eligibility, mac_test
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test
 
 @dataclass(frozen=True)
 class WaitWords:
@@ -395,7 +395,7 @@ def hana_use(target: str, transport: HanaControlTransport, policy: hana_placemen
         lifecycle.deployment.deployment, lifecycle.boot.start_token, lifecycle.boot.boot_id))
     matched: set[str] = set()
     for claim in claims:
-        if (not isinstance(claim.scope, claim_state.RepositoryScope) or claim.scope.key != policy.repository_key
+        if (not isinstance(claim.scope, claim_scope.RepositoryScope) or claim.scope.key != policy.repository_key
                 or claim.record.get("remote_host") != transport.host
                 or claim.record.get("instance_generation") != generation):
             return ReadingState.OMITTED
@@ -595,7 +595,7 @@ class MacClaimUse(Enum):
 
 @dataclass(frozen=True)
 class MacClaim:
-    scope: claim_state.ClaimScope
+    scope: claim_scope.ClaimScope
     limit: int
     working_session: str
     use: MacClaimUse = MacClaimUse.WORKING
@@ -661,9 +661,9 @@ def read_mac(snapshot: targets.TargetSnapshot, origins: Origins) -> MacReading:
     for claim in live.values():
         record = claim.record
         scope = claim.scope
-        if isinstance(scope, claim_state.RepositoryScope):
+        if isinstance(scope, claim_scope.RepositoryScope):
             # The Mac admits a checkout under a scope that uses only its name.
-            scope = claim_state.RepositoryScope(scope.name)
+            scope = claim_scope.RepositoryScope(scope.name)
         # Each claim here is live, so a claim that is not kept holds work.
         kept = mac_test.run_is_kept(record)
         session = record["submitting_session"] if not record.get("cleanup_pending") and not kept else ""
@@ -826,7 +826,7 @@ def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Map
     show_free = mac.claims_readable
     missing_scope = False
     for claim in mac.claims:
-        if isinstance(claim.scope, claim_state.RepositoryScope):
+        if isinstance(claim.scope, claim_scope.RepositoryScope):
             name = mac_row_name(claim.scope.name)
             if not name:
                 unattributed.append(claim)
@@ -853,7 +853,7 @@ def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Map
         row.mac.runs.extend(label for claim in claims
                             if claim.working_session and (label := clean_label(names.get(claim.working_session, ""))))
         first = claims[0]
-        if (show_free and isinstance(first.scope, claim_state.RepositoryScope)
+        if (show_free and isinstance(first.scope, claim_scope.RepositoryScope)
                 and not (limits_by_row.get(name, {}).keys() - {first.scope.name}) and len(claims) <= first.limit
                 and all(claim.scope == first.scope and claim.limit == first.limit for claim in claims)):
             row.mac.limit = first.limit

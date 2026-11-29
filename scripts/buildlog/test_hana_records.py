@@ -20,7 +20,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, placement
 from scripts.buildlog import index, memory, record, report, store
 from scripts.buildlog.test_index import use_test_log
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_scope import RepositoryScope
 
 use_test_log()
 

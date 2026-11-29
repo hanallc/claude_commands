@@ -31,7 +31,7 @@ from scripts.build_queue import admission_protocol as wire, admission_service, e
 from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
 from scripts.build_targets import build_targets as build_targets, target_config, targets
 from scripts.build_targets.test_targets import fixture_mac_mirror
-from scripts.mac_test import eligibility, claim_state, mac_test as mac_test, offload as offload
+from scripts.mac_test import claim_scope, eligibility, claim_state, mac_test as mac_test, offload as offload
 from scripts.build_hold import owning_session as session_owner
 from scripts.aws_target import ledger
 from scripts.aws_target.ledger_test_support import REAL_POPEN, instant
@@ -307,7 +307,7 @@ class SshEligibilityTests(unittest.TestCase):
 
 
     def test_assignment_file_refuses_an_exact_live_linux_ssh_claim(self) -> None:
-        scope = claim_state.RepositoryScope("hana", "https://github.com/team/hana")
+        scope = claim_scope.RepositoryScope("hana", "https://github.com/team/hana")
         session = NoOwningSession()
         assignment = placement.PlacementAssignment("episode", "attempt",
             placement.PlacementDestination("ssh", "linux", "fake-linux", scope),
@@ -427,7 +427,7 @@ class SshEligibilityTests(unittest.TestCase):
             self.assertEqual(mac_test.free_now(mac_test.state_paths("mac"), target.settings, self.root), "busy")
             with mock.patch.object(subprocess, "Popen", new=REAL_POPEN):
                 request = placement_request(fixture, session=NoOwningSession(),
-                    scope=claim_state.RepositoryScope("hana", "https://github.com/team/hana"))
+                    scope=claim_scope.RepositoryScope("hana", "https://github.com/team/hana"))
             request = replace(request, constraints=replace(request.constraints, repository=str(self.root)))
             destination = request.constraints.candidates[0].destination
             key = fixture.server.host_evidence_key(request, destination)

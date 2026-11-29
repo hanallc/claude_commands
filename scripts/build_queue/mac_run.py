@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib import cancellation, process_start
-from scripts.mac_test import claim_state, mac_test
+from scripts.mac_test import claim_scope, claim_state, mac_test
 from scripts.production.gate_routes import SuiteMode
 
 
@@ -49,12 +49,12 @@ def repository_claim(repo: Path, target: str, what: str,
         raise MacRunRefused(f"{target} is not a Mac claim target")
     worktree = str(repo.resolve())
     repository = claim_state.mac_repository_identity(worktree)
-    if isinstance(repository, claim_state.WholeMacScope):
+    if isinstance(repository, claim_scope.WholeMacScope):
         raise MacRunRefused(f"{repo} has no repository for the Mac claim")
     repository = repository.claim_repository()
     if not isinstance(repository, claim_state.MacRepositoryIdentity):
         raise MacRunRefused(f"{repo} has no history key for the Mac claim")
-    scope = claim_state.RepositoryScope(repository.mirror_name, repository.key)
+    scope = claim_scope.RepositoryScope(repository.mirror_name, repository.key)
     # The holder releases its own claim; the prefix keeps the Mac activity watch from releasing it.
     identity = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + uuid4().hex,
                                          uuid4().hex, uuid4().hex)

@@ -27,7 +27,7 @@ from scripts.build_queue import execution_identity
 from scripts.lib import process_start as process_identity
 
 
-from scripts.mac_test import eligibility, copy_watch
+from scripts.mac_test import claim_scope, eligibility, copy_watch
 from scripts.direct import step_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import test_hang_guard
@@ -362,7 +362,7 @@ class StoppedCopyReleaseTests(unittest.TestCase):
                 call_started=1.0, filter_run=False, nextest_words=(),
             )
             repository = eligibility.KnownRepository("repo")
-            destination = placement.PlacementDestination("mac", "mac", "mac", claim_state.RepositoryScope("repo"))
+            destination = placement.PlacementDestination("mac", "mac", "mac", claim_scope.RepositoryScope("repo"))
             assignment = placement.PlacementAssignment("v-call-copy-1", "attempt-1", destination,
                 execution_identity.SourceKeyKnown("source"), placement.SubmittingOwner("natedev", os.getpid(), "start"),
                 NoOwningSession(), 1.0)
@@ -389,7 +389,7 @@ class StoppedCopyReleaseTests(unittest.TestCase):
                         self.assertEqual((sent.assignment, sent.outcome, sent.path),
                                          (assignment, placement.AttemptDeclined("lost"), placement.DispatchPathSettled()))
                         self.assertEqual(sent.claim, placement.ProviderClaimReference(
-                            "mac", "mac", claim_state.RepositoryScope("repo"), identity.claim_id, "v-call-copy-1", "attempt-1"))
+                            "mac", "mac", claim_scope.RepositoryScope("repo"), identity.claim_id, "v-call-copy-1", "attempt-1"))
 
 
 @final
@@ -724,7 +724,7 @@ class CopyWatchProcessTests(unittest.TestCase):
                     # The newer copy competes only for the exact destination of the call, repository key included.
                     mirror = claim_state.mac_repository_identity(str(self.repository))
                     assert isinstance(mirror, claim_state.ResolvedMacMirror)
-                    scope = claim_state.RepositoryScope(mirror.mirror_name, mirror.key)
+                    scope = claim_scope.RepositoryScope(mirror.mirror_name, mirror.key)
                     destination = placement.PlacementDestination("mac", "mac", "mac", scope)
                     newer = replace(newer, episode=f"v-newer-{poll_s}", purpose=placement.SpeculativeCopy("newer-parent", 2000.0),
                         constraints=replace(newer.constraints, candidates=(placement.PlacementCandidate(destination),)))

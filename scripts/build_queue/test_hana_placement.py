@@ -34,7 +34,7 @@ from scripts.buildlog import store
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test, offload
 
 
 def hana_target(fixture: PlacementFixture) -> target_config.SshTarget:
@@ -78,7 +78,7 @@ class HanaQueueTests(unittest.TestCase):
         install_hana_spending_settings(transport.settings)
         destination = request.constraints.candidates[0].destination
         scope = destination.scope
-        assert isinstance(scope, claim_state.RepositoryScope)
+        assert isinstance(scope, claim_scope.RepositoryScope)
         for name, value in (('host', transport.host), ('execution_transport', 'hana-control'),
                             ('repository_identity', scope.key), ('kinds', 'check,lint')):
             text_setting(transport.settings, name, value)
@@ -336,7 +336,7 @@ class HanaQueueTests(unittest.TestCase):
                 target.settings, hana_box.ProviderNotInstalled())
             controller.register(IDENTITY)
             original = placement_request(fixture)
-            scope = claim_state.RepositoryScope('hana', 'fixture-repository')
+            scope = claim_scope.RepositoryScope('hana', 'fixture-repository')
             destination = placement.PlacementDestination('ssh', target.name, 'fixture-hana', scope, 1)
             request = replace(original, prerequisite=placement.TokenNotRequired(),
                 constraints=replace(original.constraints, command=('cargo', 'check'), command_kind='check',
@@ -624,7 +624,7 @@ class HanaQueueTests(unittest.TestCase):
             original = placement_request(fixture)
             assert isinstance(original.profile, records.StepProfile)
             destination = placement.PlacementDestination('ssh', target.name, 'fixture-hana',
-                claim_state.RepositoryScope('hana', repo_key), 1)
+                claim_scope.RepositoryScope('hana', repo_key), 1)
             request = replace(original, profile=replace(original.profile, step='check'),
                 prerequisite=placement.TokenNotRequired(),
                 constraints=replace(original.constraints, command=('cargo', 'check'), command_kind='check',

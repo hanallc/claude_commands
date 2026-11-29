@@ -28,7 +28,7 @@ from scripts.lib import process_start as process_identity
 
 from scripts.build_hold import build_hold, override_guard
 from scripts.build_hold import owning_session as session_owner
-from scripts.mac_test import eligibility, claim_state, mac_test, offload
+from scripts.mac_test import claim_scope, eligibility, claim_state, mac_test, offload
 from scripts.build_queue import placement
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
 from scripts.build_targets import targets, target_config
@@ -923,7 +923,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         _ = self.enterContext(mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")))
         mirror = fixture_mac_mirror(self.root, "hana", "https://fixture.invalid/hana")
 
-        def mac_repository(worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope:
+        def mac_repository(worktree: str) -> claim_state.ResolvedMacMirror | claim_scope.WholeMacScope:
             return mirror if Path(worktree) == self.root else claim_state.WHOLE_MAC
 
         _ = self.enterContext(mock.patch.object(claim_state, "mac_repository_identity", side_effect=mac_repository))

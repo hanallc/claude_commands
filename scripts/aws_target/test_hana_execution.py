@@ -19,7 +19,7 @@ from scripts.aws_target import hana_transport
 from scripts.aws_target.hana_guest import CommandAdmissionRefusalCode, WorkPermit
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_protocol as wire, placement
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_scope import RepositoryScope
 
 
 @dataclass

@@ -31,7 +31,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_scope, claim_state
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
@@ -463,7 +463,7 @@ def fixed_remote_candidates(
         configuration = conf.read(target.settings)
         transport = target_config.read_execution_transport(target, configuration=configuration)
         if isinstance(transport, HanaGpuNextestTransport):
-            scope = (claim_state.RepositoryScope(repository.name, repository.key)
+            scope = (claim_scope.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
@@ -478,7 +478,7 @@ def fixed_remote_candidates(
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
         if isinstance(transport, hana_placement.HanaControlTransport):
-            scope = (claim_state.RepositoryScope(repository.name, repository.key)
+            scope = (claim_scope.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
             from scripts.aws_target import hana_placement_adapter
             route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)
@@ -497,7 +497,7 @@ def fixed_remote_candidates(
         if paths.platform == "macos":
             identity = claim_state.mac_repository_identity(str(repo_root))
             if isinstance(identity, claim_state.MacMirrorIdentity):
-                scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)
+                scope = claim_scope.RepositoryScope(identity.mirror_name, identity.key)
                 repository = eligibility.KnownRepository(identity.mirror_name, identity.key)
             else:
                 scope = claim_state.WHOLE_MAC
@@ -554,7 +554,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
             policy = placement.FixedExclusion("repo")
         except (conf.Unusable, mac_linux.GuestUnavailable):
             policy = placement.FixedExclusion("mac_linux_settings_unreadable")
-    destination = placement.PlacementDestination("ssh", target.name, host, claim_state.RepositoryScope("claude"), 1)
+    destination = placement.PlacementDestination("ssh", target.name, host, claim_scope.RepositoryScope("claude"), 1)
     return placement.PlacementCandidate(destination, policy, settings)
 
 
@@ -692,7 +692,7 @@ def command_recover_probe(args: CliArguments) -> int:
         if isinstance(config, ExcludedTarget):
             return 0
         mirror = claim_state.mac_repository_identity(args.repo_root)
-        if isinstance(mirror, claim_state.WholeMacScope):
+        if isinstance(mirror, claim_scope.WholeMacScope):
             return 0
         mac_repository = mirror.claim_repository()
         if not isinstance(mac_repository, claim_state.MacRepositoryIdentity):
@@ -846,7 +846,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
                            answer: mac_test.FreeNowAnswer | CapacityNotRead = CAPACITY_NOT_READ,
                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                            session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
-                           mac_scope: claim_state.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
+                           mac_scope: claim_scope.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
                            recover_mac_backoff: bool = False,
                            request_disk_recovery: RequestMacDiskRecovery | None = None,
                            ) -> EligibleTarget | ExcludedTarget:
@@ -920,7 +920,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
                            kind: StepKind, routing: Routing, *, selection: TargetSelection = ROUTED, new_step: bool = False,
                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                            session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
-                           mac_scope: claim_state.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
+                           mac_scope: claim_scope.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
                            recover_mac_backoff: bool = False,
                            request_disk_recovery: RequestMacDiskRecovery | None = None,
                            ) -> EligibleTarget | ExcludedTarget:
@@ -1025,7 +1025,7 @@ def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:
 def wait_claim_identity(paths: mac_test.StatePaths, repo_root: str, pid: int, *,
                         session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
                         expected: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY,
-                        mac_scope: claim_state.ClaimScope = claim_state.WHOLE_MAC,
+                        mac_scope: claim_scope.ClaimScope = claim_state.WHOLE_MAC,
                         cleanup_only: bool = False,
                         ) -> claim_state.ClaimIdentity | claim_state.NoClaimIdentity:
     """Find the exact reservation for this process and session."""
@@ -1051,7 +1051,7 @@ def wait_claim_identity(paths: mac_test.StatePaths, repo_root: str, pid: int, *,
             claims = [claim for claim in claims
                       if (isinstance(expected, claim_state.NoClaimIdentity)
                           or claim_state.claim_identity(claim.record) == expected)
-                      and (isinstance(mac_scope, claim_state.WholeMacScope)
+                      and (isinstance(mac_scope, claim_scope.WholeMacScope)
                            or claim.matches_mac_assignment_scope(mac_scope))
                       and (claim_state.recorded_worktree_matches(claim.record["worktree"], worktree)
                            or (claim.record.get("cleanup_pending")
@@ -1117,8 +1117,8 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
             lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
             mirror = offload.mac_cleanup_scope(saved)
         else:
-            cleanup_scope = claim.scope if isinstance(claim.scope, claim_state.RepositoryScope) else scope
-            if not isinstance(cleanup_scope, claim_state.RepositoryScope):
+            cleanup_scope = claim.scope if isinstance(claim.scope, claim_scope.RepositoryScope) else scope
+            if not isinstance(cleanup_scope, claim_scope.RepositoryScope):
                 continue
             _, mirror_number = claim_state.legacy_linux_claim_name(claim.path)
             mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)

@@ -39,7 +39,7 @@ from urllib.parse import quote
 from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_protocol
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_scope, claim_state
 from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, WaitClaimCheck, claim_worktree_path
 from scripts.mac_test.claim_state import pending_start_key as pending_start_key
 if TYPE_CHECKING:
@@ -4153,7 +4153,7 @@ def run_offload(
                 request = replace(request, admission=UnclaimedMacRun())
     if retire_wait or isinstance(request.admission, UnclaimedMacRun):
         resolved = claim_state.mac_repository_identity(str(request.repo_root))
-        if isinstance(resolved, claim_state.WholeMacScope):
+        if isinstance(resolved, claim_scope.WholeMacScope):
             return declined("repo" if config.enabled else "off", started)
         executable = resolved.claim_repository(history_key=claim_state.mac_history_key(history_key))
         if not isinstance(executable, claim_state.MacRepositoryIdentity):

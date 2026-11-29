@@ -21,7 +21,7 @@ from scripts.direct import verify_ssh_targets_test_support as support
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_scope, claim_state
 
 
 mac_test = eligibility_support.mac_test
@@ -201,7 +201,7 @@ if output_size:
         with mock.patch.dict(os.environ, self.environment), mock.patch.object(Path, "home", return_value=self.home):
             state = mac_test.state_paths("mac")
             scope = claim_state.target_claim_scope(state, str(self.root))
-            assert isinstance(scope, claim_state.RepositoryScope), scope
+            assert isinstance(scope, claim_scope.RepositoryScope), scope
             claim_path = mac_test.claim_path(state, scope)
             claim_path.parent.mkdir(parents=True, exist_ok=True)
             paths = [claim_path.with_name(f"{claim_path.stem}.slot-{number}.json") for number in (1, 2)]

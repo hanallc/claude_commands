@@ -30,6 +30,7 @@ from scripts.direct.runner_result import (
 from scripts.lib import process_start as process_identity
 from scripts.lib import conf
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.mac_test.claim_scope import ClaimScope, RepositoryScope, WholeMacScope
 from scripts.mac_test.mirror_root import (
     MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
 )
@@ -345,22 +346,6 @@ class RemoteJobClaim(ClaimOwnerRecord):
 
 
 RunRecord = ProcessBoundClaim | RemoteJobClaim
-
-
-@dataclass(frozen=True)
-class RepositoryScope:
-    """A claim that excludes only other claims for the same repository."""
-
-    name: str
-    key: str = ""
-
-
-@dataclass(frozen=True)
-class WholeMacScope:
-    """This claim names no repository and excludes every other claim."""
-
-
-ClaimScope = RepositoryScope | WholeMacScope
 
 
 WHOLE_MAC = WholeMacScope()

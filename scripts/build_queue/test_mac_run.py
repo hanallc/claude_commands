@@ -31,7 +31,7 @@ from scripts.direct import phase_wait_holder
 from scripts.lib import conf, process_start as process_identity
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS
-from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_queue_run, mac_test, offload
 from scripts.production.gate_routes import SuiteMode
 from scripts.worktree import worktrees
 
@@ -103,7 +103,7 @@ class MacRunTests(unittest.TestCase):
         with ExitStack() as guest:
             _ = guest.enter_context(mac_run.held(self.checkout, "mac", SuiteMode.GATE, StepJob("test-all")))
             claim, = claim_state.read_claims(self.paths)
-            self.assertEqual(claim.scope, claim_state.RepositoryScope("checkout", REPOSITORY_KEY))
+            self.assertEqual(claim.scope, claim_scope.RepositoryScope("checkout", REPOSITORY_KEY))
             self.assertEqual(claim.record["what"], "mac-linux test-all")
             self.assertEqual(claim.record["worktree"], str(self.checkout))
             with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with mac-linux test-all"):
@@ -191,7 +191,7 @@ class MacRunTests(unittest.TestCase):
         self.addCleanup(mac_test.command_release, native, self.paths)
 
         self.assertEqual(claim_state.target_claim_scope(self.paths, str(self.checkout)),
-                         claim_state.RepositoryScope("checkout", REPOSITORY_KEY))
+                         claim_scope.RepositoryScope("checkout", REPOSITORY_KEY))
         settings = self.root / "mac_test.conf"
         self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout, mac_kind=mac_test.MacClaimKind.GUEST),
                          "busy")
@@ -235,7 +235,7 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual(claim_state.read_claims(self.paths), ())
 
     def test_legacy_assignment_saves_a_key_before_acquiring_the_lock(self) -> None:
-        old_scope = claim_state.RepositoryScope("checkout")
+        old_scope = claim_scope.RepositoryScope("checkout")
         waiting = self.native_claim(self.checkout)
         start = process_identity.process_start(waiting.pid)
         assert isinstance(start, process_identity.Started)
@@ -258,11 +258,11 @@ class MacRunTests(unittest.TestCase):
         lookup.assert_called_once()
         self.addCleanup(mac_test.command_release, waiting, self.paths)
         reserved, = claim_state.read_claims(self.paths)
-        self.assertEqual(reserved.scope, claim_state.RepositoryScope("checkout", REPOSITORY_KEY))
+        self.assertEqual(reserved.scope, claim_scope.RepositoryScope("checkout", REPOSITORY_KEY))
         self.assertTrue(reserved.matches_mac_assignment_scope(old_scope))
 
     def test_mac_assignment_accepts_the_saved_github_key_in_mixed_case(self) -> None:
-        scope = claim_state.RepositoryScope("checkout", "https://github.com/HanaLLC/Claude_Commands")
+        scope = claim_scope.RepositoryScope("checkout", "https://github.com/HanaLLC/Claude_Commands")
         waiter = self.native_claim(self.checkout)
         start = process_identity.process_start(waiter.pid)
         assert isinstance(start, process_identity.Started)
@@ -447,7 +447,7 @@ sys.exit(71)
             _ = subprocess.run(["git", "-C", str(self.checkout), "worktree", "add", "-q", "--detach",
                                 str(worktree)], check=True)
         scopes = tuple(claim_state.target_claim_scope(self.paths, str(path)) for path in worktrees)
-        self.assertEqual(scopes, (claim_state.RepositoryScope(".claude", REPOSITORY_KEY),) * 2)
+        self.assertEqual(scopes, (claim_scope.RepositoryScope(".claude", REPOSITORY_KEY),) * 2)
         with mac_run.held(worktrees[0], "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
             with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with mac-linux"):
                 with mac_run.held(worktrees[1], "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
@@ -505,7 +505,7 @@ sys.exit(71)
                     with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
                         self.fail("A worktree override bypassed the repository limit")
                 self.assertEqual(claim_state.target_claim_scope(self.paths, str(checkout)),
-                                 claim_state.RepositoryScope(".claude", REPOSITORY_KEY))
+                                 claim_scope.RepositoryScope(".claude", REPOSITORY_KEY))
 
     def test_mac_capacity_shares_global_alias_and_ssh_https_origins(self) -> None:
         for scope in ("GLOBAL", "SYSTEM"):
@@ -531,7 +531,7 @@ sys.exit(71)
                     _ = subprocess.run([*git, "--local", "extensions.worktreeConfig", "true"], check=True)
                     _ = subprocess.run([*git, "--worktree", "url.git@worktree.invalid:.insteadOf", origin], check=True)
                 self.assertEqual(claim_state.target_claim_scope(self.paths, str(checkout)),
-                                 claim_state.RepositoryScope(name, "https://github.com/team/hana"))
+                                 claim_scope.RepositoryScope(name, "https://github.com/team/hana"))
                 with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
                     with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
                         self.fail("An alias bypassed the repository limit")
@@ -556,7 +556,7 @@ sys.exit(71)
         for checkout in (separate, self.checkout, linked):
             with self.subTest(checkout=checkout.name):
                 self.assertEqual(claim_state.target_claim_scope(self.paths, str(checkout)),
-                                 claim_state.RepositoryScope(".claude", REPOSITORY_KEY))
+                                 claim_scope.RepositoryScope(".claude", REPOSITORY_KEY))
                 with self.assertRaisesRegex(mac_run.MacRunRefused, "busy with native Mac run"):
                     with mac_run.held(checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
                         self.fail("The guest took the native run's place")
@@ -1131,7 +1131,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     del incomplete["mac_repository"]
                     mac_test.write_json(old_path, incomplete)
                 identity = claim_state.claim_identity(reserved.record)
-                scope = claim_state.RepositoryScope(saved.mirror_name, saved.key)
+                scope = claim_scope.RepositoryScope(saved.mirror_name, saved.key)
                 assignment = placement.PlacementAssignment("episode", "attempt",
                     placement.PlacementDestination("mac", "mac", "fixture-mac", scope),
                     execution_identity.SourceKeyUnavailable("The fixture has no source key"),
@@ -1754,7 +1754,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         queue_repository, _ = step_estimator.git_identity(["cargo", "check"], str(linked))
         assert isinstance(queue_repository, RepositoryIdentity)
         self.assertEqual(queue_repository.key, rewrite)
-        scope = claim_state.RepositoryScope("checkout", REPOSITORY_KEY)
+        scope = claim_scope.RepositoryScope("checkout", REPOSITORY_KEY)
         self.assertEqual(held.scope, scope)
         self.assertEqual(claim_state.target_claim_scope(self.paths, str(linked)), scope)
         admission = offload.MacClaimFromWait(waiter.pid, claim_state.claim_identity(held.record), NoOwningSession())
@@ -1838,7 +1838,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     assert isinstance(start, process_identity.Started)
                     assignment = placement.PlacementAssignment("saved-episode", "saved-attempt",
                         placement.PlacementDestination("mac", "mac", "fixture-mac",
-                            claim_state.RepositoryScope("checkout", REPOSITORY_KEY)),
+                            claim_scope.RepositoryScope("checkout", REPOSITORY_KEY)),
                         execution_identity.SourceKeyUnavailable("The fixture has no source key"),
                         placement.SubmittingOwner("fixture-host", args.pid, start.start), NoOwningSession(), 0)
                     assignment_file = self.root / "assignment.json"
@@ -1882,7 +1882,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout, mac_scope=assigned_scope), "free")
 
     def test_assigned_mac_policy_uses_the_current_checkout(self) -> None:
-        assigned = claim_state.RepositoryScope("retired-mirror", REPOSITORY_KEY)
+        assigned = claim_scope.RepositoryScope("retired-mirror", REPOSITORY_KEY)
         settings = self.root / "mac_test.conf"
         with settings.open("a") as output:
             _ = output.write("linux_only.checkout=local-tests\n")
@@ -1965,8 +1965,8 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                          "free")
         with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
             self.assertEqual({claim.scope for claim in claim_state.read_claims(self.paths)},
-                             {claim_state.RepositoryScope(".claude", REPOSITORY_KEY),
-                              claim_state.RepositoryScope("checkout", "git-dir:" + str(self.checkout / ".git"))})
+                             {claim_scope.RepositoryScope(".claude", REPOSITORY_KEY),
+                              claim_scope.RepositoryScope("checkout", "git-dir:" + str(self.checkout / ".git"))})
             self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout, mac_kind=mac_test.MacClaimKind.GUEST),
                              "busy")
             with self.assertRaises(mac_run.MacRunRefused):
@@ -1991,7 +1991,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
 
         with mac_run.held(self.repository("hana", origin=HANA_ORIGIN), "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
             claims = {claim.scope: claim for claim in claim_state.read_claims(self.paths)}
-            guest = claims[claim_state.RepositoryScope("hana", HANA_ORIGIN.removesuffix(".git"))]
+            guest = claims[claim_scope.RepositoryScope("hana", HANA_ORIGIN.removesuffix(".git"))]
             self.assertEqual(claims[original.scope], original)
             self.assertNotEqual(guest.path, original.path)
             self.assertEqual(original.path.read_bytes(), original_data)

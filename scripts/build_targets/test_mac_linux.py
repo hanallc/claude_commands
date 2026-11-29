@@ -43,7 +43,7 @@ from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test, offload
 from scripts.production import affected_modules, checkpoint_gate, gate, land_runs
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection
@@ -1023,7 +1023,7 @@ class MacLinuxRouteTests(unittest.TestCase):
     registry: Path = Path()
     placed: placement.PlacementAssignment = placement.PlacementAssignment(
         'gate-episode', 'gate-attempt', placement.PlacementDestination(
-            'ssh', mac_linux.TARGET, 'fixture-guest', claim_state.RepositoryScope('claude'), 1),
+            'ssh', mac_linux.TARGET, 'fixture-guest', claim_scope.RepositoryScope('claude'), 1),
         execution_identity.SourceKeyUnavailable('fixture'), placement.SubmittingOwner('natedev', 1, 'start'),
         OwningSession('submitting-session'), 0.0)
     # Each consume request, the SSH trace at that moment, and whether the gate held the named Mac claim.

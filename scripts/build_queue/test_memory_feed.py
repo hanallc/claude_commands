@@ -69,7 +69,8 @@ from scripts.production.gate import SuiteMode
 from scripts.review_links import staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_scope import RepositoryScope
+from scripts.mac_test import claim_scope
 
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
 STEVIE_OUTPUT = memory_feed.stevie_output
@@ -2519,7 +2520,7 @@ process.stdout.write(JSON.stringify({
         record: claim_state.ProcessBoundClaim = {"claim_id": "claim", "episode": "episode", "attempt": "attempt",
             "submitting_session": "owner", "pid": 100, "proc_start": "start", "what": "test",
             "worktree": "/Users/nate/rust/hana", "since": "2026-11-12T18:00:00+00:00"}
-        claim = claim_state.HeldClaim(claim_state.RepositoryScope("hana"), self.root / "claim.json", record)
+        claim = claim_state.HeldClaim(claim_scope.RepositoryScope("hana"), self.root / "claim.json", record)
         lease = floor_claims.HeldMirror(floor_claims.MirrorIdentity("mac", build.folder), "owner")
         identity = unit_labels.UnitLabels("worker", "hana", "trunk")
         for claims, leases in (((claim,), ()), ((), (lease,)), ((), ())):
@@ -2537,7 +2538,7 @@ process.stdout.write(JSON.stringify({
         record: claim_state.RemoteJobClaim = {"claim_id": "claim", "episode": "episode", "attempt": "attempt",
             "submitting_session": "claim-session", "pid": 900, "proc_start": "start", "what": "nextest hana",
             "worktree": "/home/nate/source", "since": "2026-11-12T18:00:00+00:00", "remote_host": "mac", "repo_name": "hana"}
-        claim = claim_state.HeldClaim(claim_state.RepositoryScope("hana"), self.root / "claim.json", record)
+        claim = claim_state.HeldClaim(claim_scope.RepositoryScope("hana"), self.root / "claim.json", record)
         identity = unit_labels.UnitLabels("worker", "hana", "trunk")
         with (mock.patch.object(claim_state, "read_claims", side_effect=AssertionError("claims come from the page reading")),
               mock.patch.object(copies, "held_remote_mirrors", return_value=()),
@@ -2578,7 +2579,7 @@ process.stdout.write(JSON.stringify({
                 "attempt": "attempt", "submitting_session": session, "pid": 900 + index,
                 "proc_start": "start", "what": "hana build", "worktree": "/home/nate/source",
                 "since": "2026-11-12T18:00:00+00:00", "remote_host": host, "repo_name": "hana"}
-            claims.append(claim_state.HeldClaim(claim_state.RepositoryScope("hana"),
+            claims.append(claim_state.HeldClaim(claim_scope.RepositoryScope("hana"),
                 self.root / f"claim-{index}.json", record))
             labels[session] = unit_labels.UnitLabels("worker", "hana", "research" if index == 0 else "builds")
         leases = ((floor_claims.HeldMirror(floor_claims.MirrorIdentity(host, build.folder),
@@ -6864,7 +6865,7 @@ def write_browser_fixture(folder: Path) -> None:
         mac_claim: claim_state.RemoteJobClaim = {"claim_id": "fixture", "episode": "fixture", "attempt": "fixture",
             "submitting_session": "claim-owner", "pid": 900, "proc_start": "start", "what": "nextest hana",
             "worktree": mac_builds[1].folder, "since": "2026-11-12T18:00:00+00:00", "remote_host": "mac", "repo_name": "hana"}
-        claim = claim_state.HeldClaim(claim_state.RepositoryScope("hana"), fixture.root / "claim.json", mac_claim)
+        claim = claim_state.HeldClaim(claim_scope.RepositoryScope("hana"), fixture.root / "claim.json", mac_claim)
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
               mock.patch.object(queue_view, "read_mac_builds", return_value=mac_reading),
               mock.patch.object(target_availability, "mac_claims", return_value=(claim,)),

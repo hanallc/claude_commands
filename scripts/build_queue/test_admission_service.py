@@ -65,6 +65,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import admission_code, queue_snapshot, queue_view, head_facts, memory_trace, person_actions, placement
 from scripts.build_queue import admission_records as records, progress_profile as progress, step_estimator
+from scripts.mac_test import claim_scope
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
 from scripts.build_queue.admission_test_support import (
@@ -2288,7 +2289,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             request = placement_request(fixture)
             repo_key = "https://fixture.invalid/team/hana"
             candidate, = request.constraints.candidates
-            destination = replace(candidate.destination, scope=claim_state.RepositoryScope("new_checkout", repo_key))
+            destination = replace(candidate.destination, scope=claim_scope.RepositoryScope("new_checkout", repo_key))
             request = replace(request, constraints=replace(request.constraints,
                 candidates=(replace(candidate, destination=destination),)))
             paths = claim_state.StatePaths(fixture.root / "claims")
@@ -2804,7 +2805,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             request = placement_request(fixture)
             candidate, = request.constraints.candidates
             repo_key = "https://fixture.invalid/team/hana"
-            destination = replace(candidate.destination, scope=claim_state.RepositoryScope("hana", repo_key))
+            destination = replace(candidate.destination, scope=claim_scope.RepositoryScope("hana", repo_key))
             request = replace(request, constraints=replace(request.constraints,
                 candidates=(replace(candidate, destination=destination),)))
             paths = claim_state.StatePaths(fixture.root / "claims")
@@ -2973,7 +2974,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
         from scripts.build_hold import build_hold
         from scripts.build_hold.owning_session import OwningSession
         from scripts.build_queue import placement
-        from scripts.mac_test.claim_state import WholeMacScope
+        from scripts.mac_test.claim_scope import WholeMacScope
 
         for case, callers, holds in (
             ("kept", ((110, "1100", True),), "single"),
@@ -3133,7 +3134,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
         from scripts.build_hold import build_hold
         from scripts.build_hold.owning_session import NoOwningSession
         from scripts.build_queue import placement
-        from scripts.mac_test.claim_state import WholeMacScope
+        from scripts.mac_test.claim_scope import WholeMacScope
 
         with AdmissionFixture() as fixture:
             directory = fixture.root / "holders"

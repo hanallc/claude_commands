@@ -31,7 +31,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.mac_test import eligibility, claim_state, mac_test, offload
+from scripts.mac_test import claim_scope, eligibility, claim_state, mac_test, offload
 from scripts.mac_test.offload_test_support import split_mac_run_command
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_targets import targets
@@ -89,7 +89,7 @@ class RepositoryKeyTests(unittest.TestCase):
 
         scope = claim_state.target_claim_scope(paths, str(clone))
 
-        self.assertEqual(scope, claim_state.RepositoryScope("project", str(self.root.resolve())))
+        self.assertEqual(scope, claim_scope.RepositoryScope("project", str(self.root.resolve())))
 
     def test_attempt_without_commits_or_origin_records_unknown_identity(self) -> None:
         log_root = self.root.parent / "buildlog"
@@ -278,7 +278,7 @@ class RepositoryClaimTests(unittest.TestCase):
             assert isinstance(mirror, claim_state.ResolvedMacMirror)
             saved = mirror.claim_repository()
             assert isinstance(saved, claim_state.MacRepositoryIdentity)
-            scope = claim_state.RepositoryScope(saved.mirror_name, saved.key)
+            scope = claim_scope.RepositoryScope(saved.mirror_name, saved.key)
             with claim_state.locked(paths.lock):
                 result = mac_test.claim_once(args, paths, scope, session=NoOwningSession(),
                                              mac_kind=mac_test.MacClaimKind.GUEST, mac_repository=saved)
@@ -574,7 +574,7 @@ class RepositoryClaimTests(unittest.TestCase):
     def test_saved_numbered_ssh_assignment_adopts_its_exact_reservation(self) -> None:
         source = self.repository("project", "https://github.com/nate/project.git")
         paths = mac_test.state_paths("linux")
-        scope = claim_state.RepositoryScope("project", "https://github.com/nate/project")
+        scope = claim_scope.RepositoryScope("project", "https://github.com/nate/project")
         destination = placement.PlacementDestination("ssh", "linux", "fake-linux", scope, 2)
         owner = placement.SubmittingOwner("fixture", 101, "start-101")
         assignment = placement.PlacementAssignment("episode", "attempt", destination,

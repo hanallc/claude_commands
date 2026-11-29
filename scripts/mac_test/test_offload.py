@@ -30,7 +30,7 @@ from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHA
                                               write_config_fixture,
                                               write_config_fault, commit_config_fixture)
 
-from scripts.mac_test import eligibility, fix_return, floor_claims, nextest_log, offload, claim_state
+from scripts.mac_test import claim_scope, eligibility, fix_return, floor_claims, nextest_log, offload, claim_state
 from scripts.build_queue import admission_client, admission_protocol as wire, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_hold.owning_session import NoOwningSession
@@ -1000,7 +1000,7 @@ class OffloadSettingsTests(unittest.TestCase):
         start = records.process_start_time(os.getpid())
         assert start is not None
         local = fixture.request(owner=wire.Owner(os.getpid(), start))
-        target = placement.PlacementDestination("mac", "mac", "mac", claim_state.RepositoryScope("hana"))
+        target = placement.PlacementDestination("mac", "mac", "mac", claim_scope.RepositoryScope("hana"))
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyUnavailable("the fixture has no tree key"),
             ("cargo", "nextest", "run"), str(self.root), "hana", NoOwningSession(),
             (placement.PlacementCandidate(target),), placement.PinnedHost("mac"))
@@ -1075,7 +1075,7 @@ class MacPlacementWaitTests(unittest.TestCase):
             assert isinstance(grant, wire.Admitted)
 
             child = fixture.fixture_owner(3682121, "36172697")
-            mac = placement.PlacementDestination("mac", "mac", "fixture-mac", claim_state.RepositoryScope("hana"))
+            mac = placement.PlacementDestination("mac", "mac", "fixture-mac", claim_scope.RepositoryScope("hana"))
             constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("fixture-tree"),
                 ("cargo", "nextest", "run"), str(fixture.root), "hana", NoOwningSession(),
                 (placement.PlacementCandidate(mac),), placement.PinnedHost("mac"))
@@ -1212,7 +1212,7 @@ class HanaCleanupEvidenceTests(unittest.TestCase):
         from scripts.buildlog import record
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        scope = claim_state.RepositoryScope("hana", "github.com/hanallc/hana")
+        scope = claim_scope.RepositoryScope("hana", "github.com/hanallc/hana")
         assigned = placement.PlacementAssignment("episode", "attempt",
             placement.PlacementDestination("ssh", "fixture-target", "fixture-host", scope, 1),
             execution_identity.SourceKeyKnown("source"), placement.SubmittingOwner("local", 1, "started"),

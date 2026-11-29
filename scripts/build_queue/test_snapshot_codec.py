@@ -18,7 +18,7 @@ from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, snapshot_with_head_cause, wait_reply
 from scripts.build_queue.queue_fixture import fixture_reservation, head_reading
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
+from scripts.mac_test.claim_scope import RepositoryScope, WholeMacScope
 from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob
 from scripts.production import staff
 from scripts.production.staff import StaffId

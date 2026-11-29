@@ -20,7 +20,7 @@ from scripts.message import unit_labels
 
 if TYPE_CHECKING:
     from scripts.mac_test import mac_test
-    from scripts.mac_test.claim_state import ClaimScope
+    from scripts.mac_test.claim_scope import ClaimScope
 
 
 class TargetRow(TypedDict):

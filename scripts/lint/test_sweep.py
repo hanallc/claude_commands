@@ -47,7 +47,7 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.mac_test import claim_state, floor_claims, mac_test
+from scripts.mac_test import claim_scope, claim_state, floor_claims, mac_test
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.lint.test_memory_admit import HISTORY_APPEND_STOPS, stop_history_append
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -7996,7 +7996,7 @@ class MacCullTests(SweepCase):
 
         def read_claims() -> floor_claims.ClaimSnapshot:
             repositories = frozenset(claim.scope.name for claim in claim_state.read_claims(state)
-                                     if isinstance(claim.scope, claim_state.RepositoryScope))
+                                     if isinstance(claim.scope, claim_scope.RepositoryScope))
             return floor_claims.ClaimSnapshot(repositories)
 
         outcome = self.cull(free, claims=read_claims)

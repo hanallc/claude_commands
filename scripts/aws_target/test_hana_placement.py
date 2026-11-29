@@ -29,7 +29,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.buildlog import store
 from scripts.lib import conf, process_start
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.mac_test import claim_state, eligibility, mac_test
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test
 from scripts.build_hold.owning_session import OwningSession
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
@@ -53,7 +53,7 @@ class HanaPlacementTests(CostFixture):
         self.provider = FakeProvider(Path(), TestClock())
         self.controller = box.HanaController(Path(), Path(), Path(), self.provider)
         self.assignment = placement.PlacementAssignment('', '', placement.PlacementDestination(
-            'ssh', 'fixture', 'fixture-hana', claim_state.RepositoryScope('hana', KEY), 1),
+            'ssh', 'fixture', 'fixture-hana', claim_scope.RepositoryScope('hana', KEY), 1),
             execution_identity.SourceKeyKnown('source'), placement.SubmittingOwner('', 0, ''), OwningSession('fixture-session'), 0)
 
     @override
@@ -688,7 +688,7 @@ class HanaGpuPlacementTests(CostFixture):
         process = process_start.process_start(pid)
         assert isinstance(process, process_start.Started)
         self.assignment = placement.PlacementAssignment('episode', 'attempt',
-            placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', KEY), 1),
+            placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_scope.RepositoryScope('hana', KEY), 1),
             execution_identity.SourceKeyKnown('source'), placement.SubmittingOwner(store.host_name(), pid, process.start),
             OwningSession('fixture-session'), 0)
 

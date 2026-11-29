@@ -41,7 +41,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import queue_place as shell_place
 from scripts.build_targets import target_config
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.mac_test import mac_test, claim_state
+from scripts.mac_test import claim_scope, mac_test, claim_state
 from scripts.lib import process_start as process_identity
 from scripts.build_queue import admission_records as records, admission_service as service, step_estimator
 from scripts.build_queue.admission_test_support import admitted_reply, wait_reply
@@ -797,7 +797,7 @@ class ClientTests(unittest.TestCase):
                                 "since": "2026-11-17T15:42:00+00:00", "remote_host": "fixture-mac"}
                             mac_test.write_json(kept_claim, kept_record)
                             with mock.patch.object(mac_test, "target_claim_scope",
-                                    return_value=claim_state.RepositoryScope(fixture.root.name)):
+                                    return_value=claim_scope.RepositoryScope(fixture.root.name)):
                                 self.assertEqual(mac_test.free_now(kept_paths, fixture.root / "mac_test.conf",
                                     fixture.root, session=NoOwningSession()), "busy")
                             kept_record["proc_start"] = "ended-owner"
@@ -840,7 +840,7 @@ class ClientTests(unittest.TestCase):
                             allowed: placement.HostEligibility = placement.AllowedHost()
                             if execution_target == "mac-kept-claim":
                                 with mock.patch.object(mac_test, "target_claim_scope",
-                                        return_value=claim_state.RepositoryScope(fixture.root.name)):
+                                        return_value=claim_scope.RepositoryScope(fixture.root.name)):
                                     free = mac_test.free_now(kept_paths, fixture.root / "mac_test.conf",
                                         fixture.root, session=NoOwningSession())
                                 self.assertEqual(free, "free")

@@ -27,7 +27,7 @@ from scripts.copies.copies_test_support import copies_environment
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, config_environment
 
-from scripts.mac_test import eligibility, offload, mac_test
+from scripts.mac_test import claim_scope, eligibility, offload, mac_test
 from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
@@ -368,7 +368,7 @@ class OffloadCommandFixture(unittest.TestCase):
         paths = claim_state.StatePaths(self.state_directory, "mac")
         repository = self.mac_repository()
         self.claim_file = paths.claims / repository.claim_file
-        legacy_claim_file = mac_test.claim_path(paths, claim_state.RepositoryScope(repository.mirror_name))
+        legacy_claim_file = mac_test.claim_path(paths, claim_scope.RepositoryScope(repository.mirror_name))
         stub = self.bin_directory / "command-stub"
         write_shell(stub, COMMAND_STUB)
         for name in ("ssh", "rsync", "gh", "systemd-run"):
@@ -482,7 +482,7 @@ class OffloadCommandFixture(unittest.TestCase):
         host = values.get("host", self.config["host"])
         provider: Literal["mac", "ssh"] = "mac" if target == "mac" else "ssh"
         scope = (claim_state.target_claim_scope(claim_state.StatePaths(self.state_directory), str(repository))
-                 if provider == "mac" else claim_state.RepositoryScope(repository.name))
+                 if provider == "mac" else claim_scope.RepositoryScope(repository.name))
         destination = placement.PlacementDestination(provider, target, host, scope, 1 if provider == "ssh" else 0)
         local = admission.request(owner=owner, episode=uuid.uuid4().hex, step=verb)
         source_path = source.root if isinstance(source, offload.StagedDocSnapshot) else repository
@@ -794,7 +794,7 @@ raise SystemExit(offload.main())
 
     def mac_repository(self) -> claim_state.MacRepositoryIdentity:
         repository = claim_state.mac_repository_identity(str(self.repository))
-        if isinstance(repository, claim_state.WholeMacScope):
+        if isinstance(repository, claim_scope.WholeMacScope):
             self.fail(f"The fixture repository has no Mac identity: {self.repository}")
         saved = repository.claim_repository()
         if not isinstance(saved, claim_state.MacRepositoryIdentity):

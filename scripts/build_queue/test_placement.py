@@ -38,8 +38,8 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
-from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test.claim_scope import RepositoryScope, WholeMacScope
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test, offload
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import write_config_fixture as write_config_fixture
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
@@ -6180,7 +6180,7 @@ class MacOrderTests(unittest.TestCase):
     """Keep Mac placement in queue order as the readings change."""
 
     def queue_pair(self, fixture: PlacementFixture, *, mac_only: bool = True,
-                   younger_scope: claim_state.ClaimScope = FIXTURE_MAC_SCOPE
+                   younger_scope: claim_scope.ClaimScope = FIXTURE_MAC_SCOPE
                    ) -> tuple[wire.PlacementRequest, wire.PlacementRequest]:
         older = placement_request(fixture, since=fixture.clock.now() - 60)
         constraints = older.constraints

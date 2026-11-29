@@ -16,6 +16,7 @@ from scripts.aws_target.hana_placement import (
     HanaClaimReleaseRefused, generation_text,
 )
 from scripts.build_queue import execution_identity
+from scripts.mac_test import claim_scope
 if TYPE_CHECKING:
     from collections.abc import Callable
     from scripts.aws_target import hana_box as box
@@ -111,7 +112,6 @@ def validate_assignment(assignment: placement.PlacementAssignment, holder: place
     """Check the configured destination, scope, source, and live local holder."""
     from scripts.build_targets import target_config
     from scripts.lib import conf, process_start
-    from scripts.mac_test import claim_state
     from scripts.buildlog import store
 
     destination = assignment.destination
@@ -123,7 +123,7 @@ def validate_assignment(assignment: placement.PlacementAssignment, holder: place
     if isinstance(settings, DisabledHanaRoute):
         return HanaClaimRefused('Hana is disabled')
     if (destination.provider != 'ssh' or destination.host != transport.host or destination.slot != 1
-            or not isinstance(destination.scope, claim_state.RepositoryScope)
+            or not isinstance(destination.scope, claim_scope.RepositoryScope)
             or destination.scope.key != settings.repository_key
             or not isinstance(assignment.source_key, execution_identity.SourceKeyKnown)
             or not assignment.source_key.key or not assignment.episode or not assignment.attempt):
@@ -187,8 +187,8 @@ def claim_assigned(assignment: placement.PlacementAssignment, holder: placement.
             'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,
             'proc_start': holder.start_time, 'what': 'Hana judgment', 'worktree': worktree,
             'since': datetime.fromtimestamp(result.claim.requested_at, UTC).isoformat(),
-            'repo_name': destination.scope.name if isinstance(destination.scope, claim_state.RepositoryScope) else '',
-            'repo_key': destination.scope.key if isinstance(destination.scope, claim_state.RepositoryScope) else '',
+            'repo_name': destination.scope.name if isinstance(destination.scope, claim_scope.RepositoryScope) else '',
+            'repo_key': destination.scope.key if isinstance(destination.scope, claim_scope.RepositoryScope) else '',
             'slot': 1, 'remote_host': transport.host,
         }
         path = held[0].path if held else mac_test.claim_path(paths, destination.scope)
@@ -216,7 +216,7 @@ def read_assigned_adoption(assignment: placement.PlacementAssignment, holder: pl
     destination = assignment.destination
     scope = destination.scope
     reference = placement.assigned_claim_reference(assignment)
-    if destination.host != transport.host or not isinstance(scope, claim_state.RepositoryScope):
+    if destination.host != transport.host or not isinstance(scope, claim_scope.RepositoryScope):
         return HanaClaimRefused('adoption evidence is stale: the configured Hana destination differs')
     try:
         path = mac_test.claim_path(claim_state.state_paths(destination.target), scope)
@@ -661,7 +661,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     identity = eligibility.repository_identity(repo)
     scope = destination.scope
     if (destination.target != 'hana-gpu' or destination.provider != 'ssh'
-            or destination.slot != 1 or not isinstance(scope, claim_state.RepositoryScope)
+            or destination.slot != 1 or not isinstance(scope, claim_scope.RepositoryScope)
             or not isinstance(identity, eligibility.KnownRepository) or scope.key != identity.key or scope.name != identity.name
             or not isinstance(assignment.source_key, execution_identity.SourceKeyKnown) or not command):
         raise ValueError('The assignment does not identify the Hana GPU step')

@@ -26,8 +26,8 @@ from scripts.build_targets.target_config import PinnedTarget, mac_linux_end_proo
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
-from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
+from scripts.mac_test import claim_scope, claim_state, eligibility, mac_test, offload
+from scripts.mac_test.claim_scope import RepositoryScope, WholeMacScope
 
 
 SUBMITTING_SESSION = OwningSession("submitting-session")
@@ -67,7 +67,7 @@ class PlacementFixture(AdmissionFixture):
 
 
 def placement_request(fixture: AdmissionFixture, *, session: placement.SubmittingSession = SUBMITTING_SESSION,
-                      since: float | None = None, scope: claim_state.ClaimScope = FIXTURE_MAC_SCOPE) -> wire.PlacementRequest:
+                      since: float | None = None, scope: claim_scope.ClaimScope = FIXTURE_MAC_SCOPE) -> wire.PlacementRequest:
     local = fixture.request(since=since)
     local = replace(local, run=wire.RunIdentity(local.owner.pid, local.owner.start_time))
     destination = placement.PlacementDestination("mac", "mac", "fixture-mac", scope)

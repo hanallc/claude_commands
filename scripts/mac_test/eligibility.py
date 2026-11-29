@@ -16,7 +16,7 @@ from urllib.parse import quote
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
 from scripts.lib import conf
-from scripts.mac_test import cargo_manifest
+from scripts.mac_test import cargo_manifest, claim_scope
 from scripts.mac_test.mirror_root import RESOLVE_MAC_REPOSITORY, ResolveMacRepository
 
 if TYPE_CHECKING:
@@ -537,7 +537,7 @@ def recorded_step_kind(step: str) -> str:
 def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Path, package: str,
                          verb: MacVerb, target: str = "", *, kind: str = "",
                          backoff: BackoffState | ReadBackoff = READ_BACKOFF,
-                         mac_repository: claim_state.MacMirrorIdentity | claim_state.WholeMacScope
+                         mac_repository: claim_state.MacMirrorIdentity | claim_scope.WholeMacScope
                          | ResolveMacRepository = RESOLVE_MAC_REPOSITORY
                          ) -> KnownRepository | IneligibleMacStep:
     """Share repository, package/workspace and backoff rules with eligible --kind."""
@@ -552,7 +552,7 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
 
     if isinstance(mac_repository, ResolveMacRepository):
         mac_repository = claim_state.mac_repository_identity(str(repo_root))
-    if isinstance(mac_repository, claim_state.WholeMacScope):
+    if isinstance(mac_repository, claim_scope.WholeMacScope):
         return IneligibleMacStep("repo")
     repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
     policy = linux_only_policy(config, repository, repo_root, package, kind or verb_kind(verb))
