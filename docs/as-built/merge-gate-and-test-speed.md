@@ -697,7 +697,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A missing or legacy profile keeps the full need.
   A wait keeps its gate identity and queue place.
   An admission error refuses the gate with its last reason line.
-  Each new sampled peak updates the reservation's `.max` and `.wave` files through atomic writes.
+  Each new peak replaces the reservation's `.sample` record with one rename.
+  The record includes the maximum, wave time, and test phase.
   The gate releases the reservation on every exit while its private empty-scope sidecar still exists.
   Release writes the run's `gate` or `test-affected` history row for reports.
   Admission does not use that history to size the gate.

@@ -560,7 +560,7 @@ An expired estimate requires a client refresh through the service.
 
 | Request | Result |
 | --- | --- |
-| `admit` | Wait, refusal, or a durable grant with reservation id, `.max`, `.wave`, and sampling context |
+| `admit` | Wait, refusal, or a durable grant with a reservation ID, a `.sample` path, and sampling context |
 | `launch` | Wait, refusal, or launch permission without a reservation |
 | `release` | Finalize one reservation |
 | `width` | Record the requested test width |
@@ -631,7 +631,9 @@ The service replaces this file atomically. Reservation records retain accepted n
 Width and call absence use named variants. `RequestedTestWidth`, `UnspecifiedTestWidth`, and `NoTestWidth` describe the width.
 `CallRecord` and `NoCallRecord` describe the call.
 
-`reservation_stem` gives each grant its `.max` and `.wave` paths. `invoke.sh` uses the grant's paths and sampling context.
+`reservation_stem` gives each grant its `.sample` path.
+Both existing path fields in the grant carry this path.
+`invoke.sh` uses the path and sampling context.
 The sampler reads no reservation file. It marks the nextest test phase through `record.py test-phase-context`.
 The service watches owner pidfds and scope events. A populated scope retains its accepted need after its owner ends.
 An empty scope and ended owner permit finalization. A reused scope path gets a new watch.
@@ -2156,11 +2158,20 @@ A complete sample of zero counts toward the peak.
 The service keeps this peak in memory for the current decay. After a restart, the first sample starts the measurement again.
 A recorded near-peak sample retains the accepted need for `peak_hold`, including after a service restart.
 A compiler or linker in the scope or process tree restores the accepted need.
-Only a test step with a decayed peak checks for compilers before and after its memory read.
-Other steps use the current process table or scope membership for memory accounting.
-For each test step that can use decay, the reader checks the identity, size, and timestamps of `.max` and `.wave` around the memory read.
-A change to either file during the read makes the peak evidence incomplete.
-A matching progress profile can reduce the need when the peak files stay stable and no peak is recorded.
+The reader checks compiler service job identities and scopes before and after the reservation memory reads.
+Steps that support decay also check for compilers in their scope or process tree.
+The service checks compiler job identities again when it applies a cached reading.
+A changed job set blocks smaller needs and removes unverified compiler bytes from reservation use.
+Each admission pass reads the reservation and runner `.sample` records once after profile lookup.
+One JSON record contains the writer format version, maximum, peak time, wave time, observation time, and test phase.
+Before it creates the staging file, each writer sets the previous record's modification time to zero.
+Each writer replaces the record with one rename.
+A failed replacement retains the previous record's contents and the zero modification time.
+The shell and runner keep the staged `.sample.pending` file until the rename succeeds.
+Admission checks the modification time on the same open file as the record.
+A pending file or a zero modification time blocks decay, progress history, and final peak history.
+A sample that follows the memory reading keeps the accepted need and prevents a progress history entry.
+A matching progress profile can reduce the need when the memory evidence is complete.
 Each compiler check captures the member set, process start times, executables, and relevant compiler service jobs.
 The reader matches build tool families by process name or executable name after removing the target prefix and numeric version.
 The reader also recognizes Cargo build scripts with hashes.
@@ -2179,7 +2190,11 @@ These conditions override the progress window and the frozen nextest test-phase 
 The decay rule works without a progress counter or a profile.
 The freed room can admit another step before a second compile starts. `MemAvailable` and the PSI hold still guard this interval.
 Admission and queue views use the same need calculation.
-The service retains `.max` and `.wave` until the owner and scope both end.
+Finalization uses one record for the completed maximum and test phase in `anon_peaks.jsonl`.
+The build log keeps the shell's record until it saves the step row.
+A reservation saved before the format change can use a positive legacy `.max` by itself.
+A `.wave` without a record makes the evidence incomplete.
+A reservation from a current writer requires the record when either old file exists.
 
 A test-width update persists the reservation in `state.json` through `os.replace`. A stopped write leaves the previous state intact.
 

@@ -156,7 +156,7 @@ class ProgramTree:
     observed: dict[int, str] = field(default_factory=dict[int, str])
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def live_members(self, scope_members: set[int]) -> dict[int, str]:
+    def live_members(self, scope_members: set[int], *, require_complete: bool = False) -> dict[int, str]:
         """Retain observed descendants after a session change or reparenting."""
         with self.lock:
             processes = memory_admit.process_table(Path("/proc"))
@@ -174,7 +174,9 @@ class ProgramTree:
             if isinstance(self.adopter, wire.Owner):
                 members.discard(self.adopter.pid)
             live = {pid: processes[pid].start for pid in members if pid in processes}
-            self.observed = live
+            self.observed = self.observed | live if processes.incomplete else live
+            if require_complete and processes.incomplete:
+                raise OSError("process table reading is incomplete")
             return live
 
 
@@ -278,16 +280,17 @@ def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
                    if number == signal.SIGTERM else sample_seconds)
 
 
-def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
+def program_members(tree: ProgramTree, sidecar: Path, *, require_complete: bool = False) -> dict[int, str]:
     """Find observed tree members and scope members, including nested scopes."""
     members: set[int] = set()
     try:
         scope = sidecar.read_text().strip()
         if scope:
-            members = memory_admit.scope_members(Path(scope))
+            members = memory_admit.scope_members(Path(scope), require_complete=require_complete)
     except FileNotFoundError:
-        pass
-    return tree.live_members(members)
+        if require_complete:
+            raise
+    return tree.live_members(members, require_complete=require_complete)
 
 
 @dataclass
@@ -303,26 +306,36 @@ class QueuePlace:
     purpose: ProgramPurpose = field(default=ProgramPurpose.BATCH, kw_only=True)
     arguments: tuple[str, ...] = field(default=(), kw_only=True)
     reservation: HeldReservation | UnreservedProgram = field(default_factory=UnreservedProgram, kw_only=True)
+    _peak_at: float = field(default=0, init=False, repr=False)
+    _pending_sample: memory_admit.PeakSample | None = field(default=None, init=False, repr=False)
     _samples: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
-    def publish_sample(self, suffix: str, value: str) -> None:
-        path = self.path.with_suffix(suffix)
-        atomic_file.atomic_sample(path, value)
+    def publish_sample(self, path: Path, value: str) -> None:
         if self.purpose == ProgramPurpose.RUNNER:
-            path.chmod(0o644)
+            pending = path.with_suffix(".sample.pending")
+            _ = pending.write_text(value)
+            pending.chmod(0o644)
+            _ = pending.replace(path)
+        else:
+            atomic_file.atomic_sample(path, value)
 
     def observe(self, peak_bytes: int, current_bytes: int) -> None:
-        """Publish the existing peak and near-peak evidence in bytes."""
+        """Publish the peak and wave from one observation."""
         with self._samples:
             now = datetime.now(UTC).timestamp()
-            if peak_bytes > self.peak_bytes:
-                self.publish_sample(".max", f"{peak_bytes}\n")
-                self.peak_bytes = peak_bytes
-                self.publish_sample(".wave", f"{peak_bytes} {int(now)}\n")
-                self.wave_at = now
-            elif self.peak_bytes and current_bytes >= self.peak_bytes / 2 and now - self.wave_at >= self.configuration.peak_wave_seconds:
-                self.publish_sample(".wave", f"{self.peak_bytes} {int(now)}\n")
-                self.wave_at = now
+            sample = self._pending_sample
+            if peak_bytes > (sample.peak if sample is not None else self.peak_bytes):
+                sample = memory_admit.PeakSample(peak_bytes, now, now, now)
+            elif sample is not None and current_bytes * 2 >= sample.peak:
+                sample = replace(sample, wave_at=max(sample.wave_at, now), sampled_at=max(sample.sampled_at, now))
+            elif (sample is None and self.peak_bytes and current_bytes * 2 >= self.peak_bytes
+                    and now - self.wave_at >= self.configuration.peak_wave_seconds):
+                sample = memory_admit.PeakSample(self.peak_bytes, self._peak_at, now, now)
+            if sample is not None:
+                self._pending_sample = sample
+                memory_admit.publish_peak_sample(self.publish_sample, self.path, sample)
+                self.peak_bytes, self._peak_at, self.wave_at = sample.peak, sample.peak_at, sample.wave_at
+                self._pending_sample = None
 
     def child_environment(self, environment: Mapping[str, str]) -> dict[str, str]:
         """Mark children that run under this reservation."""
@@ -397,24 +410,28 @@ class QueuePlace:
         while True:
             try:
                 scope = self.sidecar.read_text().strip()
+                reading = None
                 if scope:
                     reading = memory_admit.slice_working_set(Path(scope))
-                    if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
-                        self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
                 elif isinstance(tracking, ProgramTree):
-                    members = program_members(tracking, self.sidecar)
-                    proc = Path(os.environ.get("BUILDLOG_PROC", "/proc"))
-                    matching = set(members)
-                    if proc != Path("/proc"):
+                    proc = Path(os.environ.get("BUILDLOG_PROC", str(memory_admit.PROC)))
+                    tree = tracking
+
+                    def read_members() -> dict[int, str]:
+                        members = program_members(tree, self.sidecar, require_complete=True)
+                        if proc == memory_admit.PROC:
+                            return members
                         processes = memory_admit.process_table(proc)
-                        matching = {pid for pid, start in members.items()
-                                    if pid in processes and processes[pid].start == start}
-                    reading = memory_admit.process_memory(matching, proc)
-                    if self.purpose == ProgramPurpose.RUNNER:
-                        if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
-                            self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
-                    else:
-                        self.observe(reading.bytes, reading.bytes)
+                        if processes.incomplete:
+                            raise OSError("process table reading is incomplete")
+                        return {pid: start for pid, start in members.items()
+                                if pid in processes and processes[pid].start == start}
+
+                    reading = memory_admit.process_memory(read_members(), proc, read_members_again=read_members)
+                if (reading is not None and isinstance(memory_admit.memory_completeness(reading), memory_admit.CompleteRead)
+                        and isinstance(reading.anonymous, admission_records.AnonymousRunUse)):
+                    used = reading.anonymous.bytes if scope or self.purpose == ProgramPurpose.RUNNER else reading.bytes
+                    self.observe(used, used)
             except (OSError, ValueError, StopIteration):
                 pass  # A process or scope can disappear between sampling reads.
             if stopped.wait(self.configuration.program_sample_seconds):

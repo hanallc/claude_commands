@@ -34,7 +34,6 @@ class SampleTimeline:
 class SampledTestPhase:
     source: Path
     timeline: SampleTimeline
-    sampling_context: str
 
 
 class PhaseRecordingStop(Enum):
@@ -75,7 +74,7 @@ advance_tick() {
 }
 sleep() {
     [[ "$1" == 1 ]] || exit 91
-    printf '%s:%s\n' "$tick" "$(cat "$maximum")" >> "$ticks/observed"
+    cat "$sample" >> "$ticks/observed"
     tick=$((tick + 1))
     if (( tick == 4 )); then
         if [[ -n "${completion_pipe:-}" ]]; then printf 'done\n' > "$completion_pipe"; fi
@@ -127,27 +126,32 @@ class TestPhasePeakTests(unittest.TestCase):
     def sample_scope(self, timeline: SampleTimeline, *, filtered: bool = True,
                      argv: tuple[str, ...] = ("cargo", "nextest", "run", "--test-threads", "8")) -> SampledTestPhase:
         reservation = self.sampling_context(timeline, filtered=filtered)
-        source = timeline.files.scope.parent / "test-phase.json"
+        source = timeline.files.maximum
         shell = TIMELINE_SHELL + r'''
 BUILDLOG_RECORD=$TEST_PHASE_RECORDER
-scope_path=$1 scope=$2 maximum=$3 ticks=$4 phase_file=$5 reservation=$6
-shift 6
+scope_path=$1 scope=$2 sample=$3 ticks=$4 reservation=$5
+shift 5
 advance_tick
-buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reservation" "$@"
+buildlog_sample_anon "$scope_path" "$sample" "$BASHPID" "$reservation" "$@"
 '''
         arguments = [str(timeline.files.scope_path), str(timeline.files.scope),
-                     str(timeline.files.maximum), str(timeline.ticks), str(source), str(reservation),
+                     str(source), str(timeline.ticks), reservation,
                      *argv]
         result = scope_tests.BuildAdmissionTests().run_invoke(
             self.recovery.fixture.base, shell, arguments,
             environment=self.invoke_environment(timeline), cwd=self.recovery.fixture.repo,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((timeline.ticks / "observed").read_text().splitlines(),
-                         ["0:9000", "1:9000", "2:9000", "3:9000"])
-        self.assertEqual(timeline.files.maximum.with_suffix(".wave").read_text(), "9000 1000\n")
-        self.assertEqual(list(timeline.files.maximum.parent.glob("*.tmp.*")), [])
-        return SampledTestPhase(source, timeline, reservation)
+        self.assert_sample_timeline(timeline)
+        return SampledTestPhase(source, timeline)
+
+    def assert_sample_timeline(self, timeline: SampleTimeline) -> None:
+        records = [cast(dict[str, object], json.loads(line))
+                   for line in (timeline.ticks / "observed").read_text().splitlines()]
+        self.assertEqual([(sample["version"], sample["peak_bytes"], sample["peak_at"], sample["wave_at"])
+                          for sample in records], [(1, 9000, 1000, 1000)] * 4)
+        for suffix in (".max", ".wave", ".sample.pending"):
+            self.assertFalse(timeline.files.maximum.with_suffix(suffix).exists())
 
     def assert_phase_context(self, fields: dict[str, object], *, filtered: bool = True) -> None:
         self.assertEqual(fields["repo_identity"], "original-repository")
@@ -169,9 +173,7 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
         self.assertEqual(fields["call_id"], "original-phase-call")
 
     def remove_admission_sources(self, sampled: SampledTestPhase) -> None:
-        for path in (sampled.timeline.files.maximum,
-                     sampled.timeline.files.maximum.with_suffix(".wave"), sampled.timeline.files.scope_path):
-            path.unlink()
+        sampled.timeline.files.scope_path.unlink()
 
     def test_first_scoped_test_opens_the_window_and_parallel_tests_share_its_peak(self) -> None:
         sampled = self.sample()
@@ -179,7 +181,6 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
         self.assertEqual(fields["test_phase_started_at"], 1001)
         self.assertEqual(fields["test_phase_peak_bytes"], 1700)
         self.assert_phase_context(fields)
-        self.assertEqual(sampled.timeline.files.maximum.read_text(), "9000\n")
 
     def test_build_script_beneath_a_deps_ancestor_does_not_open_the_test_window(self) -> None:
         repository = self.recovery.fixture.repo
@@ -202,7 +203,6 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
                 fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
                 self.assertEqual(fields["test_phase_started_at"], 1001)
                 self.assertEqual(fields["test_phase_peak_bytes"], 1700)
-                self.assertEqual(timeline.files.maximum.read_text(), "9000\n")
 
     def assert_test_directory_opens_the_window(self, directory: Path) -> None:
         timeline = self.timeline()
@@ -214,7 +214,6 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
         fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
         self.assertEqual(fields["test_phase_started_at"], 1001)
         self.assertEqual(fields["test_phase_peak_bytes"], 1700)
-        self.assertEqual(timeline.files.maximum.read_text(), "9000\n")
 
     def test_native_test_in_a_custom_target_directory_opens_the_window(self) -> None:
         self.assert_test_directory_opens_the_window(Path("/cache/cargo-hana/debug/deps"))
@@ -326,9 +325,9 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
         saved_row = cast(dict[str, object], pending["row"])
         self.assertEqual(pending["test_phase_file"], str(sampled.source))
         self.assertEqual(sampled.source.read_bytes(), original_contents)
-        expected_fields = {**original_fields, "repo_identity": self.fixture_repository_identity()}
-        for field, value in expected_fields.items():
-            self.assertEqual(saved_row[field], value, field)
+        self.assert_recorded_phase_context(saved_row)
+        for field in ("test_phase_peak_bytes", "test_phase_started_at"):
+            self.assertEqual(saved_row[field], original_fields[field], field)
         self.assertEqual(len(self.recovery.step_records()), 0 if stop is PhaseRecordingStop.AFTER_PENDING_SAVE else 1)
         self.assertEqual(self.recovery.held.exists(), stop is not PhaseRecordingStop.BEFORE_SIDECAR_DELETE)
         self.assertEqual(self.recovery.peak.exists(), stop is not PhaseRecordingStop.BEFORE_SIDECAR_DELETE)
@@ -368,7 +367,7 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
         arguments += (["-E", "package(hana) & (test(one) | test(two))"] if filtered else ["--workspace"])
         shell = TIMELINE_SHELL + r'''
 BUILDLOG_RECORD=$TEST_PHASE_RECORDER
-scope_path=$1 scope=$2 maximum=$3 ticks=$4 reservation=$5 peak=$6 completion_pipe=$7
+scope_path=$1 scope=$2 sample=$3 ticks=$4 reservation=$5 peak=$6 completion_pipe=$7
 shift 7
 exec 7<>"$completion_pipe"
 LINT_NEXTEST_POOL="$ticks/pool"
@@ -382,12 +381,12 @@ buildlog_begin() {
 }
 buildlog_wait_for_memory() {
     BUILDLOG_MEM_RESERVATION=fixture-grant BUILDLOG_MEM_WAIT_S=17 BUILDLOG_MEM_OUTCOME=Granted
-    BUILDLOG_MEM_MAX_PATH=$maximum BUILDLOG_MEM_WAVE_PATH="${maximum%.max}.wave"
+    BUILDLOG_MEM_MAX_PATH=$sample BUILDLOG_MEM_WAVE_PATH=$sample
     BUILDLOG_MEM_SAMPLING_CONTEXT=$reservation
 }
 buildlog_memory_python() {
     if [[ "${2:-}" == release ]]; then
-        rm -f "$maximum" "${maximum%.max}.wave"
+        cp "$sample" "$ticks/released-sample"
     else
         if [[ "${2:-}" == test-phase-context ]]; then
             printf 'context %s\n' "${8:-}" >> "$ticks/context-calls"
@@ -420,8 +419,7 @@ sweep_after_step() { :; }
 advance_tick
 run_once "$@"
 test -z "${BUILDLOG_MEM_RESERVATION:-}"
-test ! -e "$maximum"
-test ! -e "${maximum%.max}.wave"
+test ! -e "$sample"
 '''
         before = [row for row in self.recovery.fixture.records() if row.get("kind") == "step"]
         result = scope_tests.BuildAdmissionTests().run_invoke(
@@ -451,11 +449,11 @@ test ! -e "${maximum%.max}.wave"
         self.assertEqual(released["test_threads"], 8)
         # The first context has the step's width; the context at the test phase start has the tokens' width.
         self.assertEqual((timeline.ticks / "context-calls").read_text().splitlines(), ["context 32", "context 8"])
-        self.assertEqual((timeline.ticks / "observed").read_text().splitlines(),
-                         ["0:9000", "1:9000", "2:9000", "3:9000"])
+        self.assert_sample_timeline(timeline)
+        self.assertEqual(json.loads((timeline.ticks / "released-sample").read_text()),
+                         json.loads((timeline.ticks / "observed").read_text().splitlines()[-1]))
         self.assertFalse(list(timeline.files.maximum.parent.glob("*.reservation")))
         self.assertFalse(timeline.files.maximum.exists())
-        self.assertFalse(timeline.files.maximum.with_suffix(".wave").exists())
         self.assertFalse(peak.exists())
         self.assertFalse(Path(str(peak) + ".test-phase.json").exists())
 

@@ -6,7 +6,7 @@ from scripts.lib import atomic_file, cancellation
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 import functools
 import io
 import json
@@ -502,11 +502,136 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     if available:
                         observe.assert_called_once_with(3 * GIB, 3 * GIB)
                         self.assertEqual(place.peak_bytes, 3 * GIB)
-                        self.assertEqual(int(place.path.with_suffix(".max").read_text()), 3 * GIB)
+                        sample = gate.read_peak_sample(place.path)
+                        assert isinstance(sample, gate.PeakSample)
+                        self.assertEqual(sample.peak, 3 * GIB)
                     else:
                         observe.assert_not_called()
                         self.assertEqual(place.peak_bytes, 0)
                         self.assertEqual(list(samples.iterdir()), [])
+
+            place = SingleScopeSample(root / "retry", sidecar, configuration=admission_configuration_fixture())
+            path = place.path.with_suffix(".sample")
+            attempts: list[dict[str, object]] = []
+            publish = place.publish_sample
+
+            def fail_first_sample(target: Path, value: str) -> None:
+                attempts.append(cast(dict[str, object], json.loads(value)))
+                if len(attempts) == 1:
+                    raise OSError("sample write failed")
+                publish(target, value)
+
+            timestamps = iter((1000, 3000))
+
+            class SampleClock:
+                @staticmethod
+                def now(zone: tzinfo) -> datetime:
+                    return datetime.fromtimestamp(next(timestamps), zone)
+
+            with mock.patch.object(place, "publish_sample", side_effect=fail_first_sample), \
+                 mock.patch.object(queue, "datetime", new=SampleClock):
+                with self.assertRaisesRegex(OSError, "sample write failed"):
+                    place.observe(3 * GIB, 3 * GIB)
+                self.assertFalse(path.exists())
+                place.observe(GIB, GIB)
+            self.assertEqual([item["wave_at"] for item in attempts], [1000, 1000])
+            self.assertEqual(gate.read_peak_sample(path), gate.PeakSample(3 * GIB, 1000, 1000, 1000))
+
+    def test_runner_keeps_a_pending_record_when_rename_fails(self) -> None:
+        from scripts.lint.memory_test_support import admission_configuration_fixture
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "program"
+            place = queue.QueuePlace(path, path.with_suffix(".cgroup"), purpose=queue.ProgramPurpose.RUNNER,
+                                     configuration=admission_configuration_fixture())
+            place.observe(GIB, GIB)
+            sample = path.with_suffix(".sample")
+            original = sample.read_bytes()
+            with mock.patch.object(Path, "replace", side_effect=OSError("rename failed")):
+                with self.assertRaisesRegex(OSError, "rename failed"):
+                    place.observe(3 * GIB, 3 * GIB)
+            self.assertEqual(sample.read_bytes(), original)
+            self.assertIsInstance(gate.read_peak_sample(path), gate.PeakPublicationPending)
+            place.observe(GIB, GIB)
+            saved = gate.read_peak_sample(path)
+            assert isinstance(saved, gate.PeakSample)
+            self.assertEqual(saved.peak, 3 * GIB)
+            self.assertEqual(sample.stat().st_mode & 0o777, 0o644)
+
+    def test_tree_sampler_skips_incomplete_readings_until_the_next_complete_sample(self) -> None:
+        from scripts.lint.memory_test_support import admission_configuration_fixture
+
+        class SingleTreeSample(queue.QueuePlace):
+            def sample_once(self, tree: queue.ProgramTree) -> None:
+                stopped = threading.Event()
+                stopped.set()
+                self._sample(tree, stopped)
+
+        with tempfile.TemporaryDirectory(prefix="tree-sample-test-") as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            sidecar = root / "program.cgroup"
+            _ = sidecar.write_text("")
+            write_process(proc, 100, 3 * GIB, anonymous=GIB)
+            table = gate.process_table
+            with mock.patch.dict(os.environ, {"BUILDLOG_PROC": str(proc)}), \
+                 mock.patch.object(gate, "process_table", side_effect=lambda _proc=gate.PROC: table(proc)), \
+                 mock.patch.object(os, "getpgid", return_value=100):
+                for purpose, expected in ((queue.ProgramPurpose.BATCH, 5 * GIB), (queue.ProgramPurpose.RUNNER, 2 * GIB)):
+                    with self.subTest(purpose=purpose):
+                        place = SingleTreeSample(root / purpose.name, sidecar, purpose=purpose,
+                                                 configuration=admission_configuration_fixture())
+                        tree = queue.ProgramTree(100, observed={100: "100", 101: "101"})
+                        path = place.path.with_suffix(".sample")
+                        for missing in ("status", "stat"):
+                            with self.subTest(missing=missing):
+                                write_process(proc, 101, 2 * GIB, parent=100, anonymous=GIB)
+                                (proc / "101" / missing).unlink()
+                                place.sample_once(tree)
+                                self.assertFalse(path.exists())
+                        write_process(proc, 101, 2 * GIB, parent=100, anonymous=GIB)
+                        place.sample_once(tree)
+                        sample = gate.read_peak_sample(path)
+                        assert isinstance(sample, gate.PeakSample)
+                        self.assertEqual(sample.peak, expected)
+
+    def test_tree_sampler_skips_a_peak_when_a_child_starts_during_the_read(self) -> None:
+        from scripts.lint.memory_test_support import admission_configuration_fixture
+
+        class SingleTreeSample(queue.QueuePlace):
+            def sample_once(self, tree: queue.ProgramTree) -> None:
+                stopped = threading.Event()
+                stopped.set()
+                self._sample(tree, stopped)
+
+        with tempfile.TemporaryDirectory(prefix="tree-member-test-") as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            sidecar = root / "program.cgroup"
+            _ = sidecar.write_text("")
+            write_process(proc, 100, 3 * GIB, anonymous=GIB)
+            read_samples = gate.read_process_samples
+            process_table = gate.process_table
+            place = SingleTreeSample(root / "program", sidecar, configuration=admission_configuration_fixture())
+            tree = queue.ProgramTree(100, observed={100: "100"})
+            path = place.path.with_suffix(".sample")
+
+            def start_child(pids: Iterable[int], path: Path) -> dict[int, str | OSError]:
+                samples = read_samples(pids, path)
+                write_process(proc, 101, 2 * GIB, parent=100)
+                return samples
+
+            with mock.patch.dict(os.environ, {"BUILDLOG_PROC": str(proc)}), \
+                 mock.patch.object(gate, "process_table", side_effect=lambda _proc=gate.PROC: process_table(proc)), \
+                 mock.patch.object(os, "getpgid", return_value=100):
+                with mock.patch.object(gate, "read_process_samples", side_effect=start_child):
+                    place.sample_once(tree)
+                    self.assertFalse(path.exists())
+                place.sample_once(tree)
+
+            sample = gate.read_peak_sample(path)
+            assert isinstance(sample, gate.PeakSample)
+            self.assertEqual(sample.peak, 5 * GIB)
 
     def test_program_admission_carries_the_unit_override(self) -> None:
         with QueuePlaceFixture() as fixture, mock.patch.dict(os.environ, {records.BUILDLOG_UNIT: "queue-unit"}):
@@ -544,7 +669,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     self.assertEqual(process.returncode, 0)
                     self.assertEqual(output, b"private analyzer version\n")
                     self.assertEqual(place.peak_bytes, 0)
-                    self.assertFalse(place.path.with_suffix(".max").exists())
+                    self.assertFalse(place.path.with_suffix(".sample").exists())
             self.assertEqual(fixture.admission.state_text(), saved)
             self.assertFalse(fixture.admission.server.reservations)
             self.assertEqual(fixture.history(), [])
@@ -810,7 +935,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         if not fork_during_scope_read:
                             fork_and_exit()
                             self.assertIn(str(descendant), (directory / "cgroup.procs").read_text().split())
-                        self.assertFalse(place.path.with_suffix(".max").exists(), "a sample escaped the barrier")
+                        self.assertFalse(place.path.with_suffix(".sample").exists(), "a sample escaped the barrier")
                         memory = gate.reservation_memory(place.path, row, datetime.now(UTC),
                             gate.process_table(fixture.proc), fixture.proc, records.read_memory_config().policy)
                         self.assertIsInstance(memory, records.MeasuredMemory)
@@ -1716,7 +1841,9 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     self.assertEqual(named, [f"/sys/fs/cgroup{cgroup}"])
                     self.assertEqual(Path(named[0]), directory)
                     self.assertIsInstance(gate.reservation_lifetime(row, True), gate.PopulatedStepScope)
-                    self.assertEqual(int(place.path.with_suffix(".max").read_text()), 3 * GIB)
+                    sample = gate.read_peak_sample(place.path)
+                    assert isinstance(sample, gate.PeakSample)
+                    self.assertEqual(sample.peak, 3 * GIB)
                     self.assertIsNone(child.poll())
                     reservation_id = str(row.get("reservation_id", ""))
             fixture.assert_released(self, reservation_id)

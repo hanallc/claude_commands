@@ -296,8 +296,6 @@ class Readings(Protocol):
     def pressure(self, host: records.HostMemory, policy: records.AdmissionPolicy) -> records.Pressure: ...
     def build_space(self, floor: int) -> records.BuildSpaceHold | records.NoBuildSpaceHold: ...
     def compilers(self) -> list[records.StepMemory]: ...
-    def reservation(self, path: Path, row: records.Reservation, now: datetime,
-                    processes: dict[int, gate.ProcessIdentity], proc: Path, policy: records.AdmissionPolicy) -> records.StepMemory: ...
 
 
 class SystemReadings:
@@ -331,10 +329,6 @@ class SystemReadings:
 
     def compilers(self) -> list[records.StepMemory]:
         return gate.sccache_memory()
-
-    def reservation(self, path: Path, row: records.Reservation, now: datetime,
-                    processes: dict[int, gate.ProcessIdentity], proc: Path, policy: records.AdmissionPolicy) -> records.StepMemory:
-        return gate.reservation_memory(path, row, now, processes, proc, policy)
 
 
 @dataclass(frozen=True)
@@ -537,6 +531,7 @@ class ReservationRecord:
     cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     cloud_launch_seen: bool = False
+    sample_version: int = 0
 
 
 def admitted_gate_job(request: wire.AdmitRequest, proc: Path) -> StepJob | GateJobNotRecorded:
@@ -839,16 +834,16 @@ class SystemReadingPlan:
     reservations: tuple[ReservationRecord, ...]
     runs: tuple[wire.RunPlace, ...]
     waiting: bool
+    progress_captures: progress.CaptureReader | None = field(default=None, kw_only=True, compare=False, repr=False)
+    boot_id: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
 class ReservationEvidence:
-    """Physical memory and sampler observations without a policy charge."""
+    """Physical memory and progress without a policy charge."""
     memory: records.StepMemory
-    peak_samples: gate.PeakSamples | gate.PeakSamplesChanged
-    phase: test_phase.ObservedTestPhase | test_phase.UnobservedTestPhase
     scope: str
-    compiler_evidence: records.CompilerEvidence | records.CompilerEvidenceNotRecorded
+    counter: progress.ProgressCounter | progress.NoCounter
 
 
 def raw_reservation_memory(record: ReservationRecord, row: records.Reservation,
@@ -865,24 +860,11 @@ def raw_reservation_memory(record: ReservationRecord, row: records.Reservation,
     return gate.tree_memory(row["pid"], row["start_time"], processes, proc, track_compilers=track_compilers)
 
 
-def reservation_charge(evidence: ReservationEvidence, row: records.Reservation,
+def reservation_charge(evidence: ReservationEvidence, row: records.Reservation, sample: gate.PeakReading,
                        now: float, policy: records.AdmissionPolicy) -> records.StepMemory:
     """Apply the current reservation and policy to unchanged physical evidence."""
     memory = gate.step_promise(row, evidence.memory)
-    phase = gate.test_phase_history(row, memory, evidence.phase)
-    peak, history = gate.reservation_peak_history(row, evidence.peak_samples, now, policy)
-    fresh_peak = isinstance(history, records.PeakSoFar) and history.near_peak_is_fresh
-    if isinstance(history, records.PeakFileUnreadable) and peak == 0:
-        return (replace(memory, unknown_peak_promise=row["need"], peak_history=history)
-                if isinstance(memory, records.MeasuredMemory) else memory)
-    if isinstance(memory, records.MeasuredMemory):
-        if isinstance(phase, records.TestPhaseStarted) and not fresh_peak and not (
-                isinstance(history, (records.PeakDecayed, records.PeakFileUnreadable))):
-            return replace(memory, peak_history=phase)
-        return replace(memory, observed_peak=peak, peak_history=history)
-    if isinstance(memory, records.PromisedMemory):
-        return records.PromisedMemory(max(memory.bytes, peak))
-    return memory
+    return gate.reservation_peak_charge(row, memory, sample, now, policy)
 
 
 @dataclass(frozen=True)
@@ -902,6 +884,7 @@ class SystemEvidence:
     host: records.HostMemory | records.ReadingUnavailable
     pressure: records.Pressure
     compilers: tuple[records.StepMemory, ...]
+    compiler_members: gate.MemberSnapshot | gate.IncompleteRead | None
     reading_identity: object = field(default_factory=object, init=False, compare=False, repr=False)
 
     def build_run(self, pid: int) -> LiveBuildRun | NoLiveBuildRun:
@@ -924,13 +907,30 @@ def resolve_reservation_repository(row: records.Reservation, record: Reservation
         row["queue_waiter"] = {**record.queue_waiter, "repository_name": resolved_name}
 
 
-def read_system(plan: SystemReadingPlan, readings: Readings, proc: Proc, clock: Clock, *,
-                reservation_reader: Callable[[ReservationRecord, records.Reservation, gate.StepLifetime,
-                    dict[int, gate.ProcessIdentity], Path, bool], records.StepMemory] = raw_reservation_memory) -> SystemEvidence:
+def read_reservation_counter(row: records.Reservation, read_processes: Callable[[], dict[int, gate.ProcessIdentity]],
+                             captures: progress.CaptureReader | None, boot_id: str
+                             ) -> progress.ProgressCounter | progress.NoCounter:
+    sidecar = row["sidecar"]
+    counter = progress.read_counter(Path(sidecar)) if sidecar else progress.NoCounter()
+    if isinstance(counter, progress.ProgressCounter) or row["step"] == "gate" or captures is None:
+        return counter
+    if sidecar:
+        counter = captures.log_counter(progress.progress_path(Path(sidecar), "log"))
+    if isinstance(counter, progress.NoCounter) and isinstance(counter.token_wait, progress.NoTokenWait) and boot_id:
+        processes = read_processes()
+        if isinstance(processes, gate.ProcessTable) and processes.incomplete:
+            return progress.NoCounter("progress process tree is incomplete")
+        pids = gate.process_tree({row["pid"]: row["start_time"]}, processes)
+        counter = captures.counter({pid: processes[pid].start for pid in pids}, boot_id)
+    return counter
+
+
+def read_system(plan: SystemReadingPlan, readings: Readings, proc: Proc, clock: Clock) -> SystemEvidence:
     """Read operating-system evidence without access to mutable service state."""
     started_monotonic = clock.monotonic()
     now = clock.now()
     processes = proc.processes()
+    before_jobs = gate.compiler_members(proc.path) if plan.reservations else None
     compilers = tuple(readings.compilers())
     activity = ScopeActivityReader(processes, proc.path,
         tuple(LiveBuildRun(place.run.pid, place.run.start_time, place.since) for place in plan.runs))
@@ -941,37 +941,32 @@ def read_system(plan: SystemReadingPlan, readings: Readings, proc: Proc, clock: 
         live = owner_may_be_live(proc.owner_start(record.owner.pid), record.owner.start_time)
         lifetime = proc.lifetime(row, live)
         lifetimes[record.episode] = lifetime
-        path = Path(record.path)
-        before = gate.PeakSamples.read(path)
-        peak_samples: gate.PeakSamples | gate.PeakSamplesChanged = before
-        track_compilers = False
-        if row["step"] in gate.DECAYING_TEST_STEPS:
-            _, history = gate.reservation_peak_history(row, before, now, plan.config.policy)
-            track_compilers = gate.track_test_compilers(row, history)
-        memory = reservation_reader(record, row, lifetime, processes, proc.path, track_compilers)
-        if row["step"] in gate.DECAYING_TEST_STEPS:
-            peak_samples = before.after_memory_read(path)
+        track_compilers = row["step"] in gate.DECAYING_TEST_STEPS
+        progress_step = row["step"] in gate.PROGRESS_STEPS
+        counter = (read_reservation_counter(row, lambda: processes, plan.progress_captures, plan.boot_id)
+                   if progress_step else progress.NoCounter())
+        memory = raw_reservation_memory(record, row, lifetime, processes, proc.path, track_compilers)
+        if progress_step and counter != read_reservation_counter(row, lambda: processes, plan.progress_captures, plan.boot_id):
+            counter = progress.NoCounter("progress changed during memory read")
         if isinstance(memory, records.GoneMemory) and live:
             memory = records.PromisedMemory(row["need"])
-        compilers_for_step: records.CompilerEvidence | records.CompilerEvidenceNotRecorded = records.CompilerEvidenceNotRecorded()
         if isinstance(memory, records.MeasuredMemory):
             memory = replace(memory, promise=records.NoPromise(), observed_peak=0,
                              unknown_peak_promise=0, peak_history=records.NoPeakRecorded())
-            if track_compilers:
-                source = memory.anonymous_source
-                if (isinstance(source, (records.ScopeSource, records.ProcessSource))
-                        and not isinstance(source.compiler_evidence, records.CompilerEvidenceNotRecorded)):
-                    compilers_for_step = source.compiler_evidence
-                else:
-                    compilers_for_step = records.CompilerEvidenceIncomplete("memory source has no compiler evidence")
         scope = ""
         if record.sidecar:
             try:
                 scope = Path(record.sidecar).read_text().strip()
             except OSError:
                 pass
-        reservations[record.episode] = ReservationEvidence(memory, peak_samples, gate.observed_test_phase(row),
-                                                           scope, compilers_for_step)
+        reservations[record.episode] = ReservationEvidence(memory, scope, counter)
+    compiler_members: gate.MemberSnapshot | gate.IncompleteRead | None = before_jobs
+    if before_jobs is not None:
+        after_jobs = gate.compiler_members(proc.path)
+        if before_jobs != after_jobs or isinstance(before_jobs.membership_read(), gate.IncompleteRead):
+            compiler_members = gate.IncompleteRead("compiler jobs changed during reservation memory reads")
+    if plan.progress_captures is not None:
+        plan.progress_captures.end_pass()
     # Capture every scope before the loop applies current reservation ownership.
     membership = gate.ScopeMembershipPass()
     unowned = gate.unowned_slice_memory([], processes, proc.path,
@@ -1038,7 +1033,7 @@ def read_system(plan: SystemReadingPlan, readings: Readings, proc: Proc, clock: 
     return SystemEvidence(now, started_monotonic, MappingProxyType(processes),
         MappingProxyType(lifetimes), MappingProxyType(reservations), activity,
         tuple(unowned), MappingProxyType(members), MappingProxyType(scope_process_memory), MappingProxyType(workers),
-        tuple(between), host, pressure, compilers)
+        tuple(between), host, pressure, compilers, compiler_members)
 
 
 @dataclass(frozen=True)
@@ -1575,7 +1570,8 @@ class ServiceStateWrites:
     def register(self, record: ReservationRecord) -> None:
         """Check each saved or new reservation before it enters service state."""
         path = Path(record.path)
-        targets = [path, path.with_suffix(".max"), path.with_suffix(".wave"),
+        targets = [path, path.with_suffix(".sample"), path.with_suffix(".sample.pending"),
+                   path.with_suffix(".max"), path.with_suffix(".wave"),
                    path.parent / "anon_peaks.jsonl", path.parent / "queue_times.jsonl"]
         if record.sidecar:
             sidecar = Path(record.sidecar)
@@ -1770,8 +1766,10 @@ class AdmissionServer:
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
         self.decayed_test_peaks: dict[str, records.PeakDecayed] = {}
+        self.pending_runner_peaks: dict[str, gate.PeakSample] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
         self.progress_captures: progress.CaptureReader = progress.CaptureReader(capture_root)
+        self.progress_validation: progress.CaptureReader = progress.CaptureReader(capture_root)
         try:
             self.boot_id: str = boot_identity(proc.path)
         except (OSError, ValueError):
@@ -2505,7 +2503,8 @@ class AdmissionServer:
     def _reading_plan(self, config: records.MemoryConfig) -> SystemReadingPlan:
         return SystemReadingPlan(config, tuple(replace(record, queue_waiter=record.queue_waiter.copy())
             for record in self.reservations.values() if isinstance(record.place, wire.LocalPlace)),
-            tuple(self.run_places.values()), bool(self._ordered_waiters()))
+            tuple(self.run_places.values()), bool(self._ordered_waiters()),
+            progress_captures=self.progress_captures, boot_id=self.boot_id)
 
     def _lifetime(self, record: ReservationRecord) -> gate.StepLifetime:
         if isinstance(record.place, wire.CloudPlace):
@@ -2517,23 +2516,44 @@ class AdmissionServer:
             return self.system_reader.latest.lifetimes.get(record.episode, gate.LiveOwnerProcess())
         return self.proc.lifetime(reservation_row(record), self._live(record.owner))
 
+    def _capture_progress_profiles(self, evidence: SystemEvidence, cutoff: float, rank: int, share: int
+                                   ) -> dict[str, progress.ProgressProfile | progress.NoMatchingProfile]:
+        profiles: dict[str, progress.ProgressProfile | progress.NoMatchingProfile] = {}
+        for episode, record in self.reservations.items():
+            captured = evidence.reservations.get(episode)
+            if (captured is not None and isinstance(captured.memory, records.MeasuredMemory)
+                    and record.step in gate.PROGRESS_STEPS):
+                key = gate.reservation_profile_key(reservation_row(record), self.host)
+                profiles[record.reservation_id] = self.progress_history.matching(key, cutoff, rank=rank, share_percent=share)
+        return profiles
+
     def _inputs(self, config: records.MemoryConfig, profile_rank: int, profile_share: int,
                 sweep_seconds: float) -> AdmissionPassInputs:
         now = self.clock.now()
         plan = self._reading_plan(config)
         if isinstance(self.system_reader, NoSystemReader):
-            def direct_memory(record: ReservationRecord, row: records.Reservation, lifetime: gate.StepLifetime,
-                              processes: dict[int, gate.ProcessIdentity], proc: Path,
-                              _track_compilers: bool) -> records.StepMemory:
-                return (records.GoneMemory() if isinstance(lifetime, gate.EndedStep) else
-                    self.readings.reservation(Path(record.path), row, datetime.fromtimestamp(now, UTC),
-                                              processes, proc, config.policy))
-            evidence = read_system(plan, self.readings, self.proc, self.clock, reservation_reader=direct_memory)
+            evidence = read_system(plan, self.readings, self.proc, self.clock)
         else:
             self.system_reader.raise_failure()
             self.system_reader.update(plan)
             evidence = self.system_reader.latest
         self.system_evidence = evidence
+        cutoff = now - step_estimator.HISTORY_DAYS * 86400
+        if self.clock.monotonic() >= self.next_progress_sweep:
+            self.progress_history.prune(cutoff, sweep_seconds,
+                rank=profile_rank, share_percent=profile_share)
+            self.next_progress_sweep = self.clock.monotonic() + config.running_pass_seconds
+        profiles = self._capture_progress_profiles(evidence, cutoff, profile_rank, profile_share)
+        compiler_members = evidence.compiler_members
+        if isinstance(compiler_members, gate.MemberSnapshot) and compiler_members != gate.compiler_members(self.proc.path):
+            compiler_members = gate.IncompleteRead("compiler jobs changed since the reservation memory reads")
+        compilers = evidence.compilers
+        if isinstance(compiler_members, gate.IncompleteRead):
+            incomplete = records.CompilerEvidenceIncomplete(compiler_members.reason)
+            compilers = tuple(replace(item, compiler_evidence=incomplete)
+                              if isinstance(item, records.CompilerServiceMemory) else item for item in compilers)
+        else:
+            incomplete = records.CompilerEvidenceNotRecorded()
         memories: list[tuple[records.Reservation, records.StepMemory]] = []
         for episode, record in list(self.reservations.items()):
             if isinstance(record.place, wire.CloudPlace):
@@ -2548,23 +2568,36 @@ class AdmissionServer:
             if isinstance(record.run, wire.RunIdentity) and not self._run_alive(record.run):
                 row["run_origin"] = records.CallerRun(NoLiveBuildRun())
             captured = evidence.reservations.get(episode)
-            memory = (reservation_charge(captured, row, now, config.policy) if captured is not None
-                      else records.PromisedMemory(record.need))
+            if captured is None:
+                memory = records.PromisedMemory(record.need)
+            else:
+                raw = captured.memory
+                sample: gate.PeakReading = gate.MissingSample()
+                if not isinstance(raw, records.GoneMemory):
+                    legacy = record.sample_version == 0
+                    sample = gate.read_peak_sample(Path(record.path), legacy=legacy)
+                    if record.episode.startswith("uid:"):
+                        runner = (gate.read_peak_sample(Path(record.sidecar), legacy=legacy)
+                                  if record.sidecar else gate.MissingSample())
+                        use = (raw.anonymous.bytes if isinstance(raw, records.MeasuredMemory)
+                               and isinstance(raw.anonymous, records.AnonymousRunUse)
+                               and isinstance(gate.memory_completeness(raw), gate.CompleteRead) else 0)
+                        sample = self._sample_runner(record, sample, runner, use, evidence.read_at)
+                    if isinstance(sample, gate.PeakSample) and sample.sampled_at > evidence.read_at:
+                        sample = gate.IncompleteRead("peak sample follows the memory reading")
+                memory = reservation_charge(captured, row, sample, evidence.read_at, config.policy)
             if isinstance(memory, records.GoneMemory):
                 with retry_cleanup(Path(record.path)):
                     self._end(episode, record.ending if not isinstance(record.ending, NotEnding) else OwnerExited())
                 continue
-            if captured is not None and isinstance(memory, records.MeasuredMemory):
-                memory = replace(memory, compiler_evidence=captured.compiler_evidence)
+            if isinstance(incomplete, records.CompilerEvidenceIncomplete) and isinstance(memory, records.MeasuredMemory):
+                memory = replace(memory, compiler_evidence=incomplete)
             resolve_reservation_repository(row, record)
             lifetime = evidence.lifetimes.get(episode, gate.LiveOwnerProcess())
             unscoped_direct = (not record.sidecar and episode not in self.placement_requests
                                and episode in evidence.lifetimes)
             if isinstance(lifetime, gate.PopulatedStepScope) or unscoped_direct:
                 self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
-            if record.episode.startswith("uid:") and isinstance(memory, records.MeasuredMemory):
-                if isinstance(memory.anonymous, records.AnonymousRunUse):
-                    self._sample_runner(record, memory.anonymous.bytes, now)
             memories.append((row, memory))
             self._watch_scope(lifetime, episode)
         for waiting in self.waiters.values():
@@ -2581,7 +2614,7 @@ class AdmissionServer:
             pressure = gate.pressure_from_readings(pressure.full_avg10, pressure.some_avg10,
                                                   pressure.swap_used_percent, config.policy)
         readings = gate.QueueSnapshotReadings(dict(evidence.processes), {}, evidence.host,
-            pressure, self.spacing, list(evidence.compilers), policy=config.policy)
+            pressure, self.spacing, list(compilers), policy=config.policy)
         self._prune_runs()
         ranked = self._ranked_waiters()
         ordered = self._visible_queue_order(self._full_queue_order(ranked))
@@ -2620,12 +2653,7 @@ class AdmissionServer:
                         if isinstance(step.run, LiveBuildRun) and (step.run.pid, step.run.start_time) not in represented)
         if between:
             inputs = replace(inputs, running=(*inputs.running, *between))
-        if self.clock.monotonic() >= self.next_progress_sweep:
-            self.progress_history.prune(now - step_estimator.HISTORY_DAYS * 86400, sweep_seconds,
-                rank=profile_rank, share_percent=profile_share)
-            self.next_progress_sweep = self.clock.monotonic() + config.running_pass_seconds
-        local = self._progress_inputs(self._inputs_with_current_slots(inputs, ordered), evidence, config,
-                                      profile_rank, profile_share)
+        local = self._progress_inputs(self._inputs_with_current_slots(inputs, ordered), evidence, config, profiles)
         return AdmissionPassInputs(local, ordered, ranked)
 
     def _capture_test_decay(self, reservation: str, memory: records.MeasuredMemory, use: gate.AttributedStepUse,
@@ -2699,40 +2727,43 @@ class AdmissionServer:
                                   swap_bytes=max(0, memory.swap_bytes - sum(item.swap_bytes for item in (*duplicate, *scoped)))))
         return tuple(result)
 
-    def _sample_runner(self, record: ReservationRecord, use: int, now: float) -> None:
-        maximum = Path(record.path).with_suffix(".max")
-        try:
-            peak = int(maximum.read_text())
-        except (OSError, ValueError):
-            peak = 0
-        runner_peak = 0
-        if record.sidecar:
+    def _sample_runner(self, record: ReservationRecord, stored: gate.PeakReading,
+                       runner: gate.PeakReading, use: int, now: float, *, publish: bool = True) -> gate.PeakReading:
+        """Merge the captured runner record and the service peak."""
+        pending = self.pending_runner_peaks.get(record.reservation_id)
+        if isinstance(stored, gate.IncompleteRead) and not (
+                publish and pending is not None and isinstance(stored, gate.PeakPublicationPending)):
+            return stored
+        if isinstance(runner, gate.IncompleteRead):
+            return gate.IncompleteRead(runner.reason)
+        observed = gate.PeakSample(use, now, now, now)
+        candidates = (stored, pending, runner, observed)
+        sample = max((item for item in candidates if isinstance(item, gate.PeakSample)),
+                     key=lambda item: (item.peak, item.wave_at, item.sampled_at))
+        if not sample.peak:
+            return stored
+        if use * 2 >= sample.peak and now > sample.wave_at:
+            sample = replace(sample, wave_at=now, sampled_at=max(sample.sampled_at, now))
+        if publish and sample != stored:
+            self.pending_runner_peaks[record.reservation_id] = sample
             try:
-                runner_peak = int(Path(record.sidecar).with_suffix(".max").read_text())
-            except (OSError, ValueError):
-                pass
-        maximum_use = max(peak, use, runner_peak)
-        if maximum_use > peak:
-            atomic_sample(maximum, f"{maximum_use}\n")
-        wave = Path(record.path).with_suffix(".wave")
-        if use > 0 and use >= maximum_use / 2:
-            atomic_sample(wave, f"{maximum_use} {int(now)}\n")
-        elif runner_peak > 0 and runner_peak == maximum_use:
-            try:
-                sampled, at = map(int, Path(record.sidecar).with_suffix(".wave").read_text().split())
-                if sampled == maximum_use:
-                    atomic_sample(wave, f"{sampled} {at}\n")
-            except (OSError, ValueError):
-                pass
+                gate.publish_peak_sample(atomic_sample, Path(record.path), sample)
+            except OSError as error:
+                return gate.IncompleteRead(str(error))
+            _ = self.pending_runner_peaks.pop(record.reservation_id, None)
+        return sample
 
     def _progress_inputs(self, inputs: records.QueueInputs, evidence: SystemEvidence,
-                         config: records.MemoryConfig, profile_rank: int, profile_share: int) -> records.QueueInputs:
-        """Capture counters and profile samples on the service loop thread."""
-        processes = dict(evidence.processes)
+                         config: records.MemoryConfig,
+                         profiles: Mapping[str, progress.ProgressProfile | progress.NoMatchingProfile]
+                         ) -> records.QueueInputs:
+        """Apply the captured counters and record progress samples."""
+        read_processes = cache(self.proc.processes)
+        counters = {record.reservation_id: captured.counter for episode, record in self.reservations.items()
+                    if (captured := evidence.reservations.get(episode)) is not None}
         compiled = gate.compiler_job_uses(inputs.running)
-        attributed = iter(gate.attributed_step_uses(inputs, compiler_uses=compiled))
+        attributed = iter(gate.attributed_step_uses(inputs, compiler_uses=compiled.uses))
         running: list[records.RunningStep] = []
-        cutoff = inputs.now - step_estimator.HISTORY_DAYS * 86400
         for step in inputs.running:
             if not gate.running_has_reservation(step):
                 running.append(step)
@@ -2748,22 +2779,22 @@ class AdmissionServer:
             if not isinstance(memory, records.MeasuredMemory):
                 running.append(step)
                 continue
-            sidecar = Path(row["sidecar"])
-            counter = progress.read_counter(sidecar) if row["sidecar"] else progress.NoCounter()
-            if isinstance(counter, progress.NoCounter) and row["sidecar"] and row["step"] != "gate":
-                counter = self.progress_captures.log_counter(progress.progress_path(sidecar, "log"))
-            if (isinstance(counter, progress.NoCounter) and isinstance(counter.token_wait, progress.NoTokenWait)
-                    and row["step"] != "gate" and self.boot_id):
-                pids = gate.process_tree({row["pid"]: row["start_time"]}, processes)
-                counter = self.progress_captures.counter({pid: processes[pid].start for pid in pids}, self.boot_id)
+            completeness = gate.memory_completeness(memory, compiler=compiled.completeness, attributed=use.use)
+            counter = counters.get(row.get("reservation_id", ""), progress.NoCounter())
             key = gate.reservation_profile_key(row, self.host)
-            profile = self.progress_history.matching(key, cutoff, rank=profile_rank, share_percent=profile_share)
-            if row["step"] in gate.DECAYING_TEST_STEPS and "reservation_id" in row:
+            profile = profiles.get(row.get("reservation_id", ""), progress.NoMatchingProfile("no captured profile"))
+            if (isinstance(completeness, gate.CompleteRead) and row["step"] in gate.DECAYING_TEST_STEPS
+                    and "reservation_id" in row):
                 memory = self._capture_test_decay(row["reservation_id"], memory, use,
                                                   evidence.read_at, config.test_phase_margin)
-            adjusted = gate.progress_memory(row, memory, use, counter, profile, config.policy, compiling_scopes=compiled)
+            if (isinstance(counter, progress.ProgressCounter)
+                    and counter != read_reservation_counter(row, read_processes, self.progress_validation, self.boot_id)):
+                counter = progress.NoCounter("progress changed since memory read")
+            adjusted = gate.progress_memory(row, memory, use, counter, profile, config.policy,
+                                            compiling_scopes=compiled.uses, completeness=completeness)
             running.append(replace(step, measured=adjusted))
-            if use.owns_source and isinstance(use.use, records.AnonymousRunUse) and "reservation_id" in row:
+            if (use.owns_source and isinstance(use.use, records.AnonymousRunUse) and "reservation_id" in row
+                    and isinstance(completeness, gate.CompleteRead)):
                 source = memory.anonymous_source
                 if isinstance(source, records.ScopeSource):
                     reading_source: progress.ReadingSource = progress.ScopeReading(source.directory)
@@ -2779,7 +2810,7 @@ class AdmissionServer:
                     read_processes=lambda pids=pids, source=reading_source:
                         progress.PeakProcessesNotRecorded("reading source unavailable")
                         if isinstance(source, progress.ReadingSourceNotRecorded) else progress.read_processes(pids, self.proc.path))
-        self.progress_captures.end_pass()
+        self.progress_validation.end_pass()
         return replace(inputs, running=tuple(running))
 
     def run_pass(self) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
@@ -3502,7 +3533,7 @@ class AdmissionServer:
             profile.repository.key if isinstance(profile.repository, records.RepositoryIdentity) else "",
             profile.scope, step_estimator.test_package(list(request.argv)), tuple(step_estimator.test_filters(list(request.argv))),
             shape, run=request.run, place=request.place, cargo_folder=cargo_folder,
-            gate_job=admitted_gate_job(request, self.proc.path))
+            gate_job=admitted_gate_job(request, self.proc.path), sample_version=gate.PEAK_SAMPLE_VERSION)
         self.writes.register(record)
         if cloud:
             return record
@@ -3544,8 +3575,8 @@ class AdmissionServer:
                     if isinstance(slot, records.ContinuationSlot) and slot.owner == records.waiter_owner(waiting.row):
                         del self.slots[key]
                 stem = Path(admission.path)
-                reply = wire.Admitted(stem.name, admission.need, source, str(stem.with_suffix(".max")),
-                    str(stem.with_suffix(".wave")), {} if isinstance(admission.place, wire.CloudPlace)
+                sample_path = str(stem.with_suffix(".sample"))
+                reply = wire.Admitted(stem.name, admission.need, source, sample_path, sample_path, {} if isinstance(admission.place, wire.CloudPlace)
                     else gate.sampling_context(reservation_row(admission)),
                     wire.CleanupTiming(config.silence_seconds, config.reconnect_seconds))
                 self.ledger[request.episode] = ReplayEntry(reply, LiveGrant())
@@ -3590,13 +3621,14 @@ class AdmissionServer:
             self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
         ended_at = (step_estimator.epoch(record.finalization["ended_at"])
                     if isinstance(record.finalization, dict) else self.clock.now())
-        if record.episode.startswith("uid:"):
-            self._sample_runner(record, 0, ended_at)
+        path = Path(record.path)
+        legacy = record.sample_version == 0
+        sample = gate.read_peak_sample(path, legacy=legacy, strict_io=True)
+        if record.episode.startswith("uid:") and not isinstance(record.finalization, dict):
+            runner = gate.read_peak_sample(Path(record.sidecar), legacy=legacy) if record.sidecar else gate.MissingSample()
+            sample = self._sample_runner(record, sample, runner, 0, ended_at, publish=False)
         _ = self.decayed_test_peaks.pop(record.reservation_id, None)
         self.progress_history.finish(record.reservation_id, ended_at, ended_at - step_estimator.HISTORY_DAYS * 86400)
-        if record.sidecar:
-            self.progress_captures.remove(Path(record.sidecar))
-        path = Path(record.path)
         outcome, status, end_kind = finalization_outcome(ending)
         if isinstance(ending, TokenWaiting):
             row_waiter = record.queue_waiter.copy()
@@ -3610,7 +3642,8 @@ class AdmissionServer:
             intents=StateIntents(self.reservations, self._advance_build_history, episode, self.persist, self.fault,
                                 self.places, RegisteredServiceWrites(self.writes),
                                 retire_verify_grant=lambda reservation: self._finish_verify_grant(reservation, started=False)),
-            end_kind=end_kind)
+            end_kind=end_kind, sample=sample, legacy=legacy)
+        _ = self.pending_runner_peaks.pop(record.reservation_id, None)
         if ((started or not isinstance(ending, LocalGrantReturned))
                 and isinstance(record.place, wire.LocalPlace) and isinstance(record.run, wire.RunIdentity)
                 and self._run_alive(record.run)
@@ -6413,7 +6446,7 @@ def export_priority(directory: Path) -> None:
             _ = gate.finalize_reservation(Path(record.path), reservation_row(record), outcome,
                 datetime.now(UTC), status, intents=StateIntents(state.reservations,
                     advance_generation, episode, persist, _no_fault, state.places, writes),
-                end_kind=end_kind)
+                end_kind=end_kind, legacy=record.sample_version == 0)
         except Exception as error:
             raise ValueError(f"cannot finalize reservation {record.reservation_id}: {error}; service state kept") from error
     path = gate.queue_priority_path(directory)

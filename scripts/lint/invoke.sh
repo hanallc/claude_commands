@@ -242,30 +242,41 @@ buildlog_end() {
 }
 
 buildlog_sample_anon() {
-    local sidecar=$1 maximum=$2 parent=${3:-$$} scope="" line anon shmem use peak=0
-    local temporary="$maximum.tmp.${BASHPID:-$$}"
-    local near_peak="${maximum%.max}.wave" last_near_peak_at=0 sampled_at peak_published
-    local near_peak_temporary="$near_peak.tmp.${BASHPID:-$$}"
-    local phase_file=${4:-} sampling_context=${5:-} phase_context="" phase_started=null phase_peak=null
-    local phase_temporary="$phase_file.tmp.${BASHPID:-$$}" membership pid executable
-    local executables=()
-    if [[ -n "$phase_file" && -n "$sampling_context" ]]; then
-        phase_context=$(buildlog_memory_python "$BUILDLOG_RECORD" test-phase-context "$sampling_context" "${@:6}") || phase_context=""
-        if [[ "$phase_context" == \{*\} ]]; then
-            if printf '{"test_phase_peak_bytes":null,"test_phase_started_at":null,%s\n' "${phase_context#\{}" > "$phase_temporary"; then
-                mv -f "$phase_temporary" "$phase_file" || true
-            fi
-        else
-            phase_file=""
-        fi
-    else
-        phase_file=""
+    local sidecar=$1 sample=$2 parent=${3:-$$} scope="" line anon shmem use sampled_at second
+    local peak=0 peak_at=0 wave_at=0 observed_at=0 published_wave=-1 pending=0
+    local sampling_context=${4:-} phase_context="" phase_started=null recorded_start=null phase_peak=null membership pid executable
+    local temporary="$sample.pending" context_fields executables=()
+    if [[ -n "$sampling_context" ]]; then
+        phase_context=$(buildlog_memory_python "$BUILDLOG_RECORD" test-phase-context "$sampling_context" "${@:5}") || phase_context=""
+        [[ "$phase_context" == \{*\} ]] && pending=1
     fi
     while :; do
         kill -0 "$parent" 2>/dev/null || return
         if [[ -r "$sidecar" ]]; then
             IFS= read -r scope < "$sidecar" || true
             if [[ -n "$scope" && -r "$scope/memory.stat" ]]; then
+                if [[ -n "$phase_context" && "$phase_started" == null ]]; then
+                    executables=()
+                    while IFS= read -r membership; do
+                        while IFS= read -r pid; do
+                            [[ "$pid" =~ ^[0-9]+$ ]] || continue
+                            executables+=("${BUILDLOG_PROC:-/proc}/$pid/exe")
+                        done < "$membership"
+                    done < <(find "$scope" -name cgroup.procs -type f 2>/dev/null)
+                    if (( ${#executables[@]} )); then
+                        # Read all executable links with one process per sample.
+                        while IFS= read -r executable; do
+                            if [[ "$executable" =~ /deps/[^/]+$ ]]; then
+                                phase_started=$(date +%s)
+                                break
+                            fi
+                        done < <(readlink "${executables[@]}" 2>/dev/null)
+                    fi
+                    if [[ "$phase_started" != null && -n "${LINT_NEXTEST_WIDTH_FILE:-}" ]]; then
+                        buildlog_token_phase_context "$sampling_context" "${@:5}"
+                    fi
+                fi
+                # The hierarchical reading includes nested cgroups and follows the test observation.
                 anon=""
                 shmem=""
                 while IFS= read -r line; do
@@ -277,65 +288,34 @@ buildlog_sample_anon() {
                 done < "$scope/memory.stat"
                 if [[ "$anon" =~ ^[0-9]+$ && "$shmem" =~ ^[0-9]+$ ]]; then
                     use=$((10#$anon + 10#$shmem))
-                    sampled_at=$(date +%s)
-                    if [[ -n "$phase_file" ]]; then
-                        if [[ "$phase_started" == null ]]; then
-                            # memory.stat is hierarchical: one reading includes every
-                            # parallel test, even when a child uses a nested cgroup.
-                            executables=()
-                            while IFS= read -r membership; do
-                                while IFS= read -r pid; do
-                                    [[ "$pid" =~ ^[0-9]+$ ]] || continue
-                                    executables+=("${BUILDLOG_PROC:-/proc}/$pid/exe")
-                                done < "$membership"
-                            done < <(find "$scope" -name cgroup.procs -type f 2>/dev/null)
-                            if (( ${#executables[@]} )); then
-                                # One readlink process per tick, rather than one per
-                                # compiler in a wide compilation before tests begin.
-                                while IFS= read -r executable; do
-                                    if [[ "$executable" =~ /deps/[^/]+$ ]]; then
-                                        phase_started=$sampled_at
-                                        break
-                                    fi
-                                done < <(readlink "${executables[@]}" 2>/dev/null)
-                            fi
-                            # nextest_tokens.py wrote its width before the tests started.
-                            if [[ "$phase_started" != null && -n "${LINT_NEXTEST_WIDTH_FILE:-}" ]]; then
-                                buildlog_token_phase_context "$sampling_context" "${@:6}"
-                            fi
-                        fi
-                        if [[ "$phase_started" != null ]]; then
-                            if [[ "$phase_peak" == null ]] || (( use > phase_peak )); then
-                                if printf '{"test_phase_peak_bytes":%s,"test_phase_started_at":%s,%s\n' \
-                                    "$use" "$phase_started" "${phase_context#\{}" > "$phase_temporary" \
-                                    && mv -f "$phase_temporary" "$phase_file"; then
-                                    phase_peak=$use
-                                else
-                                    rm -f "$phase_temporary" || true
-                                fi
-                            fi
-                        fi
-                    fi
-                    peak_published=0
+                    sampled_at=$(date +%s.%N)
+                    second=${sampled_at%%.*}
                     if (( use > peak )); then
-                        if printf '%s\n' "$use" > "$temporary" && mv -f "$temporary" "$maximum"; then
-                            peak=$use
-                            peak_published=1
-                        else
-                            rm -f "$temporary" || true
-                        fi
+                        peak=$use peak_at=$second wave_at=$second observed_at=$sampled_at pending=1
+                    elif (( peak > 0 && use * 2 >= peak && second > wave_at
+                            && (pending || second - published_wave >= 60) )); then
+                        wave_at=$second observed_at=$sampled_at pending=1
                     fi
-                    if (( peak_published || (use * 2 >= peak && sampled_at - last_near_peak_at >= 60) )); then
-                        # Pair the time with the published peak; an old pair cannot decay a new peak.
-                        if printf '%s %s\n' "$peak" "$sampled_at" > "$near_peak_temporary" && mv -f "$near_peak_temporary" "$near_peak"; then
-                            last_near_peak_at=$sampled_at
-                        else
-                            rm -f "$near_peak_temporary" || true
-                        fi
+                    if [[ "$phase_started" != null ]] && { [[ "$phase_peak" == null ]] || (( use > phase_peak )); }; then
+                        phase_peak=$use recorded_start=$phase_started observed_at=$sampled_at pending=1
                     fi
                 fi
             fi
         fi
+        if (( pending )); then
+            context_fields=""
+            if [[ "$phase_context" == \{?*\} ]]; then
+                context_fields=",${phase_context:1:-1}"
+            fi
+            # Mark the old record before an attempt to create the staging file.
+            if { [[ ! -e "$sample" ]] || touch -c -m -d @0 -- "$sample"; } &&
+                printf '{"version":1,"peak_bytes":%s,"peak_at":%s,"wave_at":%s,"sampled_at":%s,"test_phase_peak_bytes":%s,"test_phase_started_at":%s%s}\n' \
+                "$peak" "$peak_at" "$wave_at" "$observed_at" "$phase_peak" "$recorded_start" "$context_fields" \
+                > "$temporary" && mv -f "$temporary" "$sample"; then
+                published_wave=$wave_at pending=0
+            fi
+        fi
+        [[ -n "$sidecar" ]] || return "$((published_wave < 0))"
         sleep 1
     done
 }
@@ -358,6 +338,16 @@ buildlog_finish_memory() {
         wait "$sampler_pid" 2>/dev/null || true
     fi
     buildlog_release_memory "$status"
+    if [[ -n "$sampler_pid" ]]; then
+        local sample="$BUILDLOG_TEST_PHASE_FILE" modified
+        if [[ -e "$sample.pending" || -L "$sample.pending" ]] ||
+            ! modified=$(stat -c %Y -- "$sample" 2>/dev/null) || [[ "$modified" == 0 ]]; then
+            if ! buildlog_sample_anon "" "$sample" "$BASHPID" "$BUILDLOG_MEM_SAMPLING_CONTEXT" "${@:3}"; then
+                rm -f -- "$sample" "$sample.pending" || true
+                BUILDLOG_TEST_PHASE_FILE=""
+            fi
+        fi
+    fi
     if [[ -n "${BUILDLOG_PEAK:-}" ]]; then
         rm -f "$BUILDLOG_PEAK.cgroup" || true
     fi
@@ -476,9 +466,10 @@ run_step_attempt() {
     local LINT_PREBUILD_PREFIX=()
     if [[ "${1:-}" == cargo && "${2:-}" == nextest && "${3:-}" == run ]]; then lint_prebuild_prefix; fi
     if [[ -n "${BUILDLOG_MEM_RESERVATION:-}" && -n "${BUILDLOG_PEAK:-}" ]]; then
-        BUILDLOG_TEST_PHASE_FILE="$BUILDLOG_PEAK.test-phase.json"
-        buildlog_sample_anon "$BUILDLOG_PEAK.cgroup" "$BUILDLOG_MEM_MAX_PATH" "$parent_pid" \
-            "$BUILDLOG_TEST_PHASE_FILE" "$BUILDLOG_MEM_SAMPLING_CONTEXT" "$@" &
+        BUILDLOG_TEST_PHASE_FILE="${BUILDLOG_MEM_MAX_PATH%.max}"
+        BUILDLOG_TEST_PHASE_FILE="${BUILDLOG_TEST_PHASE_FILE%.sample}.sample"
+        buildlog_sample_anon "$BUILDLOG_PEAK.cgroup" "$BUILDLOG_TEST_PHASE_FILE" "$parent_pid" \
+            "$BUILDLOG_MEM_SAMPLING_CONTEXT" "$@" &
         sampler_pid=$!
     fi
     if [[ -n "${BUILDLOG_START:-}" ]]; then
@@ -514,7 +505,7 @@ run_step_attempt() {
         nextest_token_width "$LINT_NEXTEST_WIDTH_FILE"
         [[ -z "$LINT_NEXTEST_TOKEN_WIDTH" ]] || set -- "${@:1:4}" "$LINT_NEXTEST_TOKEN_WIDTH" "${@:6}"
     fi
-    buildlog_finish_memory "$status" "$sampler_pid"
+    buildlog_finish_memory "$status" "$sampler_pid" "$@"
     if [[ -n "${BUILDLOG_PEAK:-}" ]]; then
         rm -f -- "$BUILDLOG_PEAK.progress.log"
     fi

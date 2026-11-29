@@ -53,7 +53,7 @@ from scripts.lib import conf
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 from scripts.message import session_send
 from scripts.production import staff
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -65,11 +65,22 @@ from scripts.build_queue import admission_code, queue_snapshot, queue_view, head
 from scripts.build_queue import admission_records as records, progress_profile as progress, step_estimator
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
+from scripts.build_queue.admission_test_support import FixedSystemReader as FixedSystemReader
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted
 
 
 def setUpModule() -> None:
     forbid_real_sender()
+
+
+def write_peak(fixture: AdmissionFixture, grant: wire.Admitted, peak: int = 8 * GIB, *,
+               phase: test_phase.ObservedTestPhase | None = None, wave_age: int = 0,
+               buildlog: bool = False) -> None:
+    now = fixture.clock.now()
+    at = now - wave_age
+    sample = gate.PeakSample(peak, at, at, now, phase or test_phase.UnobservedTestPhase(),
+                             buildlog_reservation=grant.reservation if buildlog else "")
+    gate.publish_peak_sample(atomic_sample, Path(grant.max_path), sample)
 
 
 class PlacementStatusTests(unittest.TestCase):
@@ -1934,26 +1945,6 @@ class SwapInReadingsTests(unittest.TestCase):
                         self.assertIn(str(path), reading.reason)
 
 
-class FixedSystemReader:
-    """Publish private evidence without an operating-system reader."""
-    def __init__(self, latest: service.SystemEvidence) -> None:
-        self.latest: service.SystemEvidence = latest
-        self.plans: list[service.SystemReadingPlan] = []
-        self.requests: int = 0
-
-    def update(self, plan: service.SystemReadingPlan) -> None:
-        self.plans.append(plan)
-
-    def request_read(self) -> None:
-        self.requests += 1
-
-    def raise_failure(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-
 class ReferenceActivityReader(ScopeActivityReader):
     """Keep the original ancestry traversal as an independent test reference."""
 
@@ -2330,9 +2321,7 @@ class ReplyPublicationTests(unittest.TestCase):
             request = fixture.request(need=8 * GIB)
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 8 * GIB)
-            record = fixture.server.reservations[request.episode]
-            _ = Path(record.path).with_suffix(".wave").write_text(f"{8 * GIB} {int(fixture.clock.now())}\n")
+            write_peak(fixture, grant, 8 * GIB)
             fixture.clock.advance(10)
             server = fixture.server
             _ = server.run_pass()
@@ -2360,12 +2349,8 @@ class ReplyPublicationTests(unittest.TestCase):
             old_need = records.TestPhaseNeed(GIB, 1, 8, 8, "same_width", 1.0)
             record = replace(server.reservations[request.episode], test_phase_need=old_need)
             server.reservations[request.episode] = record
-            phase = gate.test_phase_path(service.reservation_row(record))
-            assert isinstance(phase, Path)
-            _ = phase.write_text(wire.encode_record({"test_phase_peak_bytes": GIB,
-                "test_phase_started_at": fixture.clock.now(), "test_threads": 8,
-                "call_id": "call-1", "test_scope": "full", "repo_identity": "fixture",
-                "package": "", "filters": []}))
+            write_peak(fixture, grant, grant.need, phase=test_phase.ObservedTestPhase(GIB, fixture.clock.now()),
+                       wave_age=10)
             _ = server.run_pass()
             evidence = server.system_evidence
             assert isinstance(evidence, service.SystemEvidence)
@@ -2456,7 +2441,7 @@ class ReplyPublicationTests(unittest.TestCase):
             request = fixture.request(need=8 * GIB)
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 8 * GIB)
+            write_peak(fixture, grant, 8 * GIB)
             config = fixture.server.last_usable_configuration
             assert isinstance(config, records.MemoryConfig)
             record = fixture.server.reservations[request.episode]
@@ -2471,21 +2456,20 @@ class ReplyPublicationTests(unittest.TestCase):
             self.assertEqual(memory.observed_peak, 0)
             self.assertEqual(reading.started_monotonic, fixture.clock.monotonic())
             self.assertEqual(service.reservation_charge(reading.reservations[request.episode],
-                service.reservation_row(record), fixture.clock.now(), config.policy),
+                service.reservation_row(record), gate.read_peak_sample(Path(record.path)), fixture.clock.now(), config.policy),
                 gate.reservation_memory(Path(record.path), service.reservation_row(record),
                     datetime.fromtimestamp(fixture.clock.now()), fixture.proc.processes(), fixture.proc.path, config.policy))
 
-    def test_only_decayed_tests_take_compiler_snapshots(self) -> None:
+    def test_compiler_snapshots_bracket_reservation_and_test_tree_reads(self) -> None:
         for step, decayed, scans, snapshots in (
-            ("build", True, 1, 0),
-            ("merge-gate", False, 1, 0),
-            ("merge-gate", True, 3, 2),
+            ("build", True, 2, 2),
+            ("merge-gate", False, 3, 4),
+            ("merge-gate", True, 3, 4),
         ):
             with self.subTest(step=step, decayed=decayed), AdmissionFixture() as fixture:
                 request = fixture.request(step=step)
                 grant = only_admitted(fixture.server.handle_request(request))
-                fixture.scoped_peak(grant, grant.need)
-                _ = Path(grant.wave_path).write_text(f"{grant.need} {int(fixture.clock.now())}\n")
+                write_peak(fixture, grant, grant.need)
                 record = fixture.server.reservations[request.episode]
                 config = fixture.server.last_usable_configuration
                 assert isinstance(config, records.MemoryConfig)
@@ -2691,6 +2675,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 record = fixture.server.reservations[request.episode]
                 path = Path(record.path)
                 self.assertEqual(sum(path in paths for paths in calls), 1)
+                self.assertTrue(any(path.with_suffix(".sample") in paths for paths in calls))
                 self.assertTrue(any(path.with_suffix(".max") in paths for paths in calls))
                 self.assertTrue(any(path.with_suffix(".wave") in paths for paths in calls))
                 self.assertTrue(any(Path(record.sidecar) in paths for paths in calls))
@@ -2805,7 +2790,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 _ = sample.write_text("")
             request = replace(fixture.service_request(), sidecar=str(sidecar))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant)
+            write_peak(fixture, grant)
             folder.chmod(0o555)
             try:
                 reply, = fixture.server.handle_request(wire.ReleaseRequest("read-only-release", grant.reservation, 0))
@@ -2994,7 +2979,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             self.assertIsInstance(waiting, wire.Wait)
             before = fixture.server.waiters[second.episode].row.copy()
             generation = fixture.server.build_history_generation
-            fixture.scoped_peak(first_grant, 16 * GIB)
+            write_peak(fixture, first_grant, 16 * GIB)
             self.assertEqual(fixture.server.handle_request(
                 wire.ReleaseRequest("failed-runner", first_grant.reservation, 137)), [wire.Ok()])
             self.assertFalse(fixture.server.slots)
@@ -5047,7 +5032,7 @@ class QueueLifecycleTests(unittest.TestCase):
                 request = fixture.request()
                 request = replace(request, sidecar=str(fixture.scope(request.owner)))
                 grant = only_admitted(fixture.server.handle_request(request))
-                fixture.scoped_peak(grant)
+                write_peak(fixture, grant)
                 fixture.clock.advance(2)
                 token = wire.TokenWaitRequest("token-crash", grant.reservation)
                 fixture.fault.stage = boundary
@@ -5083,7 +5068,7 @@ class QueueLifecycleTests(unittest.TestCase):
                     request = replace(request, sidecar=str(fixture.scope(request.owner)))
                 grant = only_admitted(fixture.server.handle_request(request))
                 if sampled:
-                    fixture.scoped_peak(grant, 2 * GIB)
+                    write_peak(fixture, grant, 2 * GIB)
                 fixture.clock.advance(5)
                 ended_at = fixture.clock.now()
                 release = wire.ReleaseRequest("end-crash", grant.reservation, 137)
@@ -5853,7 +5838,7 @@ class ServiceTests(unittest.TestCase):
                 request = replace(request, sidecar=str(sidecar))
                 with fixture.loop_turn():
                     grant = only_admitted(fixture.server.handle_request(request))
-                    fixture.scoped_peak(grant)
+                    write_peak(fixture, grant)
                     fixture.proc.kill(request.owner)
                     (fixture.proc.path / str(request.owner.pid) / "stat").unlink()
                     if stage != "memory reading":
@@ -6036,14 +6021,8 @@ class ServiceTests(unittest.TestCase):
             request = fixture.request(need=11 * GIB)
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 3 * GIB)
-            record = fixture.server.reservations[request.episode]
-            phase = gate.test_phase_path(service.reservation_row(record))
-            assert isinstance(phase, Path)
-            _ = phase.write_text(wire.encode_record({"test_phase_peak_bytes": 3 * GIB,
-                "test_phase_started_at": fixture.clock.now(), "test_threads": 4,
-                "call_id": "call-1", "test_scope": "full", "repo_identity": "fixture",
-                "package": "", "filters": []}))
+            write_peak(fixture, grant, 3 * GIB, phase=test_phase.ObservedTestPhase(3 * GIB, fixture.clock.now()),
+                       wave_age=10)
             self.assertEqual(fixture.server.handle_request(wire.WidthRequest("width", grant.reservation, 4)), [wire.Ok()])
             changed = fixture.server.reservations[request.episode]
             self.assertEqual(changed.need, 11 * GIB)
@@ -6567,7 +6546,7 @@ class ServiceTests(unittest.TestCase):
                 request = fixture.request()
                 request = replace(request, sidecar=str(fixture.scope(request.owner)))
                 granted = only_admitted(fixture.server.handle_request(request))
-                fixture.scoped_peak(granted)
+                write_peak(fixture, granted)
                 record = fixture.server.reservations[request.episode]
                 release = wire.ReleaseRequest("release-crashed", granted.reservation, 137)
                 if boundary == "after_finalization_intent":
@@ -6610,7 +6589,7 @@ class ServiceTests(unittest.TestCase):
             request = fixture.request()
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 9 * GIB)
+            write_peak(fixture, grant, 9 * GIB)
             history = fixture.state_dir / "anon_peaks.jsonl"
             store.append_line(history, {"reservation_id": "earlier"})
             scanned = AssertionError("normal release scanned history")
@@ -6627,7 +6606,7 @@ class ServiceTests(unittest.TestCase):
             request = fixture.request()
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 9 * GIB)
+            write_peak(fixture, grant, 9 * GIB)
             history = fixture.state_dir / "anon_peaks.jsonl"
             store.append_line(history, {"reservation_id": "earlier"})
             offset = history.stat().st_size
@@ -6780,13 +6759,12 @@ class ServiceTests(unittest.TestCase):
                 # Allow lifecycle reads only for the fixture scope.
                 if path not in (scope / "cgroup.procs", scope / "cgroup.events"):
                     guard(path)
-            def supplied_scope_memory(_path: Path, row: records.Reservation, _now: object,
-                                      _processes: object, _proc: Path, policy: records.AdmissionPolicy) -> records.StepMemory:
-                _ = policy
-                lifetime = fixture.proc.lifetime(row, fixture.proc.owner_start(owner.pid) == service.LiveOwnerIdentity(owner.start_time))
+            def supplied_scope_memory(_record: service.ReservationRecord, _row: records.Reservation,
+                                      lifetime: gate.StepLifetime, _processes: object, _proc: Path,
+                                      _track_compilers: bool) -> records.StepMemory:
                 return records.GoneMemory() if isinstance(lifetime, gate.EndedStep) else records.MeasuredMemory(GIB)
             with mock.patch.object(gate, "check_memory_reading", side_effect=membership_only), \
-                 mock.patch.object(fixture.readings, "reservation", side_effect=supplied_scope_memory):
+                 mock.patch.object(service, "raw_reservation_memory", side_effect=supplied_scope_memory):
                 _ = only_admitted(fixture.server.handle_request(request))
                 _ = fixture.server.run_pass()
                 descriptor = os.pidfd_open(owner.pid)
@@ -7092,7 +7070,7 @@ class CutoverServiceTests(unittest.TestCase):
                 request = replace(request, sidecar=str(fixture.scope(request.owner)))
                 granted = only_admitted(fixture.server.handle_request(request))
                 record = fixture.server.reservations[request.episode]
-                fixture.scoped_peak(granted, 10 * GIB)
+                write_peak(fixture, granted, 10 * GIB)
                 release = wire.ReleaseRequest("once", granted.reservation, status)
                 self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
                 self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
@@ -7116,7 +7094,7 @@ class CutoverServiceTests(unittest.TestCase):
                 ids.append(grant.reservation)
                 record = fixture.server.reservations[request.episode]
                 self.assertEqual(record.shape, build_shape(list(argv)).key)
-                fixture.scoped_peak(grant, (10 + index) * GIB)
+                write_peak(fixture, grant, (10 + index) * GIB)
                 release = wire.ReleaseRequest(f"release-{index}", grant.reservation, 0)
                 self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
                 self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
@@ -7135,7 +7113,7 @@ class CutoverServiceTests(unittest.TestCase):
                 request = replace(request, sidecar=str(fixture.scope(request.owner)),
                     profile=replace(request.profile, worktree="build-Δ"))
                 grant = only_admitted(fixture.server.handle_request(request))
-                fixture.scoped_peak(grant, 15 * GIB)
+                write_peak(fixture, grant, 15 * GIB)
                 release = wire.ReleaseRequest("stopped-release", grant.reservation, 137)
                 with stop_history_append(store, tail):
                     with self.assertRaisesRegex(OSError, "injected stop"):
@@ -7155,7 +7133,7 @@ class CutoverServiceTests(unittest.TestCase):
             request = fixture.request()
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 14 * GIB)
+            write_peak(fixture, grant, 14 * GIB)
             fixture.fault.stage = "after_finalization_intent"
             with self.assertRaises(InjectedCrash):
                 _ = fixture.server.handle_request(wire.ReleaseRequest("stop", grant.reservation, 137))
@@ -7165,21 +7143,91 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertEqual((row["outcome"], row["anon_peak_bytes"]), ("killed", 14 * GIB))
             self.assertFalse(fixture.server.reservations)
 
+    def test_finalization_records_one_complete_peak_and_phase(self) -> None:
+        for writer in ("record", "incomplete", "legacy"):
+            with self.subTest(writer=writer), AdmissionFixture() as fixture:
+                server = fixture.server
+                request = fixture.request()
+                request = replace(request, sidecar=str(fixture.scope(request.owner)))
+                grant = only_admitted(server.handle_request(request))
+                path = Path(grant.max_path)
+                _ = path.with_suffix(".max").write_text(str(GIB))
+                now = fixture.clock.now()
+                if writer == "record":
+                    write_peak(fixture, grant, 9 * GIB, phase=test_phase.ObservedTestPhase(3 * GIB, now), buildlog=True)
+                elif writer == "incomplete":
+                    _ = path.write_text("{")
+                else:
+                    server.reservations[request.episode] = replace(server.reservations[request.episode], sample_version=0)
+                read_record = gate.read_peak_record
+                reads: list[Path] = []
+
+                def read_sample(target: Path) -> str | gate.PeakPublicationPending:
+                    if target == path:
+                        reads.append(target)
+                    return read_record(target)
+
+                with mock.patch.object(gate, "read_peak_record", read_sample):
+                    self.assertEqual(server.handle_request(wire.ReleaseRequest("finish", grant.reservation, 0)),
+                                     [wire.Ok()])
+                self.assertEqual(reads, [path])
+                history = fixture.history()
+                if writer == "incomplete":
+                    self.assertEqual(history, [])
+                else:
+                    row, = history
+                    if writer == "record":
+                        self.assertEqual((row["anon_peak_bytes"], row["test_phase_peak_bytes"],
+                                          row["test_phase_started_at"]), (9 * GIB, 3 * GIB, now))
+                    else:
+                        self.assertEqual(row["anon_peak_bytes"], GIB)
+                if writer == "record":
+                    from scripts.buildlog import record as buildlog_record
+
+                    phase = buildlog_record.read_test_phase(path)
+                    assert isinstance(phase, buildlog_record.ReservedTestPhaseRecord)
+                    self.assertEqual(phase.reservation_id, grant.reservation)
+                    self.assertEqual(phase.window, test_phase.ObservedTestPhase(3 * GIB, now))
+                else:
+                    self.assertFalse(path.exists())
+
+    def test_finalization_rejects_an_incomplete_runner_sample(self) -> None:
+        for runner_state in ("maximum only", "publication pending", "complete"):
+            with self.subTest(runner_state=runner_state), AdmissionFixture() as fixture:
+                request = fixture.request(step="build", episode=f"uid:{os.getuid()}:sample-on-release")
+                sidecar = fixture.scope(request.owner)
+                grant = only_admitted(fixture.server.handle_request(replace(request, sidecar=str(sidecar))))
+                write_peak(fixture, grant, 5 * GIB)
+                runner = gate.PeakSample(9 * GIB, fixture.clock.now(), fixture.clock.now(), fixture.clock.now())
+                if runner_state == "maximum only":
+                    _ = sidecar.with_suffix(".max").write_text(str(runner.peak))
+                else:
+                    gate.publish_peak_sample(atomic_sample, sidecar, runner)
+                    if runner_state == "publication pending":
+                        _ = sidecar.with_suffix(".sample.pending").write_text("{")
+                self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("finish", grant.reservation, 0)),
+                                 [wire.Ok()])
+                self.assertFalse(Path(grant.max_path).exists())
+                if runner_state == "complete":
+                    row, = fixture.history()
+                    self.assertEqual(row["anon_peak_bytes"], runner.peak)
+                else:
+                    self.assertEqual(fixture.history(), [])
+
     def test_peak_read_error_keeps_all_sampler_evidence_for_retry(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request()
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 14 * GIB)
-            _ = Path(grant.wave_path).write_text(f"{14 * GIB} {fixture.clock.now()}")
-            paths = (Path(grant.max_path), Path(grant.wave_path), Path(request.sidecar))
+            write_peak(fixture, grant, 14 * GIB)
+            paths = (Path(grant.max_path), Path(request.sidecar))
             before = {path: path.read_bytes() for path in paths}
-            read = Path.read_text
-            def fail_peak(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            read = gate.read_peak_record
+            def fail_peak(path: Path) -> str | gate.PeakPublicationPending:
                 if path == Path(grant.max_path):
                     raise PermissionError("the peak is unreadable")
-                return read(path, encoding=encoding, errors=errors)
-            with mock.patch.object(Path, "read_text", fail_peak):
+                return read(path)
+            with mock.patch.object(gate, "read_peak_record", fail_peak):
                 with self.assertRaisesRegex(PermissionError, "peak is unreadable"):
                     _ = fixture.server.handle_request(wire.ReleaseRequest("retry", grant.reservation, 0))
             self.assertEqual({path: path.read_bytes() for path in paths}, before)
@@ -7190,12 +7238,12 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertFalse(fixture.server.reservations)
 
     def test_cleanup_retries_after_each_sampler_file_removal_without_duplicate_history(self) -> None:
-        for suffix in (".max", ".wave", ".cgroup"):
+        for suffix in (".sample", ".cgroup"):
             with self.subTest(suffix=suffix), AdmissionFixture() as fixture:
                 request = fixture.request()
                 request = replace(request, sidecar=str(fixture.scope(request.owner)))
                 grant = only_admitted(fixture.server.handle_request(request))
-                fixture.scoped_peak(grant)
+                write_peak(fixture, grant)
                 stop = Path(request.sidecar) if suffix == ".cgroup" else Path(grant.max_path).with_suffix(suffix)
                 unlink = Path.unlink
                 def stop_after_removal(path: Path, missing_ok: bool = False) -> None:
@@ -7209,13 +7257,13 @@ class CutoverServiceTests(unittest.TestCase):
                 fixture.restart()
                 self.assertEqual(len(fixture.history()), 1)
                 self.assertFalse(fixture.server.reservations)
-                for path in (Path(grant.max_path), Path(grant.wave_path), Path(request.sidecar)):
+                for path in (Path(grant.max_path), Path(request.sidecar)):
                     self.assertFalse(path.exists(), str(path))
 
     def test_unscoped_release_writes_no_peak_history(self) -> None:
         with AdmissionFixture() as fixture:
             grant = only_admitted(fixture.server.handle_request(fixture.request()))
-            _ = Path(grant.max_path).write_text(str(14 * GIB))
+            write_peak(fixture, grant, 14 * GIB)
             self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("unscoped", grant.reservation, 0)), [wire.Ok()])
             self.assertFalse(fixture.history())
             self.assertFalse(Path(grant.max_path).exists())
@@ -7254,7 +7302,7 @@ class CutoverServiceTests(unittest.TestCase):
             request = fixture.request(step="gate", need=8 * GIB)
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 8 * GIB)
+            write_peak(fixture, grant, 8 * GIB)
             pressure = Path(os.environ["BUILDLOG_MEMORY_PRESSURE"])
             fixture.free(0)
             fixture.hold_starts()
@@ -7288,7 +7336,7 @@ class CutoverServiceTests(unittest.TestCase):
             room = reading.reading.explanation.room
             assert isinstance(room, records.MemoryRoom)
             self.assertEqual((room.kept, room.used), (4 * GIB, 8 * GIB))
-            fixture.scoped_peak(grant, 8 * GIB)
+            write_peak(fixture, grant, 8 * GIB)
             self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("end-ramp", grant.reservation, 7)), [wire.Ok()])
             row, = fixture.history()
             self.assertEqual((row["anon_peak_bytes"], row["status"], row["test_threads"], row["call_id"]),
@@ -7503,7 +7551,7 @@ class CutoverServiceTests(unittest.TestCase):
             request = fixture.request()
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant)
+            write_peak(fixture, grant)
             def crash_after_removal(stage: str) -> None:
                 if stage != "after_state_write":
                     return
@@ -7566,7 +7614,7 @@ class CutoverServiceTests(unittest.TestCase):
             first = fixture.request()
             first = replace(first, sidecar=str(fixture.scope(first.owner)))
             grant = only_admitted(fixture.server.handle_request(first))
-            fixture.scoped_peak(grant)
+            write_peak(fixture, grant)
             before, = fixture.server.places.values()
             mutation = wire.TokenWaitRequest("token-once", grant.reservation)
             fixture.fault.stage = "after_state_write"
@@ -7619,7 +7667,7 @@ class CutoverServiceTests(unittest.TestCase):
                 sidecar=str(fixture.scope(owner_request.owner)))
             grant = only_admitted(fixture.server.handle_request(owner_request))
             peak = int(15.76 * GIB)
-            fixture.scoped_peak(grant, peak)
+            write_peak(fixture, grant, peak)
             fixture.allow_next_start()
             blocker = fixture.request(need=GIB // 8, step="check",
                 owner=fixture.proc.spawn(used=GIB // 8))
@@ -7695,7 +7743,7 @@ class CutoverServiceTests(unittest.TestCase):
             owner = self.build_history_request(fixture)
             owner = replace(owner, sidecar=str(fixture.scope(owner.owner)))
             grant = only_admitted(fixture.server.handle_request(owner))
-            fixture.scoped_peak(grant, 16 * GIB)
+            write_peak(fixture, grant, 16 * GIB)
             fixture.clock.epoch = 1050
             stale = self.build_history_request(fixture)
             self.assertNotIn(stale.episode, fixture.server.waiters)
@@ -7755,7 +7803,7 @@ class CutoverServiceTests(unittest.TestCase):
                         owner = self.build_history_request(fixture)
                         owner = replace(owner, sidecar=str(fixture.scope(owner.owner)))
                         grant = only_admitted(fixture.server.handle_request(owner))
-                        fixture.scoped_peak(grant, 16 * GIB)
+                        write_peak(fixture, grant, 16 * GIB)
                         _ = fixture.server.handle_request(wire.ReleaseRequest("advance-before-launch", grant.reservation, 137))
                     fixture.free(18 * GIB)
                     request: wire.AdmitRequest | wire.LaunchRequest = stale
@@ -7773,7 +7821,7 @@ class CutoverServiceTests(unittest.TestCase):
             owner = self.build_history_request(fixture)
             owner = replace(owner, sidecar=str(fixture.scope(owner.owner)))
             grant = only_admitted(fixture.server.handle_request(owner))
-            fixture.scoped_peak(grant, 16 * GIB)
+            write_peak(fixture, grant, 16 * GIB)
             stale = self.build_history_request(fixture)
             _ = fixture.server.handle_request(wire.ReleaseRequest("peak-before-refresh", grant.reservation, 137))
             fixture.free(18 * GIB)
@@ -7804,7 +7852,7 @@ class CutoverServiceTests(unittest.TestCase):
             owner = self.build_history_request(fixture)
             owner = replace(owner, sidecar=str(fixture.scope(owner.owner)))
             grant = only_admitted(fixture.server.handle_request(owner))
-            fixture.scoped_peak(grant, 16 * GIB)
+            write_peak(fixture, grant, 16 * GIB)
             release = wire.ReleaseRequest("retry-published-row", grant.reservation, 137)
             with mock.patch.object(service.StateIntents, "published", side_effect=OSError("generation save failed")):
                 with self.assertRaisesRegex(OSError, "generation save failed"):
@@ -7830,7 +7878,7 @@ class CutoverServiceTests(unittest.TestCase):
             owner = replace(owner, sidecar=str(fixture.scope(owner.owner)))
             profile = owner.profile
             grant = only_admitted(fixture.server.handle_request(owner))
-            fixture.scoped_peak(grant, 16 * GIB)
+            write_peak(fixture, grant, 16 * GIB)
             fixture.free(0)
             fixture.hold_starts()
             age = records.read_memory_config().policy.timing.estimate_refresh_seconds + 1
@@ -7863,7 +7911,7 @@ class CutoverServiceTests(unittest.TestCase):
                 owner = self.build_history_request(fixture)
                 owner = replace(owner, sidecar=str(fixture.scope(owner.owner)))
                 grant = only_admitted(fixture.server.handle_request(owner))
-                fixture.scoped_peak(grant, 16 * GIB)
+                write_peak(fixture, grant, 16 * GIB)
                 fixture.clock.epoch = 1010
                 fixture.fault.stage = "after_finalization_intent"
                 with self.assertRaises(InjectedCrash):
@@ -7936,7 +7984,7 @@ class CutoverServiceTests(unittest.TestCase):
             request = fixture.request(step="build")
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 16 * GIB)
+            write_peak(fixture, grant, 16 * GIB)
             fixture.fault.stage = "after_finalization_intent"
             with self.assertRaises(InjectedCrash):
                 _ = fixture.server.handle_request(wire.ReleaseRequest("unfinished-export", grant.reservation, 137))
@@ -7967,7 +8015,7 @@ class CutoverServiceTests(unittest.TestCase):
             request = fixture.request(step="build")
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 16 * GIB)
+            write_peak(fixture, grant, 16 * GIB)
             fixture.fault.stage = "after_finalization_intent"
             with self.assertRaises(InjectedCrash):
                 _ = fixture.server.handle_request(wire.ReleaseRequest("failed-export", grant.reservation, 137))
@@ -8105,15 +8153,9 @@ class CutoverServiceTests(unittest.TestCase):
         record = replace(fixture.server.reservations[request.episode], test_phase_need=need)
         fixture.server.reservations[request.episode] = record
         fixture.server.persist()
-        fixture.scoped_peak(grant, 11 * GIB)
-        phase = gate.test_phase_path(service.reservation_row(record))
-        assert isinstance(phase, Path)
-        fields: dict[str, object] = {"test_phase_peak_bytes": 3 * GIB,
-            "test_phase_started_at": fixture.clock.now() - 30, "test_threads": 8,
-            "call_id": "call-1", "test_scope": "full", "repo_identity": "fixture",
-            "package": "", "filters": []}
-        _ = phase.write_text(wire.encode_record(fields))
-        return request, grant, phase, need
+        write_peak(fixture, grant, 11 * GIB,
+                   phase=test_phase.ObservedTestPhase(3 * GIB, fixture.clock.now() - 30))
+        return request, grant, Path(grant.max_path), need
 
 
     def test_saved_test_phase_margin_and_evidence_survive_finalization_crashes(self) -> None:
@@ -8136,7 +8178,7 @@ class CutoverServiceTests(unittest.TestCase):
                 fixture.fault.stage = stage
                 with self.assertRaises(InjectedCrash):
                     _ = fixture.server.handle_request(wire.ReleaseRequest("release", grant.reservation, 137))
-                phase.unlink()
+                phase.unlink(missing_ok=True)
                 fixture.restart()
                 _ = fixture.server.handle_request(wire.ReleaseRequest("release", grant.reservation, 0))
                 row, = fixture.history()
@@ -8166,14 +8208,17 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertEqual((row["outcome"], row["test_phase_peak_bytes"]), ("owner_gone", 3 * GIB))
             self.assertEqual(gate.read_test_phase_need(row["test_phase_need"]), need)
             self.assertNotIn("test_phase_charge_use", row)
-            self.assertTrue(phase.exists())
+            self.assertFalse(phase.exists())
             self.assertFalse(fixture.server.reservations)
             self.assertFalse(Path(grant.max_path).exists())
 
     def test_old_sampler_history_keeps_the_need_without_test_phase_window_fields(self) -> None:
         with AdmissionFixture() as fixture:
-            request, grant, phase, need = self.phase_grant(fixture)
-            phase.unlink()
+            request, grant, path, need = self.phase_grant(fixture)
+            path.unlink()
+            _ = path.with_suffix(".max").write_text(str(11 * GIB))
+            record = fixture.server.reservations[request.episode]
+            fixture.server.reservations[request.episode] = replace(record, sample_version=0)
             _ = fixture.server.handle_request(wire.ReleaseRequest("release", grant.reservation, 0))
             row, = fixture.history()
             self.assertEqual(gate.read_test_phase_need(row["test_phase_need"]), need)
@@ -8298,7 +8343,7 @@ class CutoverServiceTests(unittest.TestCase):
             _ = fixture.server.run_pass()
             grant = fixture.server.ledger[request.episode].reply
             assert isinstance(grant, wire.Admitted)
-            fixture.scoped_peak(grant, GIB)
+            write_peak(fixture, grant, GIB)
             self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("filtered", grant.reservation, 0)), [wire.Ok()])
             row, = fixture.history()
             self.assertEqual((row["repo_identity"], row["test_scope"]), (repository.key, "filtered"))
@@ -8979,7 +9024,7 @@ class RunPlaceTests(unittest.TestCase):
             request = fixture.request(step="build")
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant)
+            write_peak(fixture, grant)
             fixture.fault.stage = "after_finalization_intent"
             with self.assertRaises(InjectedCrash):
                 _ = fixture.server.handle_request(wire.ReleaseRequest("pending-release", grant.reservation, 137))
@@ -9439,7 +9484,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
             request = fixture.request()
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             granted = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(granted, 7 * GIB)
+            write_peak(fixture, granted, 7 * GIB)
             progress.publish_counter(Path(request.sidecar), progress.ProgressCounter("build:1", 50, 100))
             _ = fixture.run_pass()
             self.assertTrue(fixture.server.progress_history.merged)

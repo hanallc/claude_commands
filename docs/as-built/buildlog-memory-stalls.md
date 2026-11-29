@@ -51,11 +51,19 @@ Launches skip memory admission by design. Their `mem_wait_s` is null and the rep
 
 ### Test-phase memory peak
 
-The one admission sampler `buildlog_sample_anon` in `scripts/lint/invoke.sh` opens a test-phase window on the first tick when a running executable in the step's scope has a direct parent folder named `deps` (`/deps/[^/]+$`), under any target folder name. Build scripts run from `<profile>/build/<pkg>-<hash>/` and do not open it. The peak is the scope's `memory.stat` `anon`, so it counts all parallel tests. The sampler writes the anon peak, the start time and the context from `record.py test-phase-context RESERVATION ARGV...` to `$BUILDLOG_PEAK.test-phase.json` (temp + `mv`). The same loop still writes admission's `.max` and `.wave` files.
+The admission sampler `buildlog_sample_anon` opens the test phase when it first sees an executable under a `deps` directory.
+The sampler reads the hierarchical `anon` and `shmem` counters after it detects the test.
+The reservation's `.sample` record contains the maximum, wave time, test phase, and context from `record.py test-phase-context`.
+Before it creates the staging file, the sampler sets the previous record's modification time to zero.
+The sampler writes the record with one rename.
+If publication fails after it creates the temporary file, the file remains pending.
+Admission keeps the accepted need and skips progress and peak history when the file is pending or has a zero modification time.
+The initial record keeps the reservation ID, scope, and filters even if the test phase stays unobserved.
+If the final record is missing or stale, the shell gives the build log the context with an unobserved test phase.
 
-`record.py step` reads `BUILDLOG_TEST_PHASE_FILE` and validates the sidecar before it saves `PendingStep.test_phase`. An absent sidecar records null. An unreadable sidecar retains the sources and the pending record for a retry. The recorder writes one `pending record <path>` line to `errors.log`. The JSON row contains `test_phase_peak_bytes`, `test_phase_started_at`, and the selection fields from `TestPhaseContext`. The selection fields are `repo_identity`, `test_scope`, `package`, `filters`, `call_id`, and `test_threads`. The recorder and admission use `parse.test_threads` to read the width.
+`record.py step` reads the record at `BUILDLOG_TEST_PHASE_FILE` and validates the phase before it saves `PendingStep.test_phase`. An absent sidecar records null. An unreadable sidecar retains the sources and the pending record for a retry. The recorder writes one `pending record <path>` line to `errors.log`. The JSON row contains `test_phase_peak_bytes`, `test_phase_started_at`, and the selection fields from `TestPhaseContext`. The selection fields are `repo_identity`, `test_scope`, `package`, `filters`, `call_id`, and `test_threads`. The recorder and admission use `parse.test_threads` to read the width.
 
-The row keeps the sidecar's `reservation_id` when the sampler records one.
+The row keeps the record's `reservation_id`.
 
 `test_phase_charge` copies the charge that admission used for this reservation. The object contains `bytes`, `selected_at`, `reservation_id`, and `need`. The sampler saves the reservation identity before admission selects the charge. Admission release saves the evidence in `admission/anon_peaks.jsonl` before the recorder starts. The recorder finds that reservation's completed history row and copies `test_phase_charge_use` without a new estimate. Terminal and tee steps use the same path. A step without recorded charge evidence retains null. Admission publishes history only for a scoped step with a positive sampled peak; other steps record a null charge. The `steps.test_phase_charge_bytes` index column contains the charge bytes. Older rows and rows without a charge have SQL NULL. The other test-phase fields remain in the JSON rows.
 

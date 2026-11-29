@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import select
 import signal
@@ -81,7 +82,7 @@ def sampler_files(root: Path) -> SamplerFiles:
     scope.mkdir()
     scope_path = root / "scope-path"
     _ = scope_path.write_text(str(scope) + "\n")
-    return SamplerFiles(scope, scope_path, root / "step.max")
+    return SamplerFiles(scope, scope_path, root / "step.sample")
 
 
 def sampler_command() -> str:
@@ -345,77 +346,181 @@ class BuildScopeTests(unittest.TestCase):
             root = Path(directory)
             files = sampler_files(root)
             scope, sidecar, maximum = files.scope, files.scope_path, files.maximum
-            near_peak = root / "step.wave"
-            _ = near_peak.write_text("900\n")
+            _ = maximum.write_text("old sample\n")
             program = sampler_command() + '''
 times=(1000 1059 1060 1120 1121 1122 1182 1183)
 values=(100 50 50 49 50 200 99 100)
 index=0
 date() { printf "%s\\n" "${times[index]}"; }
 sleep() {
-    printf "%s:%s\\n" "$(cat "$maximum_path")" "$(cat "$near_peak_path")"
+    cat "$maximum_path"
     index=$((index + 1))
     (( index < ${#times[@]} )) || exit 0
     printf "anon %s\\nshmem 0\\n" "${values[index]}" > "$scope_path/memory.stat"
 }
 maximum_path=$2
-near_peak_path=${2%.max}.wave
 scope_path=$3
 printf "anon %s\\nshmem 0\\n" "${values[index]}" > "$scope_path/memory.stat"
 buildlog_sample_anon "$1" "$2" "$$"
 '''
-            with near_peak.open() as old_snapshot:
+            with maximum.open() as old_snapshot:
                 result = subprocess.run(["bash", "-c", program, "sampler-test", str(sidecar),
                                          str(maximum), str(scope)], capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), [
-                    "100:100 1000", "100:100 1000", "100:100 1060", "100:100 1060", "100:100 1121",
-                    "200:200 1122", "200:200 1122", "200:200 1183"])
-                self.assertEqual(old_snapshot.read(), "900\n")
+                snapshots = [cast(dict[str, object], json.loads(line)) for line in result.stdout.splitlines()]
+                self.assertEqual([(item["peak_bytes"], item["wave_at"]) for item in snapshots], [
+                    (100, 1000), (100, 1000), (100, 1060), (100, 1060), (100, 1121),
+                    (200, 1122), (200, 1122), (200, 1183)])
+                self.assertEqual(old_snapshot.read(), "old sample\n")
 
-    def test_sampler_keeps_new_peak_when_wave_publish_and_cleanup_fail(self) -> None:
-        for fail_first_peak in (False, True):
-            with self.subTest(fail_first_peak=fail_first_peak), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                files = sampler_files(root)
-                scope, sidecar, maximum = files.scope, files.scope_path, files.maximum
-                _ = maximum.write_text("100\n")
-                _ = maximum.with_suffix(".wave").write_text("100 1\n")
-                program = "set -e\n" + sampler_command() + r'''
-values=(100 200 200 0)
-index=0
-date() { if (( index == 0 )); then printf '1\n'; else printf '3000\n'; fi; }
+    def test_sampler_reads_first_phase_memory_after_observing_a_test(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = sampler_files(root)
+            _ = (files.scope / "cgroup.procs").write_text("123\n")
+            _ = (files.scope / "memory.stat").write_text("anon 100\nshmem 0\n")
+            program = sampler_command() + r'''
+buildlog_memory_python() { printf '{"test_threads":8}\n'; }
+date() { printf '1000\n'; }
+sleep() { exit 0; }
+scope_path=$3
+readlink() {
+    printf 'anon 200\nshmem 25\n' > "$scope_path/memory.stat"
+    printf '/target/debug/deps/check-abc\n'
+}
+BUILDLOG_PROC=$3
+LINT_NEXTEST_WIDTH_FILE=
+buildlog_sample_anon "$1" "$2" "$$" sample-context
+'''
+            result = subprocess.run(["bash", "-c", program, "sampler-test", str(files.scope_path),
+                                     str(files.maximum), str(files.scope)], text=True,
+                                    capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sample = cast(dict[str, object], json.loads(files.maximum.read_text()))
+            self.assertEqual(sample["peak_bytes"], 225)
+            self.assertEqual(sample["test_phase_peak_bytes"], 225)
+            self.assertEqual(sample["test_phase_started_at"], 1000)
+            self.assertEqual(sample["test_threads"], 8)
+
+    def test_sampler_publishes_the_peak_and_phase_in_one_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = sampler_files(root)
+            _ = (files.scope / "cgroup.procs").write_text("123\n")
+            _ = (files.scope / "memory.stat").write_text("anon 100\nshmem 0\n")
+            program = sampler_command() + r'''
+buildlog_memory_python() { printf '{"test_threads":8}\n'; }
+readlink() { printf '/target/debug/deps/check-abc\n'; }
+date() { printf '1000\n'; }
+sleep() { exit 0; }
 mv() {
-    if [[ "$3" == *.wave && "$index" != 0 ]]; then return 1; fi
-    if [[ "$3" == *.max && "$index" == 1 && "$fail_first_peak" == 1 ]]; then return 1; fi
+    command mv "$@" || return
+    cat "$3"
+}
+BUILDLOG_PROC=$3
+LINT_NEXTEST_WIDTH_FILE=
+buildlog_sample_anon "$1" "$2" "$$" sample-context
+'''
+            result = subprocess.run(["bash", "-c", program, "sampler-test", str(files.scope_path),
+                                     str(files.maximum), str(files.scope)], text=True,
+                                    capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sample = cast(dict[str, object], json.loads(result.stdout))
+            self.assertEqual((sample["peak_bytes"], sample["wave_at"], sample["test_phase_peak_bytes"]),
+                             (100, 1000, 100))
+            self.assertEqual(list(root.glob("step.*")), [files.maximum])
+
+    def test_sampler_refreshes_the_wave_on_a_near_peak_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = sampler_files(Path(directory))
+            _ = (files.scope / "memory.stat").write_text("anon 100\nshmem 0\n")
+            program = sampler_command() + r'''
+index=0
+date() { if (( index == 0 )); then printf '1000\n'; else printf '3000\n'; fi; }
+mv() {
+    cat "$2"
+    if (( index == 0 )); then return 1; fi
     command mv "$@"
-    if [[ "$index" == 2 ]]; then
-        printf 'between:%s:%s\n' "$(cat "$maximum_path")" "$(cat "${maximum_path%.max}.wave")"
-    fi
+}
+sleep() {
+    if (( index == 1 )); then exit 0; fi
+    index=1
+}
+buildlog_sample_anon "$1" "$2" "$$"
+'''
+            result = subprocess.run(["bash", "-c", program, "sampler-test", str(files.scope_path),
+                                     str(files.maximum)], text=True, capture_output=True,
+                                    timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first, saved = [cast(dict[str, object], json.loads(line)) for line in result.stdout.splitlines()]
+            self.assertEqual((first["peak_at"], first["wave_at"]), (1000, 1000))
+            self.assertEqual((saved["peak_at"], saved["wave_at"]), (1000, 3000))
+            self.assertEqual(json.loads(files.maximum.read_text()), saved)
+
+    def test_sampler_keeps_new_peak_when_publish_and_cleanup_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = sampler_files(root)
+            program = "set -e\n" + sampler_command() + r'''
+values=(100 200 90 0)
+index=0
+times=(1 10 3000 3001)
+date() { printf '%s\n' "${times[index]}"; }
+mv() {
+    if (( index == 1 )); then return 1; fi
+    command mv "$@"
 }
 rm() { return 1; }
 sleep() {
-    printf '%s\n' "$(cat "$maximum_path")"
+    cat "$maximum_path"
     index=$((index + 1))
     (( index < ${#values[@]} )) || exit 0
     printf 'anon %s\nshmem 0\n' "${values[index]}" > "$scope_path/memory.stat"
 }
 maximum_path=$2
 scope_path=$3
-fail_first_peak=$4
-if [[ "$fail_first_peak" == 0 ]]; then values=(100 200 0); fi
 printf 'anon 100\nshmem 0\n' > "$scope_path/memory.stat"
 buildlog_sample_anon "$1" "$2" "$$"
 '''
-                result = subprocess.run(["bash", "-c", program, "sampler-test", str(sidecar),
-                                         str(maximum), str(scope), str(int(fail_first_peak))],
-                                        capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                expected = (["100", "100", "between:200:100 1", "200", "200"] if fail_first_peak
-                            else ["100", "200", "200"])
-                self.assertEqual(result.stdout.splitlines(), expected)
-                self.assertEqual(maximum.read_text(), "200\n")
-                self.assertEqual(maximum.with_suffix(".wave").read_text(), "100 1\n")
+            result = subprocess.run(["bash", "-c", program, "sampler-test", str(files.scope_path),
+                                     str(files.maximum), str(files.scope)], capture_output=True, text=True,
+                                    timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            samples = [cast(dict[str, object], json.loads(line)) for line in result.stdout.splitlines()]
+            self.assertEqual([(item["peak_bytes"], item["wave_at"], item["sampled_at"]) for item in samples],
+                             [(100, 1, 1), (100, 1, 1), (200, 10, 10), (200, 10, 10)])
+            self.assertEqual(list(root.glob("*.max")), [])
+            self.assertEqual(list(root.glob("*.wave")), [])
+
+    def test_sampler_records_the_context_even_without_an_observed_test(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = sampler_files(Path(directory))
+            finish = INVOKE.read_text().split("buildlog_finish_memory() {", 1)[1].split("\n}\n", 1)[0]
+            program = sampler_command() + "buildlog_finish_memory() {" + finish + "\n}\n" + r'''
+buildlog_memory_python() { printf '{"reservation_id":"fixture","test_scope":"filtered","filters":["name"]}\n'; }
+buildlog_release_memory() { :; }
+BUILDLOG_TEST_PHASE_FILE=$1
+BUILDLOG_MEM_SAMPLING_CONTEXT=sample-context
+(true) &
+sampler=$!
+wait "$sampler"
+buildlog_finish_memory 0 "$sampler"
+cat "$BUILDLOG_TEST_PHASE_FILE"
+printf '{"peak_bytes":9000,"test_phase_peak_bytes":1700,"test_phase_started_at":1001}\n' > "$1"
+touch -m -d @0 -- "$1"
+buildlog_finish_memory 0 "$sampler"
+cat "$BUILDLOG_TEST_PHASE_FILE"
+'''
+            result = subprocess.run(["bash", "-c", program, "sampler-test", str(files.maximum)],
+                                    capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            missing, stale = (cast(dict[str, object], json.loads(line)) for line in result.stdout.splitlines())
+            self.assertEqual(missing, stale)
+            self.assertEqual(stale["peak_bytes"], 0)
+            self.assertIsNone(stale["test_phase_started_at"])
+            self.assertIsNone(stale["test_phase_peak_bytes"])
+            self.assertEqual((stale["reservation_id"], stale["test_scope"], stale["filters"]),
+                             ("fixture", "filtered", ["name"]))
 
     def test_sampler_exits_when_its_parent_shell_dies(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

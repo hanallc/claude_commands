@@ -54,6 +54,26 @@ FIXTURE_POLICY = admission_policy_fixture()
 SERVING_POLL_SECONDS = 0.05
 
 
+class FixedSystemReader:
+    """Publish private evidence without an operating-system reader."""
+    def __init__(self, latest: service.SystemEvidence) -> None:
+        self.latest: service.SystemEvidence = latest
+        self.plans: list[service.SystemReadingPlan] = []
+        self.requests: int = 0
+
+    def update(self, plan: service.SystemReadingPlan) -> None:
+        self.plans.append(plan)
+
+    def request_read(self) -> None:
+        self.requests += 1
+
+    def raise_failure(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
 class FakeClock:
     def __init__(self) -> None:
         self.epoch: float = NOW
