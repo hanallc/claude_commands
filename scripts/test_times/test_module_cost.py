@@ -838,7 +838,8 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         self.assertGreater(float(rows[0][-1]), 0)
 
     def test_modules_read_the_tree_bytecode_compiled_once_as_in_a_gate(self) -> None:
-        self.assert_bytecode_run([], "self.assertTrue(str(cached).startswith(os.environ['PYTHONPYCACHEPREFIX'] + os.sep))\n"
+        self.assert_bytecode_run([], "self.assertNotIn('PYTHONPYCACHEPREFIX', os.environ)\n"
+                                 + "        self.assertEqual(cached.parent, pathlib.Path(__file__).with_name('__pycache__'))\n"
                                  + "        self.assertTrue(cached.is_file())\n")
 
     def test_no_bytecode_leaves_each_process_to_compile_its_imports(self) -> None:
