@@ -389,7 +389,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table tbody th { color: inherit; font-weight: 400; }
 .walk-table tr.queue-head th { color: var(--ink-2); font-weight: 600; vertical-align: bottom; }
 .walk-table .duration { width: var(--duration); min-width: var(--duration); }
-.walk-table .step { width: var(--step); min-width: var(--step); }
+.walk-table .step { width: var(--step); min-width: max(var(--step), 4.5em); }
 .walk-table td.machine > * + * { margin-left: 10px; }
 .walk-table .duration, .walk-table .pid, .walk-table .vcpus, .walk-table .tokens { font-variant-numeric: tabular-nums; }
 .walk-table .duration, .walk-table .pid, .walk-table .vcpus, .walk-table .tokens { text-align: right; }
