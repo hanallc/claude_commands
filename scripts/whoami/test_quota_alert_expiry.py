@@ -12,7 +12,6 @@ from io import StringIO
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.lib import conf
 from scripts.accounts import accounts, next_moves, role_map
 from scripts.lib import conf
 from scripts.notify import push_texts, pushover, review, silence
@@ -312,7 +311,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         _ = self.alert([note])
         self.assertEqual(self.expiry_accounts(), [])
 
-        config = quota_alert.CONFIG
+        config = conf.path("showrunners")
         settings = config.read_text(encoding="utf-8")
         _ = config.write_text(settings.replace("claude_expiry.alert_hours=12", "claude_expiry.alert_hours=13"),
                               encoding="utf-8")
