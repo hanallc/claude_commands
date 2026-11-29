@@ -188,7 +188,9 @@ The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
 Without room, or after a failed move, the pass routes Codex assignments to Claude.
 The pass checks every Codex account at weekly zero with credits off.
-It defers a stop only while the workers move holds its run lock.
+The quota pass takes the workers move run lock without waiting.
+It skips the stop if the move holds the lock.
+It holds the lock until the stop completes.
 After it takes the state lock, the pass checks the current time, account, credits setting, and saved weekly reading.
 On Linux, the quota pass compares the device and inode of the account home with those of `CODEX_HOME` in the process root.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
@@ -200,9 +202,12 @@ It skips Claude processes and processes from other users.
 Each eligible quota pass retries the stop.
 It reports each signal and each process read, signal, or exit check failure.
 It waits for exit up to `kill_grace_seconds`.
-It records the identified sessions and their open passes for each stop.
+Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
+It retains each available worker lock from capture through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
 It starts cleanup after it confirms that the processes from that stop have exited.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
+An unknown backend keeps the cleanup request open.
 The cleanup records its own completion. The quota pass retries cleanup until it completes.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.

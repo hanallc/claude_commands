@@ -221,7 +221,7 @@ class WorkerCapacityTests(StaffTestCase):
         stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
         same_home = fixture_worker("same-home", self.parent.id, backend=staff.CodexBackend(home))
         recorded_pass = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
-        for change in ("none", "home", "pass", "session"):
+        for change in ("none", "home", "pass", "unknown backend", "session"):
             with self.subTest(change=change):
                 self.first = [stopped, self.open_worker(other), self.open_worker(same_home), self.open_worker(self.claude)]
                 self.later = [stopped]
@@ -232,6 +232,7 @@ class WorkerCapacityTests(StaffTestCase):
                 new_session = staff.native_id(fixture_runtime_id("cleanup-moved-session"))
                 token = f"cleanup-{change}"
                 self.active.return_value = recorded_pass
+                transcript = home / "sessions" / f"{self.codex.current_session}.jsonl"
 
                 @contextmanager
                 def lock(*args: object, **kwargs: object) -> Generator[object]:
@@ -251,17 +252,28 @@ class WorkerCapacityTests(StaffTestCase):
                       mock.patch.object(quota_state, "no_worker_mode", return_value=False),
                       mock.patch.object(worker_panes, "worker_lock", side_effect=lock),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("cleanup cannot kill"))):
-                    target = codex_hard_stop.capture_worker_cleanup(self.codex.current_session)
-                    assert not isinstance(target, codex_hard_stop.NoWorkerCleanupTarget)
+                    target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
+                                                               run=str(self.run_dir), open_pass=recorded_pass.instance_id)
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
-                            home=str(home), sessions=[self.codex.current_session], workers=[target], awaiting_exit=[])}
+                            home=str(home), workers=[target], awaiting_exit=[])}
+                    if change == "unknown backend":
+                        transcript.unlink()
+                        self.assertNotIn(self.codex.id, staff.local_snapshot().backends)
+                        self.assertEqual(worker_capacity.main(["stop"]), 1)
+                        with quota_alert.state_file() as state:
+                            self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
+                        self.cancel.assert_not_called()
+                        self.close.assert_not_called()
+                        self.assertIn("the worker's current backend is unknown", self.sent[0][2])
+                        self.sent.clear()
+                        fixture_session(self.codex.current_session, staff.CodexBackend(home))
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                     with quota_alert.state_file() as state:
                         self.assertTrue(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                 self.stop_row.assert_not_called()
-                if change == "none":
+                if change in ("none", "unknown backend"):
                     self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
                     self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
                     self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([

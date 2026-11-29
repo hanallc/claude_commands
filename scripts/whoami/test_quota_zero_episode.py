@@ -9,7 +9,6 @@ import json
 import os
 import socket
 import unittest
-from collections.abc import Callable
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -17,7 +16,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import codex_hard_stop
@@ -886,12 +885,15 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 signaled: list[ProcessLifetime] = []
                 checked: list[Path] = []
 
-                def stop_live(home: Path, *, capture_session: Callable[[str], None]) -> codex_hard_stop.HardStopReport:
+                def stop_live(home: Path, *, before_signal: codex_hard_stop.PrepareAccountCleanup) -> codex_hard_stop.HardStopReport:
                     checked.append(home)
-                    report = codex_hard_stop.stop(home, root=proc, kill=signaled.append)
-                    for session in report.sessions:
-                        capture_session(session)
-                    return report
+
+                    def kill(process: ProcessLifetime) -> None:
+                        with run_lock("run", wait=False) as move:
+                            self.assertIs(move, file_lock.LockResult.BUSY)
+                        signaled.append(process)
+
+                    return codex_hard_stop.stop(home, root=proc, kill=kill, before_signal=before_signal)
 
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
@@ -917,6 +919,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                     self.assertEqual(checked, [source] * scans)
                     killed = [ProcessLifetime(pid, str(pid))] if scans and worker_home == source else []
                     self.assertEqual(signaled, killed)
+                    with run_lock("run", wait=False) as move_after_stop:
+                        self.assertIs(move_after_stop, file_lock.LockResult.ACQUIRED)
                 self.broadcasts.finish_account_cleanups()
                 if move != "journal write failed":
                     self.swap.assert_called_once()

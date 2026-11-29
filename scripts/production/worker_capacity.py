@@ -143,7 +143,11 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 return WorkerNotStopped(row.name, "the worker's current backend is unknown")
             if not isinstance(backend, staff.CodexBackend) or backend.codex_home != scope.home:
                 return StopSkipped.WORKER_MOVED
-            run = worker_panes.worker_run(current, record=record)
+            row = current
+        state = _observe(parent, row, record)
+        run = worker_panes.worker_run(row, record=record)
+        if isinstance(scope, ExhaustedAccountCleanup):
+            target = scope.workers[row.id]
             if str(run) != target["run"]:
                 return StopSkipped.PASS_CHANGED
             dispatch = progress_history.active_dispatch(row.id, run)
@@ -152,9 +156,8 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             cancel_pass = isinstance(dispatch, progress_history.ActiveDispatch)
             if isinstance(dispatch, progress_history.ActiveDispatch) and dispatch.instance_id != target.get("open_pass"):
                 return StopSkipped.PASS_CHANGED
-        else:
-            run = worker_panes.worker_run(row)
-        state = _observe(parent, row, record)
+            if not cancel_pass and isinstance(state, worker_panes.ClosedWorker):
+                return StopSkipped.NO_OPEN_WORK
         if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return WorkerNotStopped(row.name, state.reason)
         if isinstance(state, worker_panes.OpenWorker) and isinstance(scope, ExhaustedAccountCleanup):
@@ -259,9 +262,10 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
                    scanned: dict[str, list[str]], client: herdr.Herdr, sweep: StopSweep,
                    ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
     try:
-        if isinstance(state, worker_panes.ClosedWorker) and isinstance(progress_history.active_dispatch(
+        if (not isinstance(sweep.scope, ExhaustedAccountCleanup)
+                and isinstance(state, worker_panes.ClosedWorker) and isinstance(progress_history.active_dispatch(
                 state.row.id, worker_panes.worker_run(state.row, record=record, scanned=scanned)),
-                progress_history.NoActiveDispatch):
+                progress_history.NoActiveDispatch)):
             return StopSkipped.NO_OPEN_WORK
         if not sweep.active():
             return StopSkipped.MODE_ENDED
@@ -282,9 +286,8 @@ def stop(scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_
     scanned = worker_panes.parent_run_index(record)
     client = herdr.Herdr(herdr.shared_session())
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
-               if isinstance(backend := record.backends.get(state.row.id), staff.CodexBackend)
-               and (not isinstance(scope, ExhaustedAccountCleanup) or state.row.id in scope.workers
-                    and backend.codex_home == scope.home)]
+               if (state.row.id in scope.workers if isinstance(scope, ExhaustedAccountCleanup)
+                   else isinstance(record.backends.get(state.row.id), staff.CodexBackend))]
     if not targets:
         return 0
     delivered = True

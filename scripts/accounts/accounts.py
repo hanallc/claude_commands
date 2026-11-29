@@ -3684,17 +3684,19 @@ def _workers_move_lock_path(purpose: Literal["run", "schedule"]) -> Path:
     return _workers_move_file().with_suffix(f".{purpose}.lock")
 
 
-def workers_move_running() -> bool:
-    """Check the workers move run lock without waiting."""
-    return file_lock.probe_existing_exclusive(_workers_move_lock_path("run")) is file_lock.LockAvailability.HELD
+@contextmanager
+def hold_workers_move_for_stop() -> Generator[file_lock.LockResult]:
+    """Reserve the workers move run lock without waiting."""
+    with _workers_move_lock("run", wait=False) as held:
+        yield held
 
 
 @contextmanager
-def _workers_move_lock(purpose: Literal["run", "schedule"]) -> Generator[None]:
+def _workers_move_lock(purpose: Literal["run", "schedule"], *, wait: bool = True) -> Generator[file_lock.LockResult]:
     path = _workers_move_lock_path(purpose)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with file_lock.exclusive(path):
-        yield
+    with file_lock.exclusive(path, wait=wait) as held:
+        yield held
 
 
 def _pending_workers_requests(

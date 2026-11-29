@@ -457,7 +457,8 @@ When the flag goes on after a refusal, the same step starts `scripts/production/
 That command uses pane proof to stop the Codex workers of local parents.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
-The workers move run lock defers stops while the move runs.
+The quota pass holds the workers move run lock through each stop.
+It skips the stop if it cannot take the lock without waiting.
 The quota pass checks the current time and saved weekly reading under the state lock.
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
@@ -466,9 +467,12 @@ It checks each pinned process before SIGSTOP and again before SIGKILL.
 It sends SIGCONT when the final check fails. It skips Claude processes and other users.
 It reports every signal and each process read, signal, or exit check failure.
 It waits up to `kill_grace_seconds` for exit.
-Each stop records the identified sessions and their open passes.
+Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
+It holds each available worker lock through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
 It starts cleanup after it confirms that the processes from that stop have exited.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
+An unknown backend keeps the cleanup request open.
 The cleanup sends no signals.
 The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.

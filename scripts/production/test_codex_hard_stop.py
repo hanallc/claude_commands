@@ -151,7 +151,7 @@ class CodexHardStopTests(unittest.TestCase):
         thread = root / str(target) / "task" / str(target)
         thread.mkdir(parents=True)
         signals: list[tuple[int, signal.Signals]] = []
-        received: list[str] = []
+        received: list[tuple[ProcessLifetime, ...]] = []
         pinned = ProcessLifetime(target, str(target))
         descriptor = 7
 
@@ -161,6 +161,7 @@ class CodexHardStopTests(unittest.TestCase):
             yield descriptor
 
         def signal_process(fd: int, sent: signal.Signals) -> None:
+            self.assertEqual(received, [(pinned,)])
             signals.append((fd, sent))
             if sent is signal.SIGSTOP:
                 _ = (thread / "status").write_text("State:\tT (stopped)\n")
@@ -169,14 +170,13 @@ class CodexHardStopTests(unittest.TestCase):
               mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
               mock.patch.object(select, "poll") as poll):
             poll.return_value.poll.return_value = [(descriptor, select.POLLIN)]
-            report = codex_hard_stop.stop_live(home, capture_session=received.append)
+            report = codex_hard_stop.stop_live(home, before_signal=received.append)
 
         pins.assert_called_once_with(pinned)
         self.assertEqual(signals, [(descriptor, signal.SIGSTOP), (descriptor, signal.SIGKILL)])
         self.assertEqual(report.killed, (target,))
         self.assertEqual(report.failures, ())
         self.assertEqual(report.awaiting_exit, ())
-        self.assertEqual(report.sessions, (session,))
-        self.assertEqual(received, [session])
+        self.assertEqual(received, [(pinned,)])
         poll.return_value.register.assert_called_once_with(descriptor, select.POLLIN)
         poll.return_value.unregister.assert_called_once_with(descriptor)

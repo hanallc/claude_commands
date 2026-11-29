@@ -26,7 +26,7 @@ import sys
 import uuid
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
@@ -42,7 +42,7 @@ from scripts.message import send_result, send_budget, session_send
 from scripts.agents import remote
 from scripts.whoami import mac_fallback_token, note_file, token_expiry
 
-from scripts.lib import conf, models_registry  # noqa: E402
+from scripts.lib import conf, file_lock, models_registry  # noqa: E402
 
 from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts
@@ -445,7 +445,6 @@ class PendingProcessExit(TypedDict):
 
 class WeeklyZeroStopCleanup(TypedDict):
     home: str
-    sessions: list[str]
     workers: list[codex_hard_stop.WorkerCleanupTarget]
     awaiting_exit: list[PendingProcessExit]
     completed: NotRequired[Literal[True]]
@@ -1977,7 +1976,7 @@ def run_weekly_zero_cleanup(home: Path, token: str,
 
 
 def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReadings,
-                                   clock: Callable[[], datetime]) -> None:
+                                   clock: Callable[[], datetime], credit_accounts: frozenset[str]) -> None:
     from scripts.accounts import accounts
 
     tracked = state.setdefault("weekly_zero_stop_accounts", {})
@@ -1989,7 +1988,7 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
             continue
         now = clock()
         reading = refusals.stored_reading("codex", owner.login, now)
-        if isinstance(agent_accounts.codex_credits_setting(owner.label), agent_accounts.CreditsOn):
+        if owner.label in credit_accounts:
             _ = tracked.pop(home, None)
             continue
         if isinstance(reading, refusals.FreshReading):
@@ -2004,44 +2003,87 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
             continue
         if datetime.fromisoformat(prior["weekly_reset"]) <= clock():
             _ = tracked.pop(home, None)
-        elif not accounts.workers_move_running() and _stop_codex_account(state, owner):
-            _ = tracked.pop(home, None)
+            continue
+        with accounts.hold_workers_move_for_stop() as held:
+            if held is file_lock.LockResult.ACQUIRED and _stop_codex_account(state, owner):
+                _ = tracked.pop(home, None)
+
+
+def _capture_account_workers(home: Path, locks: ExitStack) -> list[codex_hard_stop.WorkerCleanupTarget]:
+    from scripts.direct import progress_history, recorder_state
+    from scripts.herdr import worker_panes
+    from scripts.production import staff
+
+    initial = staff.local_snapshot()
+    backend = staff.CodexBackend(home)
+    candidates = [row for row in initial.find(kind="worker") if initial.backends.get(row.id) == backend]
+    for row in candidates:
+        try:
+            locks.enter_context(worker_panes.worker_id_lock(row.id))
+        except BlockingIOError:
+            # A busy worker still needs a cleanup request.
+            continue
+    if not candidates:
+        return []
+
+    current = staff.local_snapshot()
+    scanned = worker_panes.parent_run_index(current)
+    workers: list[codex_hard_stop.WorkerCleanupTarget] = []
+    for candidate in candidates:
+        row = current.by_id(candidate.id)
+        if row is None or row.parent != candidate.parent or row.name != candidate.name:
+            continue
+        current_backend = current.backends.get(row.id)
+        if current_backend is not None and current_backend != backend:
+            continue
+        try:
+            run = worker_panes.worker_run(row, record=current, scanned=scanned)
+        except recorder_state.OldRecorderState as error:
+            raise ValueError(str(error)) from error
+        dispatch = progress_history.active_dispatch(row.id, run)
+        if isinstance(dispatch, progress_history.ActiveDispatchUnavailable):
+            raise ValueError(dispatch.reason)
+        target = codex_hard_stop.WorkerCleanupTarget(worker=row.id, session=row.current_session, run=str(run))
+        if isinstance(dispatch, progress_history.ActiveDispatch):
+            target["open_pass"] = dispatch.instance_id
+        workers.append(target)
+    return workers
 
 
 def _stop_codex_account(state: State, owner: agent_accounts.KnownCodexAccount) -> bool:
     home = str(owner.home)
     cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
-    captured: dict[str, codex_hard_stop.WorkerCleanupTarget] = {}
+    token = uuid.uuid4().hex
+    with ExitStack() as locks:
+        def save_request(processes: tuple[ProcessLifetime, ...]) -> None:
+            cleanups[token] = WeeklyZeroStopCleanup(home=home, workers=_capture_account_workers(owner.home, locks),
+                awaiting_exit=[PendingProcessExit(pid=process.pid, start=process.start) for process in processes])
+            _write_state(state)
 
-    def capture(session: str) -> None:
         try:
-            target = codex_hard_stop.capture_worker_cleanup(session)
-            if not isinstance(target, codex_hard_stop.NoWorkerCleanupTarget):
-                captured[session] = target
+            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request)
         except (OSError, ValueError) as error:
-            print(f"quota-alert: cannot record the pass for {session}: {error}", flush=True)
-
-    try:
-        report = codex_hard_stop.stop_live(owner.home, capture_session=capture)
-    except (OSError, ValueError) as error:
-        print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-        return False
+            print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
+            return False
     for pid in report.killed:
         print(f"quota-alert: sent SIGKILL to pid {pid} for {owner.label}.", flush=True)
     for failure in report.failures:
         print(f"quota-alert: {owner.label}: pid {failure.pid}: {failure.reason}", flush=True)
-    if report.killed:
-        cleanups[uuid.uuid4().hex] = WeeklyZeroStopCleanup(home=home, sessions=list(report.sessions),
-            workers=[captured[session] for session in report.sessions if session in captured],
-            awaiting_exit=[PendingProcessExit(pid=process.pid, start=process.start) for process in report.awaiting_exit])
+    if not report.killed:
+        _ = cleanups.pop(token, None)
+    else:
+        cleanups[token]["awaiting_exit"] = [PendingProcessExit(pid=process.pid, start=process.start)
+                                            for process in report.awaiting_exit]
     return not report.failures and not report.awaiting_exit
 
 
 @contextmanager
-def _weekly_zero_state(readings: CodexAlertPassReadings, clock: Callable[[], datetime]) -> Generator[State]:
+def _weekly_zero_state(readings: CodexAlertPassReadings,
+                       clock: Callable[[], datetime]) -> Generator[tuple[State, frozenset[str]]]:
     with state_file(stop_on_mode_entry=False) as state:
-        yield state
-        _stop_exhausted_codex_accounts(state, readings, clock)
+        credit_accounts = agent_accounts.codex_credit_accounts()
+        yield state, credit_accounts
+        _stop_exhausted_codex_accounts(state, readings, clock, credit_accounts)
         cleanups = state.get("weekly_zero_stop_cleanups", {})
         for token, request in list(cleanups.items()):
             if request.get("completed"):
@@ -2234,7 +2276,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
     identity = readings.selected_account
     pushes: list[tuple[QuotaNote, Literal["phone", "forecast_phone"], str]] = []
     log: list[str] = []
-    with _weekly_zero_state(readings, clock) as state:
+    with _weekly_zero_state(readings, clock) as (state, credit_accounts):
         now = clock()
         report = selected_codex_report(readings, now)
         stamp = now.isoformat(timespec="seconds")
@@ -2261,7 +2303,6 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         existing_episode = label in episodes
         if not existing_episode and not at_zero:
             return log
-        credit_accounts = agent_accounts.codex_credit_accounts()
         setting = agent_accounts.CreditsOn() if label in credit_accounts else agent_accounts.CreditsOff()
         if not existing_episode:
             assert reset is not None
