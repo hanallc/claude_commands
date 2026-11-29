@@ -259,7 +259,7 @@ class MirrorSetupTests(unittest.TestCase):
                 self.assertIn("is a symbolic link", result.stderr)
                 self.assertEqual(list(target.iterdir()), [])
 
-    def test_failed_hourly_run_alerts_natedev(self) -> None:
+    def test_failed_hourly_run_alerts_the_configured_session(self) -> None:
         sent: list[tuple[str, ...]] = []
 
         def send(arguments: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -274,5 +274,5 @@ class MirrorSetupTests(unittest.TestCase):
                 self.assertEqual(log_backup.main(arguments), status)
                 self.assertEqual(len(sent), alerts)
                 if alerts:
-                    self.assertEqual(sent[0][2:], log_backup.FAILURE_ALERT)
+                    self.assertEqual(sent[0][2:], log_backup.failure_alert())
                     self.assertTrue(sent[0][1].endswith("scripts/message/send.py"))

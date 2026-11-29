@@ -39,9 +39,7 @@ SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes")
 BACKUP_MARKER = ".production-backup"
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
-FAILURE_ALERT = ("--to", "natedev", "--from", "production-backup", "--key", "production-backup-failed",
-                 "--repeat-minutes", "1440", "--text",
-                 "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log.")
+FAILURE_ALERT_TEXT = "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log."
 
 
 class NoStagedNotes(Enum):
@@ -332,13 +330,21 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
     return int(failures != 0)
 
 
+def failure_alert() -> tuple[str, ...]:
+    """The send.py arguments of the failure alert, from production_backup.conf."""
+    settings = conf.read("production_backup")
+    return ("--to", settings.text("failure_alert_recipient"), "--from", "production-backup",
+            "--key", "production-backup-failed",
+            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")), "--text", FAILURE_ALERT_TEXT)
+
+
 def alert_failure() -> None:
-    """Tell natedev once a day while the hourly backup fails; a failed send prints one line."""
+    """Tell the configured session while the hourly backup fails; a failed send prints one line."""
     scripts = Path(__file__).resolve().parents[1]
     try:
-        result = subprocess.run((str(scripts / "lib/py"), str(scripts / "message/send.py"), *FAILURE_ALERT),
+        result = subprocess.run((str(scripts / "lib/py"), str(scripts / "message/send.py"), *failure_alert()),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=60)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)
         return
     if result.returncode:
