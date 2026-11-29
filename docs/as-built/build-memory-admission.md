@@ -261,6 +261,11 @@ Before this, a dead copy's kept claim held the Mac with no work until the claim 
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
 Other temporary Mac refusals delay that destination for 180 seconds.
 
+Across passes, a current Mac assignment blocks a grant that overlaps its scope.
+A whole-Mac scope overlaps every repository scope on the same target.
+Placement, status, and replay use the same assignment state.
+An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
 A strictly newer free reading for the same destination can advance the older waiter.
@@ -330,7 +335,10 @@ The Machine cell shows one bright Apple icon with a 🐧 badge.
 The Apple icon has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Named targets`.
-The tooltip wraps long fields and fits the visible viewport when it opens, its content changes, or the window changes size.
+The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
+On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
+A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
+The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The memory column shows `on mac-linux`. The vCPU column shows `—`.
 The admission service reads the module counter from the current guest's placement request sidecar.
@@ -343,6 +351,9 @@ The key stays the same when the queue confirms the attempt, so the tooltip stays
 A run that the queue assigned to a scaler target, such as `claude-aws`, shows in Running too.
 Its row has `scaler_run` with the target name and the state `running`.
 While the scaler assignment is current, the queue keeps the natedev fallback place of the run until the remote start hold ends.
+That place keeps the run's own need in the natedev room.
+It is not a head hold: rows behind it start in the room that is left (List 705).
+The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
 The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
 The tooltip shows `Runs on` and `Named targets`.
