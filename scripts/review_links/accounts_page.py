@@ -1004,7 +1004,7 @@ tbody tr:hover td{background:var(--hover)}
 vertical-align:middle;background:var(--ink-3);cursor:pointer}
 .credit-switch::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
 background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transition:transform 120ms ease}
-.credit-switch[aria-checked=true]{background:var(--room)}
+.credit-switch[aria-checked=true]{background:var(--accent)}
 .credit-switch[aria-checked=true]::before{transform:translateX(14px)}
 .credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .credit-switch:disabled{cursor:wait}
