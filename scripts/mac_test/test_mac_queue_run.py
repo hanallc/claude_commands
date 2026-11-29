@@ -131,8 +131,8 @@ def plain_ssh_builds(root: Path) -> list[str]:
 
 
 # The queue releases on process end, so these files set no signal handler (user rule, 2026-11-14).
-NO_HANDLER_FILES = ("lint/nextest_tokens.py", "mac_test/mac_queue_run.py", "mac_test/mac_transport.py",
-                    "mac_test/cargo_gate/gate.zsh")
+NO_HANDLER_FILES = ("lint/nextest_tokens.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
+                    "mac_test/mac_transport.py", "mac_test/cargo_gate/gate.zsh")
 SIGNAL_HANDLER = re.compile(r"\bsignal\.(?:signal|SIG_IGN|SIG_DFL|pthread_sigmask|setitimer)\b|\bfrom signal import\b"
                             + r"|^\s*trap\b|\bTRAP[A-Z]+\b")
 
@@ -959,6 +959,68 @@ else:
             self.assertEqual((root / "cleanup_calls").read_text().splitlines(),
                              [f"{callback} cleanup {called}", f"{installed} cleanup-ended {called}"])
             self.assertFalse(saved.exists())
+
+    def test_each_worker_action_starts_through_the_script_without_the_queue_client(self) -> None:
+        """Each worker keeps its mac_queue_run.py command line and loads no queue client module."""
+        start = [sys.executable, "-X", "importtime", str(Path(mac_queue_run.__file__).resolve())]
+        client = re.compile(r"\| +scripts\.(?:mac_test\.mac_test|mac_test\.claim_state|build_queue\.admission_wire)$",
+                            re.MULTILINE)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "checkout").mkdir()
+            episode = "0" * 31 + "1"
+            environment = {**os.environ, "SCRATCH_ROOT": str(root / "scratch"), "HOME": str(root),
+                           "MAC_PLACEMENT": f"{episode}/fixture", build_folders.COPY_KEEP_ENV: str(root / "copy.keep"),
+                           "COPIES_COMMAND_LEASE_FDS": ""}
+            imports: dict[str, str] = {}
+
+            copied = subprocess.run([*start, "smoke-copy", sys.executable, "-c", "raise SystemExit(3)"],
+                                    env=environment, capture_output=True, text=True, check=False)
+            self.assertEqual(copied.returncode, 0, copied.stderr)
+            self.assertEqual((root / "scratch" / f"mac-smoke-{episode}" / "status").read_text(), "3\n")
+            imports["smoke-copy"] = copied.stderr
+
+            status = subprocess.run([*start, "smoke-status", episode], env=environment, capture_output=True,
+                                    text=True, check=False)
+            self.assertEqual((status.returncode, status.stdout), (0, "mac_smoke_status=3\n"), status.stderr)
+            self.assertFalse((root / "scratch" / f"mac-smoke-{episode}").exists())
+            imports["smoke-status"] = status.stderr
+
+            with tempfile.TemporaryFile("w+") as errors, subprocess.Popen(
+                    [*start, "smoke-work", "print work-output", "true"], cwd=root / "checkout", env=environment,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True) as worker:
+                assert worker.stdin is not None and worker.stdout is not None
+                lines: list[str] = []
+                for line in cast(TextIO, worker.stdout):
+                    lines.append(line)
+                    if line == f"mac_smoke_ready={episode}\n":
+                        # The newline releases the copy, as the SSH caller does.
+                        _ = worker.stdin.write("\n")
+                        worker.stdin.close()
+                self.assertEqual(worker.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                self.assertIn("work-output\n", lines)
+                _ = errors.seek(0)
+                imports["smoke-work"] = errors.read()
+
+            caller, caller_end = os.pipe()
+            queue, queue_end = os.pipe()
+            with subprocess.Popen([*start, "watch-caller", str(caller), str(queue)], pass_fds=(caller, queue),
+                                  env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as watcher:
+                os.close(caller)
+                os.close(queue)
+                assert watcher.stdout is not None
+                self.assertEqual(watcher.stdout.readline(), "ready\n")
+                os.close(queue_end)
+                _, watched = watcher.communicate(timeout=TEST_HANG_GUARD_SECS)
+                os.close(caller_end)
+                self.assertEqual(watcher.returncode, 0, watched)
+                imports["watch-caller"] = watched
+
+        for action, loaded in imports.items():
+            with self.subTest(action=action):
+                self.assertIn("scripts.mac_test.mac_queue_worker", loaded)
+                self.assertEqual(client.findall(loaded), [])
 
     def smoke_fixture(self, root: Path, work: str) -> tuple[dict[str, str], list[str]]:
         environment = queue_fixture(root, python_stub("""
