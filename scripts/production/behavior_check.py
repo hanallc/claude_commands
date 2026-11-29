@@ -542,7 +542,7 @@ def write_record(key: str, record: LandingRecord) -> None:
 
 def enabled() -> bool:
     try:
-        return conf.read("behavior_check").text("enabled") == "true"
+        return conf.read_or_repository("behavior_check").text("enabled") == "true"
     except conf.Unusable as error:
         raise BehaviorCheckError(str(error)) from error
 
