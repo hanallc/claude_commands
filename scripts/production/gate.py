@@ -3784,7 +3784,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]
         if "natedev" not in requested:
             raise GateAssignmentRefused(f"gate.py {flag} runs only on natedev")
         return ("natedev",)
-    targets = tuple(name for name in requested if name in ("natedev", "mac-linux"))
+    targets = first_step.direct_gate_targets(requested)
     if not targets:
         raise GateAssignmentRefused("Direct gates require natedev or mac-linux")
     return targets

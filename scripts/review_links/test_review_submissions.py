@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from collections.abc import Callable, Generator, Iterator
@@ -34,7 +35,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import change_review, investigation, next_item, production_admission, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, update_registration
+from scripts.production import change_review, investigation, next_item, production_admission, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, unrouted_alert, update_registration
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -139,6 +140,45 @@ class ReviewSubmissionTests(unittest.TestCase):
     def proposals(self) -> list[Issue]:
         return [Issue(path, frontmatter(path)) for path in self.issues.glob("*.md")
                 if not path.name.startswith("question-")]
+
+    def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+            "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
+            + "unrouted_alert_recipient=builds\nunrouted_alert_retry_seconds=5\n")
+        root = self.root / "review"
+        draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
+        notice = submissions.ListAssignmentNotice(PRODUCER, "producer", "Check the scheduled build.")
+        claim = submissions.ListDraftClaim("b" * 64, OWNER, "builds", ("Title", "Schedule"), (notice,))
+        receipt = self.root / "attachments" / draft.value / "receipt.json"
+        receipt.parent.mkdir(parents=True)
+        _ = receipt.write_text(json.dumps({"destination": "list", **claim.fields(), "id": "L4", "confirmed": []}))
+
+        def offline(_notice: submissions.ListAssignmentNotice, _identity: str, _key: str) -> bool:
+            return False
+
+        with (patch.object(time, "time", return_value=100),
+              patch.object(unrouted_alert, "send_message", side_effect=RuntimeError("offline")) as send,
+              redirect_stderr(StringIO())):
+            unrouted_alert.notify(root, f"List of {OWNER}", {"#": "L4", "Change": notice.text},
+                f"The assignment notice to {PRODUCER} could not be delivered.", (PRODUCER,),
+                still_unrouted=lambda: True)
+        send.assert_called_once()
+        self.assertEqual(list(submissions.pending_scheduled_notices(root)), [draft])
+
+        with (patch.object(time, "time", return_value=102), patch.object(unrouted_alert, "send_message") as send):
+            submissions.deliver_list_notices(root, draft, offline)
+        send.assert_not_called()
+
+        with (patch.object(time, "time", return_value=106), patch.object(unrouted_alert, "send_message") as send):
+            for pending in submissions.pending_scheduled_notices(root):
+                submissions.deliver_list_notices(root, pending, offline)
+            submissions.deliver_list_notices(root, draft, offline)
+        send.assert_called_once()
+        recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual(recipient, "builds")
+        self.assertIn("Check the scheduled build.", message)
+        self.assertIn(f"The assignment notice to {PRODUCER} could not be delivered.", message)
+        self.assertIn(f"Pass the notice on to {PRODUCER}.", message)
 
     def test_answered_new_item_projects_one_response_from_the_same_question(self) -> None:
         payload = request(submissions.SubmissionKind.QUESTION)

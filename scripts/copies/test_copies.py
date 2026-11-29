@@ -118,6 +118,40 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
 
+    def test_only_the_copy_gate_script_is_placed_on_aws(self) -> None:
+        installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for script, requested, placed in (
+            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev"), ("claude-aws", "mac-linux", "natedev")),
+            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev"), ("claude-aws", "natedev")),
+            (installed, ("claude-aws", "mac-linux", "natedev"), ("mac-linux", "natedev")),
+            (installed, ("claude-aws",), None),
+        ):
+            command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
+            with self.subTest(script=script, requested=requested), redirect_stderr(io.StringIO()) as errors:
+                run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+                admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+                targets: list[tuple[str, ...]] = []
+
+                @contextmanager
+                def command_copy(*_: object, gate_targets: tuple[str, ...], **_options: object
+                                 ) -> Generator[copies.AdmittedCommandCopy]:
+                    targets.append(gate_targets)
+                    yield copies.AdmittedCommandCopy(tree, admitted)
+
+                with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                      mock.patch.object(first_step, "gate_targets", return_value=requested),
+                      mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
+                if placed is None:
+                    self.assertEqual(targets, [])
+                    self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
+                    self.assertNotEqual(result, 0)
+                else:
+                    self.assertEqual(targets, [placed])
+                    self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+
+
 def hold_clone_leases(root: Path, owner: str, session: str, names: tuple[str, ...], ready: int, release: int) -> int:
     """Take real folder leases, report their paths, and hold them until the release input closes."""
     with ExitStack() as leases:

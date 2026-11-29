@@ -11394,24 +11394,39 @@ addEventListener('DOMContentLoaded', async () => {
         _ = change_page.finish_verdict_cleanup(first, case.status)
         _ = feature_log.drop_review('page-owner/C3', 'The proposal was dropped.')
         alerts: list[tuple[staff.StaffId, str]] = []
-        refused_states: list[str] = []
+        refused: list[tuple[staff.StaffId, str, str]] = []
+        intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
+        save_cleanup = change_review.PendingVerdictCleanup.save
 
-        def send(owner: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '') -> None:
             if 'feature log failed' in message:
-                alerts.append((owner, message))
                 if 'already dropped' in message:
-                    intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
-                    refused_states.append(intent.load(intent.intent, intent.path.parent).feature_review)
-                    raise RuntimeError('The fixture refused the closeout alert.')
+                    self.assertTrue(key)
+                    if not refused:
+                        refused.append((owner, message, key))
+                        raise RuntimeError('The fixture refused the closeout alert.')
+                    self.assertEqual((owner, message, key), refused[0])
+                alerts.append((owner, message))
+
+        def fail_cleanup_after_confirmation(cleanup: change_review.PendingVerdictCleanup) -> None:
+            if cleanup.row == 'C3' and not cleanup.feature_review:
+                raise OSError('The fixture could not clear the feature review.')
+            save_cleanup(cleanup)
 
         with patch.object(change_page, 'send_to_staff', side_effect=send), redirect_stderr(StringIO()) as errors:
+            change_page.recover_pending(change_page.DeliveryStatus(case.root))
+            self.assertEqual(intent.load(intent.intent).feature_review, 'page-owner/C3')
+            with patch.object(change_review.PendingVerdictCleanup, 'save', new=fail_cleanup_after_confirmation):
+                change_page.recover_pending(change_page.DeliveryStatus(case.root))
+            self.assertEqual(intent.load(intent.intent).feature_review, 'page-owner/C3')
             for _ in range(2):
                 change_page.recover_pending(change_page.DeliveryStatus(case.root))
         self.assertEqual(case.fixture.proposal('page-owner/C1')['status'], 'landed')
         self.assertEqual(case.fixture.proposal('page-owner/C2')['status'], 'open')
         self.assertEqual(case.fixture.proposal('page-owner/C3')['status'], 'dropped')
-        self.assertEqual(refused_states, [''])
+        self.assertEqual(len(refused), 1)
         self.assertEqual(errors.getvalue().count('The fixture refused the closeout alert.'), 1)
+        self.assertEqual(errors.getvalue().count('The fixture could not clear the feature review.'), 1)
         self.assertEqual(list(case.root.glob('.review-link-scratch-*')), [])
         self.assertEqual(len(alerts), 2)
         assert isinstance(case.fixture.unit.parent, staff.ReportsTo)
