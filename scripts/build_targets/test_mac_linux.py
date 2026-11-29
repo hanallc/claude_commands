@@ -40,7 +40,7 @@ from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.mac_test import claim_state, eligibility, mac_test
 from scripts.production import checkpoint_gate, gate
 from scripts.production.gate_modules import GateRefused
@@ -932,6 +932,14 @@ class MacLinuxRouteTests(unittest.TestCase):
              + 'from scripts.test_times import gate_record\n',
              str(CHECKOUT)], check=True, timeout=20)
 
+    def test_route_build_roots_stay_inside_the_fixture(self) -> None:
+        config = self.root / 'config/build_folders.conf'
+        copied = self.repo / 'config/build_folders.conf'
+        self.assertEqual(copied.read_bytes(), config.read_bytes())
+        for host in ('natedev', 'fixture-host'):
+            with self.subTest(host=host), patch.object(conf, 'local_host_key_name', return_value=host):
+                self.assertEqual(build_folders.build_root(settings=conf.read(copied)), self.root / 'build')
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -965,6 +973,7 @@ class MacLinuxRouteTests(unittest.TestCase):
             'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
             + 'mac.platform=darwin\nmac.hosts=fixture-mac\n', encoding='utf-8')
         _ = write_config_fixture(config / 'build_folders.conf')
+        write_private_build_roots(config / 'build_folders.conf', self.root / 'build')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             'GATE_STATE_DIR': str(self.root / 'gate-state'),
             'GATE_PASSED_DIR': str(self.root / 'gate-passes'),

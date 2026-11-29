@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import unittest
 from unittest import mock
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
@@ -1139,7 +1140,7 @@ placement_once
                         pid, cargo = int(launcher), int(cargo_pid)
                         cargo_exit = os.pidfd_open(cargo)
                         self.addCleanup(os.close, cargo_exit)
-                        launcher_exit = os.pidfd_open(pid)
+                        launcher_exit = open_descendant_pidfd(pid)
                         self.addCleanup(os.close, launcher_exit)
                         checkout = Path(folder)
                         self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -1155,7 +1156,7 @@ placement_once
                             ])
                             lease = cast(dict[str, object], json.loads(build_folders.lease_path(checkout).read_text()))
                             self.assertEqual(lease["pid"], pid)
-                            os.kill(pid, signal.SIGKILL)
+                            signal.pidfd_send_signal(launcher_exit, signal.SIGKILL)
                             self.assertTrue(select.select([launcher_exit], [], [], 30)[0])
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")

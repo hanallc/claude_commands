@@ -160,6 +160,7 @@ class RepositoryClaimTests(unittest.TestCase):
             "CONF_DIR": str(self.root),
             "HOME": str(self.root), "BUILD_TARGETS_CONFIG": str(registry),
             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"),
+            "BUILD_TARGETS_STATE_DIR": str(self.root / ".local/state/build-targets"),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),

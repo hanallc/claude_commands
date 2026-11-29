@@ -569,20 +569,23 @@ class RemoteCopiesTests(unittest.TestCase):
             "from pathlib import Path; import subprocess,sys; from scripts.copies import copies; "
             "tree=Path(sys.argv[1]); "
             "lease=copies.local_mirror_lease(tree,'surviving-session'); lease.__enter__(); "
-            "child=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'],pass_fds=copies.COMMAND_LOCKS.get(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+            "child=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.read()'],"
+            "stdin=sys.stdin,pass_fds=copies.COMMAND_LOCKS.get(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
             "Path(sys.argv[2]).write_text(str(child.pid))"
         )
-        answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
-                                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
-        self.assertEqual(answer.returncode, 0, answer.stderr)
-        pid = int(ready.read_text())
-        try:
+        reader, writer = os.pipe()
+        with ExitStack() as lifeline:
+            _ = lifeline.callback(os.close, reader)
+            _ = lifeline.callback(os.close, writer)
+            answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
+                                    cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
+                                    stdin=reader, timeout=10)
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+            self.assertGreater(int(ready.read_text()), 1)
             with self.assertRaisesRegex(copies.CopyError, "surviving-session"):
                 with copies.local_mirror_lease(self.mirror, "remove"):
                     self.fail("A surviving child lost its lease")
             self.assertTrue((self.mirror / ".copy-record.json").exists())
-        finally:
-            os.kill(pid, signal.SIGKILL)
 
     def test_surviving_process_without_an_inherited_descriptor_keeps_metadata(self) -> None:
         copies.probe_remote_folder(str(self.mirror))

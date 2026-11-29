@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import cast, final
+from typing import cast, final, override
 from unittest import mock
 from scripts.build_queue import admission_records
 from scripts.copies import copies
@@ -21,11 +21,11 @@ from scripts.lib import build_folders, cancellation, conf
 from scripts.lib.process_start import Gone, Started, Unreadable, Zombie
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import fixture_process_lifeline, send_process_group
 from scripts.production import gate, gate_suites_test_support
 from scripts.production.gate_modules import GateRefused
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.production.gate_test_support import gate_suites
+from scripts.production.gate_test_support import SUITE_MODULE, gate_suites
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -181,6 +181,31 @@ class GateProcessStateTests(unittest.TestCase):
 
 @final
 class MergeGateSignalsTests(GateSuitesFixture):
+    @override
+    def write(self, path: Path, content: str) -> None:
+        super().write(path, content)
+        if content == SUITE_MODULE:
+            source = path.read_text(encoding="utf-8")
+            child = 'subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],'
+            hold = 'signal.alarm(TEST_HANG_GUARD_SECS)\n            signal.pause()'
+            self.assertIn(child, source)
+            self.assertIn(hold, source)
+            source = source.replace(child, '''subprocess.Popen([sys.executable, "-c",
+                "import os, signal; control = os.environ.get('GATE_FIXTURE_LIFELINE'); "
+                "open(control, 'rb').read(1) if control else signal.pause()"],''')
+            source = source.replace(hold, '''signal.alarm(TEST_HANG_GUARD_SECS)
+            if control := os.environ.get("GATE_FIXTURE_LIFELINE"):
+                with open(control, "rb") as release:
+                    release.read(1)
+            else:
+                signal.pause()''')
+            super().write(path, source)
+
+    def process_lifeline(self, name: str) -> Path:
+        path = self.state / name
+        self.environment["GATE_FIXTURE_LIFELINE"] = str(path)
+        return path
+
     def abandoned_gate(self, recovery: gate.GateRecovery) -> Path:
         folder = self.root / "gate" / "merge-gate-abandoned"
         folder.mkdir(parents=True, exist_ok=True)
@@ -536,6 +561,7 @@ gate.start_gate_job = stop_after_start
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:
         self.assertTrue(self.fixture_root.is_relative_to(Path("/tmp").resolve()))
+        self.enterContext(fixture_process_lifeline(self.process_lifeline("pending-lifeline")))
         self.supply_jobserver(b"S")
         self.write(self.state / "hold-module", "hold")
         process = subprocess.Popen(
@@ -561,31 +587,20 @@ gate.start_gate_job = stop_after_start
             if process.poll() is None:
                 process.kill()
             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-            held = self.state / "module-held"
-            if held.exists():
-                try:
-                    send_process_group(int(held.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def test_finished_module_leaves_no_running_child(self) -> None:
+        self.enterContext(fixture_process_lifeline(self.process_lifeline("module-lifeline")))
         self.write(self.state / "leak-child", "leak")
         result = self.run_gate("--tests-only")
         child = int((self.state / "child-pid").read_text())
-        try:
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assert_process_stopped(child)
-        finally:
-            try:
-                os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_process_stopped(child)
 
     def test_termination_signals_roll_back_and_clean_module_groups(self) -> None:
         active_runs = self.state / "runner/active-runs"
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            with self.subTest(sig=sig):
-                child = 0
+            with (self.subTest(sig=sig),
+                  fixture_process_lifeline(self.process_lifeline(f"rollback-{sig.name}-lifeline"))):
                 previous_records = set(active_runs.glob("*/*.json"))
                 (self.state / "module-held").unlink(missing_ok=True)
                 self.write(self.state / "hold-module", "hold")
@@ -667,21 +682,18 @@ gate.run_gate_suites = whole_gate
                     if process.poll() is None:
                         process.kill()
                     _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                    if child:
-                        try:
-                            send_process_group(child, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
                     _ = self.git(self.checkout, "reset", "--keep", self.base)
 
     def test_signal_during_merge_aborts_pending_merge_and_its_hook(self) -> None:
         ready = self.state / "merge-hook-ready"
         hook = self.checkout / ".git" / "hooks" / "prepare-commit-msg"
-        # The pid is published by rename, so the test never reads a created but
-        # still empty file.
-        self.write(hook, f"#!{sys.executable}\nimport os, signal\nfrom pathlib import Path\n"
+        lifeline = self.state / "merge-hook-lifeline"
+        self.enterContext(fixture_process_lifeline(lifeline))
+        # Rename the PID file after writing its contents.
+        self.write(hook, f"#!{sys.executable}\nimport os\nfrom pathlib import Path\n"
                    + f"Path({str(ready) + '.tmp'!r}).write_text(str(os.getpid()))\n"
-                   + f"os.replace({str(ready) + '.tmp'!r}, {str(ready)!r})\nsignal.pause()\n")
+                   + f"os.replace({str(ready) + '.tmp'!r}, {str(ready)!r})\n"
+                   + f"Path({str(lifeline)!r}).read_bytes()\n")
         hook.chmod(0o755)
         process = subprocess.Popen(
             [*self.gate_command(), "--repo", str(self.checkout), "--merge-branch", "integration",
@@ -689,7 +701,6 @@ gate.run_gate_suites = whole_gate
              "--unit", "fixture", "--phase", "repair",
              "--production", "quiet"],
             env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        hook_pid = 0
         try:
             wait_until(lambda: ready.exists() or process.poll() is not None,
                        self.state, timeout=TEST_HANG_GUARD_SECS, processes=(process,))
@@ -712,11 +723,6 @@ gate.run_gate_suites = whole_gate
             if process.poll() is None:
                 process.kill()
             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-            if hook_pid:
-                try:
-                    os.kill(hook_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
 
 if __name__ == "__main__":

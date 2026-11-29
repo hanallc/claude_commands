@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.lib.process_group import signal_descendant
 from scripts.agents import remote
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
@@ -291,7 +292,10 @@ os.execv({timeout!r}, [{timeout!r}, *sys.argv[1:]])
             try:
                 self.assertEqual(self.notice(listener), b"ssh")
                 # Trigger the timeout after SSH starts to ignore SIGTERM.
-                os.kill(int(timeout_pid.read_text()), signal.SIGALRM)
+                if sys.platform == "linux":
+                    signal_descendant(int(timeout_pid.read_text()), signal.SIGALRM)
+                else:
+                    os.kill(int(timeout_pid.read_text()), signal.SIGALRM)
                 contender = subprocess.run(["flock", "-w", "3", str(self.lock), "true"],
                                            check=False, stdin=subprocess.DEVNULL)
                 self.assertEqual(contender.returncode, 0, "The contender could not take the lock before the deadline.")

@@ -7,12 +7,13 @@ import math
 import os
 import re
 import shutil
+import tempfile
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import conf, conf_reads
+from scripts.lib import atomic_file, conf, conf_reads
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
 if TYPE_CHECKING:
@@ -432,7 +433,6 @@ def commit_config_fixture(path: Path) -> None:
     No caller GIT_* variable reaches git, so the commit can go only to the folder's own repository.
     """
     import subprocess
-    import tempfile
     from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
     folder = path.parent.resolve()
@@ -454,25 +454,60 @@ def commit_config_fixture(path: Path) -> None:
 
 
 class FixtureConfigValues(Enum):
-    """Choose test settings or the exact committed configuration bytes."""
+    """Choose shifted or exact template values before build root isolation."""
 
     SHIFTED = "shift inherited values"
     EXACT = "copy committed bytes"
 
 
+def write_private_build_roots(path: Path, build_root: Path, *, hosts: tuple[str, ...] = ()) -> None:
+    """Set the default build root and all host overrides in a fixture file."""
+    if path.is_symlink():
+        raise ConfigFixtureRefused(f"{path} is a symbolic link")
+    source = path.read_text(encoding="utf-8")
+    roots = re.compile(r"^([ \t]*roots\.build(?:\.[^=\s]+)?[ \t]*=)[^\r\n]*", re.MULTILINE)
+    updated = roots.sub(lambda match: f"{match[1]}{build_root}", source)
+    existing = conf.settings(updated)
+    keys = ("roots.build", *(f"roots.build.{host}" for host in hosts))
+    missing = [f"{key}={build_root}" for key in keys if key not in existing]
+    if missing:
+        updated = updated.rstrip("\n") + "\n" + "\n".join(missing) + "\n"
+    if updated != source:
+        atomic_file.write_text_atomic(path, updated)
+
+
+def private_config_directory(root: Path) -> Path:
+    """Require a directory under a private temporary folder that the test owns."""
+    folder = root.resolve()
+    temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")}
+    for parent in (folder, *folder.parents):
+        if not any(parent != base and parent.is_relative_to(base) for base in temporary_roots):
+            break
+        try:
+            metadata = parent.stat()
+        except FileNotFoundError:
+            continue
+        if parent.is_dir() and metadata.st_uid == os.geteuid() and not metadata.st_mode & 0o077:
+            return folder
+    raise ConfigFixtureRefused(f"{folder} is outside a private temporary fixture")
+
+
 def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfigValues.SHIFTED) -> dict[str, str]:
-    """Give subprocess fixtures a configuration folder with the requested values."""
-    folder = root
+    """Give subprocess fixtures private configuration and a private build root."""
+    folder = private_config_directory(root)
+    build_root = folder / "build"
     names = {source.name for source in _template("build_targets.conf").parent.glob("*.conf")}
     names.add(ADMISSION_CONFIG_FIXTURE.name)
     for name in sorted(names):
         destination = folder / name
-        if not destination.exists():
+        if not destination.exists() and not destination.is_symlink():
             destination.parent.mkdir(parents=True, exist_ok=True)
             if values is FixtureConfigValues.EXACT:
                 _ = shutil.copyfile(_template(name), destination)
             else:
                 _ = copy_config_file_fixture(_template(name), destination)
+        if name == "build_folders.conf":
+            write_private_build_roots(destination, build_root)
     return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
 
 

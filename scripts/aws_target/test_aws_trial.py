@@ -41,7 +41,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import fixture_process_lifeline
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -796,24 +796,23 @@ class Sample(unittest.TestCase):
         tools = self.root / 'network-tools'
         tools.mkdir()
         pids = self.root / 'git-processes.json'
-        group_record = self.root / 'git-process-group'
+        lifeline = self.root / 'git-lifeline'
         fake = tools / 'git'
         _ = fake.write_text(f'''#!{sys.executable}
 import json, os, pathlib, signal, subprocess, sys
 arguments = sys.argv[1:]
 if 'push' in arguments and '--delete' not in arguments:
-    group_record = pathlib.Path({str(group_record)!r})
-    pending_record = group_record.with_suffix('.tmp')
-    pending_record.write_text(str(os.getpgrp()))
-    pending_record.replace(group_record)
+    lifeline = {str(lifeline)!r}
     subprocess.run([{git!r}, *arguments], check=True, stdout=subprocess.DEVNULL)
-    child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
+    child = subprocess.Popen([sys.executable, '-c',
+        'import sys; open(sys.argv[1], "rb").read(1)', lifeline])
     blocked = sorted(int(number) for number in signal.pthread_sigmask(signal.SIG_BLOCK, []))
     pathlib.Path({str(pids)!r}).write_text(json.dumps(dict(group=os.getpid(), child=child.pid, blocked=blocked)))
     os.write(sys.stdout.fileno(), b'R')
     if {interrupt!r}:
         os.kill(os.getppid(), signal.SIGINT)
-    signal.pause()
+    with open(lifeline, 'rb') as control:
+        control.read(1)
 os.execv({git!r}, [{git!r}, *arguments])
 ''')
         fake.chmod(0o700)
@@ -850,7 +849,7 @@ except ProcessLookupError:
 else:
     raise AssertionError('Git process group survived')
 '''
-        try:
+        with fixture_process_lifeline(lifeline):
             reply = subprocess.run([sys.executable, '-c', script, str(self.repo), self.base, self.changed,
                                     str(self.state), str(self.settings), str(pids), str(int(interrupt))],
                                    capture_output=True, text=True,
@@ -860,12 +859,6 @@ else:
             if not interrupt:
                 self.assertIn('timed out', reply.stderr)
             self.assertEqual(self.remote_branches(), branches)
-        finally:
-            if group_record.exists():
-                try:
-                    send_process_group(int(group_record.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'The test requires a Linux child subreaper')
     def test_hung_push_kills_its_process_group_and_cleans_remote_branch(self) -> None:

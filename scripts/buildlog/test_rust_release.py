@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import signal
 import subprocess
 import tempfile
 import time
 import unittest
 from collections.abc import Callable
 from datetime import datetime
+from contextlib import ExitStack
 from pathlib import Path
 from typing import cast, final, override
 from scripts.message import send_budget, session_send
@@ -701,12 +701,17 @@ class RustReleaseTests(unittest.TestCase):
         pid_file = self.scratch / "sleep.pid"
         staged = shlex.quote(str(pid_file) + ".tmp")
         # Publish by rename, and give a loaded machine time to start the shell.
-        args = ["sh", "-c", f"sleep 60 & echo $! > {staged} && mv {staged} {shlex.quote(str(pid_file))}; wait"]
-        with self.assertRaises(subprocess.TimeoutExpired):
-            _ = rust_release.run_process(args, self.scratch, dict(os.environ), 5)
-        self.assertTrue(pid_file.exists(), "the shell was stopped before it started its background sleep")
-        pid = int(pid_file.read_text().strip())
-        try:
+        lifeline = self.scratch / "background-lifeline"
+        os.mkfifo(lifeline)
+        with ExitStack() as cleanup:
+            _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+            _ = cleanup.callback(lifeline.unlink)
+            reader = shlex.quote(str(lifeline))
+            args = ["sh", "-c", f"cat {reader} & echo $! > {staged} && mv {staged} {shlex.quote(str(pid_file))}; wait"]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = rust_release.run_process(args, self.scratch, dict(os.environ), 5)
+            self.assertTrue(pid_file.exists(), "the shell was stopped before it started its background reader")
+            pid = int(pid_file.read_text().strip())
             for _ in range(20):
                 try:
                     os.kill(pid, 0)
@@ -714,9 +719,4 @@ class RustReleaseTests(unittest.TestCase):
                     break
                 time.sleep(0.1)
             else:
-                self.fail(f"background sleep {pid} still exists after timeout")
-        finally:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                self.fail(f"background reader {pid} still exists after timeout")

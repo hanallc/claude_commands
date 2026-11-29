@@ -25,6 +25,7 @@ from types import ModuleType
 from typing import ClassVar, TypedDict, cast, final, override
 from unittest import mock
 
+from scripts.lib.process_group import open_descendant_pidfd, signal_descendant
 from scripts.style import style_sync
 from scripts.style import style_plan
 from scripts.style.style_child_test_support import unqueued_style_children
@@ -1268,6 +1269,20 @@ subprocess.Popen = launch_keeper_fixture
         self.assertFalse(group_running(group))
         self.assert_lint_slot_and_folder_released()
 
+    def assert_lint_cancels_git(self, caller: subprocess.Popen[str], git_pid: int, slot: Path, step: str) -> None:
+        self.assertTrue(running(git_pid))
+        self.assertEqual(build_folders.build_folder_state(slot), "held")
+        self.assertTrue(any(path.is_dir() for path in self.lint_temp.iterdir()))
+        group = os.getpgid(git_pid)
+        caller.terminate()
+        try:
+            _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"The lint caller did not stop during {step}. Check Git PID {git_pid} and group {group}.")
+        self.assertTrue(wait_until(lambda: not running(git_pid) and not group_running(group), TEST_HANG_GUARD_SECS),
+                        f"Git PID {git_pid} or group {group} still runs after the lint caller stopped during {step}")
+        self.assert_lint_slot_and_folder_released()
+
     def test_stopping_lint_during_copy_checkout_or_final_status_stops_git_and_releases_resources(self) -> None:
         slot = self.standing_target().parent
         for step, command in (("checkout", "checkout --force --detach"), ("status", "status --porcelain --")):
@@ -1282,21 +1297,18 @@ subprocess.Popen = launch_keeper_fixture
                 with self.git_stub(block), self.lint_driver(self.clean_verify()) as caller:
                     self.wait_for_lint_marker(caller, marker)
                     git_pid = int(marker.read_text())
-                    try:
-                        self.assertTrue(running(git_pid))
-                        self.assertEqual(build_folders.build_folder_state(slot), "held")
-                        self.assertTrue(any(path.is_dir() for path in self.lint_temp.iterdir()))
-                        group = os.getpgid(git_pid)
-                        caller.terminate()
-                        _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
-                        self.assertTrue(wait_until(lambda: not running(git_pid) and not group_running(group),
-                                                   TEST_HANG_GUARD_SECS),
-                                        f"The Git group still runs after the lint caller stopped during {step}")
-                        self.assert_lint_slot_and_folder_released()
-                    finally:
-                        if running(git_pid):
-                            with suppress(ProcessLookupError):
-                                os.kill(git_pid, signal.SIGKILL)
+                    if sys.platform == "linux":
+                        descriptor = open_descendant_pidfd(git_pid)
+                        try:
+                            self.assert_lint_cancels_git(caller, git_pid, slot, step)
+                        finally:
+                            try:
+                                with suppress(ProcessLookupError):
+                                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                            finally:
+                                os.close(descriptor)
+                    else:
+                        self.assert_lint_cancels_git(caller, git_pid, slot, step)
 
     def test_stop_signals_remove_the_lint_dir_release_the_slot_and_end_verifier_processes(self) -> None:
         original_worktrees = self.git("worktree", "list", "--porcelain")
@@ -1351,7 +1363,10 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
             verifier = int(verifier_pid.read_text())
             group = os.getpgid(verifier)
             self.addCleanup(kill_group, group)
-            os.kill(verifier, signal.SIGSTOP)
+            if sys.platform == "linux":
+                signal_descendant(verifier, signal.SIGSTOP)
+            else:
+                os.kill(verifier, signal.SIGSTOP)
             self.assertTrue(wait_until(lambda: process_state(verifier).startswith("T"), TEST_HANG_GUARD_SECS))
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)

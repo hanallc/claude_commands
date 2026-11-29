@@ -30,6 +30,7 @@ from scripts.build_targets.target_config import PinnedTarget
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process
+from scripts.lib.process_group import signal_descendant
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
@@ -467,11 +468,7 @@ class BatchProbeTests(GateSuitesFixture):
             finally:
                 if pid_file.exists():
                     with suppress(ProcessLookupError):
-                        descriptor = os.pidfd_open(int(pid_file.read_text()))
-                        try:
-                            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
-                        finally:
-                            os.close(descriptor)
+                        signal_descendant(int(pid_file.read_text()), signal.SIGTERM)
 
     def check_configured_merge_commands(self, *, under_parent: bool) -> None:
         configured = (
