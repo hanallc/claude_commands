@@ -59,10 +59,7 @@ class FolderFormTests(unittest.TestCase):
         })))
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
-        _ = (self.root / "copies.conf").write_text("# range: 5e-324..\ngit_timeout_seconds=10\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "COPIES_CONFIG": str(self.root / "copies.conf"),
-        })))
+        _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(
@@ -119,6 +116,10 @@ class FolderFormTests(unittest.TestCase):
                 [], 0, stdout="git@example.invalid:team/widget.git\n")) as git:
             self.assertEqual(folders.repo_word(self.root), "widget")
         self.assertEqual(git.call_args.kwargs["timeout"], 10)
+        _ = write_config_fixture(self.root / ".claude/config/copies.conf", "git_timeout_seconds=15\n")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            del os.environ["CONF_DIR"]
+            self.assertEqual(folders.repository_git_timeout(), 15)
 
     def test_held_copy_reports_kernel_identity_and_missing_or_partial_lease(self) -> None:
         from scripts.lib import build_copies, process_start
@@ -928,7 +929,6 @@ class BuildFolderTests(unittest.TestCase):
         self.root.mkdir()
         config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=private)))
         environment = fixture_git_environment(private)
-        _ = environment.pop("STAFF_CONFIG", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **config_environment(config), "TMPDIR": str(self.root), copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -2740,8 +2740,7 @@ assert not loaded, loaded
         config = copied / "build_folders.conf"
         config.unlink()
         environment = config_environment(config.parent, values=FixtureConfigValues.EXACT)
-        self.assertEqual(environment, {"CONF_DIR": str(config.parent),
-                                       "BUILD_TARGETS_CONFIG": str(config.parent / "build_targets.conf")})
+        self.assertEqual(environment, {"CONF_DIR": str(config.parent), "MODELS_CONFIG_FILE": ""})
         sources = Path(__file__).resolve().parents[2] / "config"
         admission = config.parent / ADMISSION_CONFIG_FIXTURE.name
         self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
@@ -2788,7 +2787,7 @@ assert not loaded, loaded
             return fallback if stem == "build_folders" else original_path(stem)
 
         with (mock.patch.object(conf, "_repository_path", side_effect=repository_path),
-              mock.patch("scripts.lib.conf.subprocess.run", side_effect=AssertionError("Git must not run"))):
+              mock.patch("subprocess.run", side_effect=AssertionError("Git must not run"))):
             self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "verify-hold.{owner}.")
             path = folders.create_build_folder(folders.UniqueBuildFolder("private-"))
         self.assertTrue(path.is_dir())

@@ -38,7 +38,7 @@ from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
 from scripts.lib import origin_deletion
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.lib.process_group import send_process_group
@@ -51,10 +51,9 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
     override_fixture_settings(root / 'cloud_gate.conf',
         'packages=git python3 cargo rustc rustup cargo-nextest uv curl openssh rsync gnupg ripgrep jq '
         + 'gcc pkg-config tmux taplo zsh bash gh sqlite chromium nodejs util-linux bubblewrap\n')
-    _ = (root / 'test_times.conf').write_text(
-        f'# range: 0..\nslow_test_s={slow_test_s}\n'
-        + '# whole: 1..\ngate_failure_log_kib=64\n'
-        + '# whole: 1..\ntop_runs=5\n')
+    _ = write_config_fixture(root / 'test_times.conf',
+        f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\ntop_runs=5\n'
+        + 'module_cost.max_output_replay_bytes=1048576\n')
 
 
 @final
@@ -64,7 +63,7 @@ class GuestTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         install_aws_fixture_settings(root)
         write_guest_config(root)
-        _ = (root / 'gate.conf').write_text('# range: 1..\ngate_time_limit_factor=1.5\n')
+        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
         _ = (root / 'buildlog.conf').write_text(
             '# range: 0..\nindex_unused_days=2\n'
             + '# range: 0..\nindex_touch_minutes=60\n'
@@ -306,9 +305,9 @@ class GuestTests(unittest.TestCase):
                     exec(compile(code, '<guest>', 'exec'), {})
                 finally:
                     os.chdir(previous)
-            discover.assert_called_once_with(repo)
             payload = ledger.mapping(cast(object, json.loads(uploads[links['result']])))
             self.assertEqual(payload['verdict'], 'fail', payload.get('error'))
+            discover.assert_called_once_with(repo)
             self.assertNotIn('governor_gib', payload)
             self.assertEqual(ledger.mapping(payload['tools'])['python_sqlite'], sqlite3.sqlite_version)
             self.assertEqual(payload['module_time_limit_s'], module_limit_s)

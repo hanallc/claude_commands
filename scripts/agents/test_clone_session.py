@@ -250,12 +250,14 @@ class CloneCommandTests(StaffTestCase):
     def assert_producer_resume(self, name: str, model: str, effort: str) -> None:
         home = self.clone_scratch / ".claude4"
 
-        def start(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, label: str, _message: str) -> sessions.LiveSessionProcess:
+        def start(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, label: str, _message: str, *,
+                  configuration: models_registry.LaunchModelConfiguration) -> sessions.LiveSessionProcess:
             self.assertEqual((tab.pane_id, tab.session_id, label), (FORK_PANE, FORK, "claude4"))
             self.assertEqual(entry["cwd"], str(self.folder))
             self.assertEqual(entry["environment"]["CLAUDE_CONFIG_DIR"], str(home))
-            environment = {**os.environ, **entry["environment"]}
-            arguments = models_registry.claude_arguments(stop_resume.resume_arguments(entry), environment)
+            environment = configuration.environment({**os.environ, **entry["environment"]})
+            arguments = models_registry.claude_arguments(
+                stop_resume.resume_arguments(entry, configuration=configuration), environment)
             self.assertEqual(arguments[:2], ["--resume", FORK])
             self.assertEqual(arguments[arguments.index("--model") + 1], model)
             self.assertEqual(arguments[arguments.index("--effort") + 1], effort)

@@ -17,7 +17,7 @@ from typing import NoReturn, TypedDict, cast
 
 from scripts.agents import worker_lifecycle
 from scripts.direct import claude_worker, phase_reservation, worker_state
-from scripts.lib import models_registry
+from scripts.lib import agent_program, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import session_staff, staff, worker_admission
 
@@ -118,7 +118,17 @@ def _claim(launch: ClaudeLaunch, name: str, env: dict[str, str]) -> None:
         claim.unlink(missing_ok=True)
         if stale or (status.exists() and status.read_text().strip() == "implementing"):
             _ = status.write_text("error\n")
-        claude = env.get("CLAUDE_BIN") or str(Path.home() / ".local/bin/claude")
+        override = env.get("CLAUDE_BIN", "")
+        search_env = env
+        if not override:
+            search_path = os.pathsep.join((str(Path.home() / ".local/bin"), env.get("PATH", os.defpath)))
+            search_env = {**env, "PATH": search_path}
+        try:
+            claude = agent_program.resolve_program("claude", environment=search_env, override=override)
+        except PermissionError as error:
+            _fail(str(error))
+        except OSError:
+            _fail("cannot read claude agents")
         try:
             result = subprocess.run([claude, "agents", "--json"], env=env, capture_output=True, text=True)
             rows = cast(list[ClaudeAgentRecord], json.loads(result.stdout))
@@ -193,7 +203,9 @@ def _run(launch: ClaudeLaunch) -> int:
             name = "UNIT_RUN_DIR" if key == "PLAN_DELEGATE_BOARD_DIR" else key.replace("PLAN_DELEGATE_", "UNIT_", 1)
             _ = env.setdefault(name, value)
     env["UNIT_TEAM_ROLE"] = launch.slot
-    env["MODELS_CONFIG_FILE"] = str(models_registry.launch_configuration(env).path)
+    configuration = models_registry.launch_configuration(env)
+    env = configuration.environment(env)
+    env["MODELS_CONFIG_FILE"] = str(configuration.path)
 
     def child(arguments: list[str], *, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
         return subprocess.run(arguments, env=env, text=True, check=check, capture_output=capture)

@@ -1,9 +1,22 @@
-"""Parse and replay the rows of the model registry text; no files and no git."""
+"""Resolve the model registry path. Parse and replay its rows."""
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
+from pathlib import Path
 from typing import NamedTuple
+
+
+def registry_path(environment: Mapping[str, str] | None = None) -> Path:
+    """Resolve the worker's registry path or the current configuration folder."""
+    settings = os.environ if environment is None else environment
+    if worker_registry := settings.get("MODELS_CONFIG_FILE"):
+        return Path(worker_registry)
+    if configured := settings.get("CONF_DIR"):
+        return Path(configured).expanduser() / "models.conf"
+    home = Path(settings.get("HOME") or Path.home())
+    return home / ".claude/config/models.conf"
 
 
 class RegistryRow(NamedTuple):
@@ -95,6 +108,20 @@ def additive_line(change: RowChange, current: dict[tuple[str, str], RegistryRow]
     return f"{change.key}={value}"
 
 
+def space_groups(text: str) -> str:
+    """Put a blank line between a key row and the next comment or section."""
+    lines: list[str] = []
+    previous_is_key = False
+    for line in text.splitlines(keepends=True):
+        content = line.partition("#")[0].strip()
+        section = content.startswith("[") and content.endswith("]")
+        if previous_is_key and (section or line.lstrip().startswith("#")):
+            lines.append("\n")
+        lines.append(line)
+        previous_is_key = not section and "=" in content
+    return "".join(lines)
+
+
 def replay(text: str, edits: list[RowChange], additive_catalog: bool) -> str:
     source = text.splitlines()
     current: dict[tuple[str, str], RegistryRow] = {}
@@ -135,4 +162,4 @@ def replay(text: str, edits: list[RowChange], additive_catalog: bool) -> str:
         lines.extend(new_rows.get(index, ()))
     for section, section_rows in new_sections.items():
         lines.extend(["", f"[{section}]", *section_rows])
-    return "\n".join(lines) + "\n"
+    return space_groups("\n".join(lines) + "\n")

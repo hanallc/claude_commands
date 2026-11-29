@@ -29,10 +29,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone, tzinfo
-from functools import cached_property
+from enum import Enum, auto
+from functools import cached_property, partial
 from pathlib import Path
 from threading import Lock
 from typing import override, TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TextIO, cast, overload
@@ -53,7 +54,7 @@ from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
-from scripts.whoami import note_file  # noqa: E402
+from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
 from scripts.accounts import refusals  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
@@ -437,6 +438,15 @@ class AccountsError(ValueError):
         self.source: ObservedStateCause | NoObservedStateCause = source
 
 
+class GroupMoveBusy(AccountsError):
+    def __init__(self) -> None:
+        super().__init__(moves.GROUP_MOVE_BUSY_REASON)
+
+
+class GroupMoveTargetRefused(AccountsError):
+    """The move target failed a check before the selection changed."""
+
+
 class WorkerMovesStartFailed(AccountsError):
     """The detached worker runner did not start; its request remains pending."""
 
@@ -486,12 +496,14 @@ class CommandLine(argparse.Namespace):
     next_action: str = ""
     group: next_moves.NextMoveGroup = "units"
     percent: float = 0
+    measure: next_moves.QuotaMeasure = next_moves.QuotaMeasure.ALL_MODELS
     hold_mode: next_moves.HoldMode = next_moves.FixedHold(0)
     fallback_targets: list[str] = []
     next_expect: list[str] = []
     next_position: next_moves.GroupPosition = next_moves.GroupPosition(1)
     next_destination: next_moves.GroupPosition = next_moves.GroupPosition(1)
     insertion: next_moves.AppendToGroup | next_moves.InsertAt = next_moves.AppendToGroup()
+    replace_first: bool = False
     entries: str = ""
     action: str = ""
     label: str = ""
@@ -505,6 +517,7 @@ class CommandLine(argparse.Namespace):
     alerts: MoveAlerts = "user"
     claude_args: list[str] = []
     probe: bool = False
+    bare: bool = False
     session: str = ""
     source: str = ""
     target: str = ""
@@ -517,6 +530,7 @@ class CommandLine(argparse.Namespace):
     server: str = ""
     direction: McpDirection = "off"
     counts_lock: int = -1
+    move_log: Path = Path()
 
 
 class SwapDirectorOwner(TypedDict):
@@ -1615,11 +1629,7 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
     environment["CODEX_HOME"] = str(target.home)
-    try:
-        program = resolve_program("codex", environment=environment)
-        os.execvpe(program, [program, *arguments], models_registry.agent_environment(environment))
-    except OSError as error:
-        raise AccountsError(f"accounts: could not start codex: {error}") from error
+    return _exec_agent("codex", _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
 
 
 @dataclass(frozen=True)
@@ -1728,16 +1738,38 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         environment[PROBE_ENV] = "1"
         for name in NATIVE_ID_MARKS:
             _ = environment.pop(name, None)
-    try:
-        program = resolve_program("claude", environment=environment)
-        if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
-            os.execvpe(str(SCRIPTS / "lib" / "py"), [str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "lib" / "relaunch.py"),
-                                      "run", "--", program, *arguments], models_registry.agent_environment(environment))
+    program = _launch_program("claude", environment)
+    if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
+        _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
+        arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
+        return _exec_agent("claude", str(SCRIPTS / "lib" / "py"), arguments, environment)
+    arguments = models_registry.claude_arguments(arguments, environment)
+    return _exec_agent("claude", program, arguments, models_registry.agent_environment(environment))
+
+
+def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
+    environment = launch_shell_environment(Path.cwd())
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CODEX_HOME",
+                 "STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+        if name in os.environ:
+            environment[name] = os.environ[name]
         else:
-            arguments = models_registry.claude_arguments(arguments, environment)
-            os.execvpe(program, [program, *arguments], models_registry.agent_environment(environment))
+            _ = environment.pop(name, None)
+    return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
+
+
+def _launch_program(tool: Literal["claude", "codex"], environment: dict[str, str]) -> str:
+    try:
+        return resolve_program(tool, environment=environment)
     except OSError as error:
-        raise AccountsError(f"accounts: could not start claude: {error}") from error
+        raise AccountsError(f"accounts: could not start {tool}: {error}") from error
+
+
+def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str], environment: dict[str, str]) -> int:
+    try:
+        os.execvpe(program, [program, *arguments], environment)
+    except OSError as error:
+        raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 
 
 def _validate_role(role: str) -> None:
@@ -1754,7 +1786,7 @@ def read_role_map(*, fresh: bool = False) -> RoleMap:
 
 def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange) -> None:
     try:
-        role_map.write_role_map(change)
+        role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
     except role_map.RoleMapWriteRefused as error:
         raise AccountsError(str(error)) from error
 
@@ -2095,9 +2127,29 @@ def _codex_reading_can_work(reading: FreshReading, now: datetime, credits: agent
     return isinstance(agent_accounts.codex_can_work(report, now, credits), agent_accounts.CodexWorkAvailable)
 
 
+FABLE_WEEKLY_UNREADABLE = "cannot read the Fable weekly window"
+
+
+def fable_weekly_reading(reading: FreshReading | StaleReading | refusals.NoReading, now: datetime,
+                         stale_after: timedelta) -> ReadingWindow | NoWindow:
+    """Use the saved Fable window while the reading and reset are current."""
+    if not isinstance(reading, FreshReading) or not isinstance(window := reading.weekly_fable, ReadingWindow):
+        return NoWindow()
+    if (not 0 <= window.left <= 100 or not timedelta(0) <= now - window.at <= stale_after
+            or isinstance(window.reset, KnownReset) and window.reset.at <= now):
+        return NoWindow()
+    return window
+
+
 def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS, keep: KeepAccount | NoKeep = _NO_KEEP, prefer_weekly_room: bool = False,
-         reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> PickedAccount | NoAccountWithRoom:
-    """Keep a working account, otherwise spend the weekly allowance resetting soonest."""
+         reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
+         family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY,
+         require_fable_weekly: bool = False) -> PickedAccount | NoAccountWithRoom:
+    """Keep a working account, otherwise spend the weekly allowance resetting soonest.
+
+    A refusal for another model family leaves the account a candidate; an unknown family honors every refusal.
+    """
+    needs_fable = tool == "claude" and (require_fable_weekly or family == refusals.FABLE_FAMILY)
     exclude = frozenset(numbered_account_label(label, tool).label for label in exclude)
     keep = KeepAccount(numbered_account_label(keep.label, tool).label) if isinstance(keep, KeepAccount) else keep
     candidates: list[tuple[str, Path, str]] = []
@@ -2153,18 +2205,23 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
         any_fresh = any_fresh or isinstance(reading, FreshReading)
         weekly: ReadingWindow | NoWindow = reading.weekly if isinstance(reading, (FreshReading, StaleReading)) else NoWindow()
         five: ReadingWindow | NoWindow = reading.five_hour if isinstance(reading, (FreshReading, StaleReading)) else NoWindow()
-        for window in (weekly, five):
+        fable = fable_weekly_reading(reading, now, stale_after) if needs_fable else NoWindow()
+        for window in (weekly, five, fable):
             if isinstance(window, ReadingWindow) and isinstance(window.reset, KnownReset) and window.reset.at > now:
                 resets.append(window.reset.at)
-        refusal = held_refusals.get(refusals.key(tool, login))
-        if refusal is not None and isinstance(refusal.reset, KnownReset) and refusal.reset.at > now:
-            resets.append(refusal.reset.at)
+        resets.extend(held.reset.at for held in refusals.applicable(held_refusals, tool, login, family)
+                      if isinstance(held.reset, KnownReset) and held.reset.at > now)
+        refusal = refusals.blocking(held_refusals, tool, login, family, reading, now)
         if refusal_problem:
             reason = refusal_problem
-        elif refusal is not None and not refusals.resolved(refusal, reading, now):
+        elif refusal is not None:
             reason = "refused at " + refusal.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+        elif needs_fable and isinstance(fable, NoWindow):
+            reason = FABLE_WEEKLY_UNREADABLE
+        elif needs_fable and isinstance(weekly, ReadingWindow) and isinstance(weekly.reset, KnownReset) and weekly.reset.at <= now:
+            reason = "no room"
         elif tool == "claude" and isinstance(reading, FreshReading) and any(
-            isinstance(window, ReadingWindow) and window.left <= 0 for window in (weekly, five)
+            isinstance(window, ReadingWindow) and window.left <= 0 for window in (weekly, five, fable)
         ):
             reason = "no room"
         elif tool == "claude":
@@ -2506,12 +2563,14 @@ def account_labels_for_logins(logins: frozenset[str]) -> frozenset[str]:
 
 
 def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS,
-              reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> GroupPlacement:
-    """Rank Claude accounts with room for a group using the picker's reading rules."""
+              reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
+              family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY) -> GroupPlacement:
+    """Rank Claude accounts with room for a group's model family using the picker's reading rules."""
     stale_minutes = (read_account_settings(account_config).whole("usage_stale_minutes")
                      if isinstance(reading_age_minutes, ConfiguredReadingAge) else reading_age_minutes)
     stale_after = timedelta(minutes=stale_minutes)
-    chosen = pick("claude", now, exclude=exclude, keep=NoKeep(), reading_age_minutes=stale_minutes, account_config=account_config)
+    chosen = pick("claude", now, exclude=exclude, keep=NoKeep(), reading_age_minutes=stale_minutes, account_config=account_config,
+                  family=family, require_fable_weekly=refusals.FABLE_FAMILY in group_model_families(group))
     if isinstance(chosen, NoAccountWithRoom):
         label = group_label(group_accounts(), group)
         directory = claude_account_dir(label) if isinstance(label, str) and _label_is(label, "claude") else GROUP_NOT_CONFIGURED
@@ -2538,11 +2597,43 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
     return GroupPlacement(group, selected.label, selected.dir, reason, chosen.reasons)
 
 
+def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
+    """Read the group's model family from the staff model setting in the model registry.
+
+    Producers use their [producers] rows; showrunners and unit directors use [production.claude].
+    Producers on two families, or an unreadable setting, give an unknown family.
+    """
+    families = group_model_families(group)
+    return next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
+
+
+def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
+    """Read every Claude model family the group launches."""
+    try:
+        # Resolve the registry from this call's HOME, as a launch does.
+        sections = registry_rows.parse_registry(models_registry.registry_text(models_registry.registry_path(os.environ)))
+    except (OSError, ValueError):
+        return frozenset()
+    known = refusals.registry_families(sections)
+    if group != "producers":
+        role = "director" if group == "units" else "showrunner"
+        model = sections.get("production.claude", {}).get(role, "").partition(":")[0]
+        return frozenset({refusals.model_family(model, known)})
+    families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
+    for value in sections.get("producers", {}).values():
+        try:
+            profile = models_registry.parse_producer_profile(value)
+        except ValueError:
+            families.add(refusals.UNKNOWN_FAMILY)
+            continue
+        if profile.family == "claude":
+            families.add(refusals.model_family(profile.model, known))
+    return frozenset(families)
+
+
 def group_label(groups: GroupAccounts, group: ClaudeGroup) -> str | GroupNotConfigured:
     """Use the showrunners account until the producers group has a selection."""
-    if group == "producers" and "producers" not in groups:
-        group = "showrunners"
-    label = groups.get(group, GROUP_NOT_CONFIGURED)
+    label = groups.get(role_map.effective_claude_group(groups, group), GROUP_NOT_CONFIGURED)
     return note_file.canonical_label(label) if isinstance(label, str) else label
 
 
@@ -2590,57 +2681,117 @@ def _group_accounts(stored: StoredGroupSelections) -> GroupAccounts:
         if isinstance(selection, GroupNotConfigured):
             continue
         label = selection["label"] if isinstance(selection, dict) else selection
-        stamp = ""
-        login = ""
-        evidence_label = label
-        if label in ("default", "~/.claude"):
-            try:
-                for line in roles_history_file().read_text(encoding="utf-8").splitlines():
-                    decoded = cast(object, json.loads(line))
-                    if not isinstance(decoded, dict):
-                        continue
-                    row = cast(dict[str, object], decoded)
-                    if row.get("group") != group and not (group == "units" and row.get("role") == "unit"):
-                        continue
-                    # Only the last assignment is in force; an earlier home
-                    # assignment cannot name a later, unrelated selection.
-                    stamp = ""
-                    login = ""
-                    evidence_label = label
-                    if row.get("label") != label:
-                        continue
-                    at, held_login = row.get("at"), row.get("login")
-                    if isinstance(at, str):
-                        stamp = at
-                    if isinstance(held_login, str):
-                        login = held_login
-                    recorded_label = row.get("account_label")
-                    if isinstance(recorded_label, str) and _label_is(recorded_label, "claude"):
-                        evidence_label = recorded_label
-            except (OSError, ValueError):
-                pass
-        resolved = resolve_history_label(evidence_label, stamp, login=login)
+        resolved = _resolve_group_selection_label(group, label)
         result[group] = resolved.label if isinstance(resolved, ResolvedHistoryLabel) else "home account unresolved"
     return result
 
 
+def _legacy_group_source(group: ClaudeGroup, label: str) -> role_map.SelectionSource:
+    resolved = _resolve_group_selection_label(group, label)
+    if isinstance(resolved, ResolvedHistoryLabel):
+        source = note_file.parse_account_label(resolved.label)
+        if isinstance(source, note_file.NumberedAccountLabel) and source.tool == "claude":
+            return source
+    return role_map.UnrecordedSelectionSource()
+
+
+def _resolve_group_selection_label(group: ClaudeGroup, label: str) -> ResolvedHistoryLabel | HistoricalAccountUnresolved:
+    """Resolve the selected Claude account from the last assignment."""
+    stamp = ""
+    login = ""
+    evidence_label = label
+    if label in ("default", "~/.claude"):
+        try:
+            for line in roles_history_file().read_text(encoding="utf-8").splitlines():
+                decoded = cast(object, json.loads(line))
+                if not isinstance(decoded, dict):
+                    continue
+                row = cast(dict[str, object], decoded)
+                if row.get("group") != group and not (group == "units" and row.get("role") == "unit"):
+                    continue
+                # Use evidence only from the last assignment.
+                stamp = ""
+                login = ""
+                evidence_label = label
+                if row.get("label") != label:
+                    continue
+                at, held_login = row.get("at"), row.get("login")
+                if isinstance(at, str):
+                    stamp = at
+                if isinstance(held_login, str):
+                    login = held_login
+                recorded_label = row.get("account_label")
+                if isinstance(recorded_label, str) and _label_is(recorded_label, "claude"):
+                    evidence_label = recorded_label
+        except (OSError, ValueError):
+            pass
+    return resolve_history_label(evidence_label, stamp, login=login)
+
+
+@dataclass(frozen=True)
+class GroupSelectionClaim:
+    group: ClaudeGroup
+
+
+@dataclass(frozen=True)
+class AcquireGroupSelectionClaim:
+    """The caller needs a claim for the selection write."""
+
+
+ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
+
+
+@contextmanager
+def claim_group_selection(group: ClaudeGroup) -> Generator[GroupSelectionClaim]:
+    with moves.group_move_lock(group) as claim:
+        if claim is file_lock.LockResult.BUSY:
+            raise GroupMoveBusy()
+        yield GroupSelectionClaim(group)
+
+
 def set_group_account(group: ClaudeGroup, label: str, *, why: str,
                       now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW,
-                      origin: MoveOrigin = HAND_ORIGIN, move_id: str = "") -> GroupTransition:
+                      origin: MoveOrigin = HAND_ORIGIN, move_id: str = "",
+                      keep_claim: ExitStack | None = None, reuse_current: bool = False,
+                      prepare: Callable[[], None] | None = None,
+                      held_claim: GroupSelectionClaim | AcquireGroupSelectionClaim = ACQUIRE_GROUP_SELECTION_CLAIM) -> GroupTransition:
+    """Claim the selection and keep the claim through the move if the caller supplies a scope."""
     from uuid import uuid4
 
-    label = numbered_account_label(label, "claude").label
-    if role_map.is_role_map_host():
-        _ = claude_account_dir(label)
-    at = now if isinstance(now, datetime) else datetime.now(timezone.utc)
-    fields = move_origin_fields(origin)
-    selection = StoredGroupSelection(label=label, move_id=move_id or uuid4().hex,
-                                     cause=fields["cause"], window=fields["window"])
-    if "reset" in fields:
-        selection["reset"] = fields["reset"]
-    write_role_map(RoleMapChange(group, label, why, at.isoformat(), selection["move_id"],
-        fields["cause"], fields["window"], fields.get("reset", "")))
-    return GroupTransition(selection["move_id"], origin, RecordedTransitionReason(why), at)
+    with ExitStack() as selection:
+        local = role_map.is_role_map_host()
+        if isinstance(held_claim, GroupSelectionClaim):
+            if held_claim.group != group:
+                raise AccountsError("accounts: the claim belongs to another group")
+        elif local:
+            _ = selection.enter_context(claim_group_selection(group))
+        if prepare is not None:
+            prepare()
+        label = numbered_account_label(label, "claude").label
+        if local:
+            _ = claude_account_dir(label)
+        if reuse_current:
+            with role_map.supplied_role_map(read_role_map(fresh=True)):
+                transition = group_transition(group)
+                current = group_label(group_accounts(), group)
+            if isinstance(transition, GroupTransition) and current == label:
+                if keep_claim is not None:
+                    _ = keep_claim.enter_context(selection.pop_all())
+                return transition
+        at = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        fields = move_origin_fields(origin)
+        decision = move_id or uuid4().hex
+        try:
+            write_role_map(RoleMapChange(group, label, why, at.isoformat(), decision,
+                fields["cause"], fields["window"], fields.get("reset", "")))
+        except AccountsError as error:
+            remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
+            if isinstance(remote_error, role_map.RemoteCommandRefused) and str(remote_error) == moves.GROUP_MOVE_BUSY_REASON:
+                raise GroupMoveBusy() from error
+            raise
+        if keep_claim is not None:
+            _ = keep_claim.enter_context(selection.pop_all())
+        return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
 
 
 def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -2662,7 +2813,7 @@ def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, 
         identity = account_identity(directory)
         if isinstance(identity, agent_accounts.NumberedAccount):
             excluded |= account_labels_for_logins(frozenset({identity.login.casefold()}))
-        chosen = placement(group, at, exclude=excluded, account_config=account_config)
+        chosen = placement(group, at, exclude=excluded, account_config=account_config, family=group_family(group))
         reason_text = (no_room_line("claude", chosen.reason.outcome) if isinstance(chosen.reason, GroupNoRoom) else
                        "soonest weekly reset" if isinstance(chosen.reason, UnitsResetSoonest) else "most weekly left")
         lines.append(f"{group} on refusal: {chosen.label}; {reason_text}")
@@ -2751,7 +2902,7 @@ def resolve_history_label(label: str, at: str, *, login: str = "") -> ResolvedHi
         if isinstance(parsed, note_file.NumberedAccountLabel) and parsed.tool == tool:
             return ResolvedHistoryLabel(parsed.label)
     try:
-        rows = read_json_object(accounts_config_file()).get("home_cutovers", [])
+        rows = worker_names.read_accounts_document().get("home_cutovers", [])
         stamp = datetime.fromisoformat(at)
         if stamp.tzinfo is None or not isinstance(rows, list):
             return HistoricalAccountUnresolved()
@@ -2977,14 +3128,17 @@ class SessionBatchMove(Protocol):
                  intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget =
                  moves.ExplicitMoveTarget.REQUESTED_ACCOUNT,
                  staff_members: Collection[staff.StaffId] = (),
-                 user_command: bool = False) -> list[stop_results.MoveResult]: ...
+                 user_command: bool = False,
+                 refused_members: Mapping[str, str] = ...,
+                 initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> list[stop_results.MoveResult]: ...
 
 
 def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.MoveCause = "by hand", live: Sequence[ListedSession] | None = None, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
                   intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget =
                   moves.ExplicitMoveTarget.REQUESTED_ACCOUNT,
                   staff_members: tuple[staff.StaffRow, ...] = (), user_command: bool = False,
-                  check_target: bool = True) -> tuple[SessionMoveOutcome, ...]:
+                  check_target: bool = True,
+                  initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> tuple[SessionMoveOutcome, ...]:
     """Stop and resume each selected local owner through the shared move API.
 
     Only a user command sets user_command: the move then waits for a busy row and wins over an automatic move.
@@ -2998,13 +3152,22 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     else:
         inventory = import_module("scripts.agents.inventory")
 
+    selected = list(dict.fromkeys(ids))
+    if not selected:
+        return ()
+    batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
+    if initiator is not moves.MoveInitiator.HAND:
+        batch = partial(batch, initiator=initiator)
+    staff_ids = frozenset(row.id for row in staff_members)
     if isinstance(intent, moves.ExplicitMoveTarget) and check_target:
         checked = check_move_target(target, datetime.now(timezone.utc), account_config=account_config)
         if isinstance(checked, MoveRefused):
-            return tuple(SessionMoveRefused(identity, checked.reason) for identity in ids)
+            _ = batch(selected, target, why=why, cause=cause, source_accounts={}, intent=intent,
+                      staff_members=staff_ids, user_command=user_command,
+                      refused_members=dict.fromkeys(selected, checked.reason))
+            return tuple(SessionMoveRefused(identity, checked.reason) for identity in selected)
         target = checked.destination.label
     live = inventory.listing() if live is None else live
-    selected = list(dict.fromkeys(ids))
     refused: dict[str, SessionMoveRefused] = {}
     eligible: list[str] = []
     sources: dict[str, str] = {}
@@ -3019,16 +3182,21 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
             if matches:
                 sources[identity] = claude_config_label(matches[0].config_dir)
     outcomes: dict[str, SessionMoveOutcome] = dict(refused)
-    batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
-    if staff_members:
+    if refused:
+        results = batch(selected, target, why=why, cause=cause, source_accounts=sources, intent=intent,
+                        staff_members=staff_ids, user_command=user_command,
+                        refused_members={identity: result.reason for identity, result in refused.items()})
+    elif staff_members:
         results = batch(eligible, target, why=why, cause=cause, source_accounts=sources,
-                        intent=intent, staff_members=frozenset(row.id for row in staff_members), user_command=user_command)
+                        intent=intent, staff_members=staff_ids, user_command=user_command)
     elif isinstance(intent, moves.FollowGroupAccount):
         results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, intent=intent,
                         user_command=user_command)
     else:
         results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, user_command=user_command)
-    for identity, result in zip(eligible, results):
+    for identity, result in zip(selected if refused else eligible, results):
+        if identity in refused:
+            continue
         if isinstance(result, stop_results.SessionNotFound):
             if isinstance(intent, moves.FollowGroupAccount) or cause != "by hand":
                 outcomes[identity] = SessionMoveRefused(identity, "no saved session was found")
@@ -3465,8 +3633,24 @@ def _move_output(results: tuple[SessionMoveOutcome, ...],
                                int(isinstance(item, (stop_results.ResumePending, moves.MoveWaitingForRow))) for item in results), default=0)
 
 
+def _record_hand_refusal(member: str, target: str, refusal: MoveRefused, *, dry_run: bool,
+                         group: ClaudeGroup | Literal["single"] = "single", ambiguous: bool = False,
+                         initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> MoveRefused:
+    if not dry_run and group != "single" and initiator is moves.MoveInitiator.CONSOLE:
+        moves.record_console_group_refusal(group, target, refusal.reason)
+    elif not dry_run:
+        intent = moves.ExplicitMoveTarget.REQUESTED_ACCOUNT if group == "single" else moves.FollowGroupAccount(group)
+        record = cast(Callable[[str, str, str, moves.FollowGroupAccount | moves.ExplicitMoveTarget, bool], None],
+                      import_module("scripts.agents.stop_resume").record_refused_hand_move)
+        record(member, target, refusal.reason, intent, ambiguous or group != "single")
+    return refusal
+
+
 @role_map.role_map_command
-def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: str = "", alerts: MoveAlerts = "user", account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
+def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: str = "", alerts: MoveAlerts = "user",
+               account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
+               initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
+               ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
     """Select the group after target checks, then stop and resume each owner."""
     from scripts.production import staff
 
@@ -3474,52 +3658,66 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
     del alerts
     target = note_file.canonical_label(target)
     now = datetime.now(timezone.utc)
-    checked = check_move_target(target, now, repair=not dry_run, account_config=account_config)
-    if isinstance(checked, MoveRefused):
-        return checked
-    reason = why or f"{group} moved by hand"
-    transition = NoGroupTransition() if dry_run else group_transition(group)
-    if not dry_run and (isinstance(transition, NoGroupTransition) or group_label(group_accounts(), group) != target):
-        _ = set_group_account(group, target, why=reason)
-    members = group_move_members(group)
-    stopped = members.without_live_account
-    selected = [member for member in members.live if not session_on_account(member.session, target)
-                or (not dry_run and member.row.id in members.busy)]
-    selected_rows = (*(member.row for member in selected), *stopped)
-    ids = tuple(row.current_session for row in selected_rows)
-    if members.claude_registry_unreadable:
-        notices = (f"{group}: member list is incomplete because the Claude session registry is unreadable",)
-    else:
-        notices = (f"{group}: no live session moves",) if not ids else ()
-    notices += tuple(f"{row.name}: saved account is unknown; resume on {target}"
-                     for row in stopped if not isinstance(row.home, staff.SessionHome))
-    if group == "showrunners" and not members.claude_registry_unreadable:
-        if TYPE_CHECKING:
-            from scripts.agents import inventory
+    target_notices: tuple[str, ...] = ()
+
+    def prepare_target() -> None:
+        nonlocal target_notices
+        checked = check_move_target(target, now, repair=not dry_run, account_config=account_config)
+        if isinstance(checked, MoveRefused):
+            raise GroupMoveTargetRefused(checked.reason)
+        target_notices = checked.notices
+
+    with ExitStack() as claim:
+        reason = why or f"{group} moved by hand"
+        try:
+            if dry_run:
+                prepare_target()
+            else:
+                _ = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
+                                      prepare=prepare_target)
+        except (GroupMoveBusy, GroupMoveTargetRefused) as error:
+            return _record_hand_refusal(group, target, MoveRefused(str(error)), dry_run=dry_run,
+                                        group=group, initiator=initiator)
+        members = group_move_members(group)
+        stopped = members.without_live_account
+        selected = [member for member in members.live if not session_on_account(member.session, target)
+                    or (not dry_run and member.row.id in members.busy)]
+        selected_rows = (*(member.row for member in selected), *stopped)
+        ids = tuple(row.current_session for row in selected_rows)
+        if members.claude_registry_unreadable:
+            notices = (f"{group}: member list is incomplete because the Claude session registry is unreadable",)
         else:
-            inventory = import_module("scripts.agents.inventory")
-        notices += tuple(
-            f"{runner.name}: no session runs under the id its update timer names; "
-            + f"in any Claude session on {socket.gethostname().split('.', 1)[0]}, inside that showrunner's own session: ~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py register --production {shlex.quote(runner.name)}"
-            for runner in inventory.showrunner_registrations().entries if runner.session_id not in members.running_sessions)
-    if dry_run:
-        return GroupMoveDryRun(ids, (*checked.notices, f"{group}: would select {target}",
-            *(move_preview_line(item.session, target) for item in selected),
-            *(f"{row.name}: {row.current_session} · resume on {target} (from {claude_config_label(row.home.path)})"
-              for row in stopped if isinstance(row.home, staff.SessionHome)), *notices))
-    rows = (*(member.row for member in members.live), *stopped)
-    # Only the user's move command calls move_group.
-    results = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
-                            intent=moves.FollowGroupAccount(group), staff_members=rows, user_command=True) if rows else ()
-    reported = [(row, result) for row, result in zip(rows, results)
-                if not isinstance(result, stop_results.ClaudeUp)
-                or result.start_state != stop_results.ClaudeStartState.ALREADY_RUNNING]
-    ids = tuple(dict.fromkeys((*ids, *(row.current_session for row, _ in reported))))
-    names = {result.session_id: row.name for row, result in reported}
-    results = tuple(result for _, result in reported)
-    stdout, stderr, code = _move_output(results, (*checked.notices, *notices), names=names)
-    outcome = GroupMoveStartFailed if code else GroupMoveStarted
-    return outcome(ids, target, stdout, stderr, code, outcomes=results)
+            notices = (f"{group}: no live session moves",) if not ids else ()
+        notices += tuple(f"{row.name}: saved account is unknown; resume on {target}"
+                         for row in stopped if not isinstance(row.home, staff.SessionHome))
+        if group == "showrunners" and not members.claude_registry_unreadable:
+            if TYPE_CHECKING:
+                from scripts.agents import inventory
+            else:
+                inventory = import_module("scripts.agents.inventory")
+            notices += tuple(
+                f"{runner.name}: no session runs under the id its update timer names; "
+                + f"in any Claude session on {socket.gethostname().split('.', 1)[0]}, inside that showrunner's own session: ~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py register --production {shlex.quote(runner.name)}"
+                for runner in inventory.showrunner_registrations().entries if runner.session_id not in members.running_sessions)
+        if dry_run:
+            return GroupMoveDryRun(ids, (*target_notices, f"{group}: would select {target}",
+                *(move_preview_line(item.session, target) for item in selected),
+                *(f"{row.name}: {row.current_session} · resume on {target} (from {claude_config_label(row.home.path)})"
+                  for row in stopped if isinstance(row.home, staff.SessionHome)), *notices))
+        rows = (*(member.row for member in members.live), *stopped)
+        # Only the user's move command calls move_group.
+        results = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
+                                intent=moves.FollowGroupAccount(group), staff_members=rows, user_command=True,
+                                initiator=initiator) if rows else ()
+        reported = [(row, result) for row, result in zip(rows, results)
+                    if not isinstance(result, stop_results.ClaudeUp)
+                    or result.start_state != stop_results.ClaudeStartState.ALREADY_RUNNING]
+        ids = tuple(dict.fromkeys((*ids, *(row.current_session for row, _ in reported))))
+        names = {result.session_id: row.name for row, result in reported}
+        results = tuple(result for _, result in reported)
+        stdout, stderr, code = _move_output(results, (*target_notices, *notices), names=names)
+        outcome = GroupMoveStartFailed if code else GroupMoveStarted
+        return outcome(ids, target, stdout, stderr, code, outcomes=results)
 
 
 def session_on_account(session: ListedSession | LiveGroupMember, label: str) -> bool:
@@ -3558,7 +3756,7 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         except (inventory.InvalidInventory, OSError, ValueError):
             checked = check_move_target(target, datetime.now(timezone.utc), repair=not dry_run, account_config=account_config)
             if isinstance(checked, MoveRefused):
-                return checked
+                return _record_hand_refusal(session, target, checked, dry_run=dry_run)
             raise
         matches = [item for item in live if item.session_id == session]
         if not matches:
@@ -3581,11 +3779,14 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                 # Another operation holds the row: the move below waits while the row is held.
                 # The session is on the target, so it skips the quota check, the same as on a free row.
                 on_target = True
+        identities = {item.session_id for item in matches}
+        refused_member = next(iter(identities)) if len(identities) == 1 else session
+        ambiguous = len(identities) > 1
         notices: tuple[str, ...] = ()
         if not on_target:
             checked = check_move_target(target, datetime.now(timezone.utc), repair=not dry_run, account_config=account_config)
             if isinstance(checked, MoveRefused):
-                return checked
+                return _record_hand_refusal(refused_member, target, checked, dry_run=dry_run, ambiguous=ambiguous)
             notices = checked.notices
         if not matches:
             if dry_run:
@@ -3598,7 +3799,8 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
             outcome = MoveStartFailed if code else MoveStarted
             return outcome(session, target, stdout, stderr, code)
         if len(matches) != 1:
-            return MoveRefused(f"{session} names multiple live sessions: " + ", ".join(item.session_id for item in matches))
+            refusal = MoveRefused(f"{session} names multiple live sessions: " + ", ".join(item.session_id for item in matches))
+            return _record_hand_refusal(refused_member, target, refusal, dry_run=dry_run, ambiguous=ambiguous)
         owner = matches[0]
         group = session_group(owner)
         return_notice: tuple[str, ...] = ()
@@ -3618,7 +3820,7 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         outcome = MoveStartFailed if code else MoveStarted
         return outcome(owner.session_id, target, stdout, stderr, code)
     except (AccountsError, inventory.InvalidInventory, OSError, ValueError) as error:
-        return MoveRefused(str(error))
+        return _record_hand_refusal(session, target, MoveRefused(str(error)), dry_run=dry_run)
 
 
 def _codex_move_target(label: str) -> SelectableCodexAccount:
@@ -4548,18 +4750,15 @@ SessionModel = ObservedSessionModel | SessionModelUnknown
 
 @dataclass
 class ModelSessionNames:
-    """Names in one count and the peer sessions that did not supply names."""
+    """Names of the local sessions in a model count."""
 
     names: list[str] = field(default_factory=list)
-    unlisted_by_machine: Counter[str] = field(default_factory=Counter)
 
     def extend(self, other: ModelSessionNames) -> None:
         self.names.extend(other.names)
-        self.unlisted_by_machine.update(other.unlisted_by_machine)
 
     def display_lines(self) -> tuple[str, ...]:
-        return (*sorted(self.names, key=lambda name: (name.casefold(), name)),
-                *(f"{count} more on {machine}" for machine, count in sorted(self.unlisted_by_machine.items())))
+        return tuple(sorted(self.names, key=lambda name: (name.casefold(), name)))
 
 
 class SessionModelCountDocument(TypedDict):
@@ -4596,6 +4795,13 @@ def stored_weekly_quotas(now: datetime) -> dict[str, WeeklyQuota]:
     )
 
 
+class CodexWeeklyFreshness(Enum):
+    """Whether the status read found a fresh Codex weekly window."""
+
+    FRESH = auto()
+    NO_FRESH_WINDOW = auto()
+
+
 @dataclass(frozen=True)
 class StatusRow:
     """One account's values, shared by the table and JSON renderers."""
@@ -4620,8 +4826,15 @@ class StatusRow:
     models_by_role: dict[str, Counter[ObservedSessionModel]] = field(default_factory=dict)
     inherited_roles: tuple[ClaudeGroup, ...] = ()
     model_names_by_role: dict[str, dict[SessionModel, ModelSessionNames]] = field(default_factory=dict)
-    # Filled only for local sessions, and only when the read uses include_models=True; a peer sends counts without names.
+    # The read fills this field only for local sessions and only with include_models=True.
     named_sessions_by_role: dict[str, tuple[NamedSession, ...]] = field(default_factory=dict)
+    fable_left_percent: float | StatusUnavailable = field(default_factory=StatusUnavailable)
+    limit_reset_count: int | StatusUnavailable = field(default_factory=StatusUnavailable)
+    codex_work_readiness: agent_accounts.CodexWorkReadiness = field(
+        default_factory=lambda: agent_accounts.CodexWorkUnknown("no stored Codex reading"))
+    has_running_claude_session: bool = False
+    codex_weekly_freshness: CodexWeeklyFreshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
+    stored_weekly_reset: datetime | NoResetKnown = field(default_factory=NoResetKnown)
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -4630,22 +4843,22 @@ def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
 
 
 @dataclass(frozen=True)
-class FirstNextMoveTargets:
-    """Each group maps to its first queued target; an absent group has no entry."""
-    targets: dict[next_moves.NextMoveGroup, str] = field(default_factory=dict)
+class FirstNextMoveEntries:
+    """Each group maps to its first queued entry."""
+    entries: dict[next_moves.NextMoveGroup, next_moves.NextMove] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class NextMovesUnavailable:
-    """The local first targets could not be read."""
+    """The local next moves could not be read."""
     reason: str = "Next moves have not been read."
 
 
 @dataclass(frozen=True)
 class UpcomingMoves:
-    """One read supplies the upcoming list and the first targets."""
+    """One read supplies the upcoming list and each group's first entry."""
     lines: tuple[str, ...]
-    first: FirstNextMoveTargets | NextMovesUnavailable
+    first: FirstNextMoveEntries | NextMovesUnavailable
 
 
 @dataclass(frozen=True)
@@ -4658,8 +4871,210 @@ class StatusReading:
     represented_stderr: tuple[str, ...] = ()
     session_inputs: tuple[str, ...] = ()
     upcoming_moves: tuple[str, ...] = ()
-    first_next_moves: FirstNextMoveTargets | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
+    first_next_moves: FirstNextMoveEntries | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
     claude_registry_unreadable: bool = False
+    live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
+
+
+@dataclass(frozen=True)
+class _RecordedRoleSelection:
+    role: str
+    account: note_file.NumberedAccountLabel
+    at: datetime
+    source: note_file.NumberedAccountLabel | run_out.UnknownMoveSource
+
+
+def _role_selections(lines: Sequence[str]) -> tuple[_RecordedRoleSelection, ...]:
+    selections: list[_RecordedRoleSelection] = []
+    for line in lines:
+        try:
+            decoded = worker_names.journal_entry(cast(object, json.loads(line)))
+            if not isinstance(decoded, dict):
+                continue
+            fields = cast(dict[str, object], decoded)
+            role = fields.get("group", fields.get("role"))
+            if role == "unit":
+                role = "units"
+            if not isinstance(role, str) or role not in (*CLAUDE_GROUPS, CODEX_ROLE):
+                continue
+            label = fields.get("account_label", fields.get("label"))
+            stamp = fields.get("at")
+            if not isinstance(label, str) or not isinstance(stamp, str):
+                continue
+            account = note_file.parse_account_label(label)
+            at = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if isinstance(account, note_file.NumberedAccountLabel) and at.tzinfo is not None:
+            source_field = fields.get("source_account")
+            source = note_file.parse_account_label(source_field) if isinstance(source_field, str) else run_out.UnknownMoveSource()
+            if not isinstance(source, note_file.NumberedAccountLabel) or source.tool != account.tool:
+                source = run_out.UnknownMoveSource()
+            selections.append(_RecordedRoleSelection(role, account, at, source))
+    # Stable sorting keeps journal order when selections have the same time.
+    return tuple(sorted(selections, key=lambda selection: selection.at))
+
+
+def _recorded_move_source(
+    selection: _RecordedRoleSelection, history: Sequence[moves.MoveProgress],
+) -> note_file.NumberedAccountLabel | run_out.UnknownMoveSource:
+    """Use the first valid source from a matching batch in the selection window."""
+    for move in history:
+        if move.group == selection.role and move.target == selection.account.label and selection.at <= move.started:
+            label, _, reason = move.reason.partition(" ")
+            if move.cause in ("auto", "refusal") and reason.startswith(("at ", "refused: ")):
+                source = note_file.parse_account_label(label)
+                if isinstance(source, note_file.NumberedAccountLabel) and source != selection.account:
+                    return source
+    return run_out.UnknownMoveSource()
+
+
+def _inherited_move_source(
+    arrival: _RecordedRoleSelection, selections: Sequence[_RecordedRoleSelection],
+) -> note_file.NumberedAccountLabel | run_out.UnknownMoveSource:
+    if arrival.role not in CLAUDE_GROUPS:
+        return run_out.UnknownMoveSource()
+    groups = GroupAccounts()
+    for selection in selections:
+        if selection is arrival:
+            break
+        if selection.role in CLAUDE_GROUPS and selection.role != arrival.role:
+            groups[selection.role] = selection.account.label
+    inherited = group_label(groups, arrival.role)
+    if isinstance(inherited, str):
+        account = note_file.parse_account_label(inherited)
+        if isinstance(account, note_file.NumberedAccountLabel):
+            return account
+    return run_out.UnknownMoveSource()
+
+
+def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[_RecordedRoleSelection],
+                   now: datetime) -> tuple[run_out.RoleArrival, ...]:
+    """Use account changes in the role history as arrivals."""
+    by_role: dict[str, list[_RecordedRoleSelection]] = {}
+    for selection in selections:
+        if selection.at <= now:
+            by_role.setdefault(selection.role, []).append(selection)
+
+    batches = sorted((move for move in history if move.started <= now), key=lambda move: move.started)
+    arrivals: list[run_out.RoleArrival] = []
+    for role, role_selections in by_role.items():
+        index = len(role_selections) - 1
+        destination = role_selections[index].account
+        while index > 0 and role_selections[index - 1].account == destination:
+            index -= 1
+        arrival = role_selections[index]
+        window = batches
+        if index + 1 < len(role_selections):
+            end = role_selections[index + 1].at
+            window = [move for move in batches if move.started < end]
+        source = arrival.source
+        if isinstance(source, run_out.UnknownMoveSource):
+            source = _recorded_move_source(arrival, window)
+        if isinstance(source, run_out.UnknownMoveSource):
+            source = (role_selections[index - 1].account if index > 0 else _inherited_move_source(arrival, selections))
+        if source != destination:
+            arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
+    return tuple(arrivals)
+
+
+def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
+    """Read the role selections that explain the current assignments."""
+    path = roles_history_file()
+    try:
+        with path.open(encoding="utf-8") as source:
+            fcntl.flock(source.fileno(), fcntl.LOCK_SH)
+            recovery = path.with_name(f".{path.name}.workers")
+            try:
+                lines = recovery.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                lines = source.readlines()
+    except (OSError, UnicodeError):
+        return ()
+    return _role_arrivals(history, _role_selections(lines), now)
+
+
+def weekly_rate_reading(row: StatusRow) -> tuple[run_out.Reading | run_out.WeeklyReadingUnavailable, datetime | note_file.NoResetKnown]:
+    reset = row.resets_at if isinstance(row.resets_at, datetime) else note_file.NoResetKnown()
+    current = (run_out.Reading(row.read_at, 100 - row.weekly_left_percent)
+               if isinstance(row.read_at, datetime) and isinstance(row.weekly_left_percent, (int, float))
+               else run_out.WeeklyReadingUnavailable())
+    return current, reset
+
+
+@dataclass(frozen=True)
+class AccountUsageRateInputs:
+    """The status and history used to calculate rates at one time."""
+
+    now: datetime
+    lookback: timedelta
+    rows: Mapping[str, StatusRow]
+    histories: Mapping[str, list[run_out.Reading]]
+    source_resets: Mapping[str, datetime]
+    arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
+
+
+@dataclass(frozen=True)
+class ReadStoredAccountUsageRates:
+    """The caller has no status or history for this calculation."""
+
+
+READ_STORED_ACCOUNT_USAGE_RATES = ReadStoredAccountUsageRates()
+
+
+def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
+                                   account_config: conf.ConfigRead,
+                                   role_arrivals: Sequence[run_out.RoleArrival]) -> AccountUsageRateInputs:
+    latest: dict[str, run_out.RoleArrival] = {}
+    for arrival in role_arrivals:
+        if arrival.at <= now and (arrival.role not in latest or latest[arrival.role].at <= arrival.at):
+            latest[arrival.role] = arrival
+    arrivals = {
+        row.label: tuple(arrival for role in row.selected_roles if (arrival := latest.get(role)) is not None
+                         and arrival.destination.label == row.label)
+        for row in rows
+    }
+    resets = {row.label: row.resets_at for row in rows if isinstance(row.resets_at, datetime)}
+    resets.update({row.label: row.stored_weekly_reset for row in rows
+                   if isinstance(row.stored_weekly_reset, datetime)})
+    return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
+                                  {row.label: row for row in rows}, run_out.read_readings(run_out.READINGS_LOG),
+                                  resets, arrivals)
+
+
+def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
+                            arrivals: Sequence[run_out.RoleArrival]) -> tuple[StatusRow, ...]:
+    usage = usage_store.load()
+    directories: dict[ClaudeGroup, Path] = {}
+    if arrivals:
+        try:
+            with role_map.stored_role_map():
+                groups = group_accounts()
+        except role_map.RoleMapUnavailable:
+            groups = GroupAccounts()
+        directories = _claude_role_directories(groups, report_problem=lambda _problem: None)
+    return tuple(
+        replace(_status_row(status, usage.get(usage_store.key("Claude", status.login)), now, (),
+                            account_config=account_config),
+                selected_roles=tuple(group for group, directory in directories.items() if status.config_dir == directory))
+        for status in account_statuses()
+    )
+
+
+def account_usage_rate(label: str, now: datetime, *, account_config: conf.ConfigRead,
+                       inputs: AccountUsageRateInputs | ReadStoredAccountUsageRates = READ_STORED_ACCOUNT_USAGE_RATES,
+                       ) -> run_out.PageUsageRate:
+    """Calculate the rate for an account from its weekly reading and role history."""
+    if isinstance(inputs, ReadStoredAccountUsageRates):
+        arrivals = read_role_arrivals(moves.read_move_progress(), now)
+        rows = _stored_claude_rate_rows(now, account_config, arrivals)
+        inputs = read_account_usage_rate_inputs(rows, now, account_config=account_config, role_arrivals=arrivals)
+    row = inputs.rows.get(label)
+    if row is None:
+        return run_out.NoUsageRate()
+    current, reset = weekly_rate_reading(row)
+    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.histories,
+                                   current_reset=reset, source_resets=inputs.source_resets, arrivals=inputs.arrivals[label])
 
 
 class StatusAccountDocument(TypedDict):
@@ -4760,6 +5175,38 @@ def _credit_reading(
     return ("no" if "weekly" in usage and len(current) == len(windows) else "unavailable", left)
 
 
+@dataclass(frozen=True)
+class CodexUsageAssessment:
+    """Work readiness and weekly freshness from the same saved usage."""
+
+    work_readiness: agent_accounts.CodexWorkReadiness
+    weekly_freshness: CodexWeeklyFreshness
+
+
+def _assess_stored_codex_usage(usage: usage_store.StoredUsage, now: datetime,
+                               credits_setting: agent_accounts.CodexCreditsSetting, *,
+                               account_config: conf.ConfigRead) -> CodexUsageAssessment:
+    stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+
+    def is_fresh(at: str) -> bool:
+        observed = _stored_time(at)
+        return observed is not None and timedelta(0) <= now - observed <= stale_after
+
+    def quota(label: str, window: usage_store.StoredWindow) -> agent_accounts.Quota:
+        if is_fresh(window["at"]) and _is_current(window, now):
+            return agent_accounts.Quota(label, 100 - window["left"], _stored_time(window["resets"]))
+        return agent_accounts.Quota(label, None, None)
+
+    weekly = quota("Weekly", usage["weekly"]) if "weekly" in usage else None
+    weekly_freshness = (CodexWeeklyFreshness.FRESH if weekly is not None and weekly.used_percent is not None
+                        else CodexWeeklyFreshness.NO_FRESH_WINDOW)
+    report = agent_accounts.Report("Codex",
+        quotas=[weekly] if weekly is not None else [],
+        five_hour=quota("5-hour", usage["five_hour"]) if "five_hour" in usage else None,
+        credit_balance=usage["credits"]["balance"] if "credits" in usage and is_fresh(usage["credits"]["at"]) else None)
+    return CodexUsageAssessment(agent_accounts.codex_can_work(report, now, credits_setting), weekly_freshness)
+
+
 def _status_row(
     status: AccountStatus | CodexStatus, usage: usage_store.StoredUsage | None, now: datetime,
     roles: tuple[str, ...],
@@ -4768,36 +5215,62 @@ def _status_row(
     tool = "codex" if isinstance(status, CodexStatus) else "claude"
     weekly: float | StatusUnavailable | WeeklyNotReadSince = StatusUnavailable()
     resets: datetime | StatusUnavailable = StatusUnavailable()
+    stored_weekly_reset: datetime | NoResetKnown = NoResetKnown()
     credits: float | Literal["unlimited"] | StatusUnavailable = StatusUnavailable()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
     on_credits = NO_VALUE
+    fable_left: float | StatusUnavailable = StatusUnavailable()
+    codex_readiness: agent_accounts.CodexWorkReadiness = agent_accounts.CodexWorkUnknown("no stored Codex reading")
+    codex_weekly_freshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
+    credits_setting = agent_accounts.codex_credits_setting(status.label) if tool == "codex" else agent_accounts.CreditsOff()
     login = status.login if status.is_set_up and status.account_is_safe_to_inspect else ""
     if login:
         read_at = _read_at(usage) or StatusUnavailable()
+        held = usage or usage_store.StoredUsage()
+        window = held.get("weekly")
+        if window is not None:
+            stored_weekly_reset = _stored_time(window["resets"]) or NoResetKnown()
         if isinstance(status, CodexStatus) and isinstance(status.startup, agent_accounts.CodexStartupFailure):
             weekly = StatusUnavailable(status.startup.setup_command)
         else:
-            held = usage or usage_store.StoredUsage()
-            window = held.get("weekly")
             if window is not None and _is_current(window, now):
                 weekly = window["left"]
-                resets = _stored_time(window["resets"]) or StatusUnavailable()
+                resets = stored_weekly_reset if isinstance(stored_weekly_reset, datetime) else StatusUnavailable()
             else:
                 weekly = StatusUnavailable("unavailable")
                 resets = StatusUnavailable("unavailable")
-            if (window is not None and isinstance(read_at, datetime)
-                    and (reset := _stored_time(window["resets"])) is not None and reset <= now):
+            if isinstance(read_at, datetime) and isinstance(stored_weekly_reset, datetime) and stored_weekly_reset <= now:
                 weekly = WeeklyNotReadSince(read_at, usage_store.weekly_read_skip(held))
             if tool == "codex":
                 on_credits, credits = _credit_reading(held, now, account_config=account_config)
+                codex_usage = _assess_stored_codex_usage(held, now, credits_setting, account_config=account_config)
+                codex_readiness = codex_usage.work_readiness
+                codex_weekly_freshness = codex_usage.weekly_freshness
+            elif (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
+                fable_left = fable["left"]
     return StatusRow(status.label, tool, status.folder, login, roles,
         weekly, resets, credits, on_credits,
-        tool == "codex" and isinstance(agent_accounts.codex_credits_setting(status.label), agent_accounts.CreditsOn),
+        isinstance(credits_setting, agent_accounts.CreditsOn),
         read_at, usage_store.latest_read_outcome(usage or usage_store.StoredUsage()) if login
         else agent_accounts.UsageReadOutcome.OK,
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
         login_ends_at=agent_accounts.login_end_from_iso((usage or {}).get("login_ends_at"))
-        if login and tool == "claude" else agent_accounts.LoginEndUnknown())
+        if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
+        fable_left_percent=fable_left, codex_work_readiness=codex_readiness,
+        codex_weekly_freshness=codex_weekly_freshness, stored_weekly_reset=stored_weekly_reset)
+
+
+def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
+    if _label_is(label, "codex"):
+        note = note_file.read_note(note_file.note_path(label))
+        if isinstance(note, note_file.Note):
+            count = note.get("limit_reset_count") or ""
+            if count.isascii() and count.isdecimal():
+                try:
+                    return int(count)
+                except ValueError:
+                    pass
+    return StatusUnavailable()
 
 
 def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> tuple[str, ...]:
@@ -4928,7 +5401,8 @@ def _colored_span(text: str, key: str, colors: dict[str, str], kind: Literal["fa
     return span
 
 
-def _account_label(label: str, colors: dict[str, str]) -> BoardSpan:
+def account_label_span(label: str, colors: dict[str, str]) -> BoardSpan:
+    """Use the configured account label color on both boards."""
     return _colored_span(label, f"account.{label}", colors, kind="bold")
 
 
@@ -4982,7 +5456,7 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
     for index, role in sorted(enumerate(roles), key=lambda item: (
             ACCOUNT_ROLE_ORDER.index(item[1]) if item[1] in ACCOUNT_ROLE_ORDER else len(ACCOUNT_ROLE_ORDER))):
         counts = _count_cells(row.role_counts[index] if index < len(row.role_counts) else None)
-        cells = {"dot": [_span("●", dot)], "label": [_account_label(row.label, colors)],
+        cells = {"dot": [_span("●", dot)], "label": [account_label_span(row.label, colors)],
                  "left": [_span(left, tone)], "roles": _role_spans(role, role in row.selected_roles, colors),
                  **{key: [_span(value)] for key, value in counts.items()},
                  "resets": [_span(reset)], "credits": [_span(balance)],
@@ -5025,7 +5499,7 @@ class BoardNextMoveTarget:
 
 
 def account_board_next_move(
-    row: BoardRow, first: FirstNextMoveTargets | NextMovesUnavailable,
+    row: BoardRow, first: FirstNextMoveEntries | NextMovesUnavailable,
 ) -> BoardNextMoveTarget | NextMovesUnavailable | Literal["unselected", "none", "auto"]:
     """Find the next move state shared by rendering and sorting."""
     editable = row.get("group")
@@ -5035,8 +5509,8 @@ def account_board_next_move(
     if isinstance(first, NextMovesUnavailable):
         return first
     group = editable["group"] if editable else "workers"
-    if target := first.targets.get(group):
-        return BoardNextMoveTarget(target)
+    if entry := first.entries.get(group):
+        return BoardNextMoveTarget(next_moves.target_label(entry))
     return "none" if editable else "auto"
 
 
@@ -5478,7 +5952,7 @@ def _render_table(rows: list[tuple[str, ...]], *, colors: dict[str, str]) -> str
     def rendered(cells: tuple[str, ...], *, account: bool = False) -> str:
         padded = [cell.ljust(width) for cell, width in zip(cells, widths)]
         if account and cells[1]:
-            span = _account_label(cells[1], colors)
+            span = account_label_span(cells[1], colors)
             color = account_color(span.get("color", ""))
             if isinstance(color, AccountColor):
                 padded[1] = color.escape + cells[1] + "\x1b[0m" + " " * (widths[1] - len(cells[1]))
@@ -5807,6 +6281,25 @@ def _status_workers_account() -> CodexWorkersAccount:
     return selected_workers
 
 
+def _claude_role_directories(groups: GroupAccounts, *,
+                             report_problem: Callable[[AccountsError | str], None]) -> dict[ClaudeGroup, Path]:
+    directories: dict[ClaudeGroup, Path] = {}
+    for group in CLAUDE_GROUPS:
+        if group == "producers" and group not in groups:
+            if "showrunners" in directories:
+                directories[group] = directories["showrunners"]
+            continue
+        label = group_label(groups, group)
+        if isinstance(label, GroupNotConfigured):
+            report_problem(f"accounts: {group} has no account; run accounts.py move {group} <claudeN>")
+        elif _label_is(label, "claude"):
+            try:
+                directories[group] = _claude_role_selection(group, label).dir
+            except AccountsError as error:
+                report_problem(error)
+    return directories
+
+
 def _read_status(source: UsageSource, *, detail: bool, include_models: bool = False,
                  account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StatusReading:
     """One table row per account folder, then one line for each thing wrong in a folder.
@@ -5836,9 +6329,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     store_problems: list[StatusProblem] = []
     represented_stderr: set[str] = set()
     usage = _stored_usage(statuses, codex, now, source, problems=store_problems, represented_stderr=represented_stderr, account_config=account_config)
+    usage_rows: list[StatusRow] = []
     for status in [*statuses, *codex]:
         tool = "Codex" if isinstance(status, CodexStatus) else "Claude"
         row = _status_row(status, usage.get(usage_store.key(tool, status.login)), now, (), account_config=account_config)
+        usage_rows.append(row)
         for problem in _read_failure_problem(row, zone, status.startup if isinstance(status, CodexStatus) else NO_STARTUP_FAILURE, now=now, account_config=account_config):
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     try:
@@ -5851,31 +6346,21 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             _observe_status_problem(_role_problem(error, tuple(str(note_file.note_path(status.label)) for status in [*statuses, *codex])))
         groups = GroupAccounts()
         codex = [replace(status, role=NO_VALUE) for status in codex]
-    group_directories: dict[ClaudeGroup, Path] = {}
-    for group in CLAUDE_GROUPS:
-        if group == "producers" and group not in groups:
-            if "showrunners" in group_directories:
-                group_directories[group] = group_directories["showrunners"]
-            continue
-        label = group_label(groups, group)
-        if isinstance(label, GroupNotConfigured):
-            error = f"accounts: {group} has no account; run accounts.py move {group} <claudeN>"
-            role_problems.append(error)
-            _observe_status_problem(_role_problem(error, ()))
-        if isinstance(label, str) and _label_is(label, "claude"):
-            try:
-                group_directories[group] = _claude_role_selection(group, label).dir
-            except AccountsError as error:
-                role_problems.append(error)
-                _observe_status_problem(_role_problem(error, tuple(str(note_file.note_path(status.label)) for status in statuses)))
-                # The folder's status reports its unreadable note without selecting it.
-                continue
-    rows = (
-        *(_status_row(status, usage.get(usage_store.key("Claude", status.login)), now,
-            tuple(group for group, directory in group_directories.items() if status.config_dir == directory), account_config=account_config)
-          for status in statuses),
-        *(_status_row(status, usage.get(usage_store.key("Codex", status.login)), now,
-            (status.role,) if status.role in (CODEX_ROLE, "spare") else (), account_config=account_config) for status in codex),
+
+    def report_role_problem(problem: AccountsError | str) -> None:
+        role_problems.append(problem)
+        paths = tuple(str(note_file.note_path(status.label)) for status in statuses) if isinstance(problem, AccountsError) else ()
+        _observe_status_problem(_role_problem(problem, paths))
+
+    group_directories = _claude_role_directories(groups, report_problem=report_role_problem)
+    all_statuses: list[AccountStatus | CodexStatus] = [*statuses, *codex]
+    rows = tuple(
+        replace(row, roles=(status.role,) if status.role in (CODEX_ROLE, "spare") else (),
+                limit_reset_count=_codex_limit_reset_count(status.label))
+        if isinstance(status, CodexStatus)
+        else replace(row, roles=tuple(group for group, directory in group_directories.items()
+                                      if status.config_dir == directory))
+        for row, status in zip(usage_rows, all_statuses, strict=True)
     )
     local_sessions = _read_local_role_sessions(groups, include_models=include_models)
     rows, session_inputs = _count_role_sessions(rows, local_sessions)
@@ -5886,7 +6371,6 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         claude_registry_unreadable=local_sessions.claude_registry_unreadable)
     rows = counts.rows
     session_inputs = (*session_inputs, str(_session_counts_cache()))
-    all_statuses: list[AccountStatus | CodexStatus] = [*statuses, *codex]
     diagnostics_by_status = [_status_problems(status, detail=detail, zone=zone) for status in all_statuses]
     diagnostics = [problem for local in diagnostics_by_status for problem in local]
     problems: list[StatusProblem] = list(store_problems)
@@ -5927,7 +6411,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         detail_lines = (*(f"{row.label}: {_role_count_text(row, role)}" for row in rows for role in row.roles if role != "spare"), *live_lines,
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
-                         claude_registry_unreadable=counts.claude_registry_unreadable)
+                         claude_registry_unreadable=counts.claude_registry_unreadable,
+                         live_claude_accounts=local_sessions.live_claude_accounts)
 
 
 @dataclass
@@ -6038,6 +6523,7 @@ class DiagnosticStream(io.StringIO):
 
 @role_map.role_map_command
 def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = False, include_models: bool = False,
+                include_upcoming_move_lines: bool = True,
                 account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StatusReading:
     """Read each account once; retain diagnostics before any later failure."""
     account_config = read_account_settings(account_config)
@@ -6050,7 +6536,8 @@ def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = Fal
         with (redirect_stderr(held), role_map.observe_map_reads(_observe_map_provenance),
               role_map.stored_role_map() if isinstance(source, StoredUsageOnly) else nullcontext()):
             reading = _with_upcoming_moves(_read_status(
-                source, detail=detail, include_models=include_models, account_config=account_config))
+                source, detail=detail, include_models=include_models, account_config=account_config),
+                include_lines=include_upcoming_move_lines)
     except BaseException:
         diagnostics.retain_raw(held.getvalue(), delivered=tty)
         if not isinstance(enclosing, StatusDiagnostics):
@@ -6083,20 +6570,21 @@ def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = Fal
     return replace(reading, notes=tuple(dict.fromkeys(notes)))
 
 
-def _read_upcoming_moves() -> UpcomingMoves:
+def _read_upcoming_moves(*, include_lines: bool = True) -> UpcomingMoves:
     try:
         if not role_map.is_role_map_host():
             lines = role_map.read_role_map().upcoming_moves or (
                 f"Upcoming moves: unavailable; {role_map.ROLE_MAP_HOST} unreachable",)
             return UpcomingMoves(lines, NextMovesUnavailable("First targets require the role-map host."))
         entries = next_moves.read_next_moves()
-        targets: dict[next_moves.NextMoveGroup, str] = {}
+        first_entries: dict[next_moves.NextMoveGroup, next_moves.NextMove] = {}
         for entry in entries:
-            if entry.group not in targets:
-                targets[entry.group] = next_moves.target_label(entry)
+            _ = first_entries.setdefault(entry.group, entry)
+        if not include_lines:
+            return UpcomingMoves((), FirstNextMoveEntries(first_entries))
         upcoming = next_moves.render_next_moves(entries)
         lines = ("Upcoming moves: none",) if upcoming == "nothing set up" else ("Upcoming moves:", *upcoming.splitlines())
-        return UpcomingMoves(lines, FirstNextMoveTargets(targets))
+        return UpcomingMoves(lines, FirstNextMoveEntries(first_entries))
     except role_map.RoleMapUnavailable:
         reason = f"{role_map.ROLE_MAP_HOST} unreachable"
         return UpcomingMoves((f"Upcoming moves: unavailable; {reason}",), NextMovesUnavailable(reason))
@@ -6109,8 +6597,8 @@ def _upcoming_move_lines() -> tuple[str, ...]:
     return _read_upcoming_moves().lines
 
 
-def _with_upcoming_moves(reading: StatusReading) -> StatusReading:
-    upcoming = _read_upcoming_moves()
+def _with_upcoming_moves(reading: StatusReading, *, include_lines: bool = True) -> StatusReading:
+    upcoming = _read_upcoming_moves(include_lines=include_lines)
     return replace(reading, upcoming_moves=upcoming.lines, first_next_moves=upcoming.first)
 
 
@@ -6137,6 +6625,8 @@ class LocalRoleSessions:
     running_claude_sessions: frozenset[str]
     models: dict[tuple[Path, str], ObservedSessionModel] = field(default_factory=dict)
     model_session_names: dict[tuple[Path, str], str] = field(default_factory=dict)
+    running_claude_folders: frozenset[Path] = frozenset()
+    live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -6816,10 +7306,19 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             names[directory, identity] = " ".join(name.splitlines()).strip() or identity[:8]
 
     registry = sessions.read_registry(dependencies=inputs.add)
-    live = {session["sessionId"]: session for session in sessions.running_sessions(registry=registry)}
+    running = sessions.running_sessions(registry=registry)
+    settings_by_pid = {pid: _session_config_dir(pid) for pid in dict.fromkeys(session["pid"] for session in running)}
+    live = {session["sessionId"]: session for session in running}
+    live_claude_accounts = frozenset((session["sessionId"], claude_config_label(setting.path)) for session in running
+                                    if isinstance(setting := settings_by_pid[session["pid"]], account.ConfiguredClaudeFolder))
+    running_claude_folders: set[Path] = set()
     session_lines: list[str] = []
     members: dict[ClaudeGroup, list[LiveGroupMember]] = {group: [] for group in CLAUDE_GROUPS}
     for identity, session in live.items():
+        setting = settings_by_pid[session["pid"]]
+        directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
+        if directory is not None:
+            running_claude_folders.add(directory)
         owner = membership.by_current_session(identity)
         candidates = [launch for reference, launch in launches.items()
                       if owner is not None and reference in (owner.id, owner.current_session)]
@@ -6842,8 +7341,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             settings = producer_settings(owner)
             role = ("producers" if isinstance(settings, models_registry.LaunchSettings) and settings.kind == "claude"
                     else "")
-        setting = _session_config_dir(session["pid"])
-        directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
         label = claude_config_label(directory) if directory is not None else "account unreadable"
         suffix = _moving_role_suffix(role, label, groups)
         session_lines.append(f"session {identity} ({session['name']}): {label}{suffix}")
@@ -6948,7 +7445,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             record_name(directory, member.current_session, member.name)
             record_codex_model(directory, member.current_session, process.pid if process else 0)
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
-                             tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names)
+                             tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
+                             frozenset(running_claude_folders), live_claude_accounts)
 
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
@@ -6979,6 +7477,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             if role_named:
                 named[role] = tuple(role_named)
         counted.append(replace(row, roles=roles,
+            has_running_claude_session=row.tool == "claude" and directory in observed.running_claude_folders,
             sessions=tuple(AccountSessionDocument(session=identity, state=state) for identity, state in sorted(members.items())),
             selected_roles=tuple(role for role in row.roles if role != "spare"),
             models_by_role=models,
@@ -7117,7 +7616,7 @@ def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
             continue
         checked[label] = {}
         for role, raw in cast(dict[str, object], roles).items():
-            if role not in ("units", "showrunners", "workers", "producers") or not isinstance(raw, dict):
+            if role not in (*MODEL_ROLES, "spare") or not isinstance(raw, dict):
                 raise ValueError("invalid role counts")
             count = cast(dict[str, object], raw)
             starting = count.get("starting", 0)
@@ -7200,7 +7699,7 @@ def _start_session_counts_fetch() -> bool:
 
 @dataclass(frozen=True)
 class MachineRoleCounts:
-    """Role counts and registry availability across both machines."""
+    """Local role counts, optional peer spare counts, and local registry availability."""
 
     rows: tuple[StatusRow, ...]
     problems: tuple[str, ...]
@@ -7213,14 +7712,7 @@ class MachineRoleCounts:
         yield self.problems
 
 
-def _add_peer_model_names(groups: dict[SessionModel, ModelSessionNames], model: SessionModel, peer: str,
-                          count: int, names: Sequence[str]) -> None:
-    roster = ModelSessionNames([f"{name} ({peer})" for name in names])
-    if unlisted := count - len(names):
-        roster.unlisted_by_machine[peer] = unlisted
-    if model in groups:
-        roster.extend(groups[model])
-    groups[model] = roster
+_PEER_SESSIONS_UNREADABLE_NOTE = "{peer} Claude sessions unreadable: Claude counts are {local} only"
 
 
 def _machine_role_counts(
@@ -7232,8 +7724,6 @@ def _machine_role_counts(
     local, peer = _session_counts_machine(), remote.other_machine()
     peer_registry_unreadable = False
     peer_count_notes: tuple[str, ...] = ()
-    peer_models: dict[str, dict[str, list[SessionModelCountDocument]]] = {}
-    peer_unknown_names: dict[str, dict[str, list[str]]] = {}
     try:
         with _session_counts_cache().open() as cache:
             document = _decode_session_counts(cache.read(), peer)
@@ -7241,69 +7731,45 @@ def _machine_role_counts(
         stamp = _stored_time(document["at"])
         if stamp is None or _reading_is_old(stamp, now, account_config=account_config):
             raise ValueError("old counts")
+        observed = stamp.astimezone(zone)
+        age_minutes = max(0, (now - stamp) // timedelta(minutes=1))
         peer_accounts = document["accounts"]
         peer_registry_unreadable = document.get("claude_registry_unreadable", False)
-        peer_models = document.get("models", {})
-        peer_unknown_names = document.get("unknown_model_names", {})
-    except (OSError, ValueError):
+    except (OSError, OverflowError, ValueError):
         peer_accounts = {}
-        stamp = None
+        observed = None
+        age_minutes = 0
         published_at_ns = 0
     fetch_started = _start_session_counts_fetch()
-    if peer == "mac" and stamp is not None:
-        age_minutes = max(0, (now - stamp) // timedelta(minutes=1))
+    if peer == "mac" and observed is not None:
         if age_minutes or not fetch_started or _session_counts_failed_after(published_at_ns):
-            observed = stamp.astimezone(zone)
             time_format = "%H:%M %Z" if observed.date() == now.astimezone(zone).date() else "%Y-%m-%d %H:%M %Z"
             peer_count_notes = (f"{peer} counts from {observed:{time_format}}, {age_minutes} min old",)
     counted: list[StatusRow] = []
     for row in rows:
         local_unknown = row.tool == "claude" and claude_registry_unreadable
-        local_counts = {role: RoleSessionCountsDocument(busy=count.busy,
-            idle=count.idle, paused=count.paused, exited=count.exited, total=count.total)
+        local_counts = {role: count
             for role, count in zip(row.roles, row.role_counts) if isinstance(count, RoleSessionCounts) and not local_unknown}
-        machines = {local: local_counts}
-        if stamp is not None:
-            machines[peer] = peer_accounts.get(row.label, {})
-        roles = tuple(dict.fromkeys((*row.roles, *(role for counts in machines.values() for role in counts))))
-        if any(role != "spare" for role in roles):
-            roles = tuple(role for role in roles if role != "spare")
-        combined: list[RoleSessionCounts | NoRoleCount | UnknownRoleCounts] = []
-        for role in roles:
-            if role != "spare" and row.tool == "claude" and (local_unknown or peer_registry_unreadable):
-                combined.append(UnknownRoleCounts())
-                continue
-            counts = [machine[role] for machine in machines.values() if role in machine]
-            combined.append(NoRoleCount() if role == "spare" else RoleSessionCounts(
-                busy=sum(count["busy"] for count in counts),
-                idle=sum(count["idle"] for count in counts),
-                paused=sum(count["paused"] for count in counts),
-                exited=sum(count["exited"] for count in counts)))
-        models = {role: Counter(counts) for role, counts in row.models_by_role.items() if not local_unknown}
-        model_names = {role: dict(groups) for role, groups in row.model_names_by_role.items() if not local_unknown}
-        for role, peer_count in peer_accounts.get(row.label, {}).items():
-            entries = peer_models.get(row.label, {}).get(role, [])
-            remainder = peer_count["total"]
-            for entry in entries:
-                model = ObservedSessionModel(entry["model"], entry["effort"])
-                models.setdefault(role, Counter())[model] += entry["count"]
-                _add_peer_model_names(model_names.setdefault(role, {}), model, peer, entry["count"], entry.get("names", []))
-                remainder -= entry["count"]
-            if remainder:
-                names = peer_unknown_names.get(row.label, {}).get(role, [])
-                _add_peer_model_names(model_names.setdefault(role, {}), SessionModelUnknown(), peer, remainder, names)
-        counted.append(replace(row, roles=roles, role_counts=tuple(combined),
-                               role_counts_by_machine=machines, models_by_role=models, model_names_by_role=model_names))
-    problems = (() if stamp is not None else (f"{peer} unavailable: counts are {local} only",))
-    unreadable = tuple(f"{machine}: Claude session registry unreadable. Claude session counts are unknown."
-                       for machine, unread in ((local, claude_registry_unreadable), (peer, peer_registry_unreadable))
-                       if unread)
-    return MachineRoleCounts(tuple(counted), (*problems, *unreadable),
-                             claude_registry_unreadable or peer_registry_unreadable, peer_count_notes)
+        machines = {local: {role: RoleSessionCountsDocument(busy=count.busy,
+            idle=count.idle, paused=count.paused, exited=count.exited, total=count.total)
+            for role, count in local_counts.items()}}
+        if "spare" in row.roles and (peer_spare := peer_accounts.get(row.label, {}).get("spare")) is not None:
+            machines[peer] = {"spare": peer_spare}
+        role_counts = tuple(NoRoleCount() if role == "spare" else UnknownRoleCounts() if local_unknown
+                            else local_counts.get(role, RoleSessionCounts(0, 0, 0, 0)) for role in row.roles)
+        counted.append(replace(row, role_counts=role_counts, role_counts_by_machine=machines,
+                               models_by_role={} if local_unknown else row.models_by_role,
+                               model_names_by_role={} if local_unknown else row.model_names_by_role))
+    problems = (() if observed is not None else (f"{peer} unavailable: counts are {local} only",))
+    if peer_registry_unreadable:
+        problems += (_PEER_SESSIONS_UNREADABLE_NOTE.format(peer=peer, local=local),)
+    if claude_registry_unreadable:
+        problems += (f"{local}: Claude session registry unreadable. Claude session counts are unknown.",)
+    return MachineRoleCounts(tuple(counted), problems, claude_registry_unreadable, peer_count_notes)
 
 
 def _role_count_text(row: StatusRow, role: str) -> str:
-    """Render the same combined counts in the table and detail output."""
+    """Render the same role counts in the table and detail output."""
     selected = " ✓" if role in row.selected_roles else ""
     if role in row.inherited_roles:
         selected += " (from showrunners)"
@@ -7402,6 +7868,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action")
     _ = commands.add_parser("trust", help="trust configured folders in every Claude home")
+    _ = commands.add_parser("migrate-accounts-state", help="move the local account document to the state folder")
     _ = commands.add_parser("role-map-read")
     _ = commands.add_parser("completion-plan-read")
     _ = commands.add_parser("session-counts-read")
@@ -7414,13 +7881,17 @@ def _parser() -> argparse.ArgumentParser:
     _ = next_writer.add_argument("entries")
     def insertion(text: str) -> next_moves.InsertAt:
         return next_moves.InsertAt(next_moves.GroupPosition(int(text)))
-    _ = next_writer.add_argument("--at", dest="insertion", type=insertion, default=next_moves.AppendToGroup())
+    next_write_mode = next_writer.add_mutually_exclusive_group()
+    _ = next_write_mode.add_argument("--at", dest="insertion", type=insertion, default=next_moves.AppendToGroup())
+    _ = next_write_mode.add_argument("--replace-first", action="store_true")
     next_command = commands.add_parser("next")
     next_verbs = next_command.add_subparsers(dest="next_action", required=True)
     next_add = next_verbs.add_parser("add")
     _ = next_add.add_argument("group", choices=(*CLAUDE_GROUPS, "workers"))
     _ = next_add.add_argument("percent", type=float)
     _ = next_add.add_argument("label")
+    _ = next_add.add_argument("--measure", type=next_moves.parse_quota_measure, metavar="{all-models,fable}",
+                              default=next_moves.QuotaMeasure.ALL_MODELS)
     _ = next_add.add_argument("--else", dest="fallback_targets", action="append", default=[])
     hold_options = next_add.add_mutually_exclusive_group()
     _ = hold_options.add_argument("--hold-minutes", dest="hold_mode",
@@ -7466,6 +7937,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = placer.add_argument("--explain", action="store_true")
     exec_command = commands.add_parser("exec")
     _ = exec_command.add_argument("--probe", action="store_true", help="mark the session as a throwaway probe: no shutdown, restart or move for it ever pushes to the phone")
+    _ = exec_command.add_argument("--bare", action="store_true", help="launch claude or codex with the current account")
     _ = exec_command.add_argument("label")
     _ = exec_command.add_argument("claude_args", nargs=argparse.REMAINDER)
     move_command = commands.add_parser("move")
@@ -7480,6 +7952,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = move_command.add_argument("--user-command", action="store_true", help=argparse.SUPPRESS)
     _ = move_command.add_argument("--no-alert", dest="alerts", action="store_const", const="none", default="user")
     _ = move_command.add_argument("--why", default="")
+    detached_group = commands.add_parser("console-group-move", help=argparse.SUPPRESS)
+    _ = detached_group.add_argument("--log", dest="move_log", type=Path, required=True)
+    _ = detached_group.add_argument("--requester", default="", help=argparse.SUPPRESS)
+    _ = detached_group.add_argument("group", choices=CLAUDE_GROUPS)
+    _ = detached_group.add_argument("label")
     for action in ("role", "env"):
         command = commands.add_parser(action)
         _ = command.add_argument("role")
@@ -7514,7 +7991,8 @@ def validate_next_move_target(entry: next_moves.NextMove) -> None:
 
 
 @role_map.role_map_command
-def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> int:
+def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
+         move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
     account_config = read_account_settings(account_config)
     parser = _parser()
     options = cast(CommandLine, parser.parse_args(argv))
@@ -7536,6 +8014,13 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 os.close(options.counts_lock)
         if options.action == "trust":
             return trust_accounts()
+        if options.action == "migrate-accounts-state":
+            try:
+                state = worker_names.migrate_accounts_state()
+            except OSError as error:
+                raise AccountsError(f"accounts: cannot migrate account state: {error}") from error
+            print(state.file)
+            return 0
         if options.action in ("next-read", "next-write"):
             if not role_map.is_role_map_host():
                 raise AccountsError("accounts: account moves belong on natedev")
@@ -7546,20 +8031,25 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 if len(entries) != 1:
                     raise AccountsError("accounts: next-write requires one entry")
                 entry = entries[0]
-                validate_next_move_target(entry)
-                next_moves.insert_next_move(entry, options.insertion)
-                print(next_moves.encode_next_moves(entries))
+                if options.replace_first:
+                    if not isinstance(entry, next_moves.ClaudeGroupMove):
+                        raise AccountsError("accounts: --replace-first requires a Claude group")
+                    _ = claude_account_dir(entry.to)
+                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure)
+                else:
+                    validate_next_move_target(entry)
+                    next_moves.insert_next_move(entry, options.insertion)
+                print(next_moves.encode_next_moves((entry,)))
             return 0
         if options.action == "next":
             if options.next_action == "add":
                 if role_map.is_role_map_host():
-                    candidate = next_moves.decode_next_moves(json.dumps([dict(id="validation", group=options.group,
-                        at_percent=options.percent, **next_moves.encode_hold_mode(options.hold_mode), to=options.label,
-                        **{"else": options.fallback_targets},
-                        added_at=datetime.now(timezone.utc).isoformat())]))[0]
+                    candidate = next_moves.new_next_move(options.group, options.percent, options.label, options.hold_mode,
+                                                        fallback_targets=tuple(options.fallback_targets), measure=options.measure)
                     validate_next_move_target(candidate)
                 _ = next_moves.add_next_move(options.group, options.percent, options.label,
-                                             options.hold_mode, fallback_targets=tuple(options.fallback_targets), insertion=options.insertion)
+                                             options.hold_mode, fallback_targets=tuple(options.fallback_targets),
+                                             insertion=options.insertion, measure=options.measure)
                 print(next_moves.list_next_moves() if role_map.is_role_map_host()
                       else f"added {options.group} account move")
             elif options.next_action == "remove":
@@ -7596,7 +8086,12 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             if options.action == "role-map-read":
                 print(role_map.encode_role_map(replace(read_role_map(), upcoming_moves=_upcoming_move_lines())))
             else:
-                write_role_map(role_map.decode_role_map_change(options.change))
+                change = role_map.decode_role_map_change(options.change)
+                if isinstance(change, RoleMapChange) and change.role in CLAUDE_GROUPS:
+                    with claim_group_selection(change.role):
+                        write_role_map(change)
+                else:
+                    write_role_map(change)
             return 0
         if options.detail and options.action != "status":
             raise AccountsError("--detail goes only with no action")
@@ -7614,7 +8109,19 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             print(placement_report(account_config=account_config))
             return 0
         if options.action == "exec":
+            if options.bare:
+                if options.probe:
+                    raise AccountsError("accounts: --bare cannot be used with --probe")
+                if options.label == "claude" or options.label == "codex":
+                    return _exec_bare(options.label, argv[argv.index(options.label) + 1:]) or 0
+                raise AccountsError("accounts: --bare requires claude or codex without an account label")
             return exec_account(options.label, options.claude_args, probe=options.probe, account_config=account_config) or 0
+        if options.action == "console-group-move":
+            group = cast(ClaudeGroup, options.group)
+            with (options.move_log.open("a", encoding="utf-8") as output,
+                  redirect_stdout(output), redirect_stderr(output)):
+                return main(["move", group, options.label], account_config=account_config,
+                            move_initiator=moves.MoveInitiator.CONSOLE)
         if options.action == "move":
             if options.session == "workers":
                 if not options.label or options.source or options.target:
@@ -7628,7 +8135,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 # Only the workers branch reads the hidden --cause and --user-command.
                 if not options.label or options.source or options.target or options.cause or options.user_command:
                     raise AccountsError(f"move {'|'.join(CLAUDE_GROUPS)} requires <claudeN>")
-                moved = move_group(options.session, options.label, dry_run=options.dry_run, why=options.why, alerts=options.alerts, account_config=account_config)
+                moved = move_group(options.session, options.label, dry_run=options.dry_run, why=options.why,
+                                   alerts=options.alerts, account_config=account_config, initiator=move_initiator)
             else:
                 if not options.label or options.source or options.target or options.cause or options.user_command:
                     raise AccountsError("move requires <session-id|name> <claudeN>")

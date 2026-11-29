@@ -28,6 +28,8 @@ PROCESS_CALLS = {"Popen", "run", "call", "check_call", "check_output", "execvp",
 NO_ARGV_REFERENCES: frozenset[str] = frozenset()
 PYTHON_START_WORDS = re.compile(r"""(?:claude|codex)/*["']""")
 NON_START_COMMANDS = {"agents", "logs", "queue", "stop", "auth", "login", "--version", "--help"}
+_BARE_START = re.compile(r"\bexec\s+--bare\s+(?:claude|codex)\b")
+_SHELL_LOOKUP = re.compile(r"""\b(?:command\s+-v|which)\s+(['"]?)(?:claude|codex)\1(?=[\s;)&|`]|$)""")
 
 
 def argv_strings(node: ast.AST, assignments: dict[str, ast.AST], visited: frozenset[str] = NO_ARGV_REFERENCES) -> list[str]:
@@ -112,6 +114,9 @@ def python_launches(path: Path, source: str, relative: str) -> list[UnguardedLau
         for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
+            if relative != "lib/agent_program.py" and _agent_lookup(node):
+                found.append(UnguardedLaunch(relative, node.lineno))
+                continue
             name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) else ""
             if name == "start_agent" and any(keyword.arg == "kind" and isinstance(keyword.value, ast.Constant)
                                               and keyword.value.value in {"claude", "codex"} for keyword in node.keywords):
@@ -121,6 +126,9 @@ def python_launches(path: Path, source: str, relative: str) -> list[UnguardedLau
             if name not in PROCESS_CALLS or not node.args:
                 continue
             words = argv_strings(node.args[1] if name.startswith("execv") and len(node.args) > 1 else node.args[0], assignments)
+            if relative != "lib/agent_program.py" and _process_lookup(words):
+                found.append(UnguardedLaunch(relative, node.lineno))
+                continue
             agents = [index for index, word in enumerate(words) if Path(word).name in {"claude", "codex"}]
             starts = any(index + 1 >= len(words) or words[index + 1] not in NON_START_COMMANDS for index in agents)
             starts = starts or ("agent" in words and "start" in words)
@@ -129,12 +137,32 @@ def python_launches(path: Path, source: str, relative: str) -> list[UnguardedLau
     return list(dict.fromkeys(found))
 
 
+def _agent_lookup(node: ast.Call) -> bool:
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr == "which"
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "shutil"):
+        return False
+    program = node.args[0] if node.args else next((item.value for item in node.keywords if item.arg == "cmd"), None)
+    return isinstance(program, ast.Constant) and program.value in ("claude", "codex")
+
+
+def _process_lookup(words: list[str]) -> bool:
+    return (words[:2] in (["which", "claude"], ["which", "codex"])
+            or any(_SHELL_LOOKUP.search(word) for word in words))
+
+
 def shell_launches(source: str, relative: str) -> list[UnguardedLaunch]:
     guarded = "nix_env.py" in source or "nix_env.ensure(" in source
     found: list[UnguardedLaunch] = []
     for number, line in enumerate(source.splitlines(), 1):
         code = line.lstrip()
         if not code or code.startswith("#"):
+            continue
+        if _SHELL_LOOKUP.search(code):
+            found.append(UnguardedLaunch(relative, number))
+            continue
+        if _BARE_START.search(code):
+            if "accounts.py" not in code:
+                found.append(UnguardedLaunch(relative, number))
             continue
         starts = bool(re.search(r"\bexec\s+(?:claude|codex)\b|\bclaude\s+(?:-p\b|--print\b|--bg\b)|\bcodex\s+exec\b|\bherdr\b.*\bagent\s+start\b", code))
         if starts and not guarded:
@@ -145,11 +173,14 @@ def shell_launches(source: str, relative: str) -> list[UnguardedLaunch]:
 def unguarded_launches(scripts: Path) -> list[UnguardedLaunch]:
     found: list[UnguardedLaunch] = []
     for path in sorted(scripts.rglob("*")):
-        if not path.is_file() or path.suffix not in {".py", ".sh"} or is_test_code(path):
+        if not path.is_file() or is_test_code(path):
+            continue
+        shell = path.suffix == ".sh" or path.name in {"claude", "codex"}
+        if not shell and path.suffix != ".py":
             continue
         relative = path.relative_to(scripts).as_posix()
         source = path.read_text(encoding="utf-8")
-        if path.suffix == ".sh":
+        if shell:
             found.extend(shell_launches(source, relative))
         # A Python start needs a literal that ends in claude or codex, or the words agent and start.
         elif PYTHON_START_WORDS.search(source) or ("agent" in source and "start" in source):
@@ -284,6 +315,25 @@ class ClaudeLaunchScanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / "guard.sh").write_text('exec python3 nix_env.py exec /absolute/claude --print prompt\n')
+            _ = (root / "claude").write_text('#!/bin/sh\nexec py accounts.py exec --bare claude "$@"\n')
             _ = (root / "query.py").write_text('import subprocess\nsubprocess.run(["claude", "agents", "--json"])\n')
             _ = (root / "package.py").write_text('import subprocess\nsubprocess.run(["mac_queue_run.py", "--package=claude", "--", "zsh"])\n')
             self.assertEqual(unguarded_launches(root), [])
+
+    def test_executable_lookup_requires_the_shared_resolver(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shell = ('#!/bin/sh\n# command -v codex\n'
+                     'claude=$(command -v "claude")\ncodex=$(which codex)\ncommand -v git\n'
+                     'exec py nix_env.py exec "$claude"\n')
+            python = ('import shutil, subprocess\nclaude = shutil.which("claude")\n'
+                      'codex = shutil.which(cmd="codex")\nshutil.which("git")\n'
+                      'subprocess.run(["which", "codex"])\n'
+                      'subprocess.run("command -v claude", shell=True)\n')
+            _ = (root / "lookup.sh").write_text(shell)
+            _ = (root / "lookup.py").write_text(python)
+            (root / "lib").mkdir()
+            _ = (root / "lib/agent_program.py").write_text(python.split("subprocess.run(", 1)[0])
+            self.assertCountEqual(unguarded_launches(root), [UnguardedLaunch("lookup.py", 2),
+                UnguardedLaunch("lookup.py", 3), UnguardedLaunch("lookup.py", 5), UnguardedLaunch("lookup.py", 6),
+                UnguardedLaunch("lookup.sh", 3), UnguardedLaunch("lookup.sh", 4)])

@@ -25,11 +25,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from scripts.lib.conf import ConfigRead
 
-# Internal, one-session handoff from the healer to shutdown restart. These are
-# consumed before opening a pane and never exported to the resumed agent.
-HEAL_SESSION_ENV = "NIX_HEAL_PREPARED_SESSION"
-HEAL_DIRECTORY_ENV = "NIX_HEAL_PREPARED_DIRECTORY"
-
 
 class Loaded(NamedTuple):
     env: dict[str, str]

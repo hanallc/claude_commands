@@ -11,21 +11,26 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from importlib import import_module
 import math
 import os
 from pathlib import Path
 import re
 import socket
-import subprocess
 import sys
 from threading import Lock
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
 
 
 if TYPE_CHECKING:
     from decimal import Decimal
+    from subprocess import CompletedProcess
+
+
+_LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
+_CONF_WHITESPACE = " \t\n\v\f\r"
 
 
 _warning_sink: ContextVar[Callable[[str, bool], None] | None] = ContextVar("configuration_warning_sink", default=None)
@@ -204,13 +209,30 @@ class ConfigRead:
                  recover_invalid: bool = True, use_file_limits: bool = True,
                  host_override: HostOverride = HostOverride.APPLIES
                  ) -> UsableLiveValue[Result] | RecoveredValue[Result] | UnavailableValue:
+        def read_value(selected_key: str, setting: Setting) -> Result:
+            if not use_file_limits:
+                return convert(setting.value)
+            if allow_blank and not setting.value and not setting.limit.startswith(_LIMIT_PREFIXES):
+                return convert("")
+            return _converted(setting, convert, self.source, key, require_whole_limit=selected_key == key)
+
+        return self._resolve_setting(key, read_value, warn=warn, default=default, recover_invalid=recover_invalid,
+                                     use_file_limits=use_file_limits, host_override=host_override)
+
+    def _resolve_setting(self, key: str, convert: Callable[[str, Setting], Result], *, warn: bool,
+                         default: Result | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                         recover_invalid: bool = True, use_file_limits: bool = True,
+                         host_override: HostOverride
+                         ) -> UsableLiveValue[Result] | RecoveredValue[Result] | UnavailableValue:
         _require_lower_case(key)
         bad = "<missing>"
 
         def read_key(settings: dict[str, Setting]) -> tuple[Result, str | None]:
             nonlocal bad
+            selected_key = (_effective_key(settings, key, local_host_key_name())
+                            if host_override is HostOverride.APPLIES else key)
             try:
-                setting = _setting(settings, key, host_override)
+                setting = _setting(settings, selected_key, HostOverride.IGNORED)
             except _MissingKey:
                 if isinstance(default, UseConfiguredValue):
                     raise
@@ -218,11 +240,7 @@ class ConfigRead:
             if isinstance(setting, _ShiftedSetting):
                 setting.origin.record()
             bad = setting.value
-            if not use_file_limits:
-                return convert(setting.value), setting.value
-            if allow_blank and not setting.value and not setting.limit.startswith(("# whole:", "# range:", "# one of:")):
-                return convert(""), setting.value
-            return _converted(setting, convert), setting.value
+            return convert(selected_key, setting), setting.value
 
         repository_allowed = False
         try:
@@ -249,7 +267,7 @@ class ConfigRead:
         current_limit = ""
         if use_file_limits and isinstance(self.settings, dict):
             current = self.settings.get(self.effective_key(key) if host_override is HostOverride.APPLIES else key)
-            if current is not None and current.limit.startswith(("# whole:", "# range:", "# one of:")):
+            if current is not None and current.limit.startswith(_LIMIT_PREFIXES):
                 current_limit = current.limit
         fallback: RecoveredValue[Result] | None = None
         for committed in _committed_files(self.source):
@@ -259,12 +277,13 @@ class ConfigRead:
                 continue
             if not current_limit:
                 return RecoveredValue(value, reason)
-            if fallback is None:
+            # A recovered agent must pass the current catalog check.
+            if fallback is None and not current_limit.startswith("# agent:"):
                 fallback = RecoveredValue(value, reason)
             if raw_value is None:
                 continue
             try:
-                _limits(current_limit, raw_value)
+                _limits(current_limit, raw_value, self.source, key)
             except (ValueError, ArithmeticError):
                 continue
             return RecoveredValue(value, reason)
@@ -302,6 +321,30 @@ class ConfigRead:
     def whole(self, key: str) -> int:
         return self.value(key, _whole)
 
+    def whole_upper_bound(self, key: str) -> int:
+        """Read the effective upper bound. Use the machine value if its limit has no upper bound."""
+        def read_bound(selected_key: str, setting: Setting) -> int:
+            limit = setting.limit
+            if not limit.startswith("# whole:"):
+                if selected_key != key:
+                    return _whole(setting.value)
+                raise ValueError("expected a # whole: limit")
+            low, high = _range_bounds(limit, "# whole:")
+            if not high:
+                if selected_key != key:
+                    return _converted(setting, _whole, self.source, selected_key)
+                raise ValueError("expected an upper bound")
+            upper = _whole(high)
+            if low and upper < _whole(low):
+                raise ValueError(f"invalid limit {limit}")
+            return upper
+
+        result = self._resolve_setting(key, read_bound, warn=True, use_file_limits=False,
+                                       host_override=HostOverride.APPLIES)
+        if isinstance(result, UnavailableValue):
+            raise Unusable(f"{result.reason}; no usable whole-number upper bound")
+        return result.value
+
     def words(self, key: str) -> tuple[str, ...]:
         return self.value(key, lambda value: tuple(value.split()))
 
@@ -327,11 +370,11 @@ class ConfigRead:
                 continue
             if isinstance(setting, _ShiftedSetting):
                 setting.origin.record()
-            if not setting.value and not setting.limit.startswith(("# whole:", "# range:", "# one of:")):
+            if not setting.value and not setting.limit.startswith(_LIMIT_PREFIXES):
                 result[key] = setting.value
                 continue
             try:
-                _limits(setting.limit, setting.value)
+                _limits(setting.limit, setting.value, self.source, key)
                 result[key] = setting.value
             except ValueError:
                 result[key] = self.text(key)
@@ -371,9 +414,17 @@ def read_bytes(source: Path) -> ConfigurationBytes:
         return ConfigurationBytes(stream.read(), stamp)
 
 
+def _live_stem(file: str | Path) -> str | Path:
+    """Use the stem of an active .conf path for repository recovery."""
+    if isinstance(file, Path) and file.suffix == ".conf" and file.expanduser().parent.resolve() == directory().resolve():
+        return file.stem
+    return file
+
+
 def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None = None) -> ConfigRead:
     """Read and parse the live file once; resolve faults when a setting is used."""
     source = path(file)
+    file = _live_stem(file)
     repository_allowed = "CONF_DIR" not in os.environ
     stamp: ConfigurationStamp | UnstampedConfiguration = UnstampedConfiguration.UNSTAMPED
     try:
@@ -397,9 +448,13 @@ def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None 
 
 def read_or_repository(stem: str) -> ConfigRead:
     """Use the repository file when the fixture has no copy."""
+    return read(_repository_override(stem))
+
+
+def _repository_override(stem: str) -> str | Path:
     if "CONF_DIR" in os.environ and not path(stem).exists():
-        return read(_repository_path(stem))
-    return read(stem)
+        return _repository_path(stem)
+    return stem
 
 
 def directory() -> Path:
@@ -426,12 +481,13 @@ def _parse(source: str) -> dict[str, Setting]:
     settings: dict[str, Setting] = {}
     previous = ""
     for index, raw in enumerate(source.splitlines()):
-        line = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].strip()
+        line = re.split(r"(?:^|\s)#", raw, maxsplit=1, flags=re.ASCII)[0].strip(_CONF_WHITESPACE)
         if line and not line.startswith("["):
             key, separator, value = line.partition("=")
             if separator:
-                _ = settings.setdefault(key.strip(), Setting(value.strip(), previous, index))
-        previous = raw.strip()
+                _ = settings.setdefault(key.strip(_CONF_WHITESPACE),
+                                        Setting(value.strip(_CONF_WHITESPACE), previous, index))
+        previous = raw.strip(_CONF_WHITESPACE)
     return settings
 
 
@@ -482,23 +538,48 @@ def _setting(settings: dict[str, Setting], key: str, host_override: HostOverride
         raise _MissingKey("key is missing") from None
 
 
-def _limits(limit: str, value: str) -> None:
-    if not value.strip():
+def _range_bounds(limit: str, form: str) -> tuple[str, str]:
+    bounds = limit.removeprefix(form).split("..")
+    if len(bounds) != 2:
+        raise ValueError(f"invalid limit {limit}")
+    return bounds[0].strip(_CONF_WHITESPACE), bounds[1].strip(_CONF_WHITESPACE)
+
+
+def _limits(limit: str, value: str, source: Path, key: str) -> None:
+    if limit.startswith("# agent:"):
+        _agent_limit(limit.removeprefix("# agent:").strip(_CONF_WHITESPACE), value, source, key)
+        return
+    if not value.strip(_CONF_WHITESPACE):
         raise ValueError("value is empty")
     if limit.startswith("# one of:"):
-        choices = tuple(word.strip() for word in limit.removeprefix("# one of:").split(","))
+        choices = tuple(word.strip(_CONF_WHITESPACE) for word in limit.removeprefix("# one of:").split(","))
         if value not in choices:
             raise ValueError(f"expected one of {', '.join(choices)}")
     elif limit.startswith(("# whole:", "# range:")):
         form = "# whole:" if limit.startswith("# whole:") else "# range:"
-        bounds = limit.removeprefix(form).strip().split("..")
-        if len(bounds) != 2:
-            raise ValueError(f"invalid limit {limit}")
+        low, high = _range_bounds(limit, form)
         convert = _whole if form == "# whole:" else decimal
         number = convert(value)
-        low, high = (bound.strip() for bound in bounds)
         if (low and number < convert(low)) or (high and number > convert(high)):
             raise ValueError(f"outside range {low}..{high}")
+
+
+class _AgentValueCheck(Protocol):
+    def check_agent_value(self, registry: Path, context: str, family: Literal["claude", "codex"],
+                          value: str) -> None: ...
+
+
+def _agent_limit(family: str, value: str, source: Path, key: str) -> None:
+    if family not in ("claude", "codex"):
+        raise ValueError(f"unknown agent family {family!r}")
+
+    # The registry imports the configuration reader through build_folders.
+    models_registry = cast(_AgentValueCheck, cast(object, import_module("scripts.lib.models_registry")))
+    registry = path(_repository_override("models"))
+    try:
+        models_registry.check_agent_value(registry, f"{source.stem}.{key}", family, value)
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"cannot check {family} agent value: {error}") from error
 
 
 def decimal(value: str) -> Decimal:
@@ -529,6 +610,14 @@ def _whole(value: str) -> int:
     return int(value)
 
 
+def file_byte_count(value: str) -> int:
+    """Check a whole number against the platform limit for a file read."""
+    result = _whole(value)
+    if result > sys.maxsize:
+        raise ValueError(f"exceeds the file byte count limit of {sys.maxsize}")
+    return result
+
+
 def positive_whole(value: str) -> int:
     result = _whole(value)
     if result <= 0:
@@ -540,7 +629,9 @@ def positive_whole_seconds(value: str) -> float:
     return float(positive_whole(value))
 
 
-def _git(folder: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+def _git(folder: Path, *arguments: str) -> CompletedProcess[str]:
+    import subprocess
+
     try:
         return subprocess.run(["git", "-C", str(folder), *arguments], capture_output=True, text=True, check=False)
     except (OSError, UnicodeError) as error:
@@ -563,14 +654,15 @@ def _committed_files(source: Path) -> Iterator[str]:
             yield committed.stdout
 
 
-def _converted(setting: Setting, convert: Callable[[str], Result]) -> Result:
+def _converted(setting: Setting, convert: Callable[[str], Result], source: Path, key: str, *,
+               require_whole_limit: bool = True) -> Result:
     whole = convert is _whole or convert is positive_whole or convert is positive_whole_seconds
-    if whole and not setting.limit.startswith("# whole:"):
+    if whole and require_whole_limit and not setting.limit.startswith("# whole:"):
         raise ValueError("expected a # whole: limit")
     if convert is _number and not setting.limit.startswith("# range:"):
         raise ValueError("expected a # range: limit")
     result = convert(setting.value)
-    _limits(setting.limit, setting.value)
+    _limits(setting.limit, setting.value, source, key)
     return result
 
 
@@ -653,7 +745,7 @@ def check(file: str | Path, key: str, value: str) -> None:
     source = path(file)
     try:
         setting = _setting(_parse(source.read_text(encoding="utf-8")), key)
-        _limits(setting.limit, value)
+        _limits(setting.limit, value, source, key)
     except (OSError, UnicodeError, ValueError) as error:
         raise Unusable(f"{source}: {key}={value!r}: {error}") from error
 

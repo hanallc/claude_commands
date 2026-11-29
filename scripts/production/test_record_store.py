@@ -10,14 +10,24 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import record_store, staff
 
 
 class NumberedRecordsTests(unittest.TestCase):
-    def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
+    def list_directory(self, keeper: staff.StaffId) -> Path:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(directory)}))
-        store = record_store.NumberedRecords(staff.StaffId("keeper"), "list", "L", "list item", ValueError)
+        configuration = directory / "config"
+        configuration.mkdir()
+        _ = (configuration / "console.conf").write_text(f"page.list.owner={keeper}\n")
+        self.enterContext(patch.dict(os.environ, {
+            "SHOWRUNNER_STATE_DIR": str(directory), "CONF_DIR": str(configuration)}))
+        return directory
+
+    def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
+        keeper = staff.StaffId("keeper")
+        directory = self.list_directory(keeper)
+        store = record_store.NumberedRecords(keeper, "list", "L", "list item", ValueError)
         morty = staff.StaffRow(store.owner, "producer", "morty", staff.StaffRoot(), current_session=store.owner)
         self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((morty,))))
         former = directory / "former-keeper" / "list"
@@ -43,9 +53,8 @@ class NumberedRecordsTests(unittest.TestCase):
                 _ = store.next_number()
 
     def test_second_keeper_cannot_allocate_a_list_number(self) -> None:
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(directory)}))
         keeper = staff.StaffId("keeper")
+        _ = self.list_directory(keeper)
         second = staff.StaffId("second")
         members = staff.StaffSnapshot((
             staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper),
@@ -61,7 +70,10 @@ class NumberedRecordsTests(unittest.TestCase):
 
     def git_history_fixture(self) -> Path:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}))
+        settings = directory / "config"
+        _ = write_config_fixture(settings / "production.conf", "record_store.history_cache_entries=128\n")
+        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                                                 "CONF_DIR": str(settings)}))
         _ = self.git(directory, "init", "-b", "main")
         return directory / "production.md"
 
@@ -86,6 +98,24 @@ class NumberedRecordsTests(unittest.TestCase):
             git.assert_called_once()
         _ = self.commit_folder(doc, new)
         self.assertEqual(set(record_store.historical_issue_folders(doc)), {old, new})
+
+    def test_history_tracks_git_sources_without_a_usable_cache_limit(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        settings = Path(os.environ["CONF_DIR"]) / "production.conf"
+
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=0\n")
+        uncached_sources: list[Path] = []
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=uncached_sources)), (folder,))
+
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=128\n")
+        cached_sources: list[Path] = []
+        with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+            self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=cached_sources)), (folder,))
+            git.assert_called_once()
+        self.assertIn(doc.parent / ".git/refs/heads/main", cached_sources)
+        self.assertCountEqual(uncached_sources, cached_sources)
 
     def test_history_follows_branches_and_detached_worktree_heads(self) -> None:
         doc = self.git_history_fixture()

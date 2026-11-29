@@ -35,6 +35,7 @@ from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts
+from scripts.accounts.nix_env_fake import installed_program
 from scripts.buildlog import treekey
 from scripts.herdr import test_worker_panes as pane_fixtures
 from scripts.herdr import pass_notices, turn_end, worker_panes
@@ -728,6 +729,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(deliver.call_count, 2)
 
     def test_restore_lists_finished_results_newest_first(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/production.conf", "worker.history_bytes=256\n")
         for launcher in ("explicit", "assign"):
             with self.subTest(launcher=launcher):
                 opened = self.opened()
@@ -756,7 +758,7 @@ class WorkerCommandTests(unittest.TestCase):
                 state = cast(dict[str, object], json.loads(state_path.read_text()))
                 phase = cast(list[dict[str, object]], state["open_phases"])[0]
                 with (self.run_dir / "history.jsonl").open("a") as history:
-                    _ = history.write(json.dumps({"padding": "x" * worker.WORKER_HISTORY_BYTES}) + "\n")
+                    _ = history.write(json.dumps({"padding": "x" * 256}) + "\n")
                 for placement in ("current", "parallel", "closed", "reopened"):
                     state["open_phases"] = {
                         "current": [phase],
@@ -1022,8 +1024,9 @@ class WorkerCommandTests(unittest.TestCase):
         with config.open("a", encoding="utf-8") as stream:
             _ = stream.write("\n# whole: 1..300\nclaude_worker_register_wait_secs=1\n")
         row = self.fixture.worker("claude-retry", family="claude")
+        program = installed_program(self.fixture.root, "claude")
         turn = claude_worker.ClaudeTurn(row.name, self.run_dir, self.fixture.root, self.prompt, self.reply,
-            self.run_dir / "claude.log", "", "", "", str(row.id), False, {**os.environ, "CLAUDE_BIN": "/fixture/claude"})
+            self.run_dir / "claude.log", "", "", "", str(row.id), False, {**os.environ, "CLAUDE_BIN": program})
         allowed = worker_admission.admit(row.name, self.run_dir, reference=str(row.id))
         request = worker_admission.assignment_id(self.prompt)
         worker_admission.record_dispatch(allowed, request, worker_admission.SwitchState.DISPATCH_IN_FLIGHT)

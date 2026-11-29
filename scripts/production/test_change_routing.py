@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import conf, git_files, user_zone
+from scripts.lib import conf, git_files
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -47,7 +47,7 @@ def routing_fixture_environment(root: Path) -> Generator[None]:
     _ = write_config_fixture(config / "scratch.conf", f"holds_file={root / 'holds.json'}\n")
     _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={root / 'avatars'}\n")
     git = fixture_git_environment(root)
-    zone = str(config / "user_zone.conf")
+    _ = write_config_fixture(config / "user_zone.conf")
     notifier = root / "notifier"
     panes = root / "panes"
     checkout_at = git_files.at
@@ -63,19 +63,18 @@ def routing_fixture_environment(root: Path) -> Generator[None]:
         "GIT_CEILING_DIRECTORIES": str(root.parent), "TMPDIR": str(root),
         "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_STATE_HOME": str(home / ".local/state"), "XDG_CACHE_HOME": str(home / ".cache"),
-        "STAFF_FILE": str(root / "staff.json"), "STAFF_CONFIG": str(config / "staff.conf"),
+        "STAFF_FILE": str(root / "staff.json"),
         "CHANGE_REVIEW_DIR": str(root), "REVIEW_LINKS_ROOT": str(root / "links"),
         "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"), "NOTIFIER_STATE_DIR": str(notifier),
         "NOTIFIER_SESSIONS_DIR": str(root / "sessions"), "NEXT_STATE_DIR": str(root / "next"),
         "HERDR_PANE_RECORD_DIR": str(panes),
-        "UNIT_HISTORY_DIR": str(root / "history"), "USER_ZONE_CONF": zone,
+        "UNIT_HISTORY_DIR": str(root / "history"),
         "FEATURE_LOG_VAULT": str(root / "vault"), "SCRATCH_ROOT": str(root / "scratch"),
         "SCRATCH_COPIES_ROOT": str(root / "copies"), "SESSION_TEMP_ROOT": str(root / "session"),
     }
     with (mock.patch.dict(os.environ, environment, clear=True),
           mock.patch.object(tempfile, "tempdir", str(root)),
           mock.patch.object(git_files, "at", new=fixture_checkout_at),
-          mock.patch.object(user_zone, "CONF", zone),
           mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", notifier),
           mock.patch.object(pane_record, "RECORD_DIR", panes)):
         yield

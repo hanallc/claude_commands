@@ -5311,56 +5311,6 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(calls[3:5], [["--session", "fixture", "status", "server"]] * 2)
         self.assertFalse(any(row[2:] == ["server"] or row[2:4] == ["workspace", "close"] for row in calls))
 
-
-    def test_darwin_server_start_does_not_inherit_the_heal_proof(self) -> None:
-        spawn, _ = self.detached_server()
-        self.responses["--session fixture status server"] = [
-            {"stdout": "status: stopped\n", "code": 0}, {"stdout": "status: running\n", "code": 0}]
-        _ = self.responses_path.write_text(json.dumps(self.responses))
-        handoff = {herdr.nix_env.HEAL_SESSION_ENV: "healed-session",
-                   herdr.nix_env.HEAL_DIRECTORY_ENV: str(self.root),
-                   "IN_NIX_SHELL": "impure", "NIX_LDFLAGS": "-Lprepared"}
-        with patch.dict(os.environ, handoff):
-            self.assertIsInstance(herdr.start_server("fixture", 90_000), herdr.ServerCreated)
-            spawn.assert_called_once()
-            environment = cast(dict[str, str], spawn.call_args.kwargs["env"])
-            self.assertNotIn(herdr.nix_env.HEAL_SESSION_ENV, environment)
-            self.assertNotIn(herdr.nix_env.HEAL_DIRECTORY_ENV, environment)
-            self.assertEqual(environment["IN_NIX_SHELL"], "impure")
-            self.assertEqual(environment["NIX_LDFLAGS"], "-Lprepared")
-            self.assertEqual(os.environ[herdr.nix_env.HEAL_SESSION_ENV], "healed-session")
-            self.assertEqual(os.environ[herdr.nix_env.HEAL_DIRECTORY_ENV], str(self.root))
-
-
-    def test_child_commands_drop_heal_proof_from_inherited_and_explicit_environments(self) -> None:
-        handoff = {herdr.nix_env.HEAL_SESSION_ENV: "healed-session",
-                   herdr.nix_env.HEAL_DIRECTORY_ENV: str(self.root), "IN_NIX_SHELL": "impure"}
-        with (patch.dict(os.environ, handoff),
-              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["probe"], 0, "", "")) as run):
-            for environment in (None, handoff):
-                with self.subTest(environment=environment):
-                    _ = herdr.run_program(["probe"], environment=environment)
-                    child_environment = cast(dict[str, str], run.call_args.kwargs["env"])
-                    self.assertNotIn(herdr.nix_env.HEAL_SESSION_ENV, child_environment)
-                    self.assertNotIn(herdr.nix_env.HEAL_DIRECTORY_ENV, child_environment)
-                    self.assertEqual(child_environment["IN_NIX_SHELL"], "impure")
-            self.assertEqual(handoff[herdr.nix_env.HEAL_SESSION_ENV], "healed-session")
-
-    def test_agent_start_cli_does_not_inherit_the_heal_proof(self) -> None:
-        handoff = {herdr.nix_env.HEAL_SESSION_ENV: "healed-session",
-                   herdr.nix_env.HEAL_DIRECTORY_ENV: str(self.root), "IN_NIX_SHELL": "impure"}
-        process = WaitingAgentCLI(StartupClock(), 0, lambda: None)
-        with (patch.dict(os.environ, handoff),
-              patch.object(herdr.Herdr, "startup_processes", side_effect=herdr_types.HerdrFailure("fixture has no shell")),
-              patch.object(subprocess, "Popen", return_value=process) as spawn):
-            result = self.herdr.start_command(["agent-start"], "claude", "pane", 1.0)
-        self.assertEqual(result.returncode, 0)
-        spawn.assert_called_once()
-        environment = cast(dict[str, str], spawn.call_args.kwargs["env"])
-        self.assertNotIn(herdr.nix_env.HEAL_SESSION_ENV, environment)
-        self.assertNotIn(herdr.nix_env.HEAL_DIRECTORY_ENV, environment)
-        self.assertEqual(environment["IN_NIX_SHELL"], "impure")
-
     def test_linux_client_discovery_in_an_isolated_copy_does_not_need_darwin_launcher(self) -> None:
         _ = self.process(42, 1, ["herdr", "session", "attach", "fixture"], {})
         isolated = self.root / "isolated/scripts/herdr"
@@ -6146,14 +6096,14 @@ class HerdrTests(unittest.TestCase):
         boss = fixture_member("showrunner", name="boss")
         members = {"boss": boss, "alpha": fixture_member("worker", name="alpha", parent=boss.id)}
         options = ["--label", "boss", "--cwd", "/repo", "--env",
-                   "CLAUDE_CODE_SESSION_ID=" + members["boss"].current_session, "--env", "HERDR_AGENT_PANE=1", "--no-focus"]
+                   "CLAUDE_CODE_SESSION_ID=" + members["boss"].current_session,
+                   "--env", "HERDR_AGENT_PANE=1", "--no-focus"]
         self.configure_herdr(["workspace", "create", *options], json.dumps({"result": {
             "workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}, "tab": {"tab_id": "w1:t1"}}}))
         self.configure_herdr(["tab", "list"], json.dumps({"result": {"tabs": []}}))
         self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": []}}))
         environment = {('' + 'SHOWRUNNER_' + 'UNIT'): "prod",
-                       "CLAUDE_CODE_SESSION_ID": members["boss"].current_session, herdr.nix_env.HEAL_SESSION_ENV: "healed-session",
-                       herdr.nix_env.HEAL_DIRECTORY_ENV: "/repo"}
+                       "CLAUDE_CODE_SESSION_ID": members["boss"].current_session}
         self.assertEqual(herdr.open_tab("fixture", "boss", "boss", "/repo", environment), "w1:p1")
         self.assertEqual(self.commands()[1:4], [["--session", "fixture", "workspace", "create", *options],
                                                 ["--session", "fixture", "tab", "rename", "w1:t1", "boss"],
@@ -7774,45 +7724,6 @@ class HerdrTests(unittest.TestCase):
         for key in identities:
             self.assertNotIn(key, prepared.env)
         self.assertEqual(prepared.env["KEPT_SETTING"], "kept")
-
-
-    def test_a_pane_of_the_heal_started_server_can_launch_another_session(self) -> None:
-        self.configure_startup_shell("pane")
-        spawn, _ = self.detached_server()
-        self.darwin_startup_table(f"10 1 {os.getuid()} zsh")
-        self.responses["--session fixture status server"] = [
-            {"stdout": "status: stopped\n", "code": 0}, {"stdout": "status: running\n", "code": 0}]
-        _ = self.responses_path.write_text(json.dumps(self.responses))
-        envrc = self.root / ".envrc"
-        _ = envrc.write_text("use flake\n")
-        handoff = {herdr.nix_env.HEAL_SESSION_ENV: "healed-session",
-                   herdr.nix_env.HEAL_DIRECTORY_ENV: str(self.root),
-                   "IN_NIX_SHELL": "impure", "NIX_LDFLAGS": "-Lprepared"}
-        with (patch.dict(os.environ, handoff),
-              patch.object(herdr.nix_env, "ensure", side_effect=AssertionError("the heal proof must avoid another load")) as ensure,
-              patch.object(herdr, "open_tab", return_value="pane") as opened,
-              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as started):
-            _ = herdr.start_server("fixture", 90_000)
-            restored = herdr.launch_agent("fixture", "space", "healed", str(self.root), {}, "claude",
-                                          ["--resume", "healed-session"], herdr.NoOpeningPrompt(), 90_000, agent="healed")
-            self.assertIsInstance(restored, herdr.AgentLaunched)
-            ensure.assert_not_called()
-            # A pane inherits the server environment, with its launch overlay on top.
-            server_environment = cast(dict[str, str], spawn.call_args.kwargs["env"])
-            pane_overlay = cast(dict[str, str], opened.call_args.args[4])
-            pane_environment = {**server_environment, **pane_overlay}
-            with (patch.dict(os.environ, pane_environment, clear=True),
-                  patch.object(herdr.nix_env, "ensure", return_value=herdr.nix_env.Loaded(pane_environment, envrc)) as load):
-                result = herdr.launch_agent("fixture", "space", "other", str(self.root), {}, "claude",
-                                           ["--resume", "another-session"], herdr.NoOpeningPrompt(), 90_000, agent="other")
-                self.assertIsInstance(result, herdr.AgentLaunched)
-                load.assert_called_once()
-                self.assertEqual(cast(Path, load.call_args.args[0]), self.root)
-            self.assertEqual(started.call_count, 2)
-            second_overlay = cast(dict[str, str], opened.call_args.args[4])
-            self.assertNotIn(herdr.nix_env.HEAL_SESSION_ENV, second_overlay)
-            self.assertNotIn(herdr.nix_env.HEAL_DIRECTORY_ENV, second_overlay)
-            self.assertEqual(second_overlay["NIX_LDFLAGS"], "-Lprepared")
 
 
     def test_darwin_exited_child_fails_immediately_with_plain_message_and_existing_log(self) -> None:

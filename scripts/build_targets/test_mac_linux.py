@@ -297,8 +297,10 @@ import signal
 import socket
 import subprocess
 from time import sleep
+from unittest.mock import patch
 
 from scripts.copies import copies
+from scripts.lib import conf
 from scripts.production.gate_modules import discover_test_modules
 from scripts.production.gate_routes import AllModules, GateJobKind, GateJobResult, GateRun, SelectedModules, SuiteMode
 from scripts.test_times.gate_record import TYPE_CHECK_JOB, WallClockSpan
@@ -348,6 +350,14 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     assert int(checked_git(repo, 'rev-list', '--count', 'main', 'origin/main')) >= 2
     assert checked_git(repo, 'rev-parse', 'main') == os.environ['FIXTURE_EXPECTED_MAIN']
     assert checked_git(repo, 'rev-parse', 'origin/main') == os.environ['FIXTURE_EXPECTED_MAIN']
+    if os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
+        with patch.object(real_gate, '_gate_job_parent', return_value=Path(os.environ['TMPDIR'])):
+            assert conf.path('gate').resolve() == repo / 'config/gate.conf'
+            return real_gate.run_suites(
+                repo, type_dirs=type_dirs, full=full, mode=mode, selected=selected,
+                machine=real_gate.WholeMachine(module_progress=machine.module_progress,
+                                               rerun_failed_modules=machine.rerun_failed_modules),
+                module_time_limit_s=module_time_limit_s, time_limit=time_limit)
     assert full == (mode is SuiteMode.GATE or isinstance(selected, AllModules))
     print('A guest log line must stay outside the JSON result.')
     scenario = os.environ['FIXTURE_GUEST_RESULT']
@@ -430,10 +440,14 @@ if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted
     signal.pause()
 sys.argv = sys.argv[2:]
 runner_root = Path(sys.argv[0]).parents[2]
+if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
+    from scripts.production import gate as real_gate
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
 if '--run-copy' in sys.argv:
     spec = spec_from_file_location('scripts.production.gate', runner_root / 'scripts/production/gate.py')
     gate = module_from_spec(spec)
+    if os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
+        gate.real_gate = real_gate
     sys.modules[spec.name] = gate
     spec.loader.exec_module(gate)
 runpy.run_path(sys.argv[0], run_name='__main__')
@@ -442,7 +456,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
 class GuestCheckoutTests(unittest.TestCase):
     settings: mac_linux.GuestSettings = mac_linux.GuestSettings(
-        ('unused-mac', 'unused-guest'), pwd.getpwuid(os.getuid()).pw_name, 1, 10, 5)
+        ('unused-mac', 'unused-guest'), pwd.getpwuid(os.getuid()).pw_name, 1, 10, 5,
+        connect_attempt_limit=3)
     machine_id: str = 'a' * 32
     repo: Path = Path('/natedev/verify checkout')
 
@@ -1068,10 +1083,9 @@ class MacLinuxRouteTests(unittest.TestCase):
         config.mkdir()
         self.registry = config / 'build_targets.conf'
         _ = write_config_fixture(self.registry, f'enabled.mac-linux=on\n{target_config.UNREACHABLE_WAIT_KEY}=20\n')
-        _ = (config / 'mac_linux.conf').write_text(
+        _ = write_config_fixture(config / 'mac_linux.conf',
             f'ssh.hops=fixture-mac fixture-guest\nguest.user={account}\ntest.jobs=2\n'
-            + 'run.time_limit_seconds=7\n',
-            encoding='utf-8')
+            + 'run.time_limit_seconds=7\nssh.connect_attempts=3\n')
         _ = write_config_fixture(config / 'mac_test.conf', 'unreachable_backoff_s=30\n')
         _ = (config / 'build_admission.conf').write_text(
             '# range: 0.01..\nquery_timeout_seconds=1\n', encoding='utf-8')
@@ -1134,6 +1148,7 @@ class MacLinuxRouteTests(unittest.TestCase):
             (self.repo / 'scripts/fixture' / module).touch()
         package_root = shlex.quote(str(CHECKOUT))
         cache_option = shlex.quote(f'pycache_prefix={self.bootstrap_cache}')
+        python = shlex.quote(sys.executable)
         shim = """#!/usr/bin/env bash
 candidate="$PWD"
 options=()
@@ -1142,9 +1157,15 @@ if [[ "$1" == "-X" ]]; then
     shift 2
 fi
 """
+        # Run module commands directly. Only the guest entry points need the fixture bootstrap.
+        shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
+                 + '    case "$1" in\n'
+                 + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
+                 + '    esac\n'
+                 + 'fi\n')
         self.executable(self.repo / 'scripts/lib/py', shim
                         + f'cd {package_root}\nexport PYTHONPATH={package_root}\n'
-                        + f'exec {shlex.quote(sys.executable)} -B "${{options[@]}}" -X {cache_option}'
+                        + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
                         + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
         _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
         _ = self.git('add', '.')
@@ -3180,6 +3201,33 @@ with (patch.object(conf, 'read', read_config),
         settings = mac_linux.read_settings(conf.read(self.registry))
         self.assertEqual(settings.unreachable_wait_seconds, 86400)
 
+    def test_connect_attempt_limit_requires_a_positive_whole_number(self) -> None:
+        configuration = self.registry.with_name('mac_linux.conf')
+        for value in ('0', '1.5'):
+            with self.subTest(value=value), self.assertRaisesRegex(conf.Unusable, r'ssh\.connect_attempts'):
+                _ = write_config_fixture(configuration, f'ssh.connect_attempts={value}\n')
+                _ = mac_linux.read_settings(conf.read(self.registry))
+
+    def test_read_settings_recovers_the_missing_connect_attempt_limit(self) -> None:
+        home = self.root / 'home'
+        live_config = home / '.claude/config'
+        registry = live_config / 'build_targets.conf'
+        _ = write_config_fixture(registry, 'kind.mac-linux=ssh\nplatform.mac-linux=linux\n'
+                                 + 'settings.mac-linux=mac_linux.conf\n'
+                                 + f'{target_config.UNREACHABLE_WAIT_KEY}=20\n')
+        configuration = live_config / 'mac_linux.conf'
+        _ = write_config_fixture(configuration, 'ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n'
+                                 + 'test.jobs=2\nrun.time_limit_seconds=7\nssh.connect_attempts=3\n')
+        _ = configuration.write_text(configuration.read_text().replace(
+            '# whole: 1..\nssh.connect_attempts=3\n', ''))
+        repository = self.root / 'repository-config/mac_linux.conf'
+        _ = write_config_fixture(repository, 'ssh.connect_attempts=5\n')
+        with (patch.dict(os.environ, {'HOME': str(home)}),
+              patch.object(conf, '_repository_path', return_value=repository)):
+            del os.environ['CONF_DIR']
+            settings = mac_linux.read_settings(conf.read('build_targets'))
+        self.assertEqual(settings.connect_attempt_limit, 5)
+
     def test_missing_bwrap_refuses_before_upload(self) -> None:
         binaries = self.root / 'without-bwrap'
         binaries.mkdir()
@@ -4244,7 +4292,8 @@ with (patch.object(conf, 'read', read_config),
 
     def test_each_guest_ssh_hop_waits_the_unreachable_wait_for_a_keepalive_answer(self) -> None:
         # A busy Mac can be silent for more than 30 s, so each hop waits the unreachable wait of 600 s.
-        settings = mac_linux.GuestSettings(('fixture-mac', 'fixture-guest'), 'gate-runner', 4, 1800, 600)
+        settings = mac_linux.GuestSettings(('fixture-mac', 'fixture-guest'), 'gate-runner', 4, 1800, 600,
+                                           connect_attempt_limit=3)
         command = settings.command('true')
         alive = ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=40']
         mac_hop = list(command[:-2])
@@ -4487,6 +4536,16 @@ with (patch.object(conf, 'read', read_config),
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'run', 'cleanup')
         self.assertFalse((self.guest_home / 'build').exists())
 
+    def test_probe_arm_and_stream_use_the_configured_connect_attempt_limit(self) -> None:
+        _ = write_config_fixture(self.registry.with_name('mac_linux.conf'), 'ssh.connect_attempts=1\n')
+        for stage, events in (('run', ('probe', 'arm', 'run', 'cleanup')),
+                              ('arm', ('probe', 'arm')), ('probe', ('probe',))):
+            with self.subTest(stage=stage), patch.dict(os.environ, {f'FIXTURE_SSH_{stage.upper()}': 'reset'}):
+                _ = self.trace.write_text('')
+                reason = self.unconfirmed(self.route())
+                self.assertIn('Connection reset by peer after 1 connect attempt', reason)
+                self.assert_guest_clean(*events)
+
     def test_zero_exit_with_empty_reply_retries_only_the_exact_inner_connect_diagnostic(self) -> None:
         detail = b'ssh: connect to host 127.0.0.1 port 31022: Connection reset by peer\n'
         diagnostics = mac_linux.INNER_CONNECT_MARKER.encode() + b'\n' + detail
@@ -4502,7 +4561,8 @@ with (patch.object(conf, 'read', read_config),
                 success = subprocess.CompletedProcess[bytes]([], 0, b'reply\n17\n', b'')
                 stream = Mock(side_effect=[failed, success])
                 with patch.object(mac_linux, 'sleep') as delay:
-                    result = mac_linux.retry_guest_connect(stream, time.monotonic() + 10, bundle_stream=bundle)
+                    result = mac_linux.retry_guest_connect(stream, time.monotonic() + 10, attempt_limit=3,
+                                                            bundle_stream=bundle)
                 self.assertIs(result, success if retries else failed)
                 self.assertEqual(stream.call_count, 2 if retries else 1)
                 self.assertEqual(delay.call_count, int(retries))
@@ -4616,17 +4676,24 @@ with (patch.object(conf, 'read', read_config),
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup', 'cleanup', 'cleanup', 'cleanup')
 
     def test_interrupted_cleanup_pause_keeps_the_connect_attempt_count(self) -> None:
-        settings = mac_linux.read_settings(conf.read(self.registry))
-        armed = mac_linux.arm_guest(settings, 'cleanup-connect-interrupt')
-        end = mac_linux.GuestEndWait(settings, armed)
-        with (patch.object(mac_linux, 'sleep', side_effect=[None, KeyboardInterrupt(), None, None]) as delay,
-              patch.dict(os.environ, {'FIXTURE_SSH_CLEANUP': 'reset,reset,reset'})):
-            with self.assertRaises(KeyboardInterrupt):
-                end.run()
-            end.run()
-        self.assertTrue(end.proven)
-        self.assertEqual(delay.call_args_list, [call(1), call(1), call(1), call(8)])
-        self.assert_guest_clean('arm', 'cleanup', 'cleanup', 'cleanup', 'cleanup')
+        for attempt_limit, pauses in ((3, [call(1), call(1), call(1), call(8)]),
+                                      (2, [call(1), call(8), call(8)])):
+            with self.subTest(attempt_limit=attempt_limit):
+                _ = self.trace.write_text('', encoding='utf-8')
+                _ = write_config_fixture(self.registry.with_name('mac_linux.conf'),
+                                         f'ssh.connect_attempts={attempt_limit}\n')
+                settings = mac_linux.read_settings(conf.read(self.registry))
+                armed = mac_linux.arm_guest(settings, 'cleanup-connect-interrupt')
+                end = mac_linux.GuestEndWait(settings, armed)
+                failures = ','.join(['reset'] * attempt_limit)
+                with (patch.object(mac_linux, 'sleep', side_effect=[None, KeyboardInterrupt(), None, None]) as delay,
+                      patch.dict(os.environ, {'FIXTURE_SSH_CLEANUP': failures})):
+                    with self.assertRaises(KeyboardInterrupt):
+                        end.run()
+                    end.run()
+                self.assertTrue(end.proven)
+                self.assertEqual(delay.call_args_list, pauses)
+                self.assert_guest_clean('arm', *(('cleanup',) * (attempt_limit + 1)))
 
     def test_sandboxed_guest_returns_module_metrics(self) -> None:
         result = self.route()
@@ -5147,6 +5214,29 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Mac Linux guest gate passed: 2 modules', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_selected_guest_uses_the_candidate_rerun_limit(self) -> None:
+        _ = write_config_fixture(conf.path('gate'), 'rerun.max_failed_modules=1\n')
+        _ = write_config_fixture(self.repo / 'config/gate.conf', 'rerun.max_failed_modules=0\n')
+        runner = self.repo / 'scripts/test_times/module_run.py'
+        runner.parent.mkdir()
+        _ = runner.write_text(
+            'from pathlib import Path\n'
+            + 'attempt = Path("target/fixture-rerun")\n'
+            + 'if not attempt.exists():\n'
+            + '    attempt.touch()\n'
+            + '    print("fixture first failure")\n'
+            + '    raise SystemExit(1)\n')
+        _ = self.git('add', '.')
+        _ = self.git('commit', '-qm', 'Set the candidate rerun limit')
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        result = self.route('candidate-rerun-limit', selected=TreeSelection(('scripts/fixture/test_first.py',), tree))
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertFalse(result.passed, result.jobs)
+        first, = result.executions
+        self.assertEqual(first.returncode, 1)
+        self.assertIn('fixture first failure', first.output)
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
     def test_guest_refuses_when_the_type_check_tool_is_missing(self) -> None:
         missing = self.root / 'missing-basedpyright'
         with patch.dict(os.environ, {'GATE_BASEDPYRIGHT': str(missing)}):
@@ -5163,6 +5253,7 @@ with (patch.object(conf, 'read', read_config),
         sidecar = path.with_name('progress')
         local = replace(fixture.local, grant=replace(fixture.local.grant, max_path=str(self.root / 'gate.max')))
         _ = write_config_fixture(self.registry.with_name('build_admission.conf'))
+        _ = write_config_fixture(self.registry.with_name('gate.conf'))
         admission_wire.write_assignment(path, wire.Assignment(guest))
         fixture.report_failure.return_value = wire.DispatchStatus(guest, placement.CurrentAssignment(),
             placement.PermissionConsumed(1.0), retry=placement.RetryAt(1.0))

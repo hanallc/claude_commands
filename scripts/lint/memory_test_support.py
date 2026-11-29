@@ -218,7 +218,6 @@ TEST_CONFIG_DEFAULTS = {
     "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
-        "alert_timeout_seconds=30\n"
     ),
     "notify.conf": "review_timeout_seconds=30\n",
     "postmaster.conf": (
@@ -499,7 +498,8 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
                 _ = shutil.copyfile(_template(name), destination)
             else:
                 _ = copy_config_file_fixture(_template(name), destination)
-    return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
+    # An empty pin clears the caller's pin when this overlay updates an environment.
+    return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": ""}
 
 
 def memory_gate_shell_environment() -> dict[str, str]:
