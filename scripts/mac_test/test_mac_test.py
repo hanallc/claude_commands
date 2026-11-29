@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, final, override
 
 from scripts.build_queue import execution_identity
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib import process_start as process_identity
 
 from unittest import mock
@@ -409,7 +410,9 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         _ = (child_lifetime / "sitecustomize.py").write_text(FIXTURE_CHILD_LIFETIME)
         self.writer_read_fd, self.writer_write_fd = os.pipe()
         self.environment["MAC_TEST_WRITER_FD"] = str(self.writer_write_fd)
-        self.environment["PYTHONPATH"] = str(child_lifetime) + os.pathsep + os.environ.get("PYTHONPATH", "")
+        # The startup hook gives the mac_test starts the dataclass code cache, as scripts/lib/py does.
+        # It runs first and then chains to the fixture sitecustomize in child_lifetime.
+        self.environment["PYTHONPATH"] = startup_pythonpath(str(child_lifetime) + os.pathsep + os.environ.get("PYTHONPATH", ""))
         self.addCleanup(self.wait_for_fixture_writers)
 
     @override
