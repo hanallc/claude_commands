@@ -16,6 +16,7 @@ import sys
 
 from scripts.build_hold import shared_state_defaults
 from scripts.buildlog import store
+from scripts.lib.path_within import path_within
 
 
 OVERRIDE_VARIABLES: tuple[str, ...] = (
@@ -100,7 +101,7 @@ def shared_state_access(
     shared = _shared_state_roots(home)
     for directory in directories:
         actual = directory.resolve()
-        if any(actual.is_relative_to(root) for root in shared):
+        if any(path_within(actual, root) for root in shared):
             if not is_installed_file(script, relative, home):
                 installed = home / ".claude/scripts" / relative
                 return SharedStateRefused(f"{script.name}: shared build state at {actual} requires {installed}")
