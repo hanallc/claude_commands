@@ -20,6 +20,8 @@ OLD_NAMES = re.compile(
         r"(?<![\w./-])/ag[e]nt(?![\w/-]|[.][\w/-])",
     ))
 )
+# Each retired name contains one of these parts, so the scan reads only lines that hold one.
+NAME_PARTS = ("agent", "AGENT")
 HISTORY_RESULT = "docs/as-built/director-model-study-results.json"
 # These files record a retired path as history.
 RETIRED_FILTER_HISTORY = frozenset({
@@ -55,10 +57,15 @@ class ModelNameTests(unittest.TestCase):
             if path.is_symlink() or not path.is_file():
                 continue
             try:
-                lines = path.read_text(encoding="utf-8").splitlines()
+                text = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
+            if not any(part in text for part in NAME_PARTS):
+                continue
+            lines = text.splitlines()
             for number, line in enumerate(lines, 1):
+                if not any(part in line for part in NAME_PARTS):
+                    continue
                 if match := OLD_NAMES.search(line):
                     problems.append(f"{name}:{number}: {match.group()}")
         self.assertEqual(problems, [], "\n".join(problems))
