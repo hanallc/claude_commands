@@ -62,6 +62,33 @@ from scripts.direct import progress_history, step_record
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_transcript
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib.fsync_test_support import fsync_skipped
+
+COMMITTED_CONFIGS = tuple(sorted((Path(__file__).resolve().parents[2] / "config").glob("*.conf")))
+# An empty folder gets the same fixture text for each committed config; compute each text once per module run.
+_COMMITTED_CONFIG_TEXT: dict[str, str] = {}
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(fsync_skipped())
+
+
+def write_committed_config_fixtures(configuration: Path) -> None:
+    """Write each committed config as write_config_fixture writes it into an empty folder."""
+    if configuration.exists():
+        for source in COMMITTED_CONFIGS:
+            _ = write_config_fixture(configuration / source.name)
+        return
+    configuration.mkdir(parents=True)
+    for source in COMMITTED_CONFIGS:
+        target = configuration / source.name
+        text = _COMMITTED_CONFIG_TEXT.get(source.name)
+        if text is None:
+            _ = write_config_fixture(target)
+            _COMMITTED_CONFIG_TEXT[source.name] = target.read_text(encoding="utf-8")
+        else:
+            _ = target.write_text(text, encoding="utf-8")
+
 
 RUN_IN_PANE = herdr.Herdr.run_in_pane
 ROLE_ACCOUNT = accounts.role_account
@@ -2766,8 +2793,7 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        write_committed_config_fixtures(configuration)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
         _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
