@@ -352,7 +352,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         return result.stdout.strip()
 
     def migration_command(self, *arguments: Path | str) -> list[str]:
-        return [sys.executable, "-B", "-c", MIGRATE_WORKTREES, str(CHECKOUT), str(self.proc),
+        return [sys.executable, "-c", MIGRATE_WORKTREES, str(CHECKOUT), str(self.proc),
                 "migrate", *map(str, arguments)]
 
     def register_process(self, pid: int) -> None:
