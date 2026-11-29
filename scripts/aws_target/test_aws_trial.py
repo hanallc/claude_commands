@@ -130,6 +130,12 @@ class GuestTests(unittest.TestCase):
             python.chmod(0o700)
             script = shlex.split(self.tool_session().rsplit('bash -c ', 1)[1])[0]
             script = script.replace('. /etc/profile', '. ' + shlex.quote(str(profile)))
+            # On the box the system profile holds the pinned tools. An empty folder stands for it here.
+            system_profile = root / 'system-profile'
+            system_profile.mkdir()
+            path_line = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+            self.assertIn(path_line, script)
+            script = script.replace(path_line, f'export PATH="{system_profile}:$tool_path:$PATH"')
             result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True,
                 timeout=TEST_HANG_GUARD_SECS,
                 env={**os.environ, 'HOME': str(root), 'PATH': str(root) + os.pathsep + os.environ['PATH'],
