@@ -13,12 +13,16 @@ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 import errno
+import io
+import json
 from functools import lru_cache
 from io import StringIO
 from multiprocessing import get_context
 import os
 from pathlib import Path
+import queue
 import re
+import select
 import shlex
 import shutil
 import socket
@@ -471,9 +475,17 @@ def fake_environment(root: Path, endpoint: str, path: str) -> dict[str, str]:
     }
 
 
-def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> str:
+@dataclass(frozen=True)
+class CliCall:
+    """One prepared CLI call: the program and its words, the environment, and whether the production executor runs it."""
+    arguments: list[str]
+    environment: dict[str, str]
+    executor: bool
+
+
+def prepare_call(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> CliCall:
+    """Write the call folder and its files, and give the words and the environment of the call."""
     index, command = item
-    service, operation = command.operation
     words = command.arguments
     profile = words[words.index('--profile') + 1] if '--profile' in words else ''
     work = root / f'call-{index}'
@@ -499,24 +511,177 @@ def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand
         _ = model.write_bytes(command.model)
         environment['AWS_DATA_PATH'] = str(work)
     arguments = [binary, '--endpoint-url', endpoint, *arguments[1:]]
+    if '--cli-error-format' in words:
+        return CliCall(arguments, environment, executor=False)
+    return CliCall(['aws', *arguments[1:]], environment, executor=True)
+
+
+def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> str:
+    call = prepare_call(binary, root, endpoint, item)
     try:
-        if '--cli-error-format' in words:
-            result = subprocess.run(arguments, capture_output=True, text=True, env=environment, timeout=15, check=False)
+        if call.executor:
+            result = execute_command(call.arguments, capture_output=True, text=True, env=call.environment, timeout=15, check=False)
         else:
-            result = execute_command(['aws', *arguments[1:]], capture_output=True, text=True, env=environment, timeout=15, check=False)
+            result = subprocess.run(call.arguments, capture_output=True, text=True, env=call.environment, timeout=15, check=False)
     except subprocess.TimeoutExpired:
+        return cli_verdict(item[1], endpoint, CLI_TIMED_OUT)
+    return cli_verdict(item[1], endpoint, CliReply(result.returncode, result.stderr))
+
+
+@dataclass(frozen=True)
+class CliReply:
+    """The exit status and the error text of one CLI call."""
+    returncode: int
+    stderr: str
+
+
+@dataclass(frozen=True)
+class CliTimedOut:
+    """The CLI call passed its time limit."""
+
+
+CLI_TIMED_OUT = CliTimedOut()
+CLI_TIME_LIMIT_S = 15
+
+
+def cli_verdict(command: CliCommand, endpoint: str, reply: CliReply | CliTimedOut) -> str:
+    """Give an empty verdict when the CLI parsed the call and stopped only at the closed endpoint."""
+    service, operation = command.operation
+    if isinstance(reply, CliTimedOut):
         return f'{service} {operation}: the CLI timed out'
-    if (service, operation) == ('configure', 'export-credentials') and result.returncode == 0:
+    if (service, operation) == ('configure', 'export-credentials') and reply.returncode == 0:
         return ''
-    error = result.stderr.strip().splitlines()
-    if result.returncode != 252 and error:
+    error = reply.stderr.strip().splitlines()
+    if reply.returncode != 252 and error:
         endpoint_error = rf'Could not connect to the endpoint URL: "{re.escape(endpoint)}(?:[/?][^"]*)?"'
         proxy_error = rf'Failed to connect to proxy URL: "{re.escape(endpoint)}"'
         transfer = r'(?:(?:upload|download|copy) failed: .+ to .+ )?' if command.operation == ('s3', 'cp') else ''
         last_line = error[-1].removeprefix('aws: [ERROR]: ')
         if re.fullmatch(rf'{transfer}(?:{endpoint_error}|{proxy_error})', last_line):
             return ''
-    return f'{service} {operation}: exit {result.returncode}: {error[-1][:460] if error else "no error text"}'
+    return f'{service} {operation}: exit {reply.returncode}: {error[-1][:460] if error else "no error text"}'
+
+
+# The driver runs in the interpreter of the installed CLI. It runs the site setup of the CLI program once,
+# then each call as a new CLI process would: its own environment, data path, arguments and empty input.
+CLI_DRIVER = r'''import io, json, os, sys
+from contextlib import redirect_stderr, redirect_stdout
+program, requests, replies = sys.argv[1], os.fdopen(int(sys.argv[2])), os.fdopen(int(sys.argv[3]), 'w')
+source = open(program).read()
+exec(compile(source[:source.index('import awscli.clidriver')], program, 'exec'), {'__name__': 'aws_cli_setup'})
+import awscli, awscli.clidriver
+data = os.path.join(os.path.dirname(os.path.abspath(awscli.__file__)), 'data')
+for line in requests:
+    request = json.loads(line)
+    os.environ.clear()
+    os.environ.update(request['environment'])
+    if os.environ.get('LC_CTYPE', '') == 'UTF-8':
+        os.environ['LC_CTYPE'] = 'en_US.UTF-8'
+    paths = [os.path.expanduser(os.path.expandvars(path)) for path in os.environ['AWS_DATA_PATH'].split(os.pathsep)] if 'AWS_DATA_PATH' in os.environ else []
+    os.environ['AWS_DATA_PATH'] = os.pathsep.join([*paths, data])
+    sys.argv = [sys.argv[0], *request['words']]
+    errors = io.StringIO()
+    with open(os.devnull) as empty, redirect_stdout(io.StringIO()), redirect_stderr(errors):
+        sys.stdin = empty
+        try:
+            status = awscli.clidriver.main()
+        except SystemExit as stop:
+            status = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
+    replies.write(json.dumps({'returncode': status, 'stderr': errors.getvalue()}) + '\n')
+    replies.flush()
+'''
+
+
+class CliDriver:
+    """One interpreter of the installed CLI that runs prepared calls one after another."""
+
+    def __init__(self, binary: str, folder: Path) -> None:
+        program = Path(os.path.realpath(binary)).with_name('.aws-wrapped')
+        self.python: str = program.read_text().splitlines()[0].removeprefix('#!').strip()
+        self.program: Path = program
+        self.script: Path = folder / 'cli_driver.py'
+        if not self.script.exists():
+            _ = self.script.write_text(CLI_DRIVER)
+        self.start()
+
+    @staticmethod
+    def available(binary: str) -> bool:
+        """The installed CLI is a wrapped Python program, as the nix package gives it."""
+        program = Path(os.path.realpath(binary)).with_name('.aws-wrapped')
+        try:
+            text = program.read_text()
+        except OSError:
+            return False
+        return text.startswith('#!') and 'python' in text.splitlines()[0] and 'import awscli.clidriver' in text
+
+    def start(self) -> None:
+        requests, request_end = os.pipe()
+        reply_end, replies = os.pipe()
+        # The CLI wrapper removes these before it starts the program.
+        environment = {name: value for name, value in os.environ.items() if name not in ('PYTHONPATH', 'NIX_PYTHONPATH')}
+        self.process: subprocess.Popen[bytes] = subprocess.Popen(
+            [self.python, str(self.script), str(self.program), str(requests), str(replies)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(requests, replies), env=environment)
+        os.close(requests)
+        os.close(replies)
+        self.requests: io.TextIOWrapper = os.fdopen(request_end, 'w')
+        self.replies: io.TextIOWrapper = os.fdopen(reply_end)
+
+    def run(self, words: list[str], environment: dict[str, str]) -> CliReply | CliTimedOut:
+        """Run one call with the CLI words after the program name."""
+        _ = self.requests.write(json.dumps({'words': words, 'environment': environment}) + '\n')
+        self.requests.flush()
+        ready, _, _ = select.select([self.replies], [], [], CLI_TIME_LIMIT_S)
+        line = self.replies.readline() if ready else ''
+        if not line:
+            self.close()
+            self.start()
+            return CLI_TIMED_OUT if not ready else CliReply(1, 'the CLI driver stopped')
+        reply = cast(dict[str, object], json.loads(line))
+        return CliReply(cast(int, reply['returncode']), cast(str, reply['stderr']))
+
+    def close(self) -> None:
+        self.requests.close()
+        self.process.kill()
+        _ = self.process.wait()
+        self.replies.close()
+
+
+def cli_words(call: CliCall) -> list[str]:
+    """Give the CLI words after the program name, as the production executor gives them for its calls.
+
+    It replaces subprocess.run for the whole process, so only the main thread calls it.
+    """
+    if not call.executor:
+        return call.arguments[1:]
+    words: list[list[str]] = []
+    def record(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        words.append(list(command))
+        return subprocess.CompletedProcess(command, 0, '', '')
+    with mock.patch.object(subprocess, 'run', side_effect=record):
+        _ = execute_command(call.arguments, capture_output=True, text=True, timeout=CLI_TIME_LIMIT_S, check=False)
+    return words[0][1:]
+
+
+class CliDrivers:
+    """A pool of CLI drivers that threads share, one call for each driver at a time."""
+
+    def __init__(self, binary: str, folder: Path, count: int) -> None:
+        self.idle: queue.Queue[CliDriver] = queue.Queue()
+        for _ in range(count):
+            self.idle.put(CliDriver(binary, folder))
+
+    def verdict(self, command: CliCommand, endpoint: str, words: list[str], environment: dict[str, str]) -> str:
+        driver = self.idle.get()
+        try:
+            return cli_verdict(command, endpoint, driver.run(words, environment))
+        finally:
+            self.idle.put(driver)
+
+    def close(self) -> None:
+        while not self.idle.empty():
+            self.idle.get().close()
 
 
 def scenario_names() -> list[str]:
@@ -713,7 +878,10 @@ class RealAwsCliTests(unittest.TestCase):
             expected = source_calls()
             origins: dict[CliCommand, set[CallSite]] = {}
             replayed: dict[CliCommand, Future[str]] = {}
-            with (ThreadPoolExecutor(max_workers=32) as replays,
+            # One CLI interpreter for each replay thread runs the calls; it loads the CLI once, not once for each call.
+            drivers = CliDrivers(binary, root, 8) if CliDriver.available(binary) else None
+            self.addCleanup(lambda: drivers.close() if drivers is not None else None)
+            with (ThreadPoolExecutor(max_workers=8 if drivers is not None else 32) as replays,
                   ProcessPoolExecutor(max_workers=8, mp_context=get_context('spawn')) as fixtures):
                 jobs = [fixtures.submit(fixture_commands, root, endpoint, os.environ['PATH'], name)
                         for name in scenario_names()]
@@ -721,8 +889,13 @@ class RealAwsCliTests(unittest.TestCase):
                     for command, sites in job.result().items():
                         origins.setdefault(command, set()).update(sites)
                         if command not in replayed:
-                            replayed[command] = replays.submit(validate, binary, root, endpoint,
-                                                               (len(replayed), command))
+                            item = (len(replayed), command)
+                            if drivers is None:
+                                replayed[command] = replays.submit(validate, binary, root, endpoint, item)
+                            else:
+                                call = prepare_call(binary, root, endpoint, item)
+                                replayed[command] = replays.submit(drivers.verdict, command, endpoint,
+                                                                   cli_words(call), call.environment)
                 covered = {site for sites in origins.values() for site in sites}
                 missing = sorted(expected - covered)
                 if missing:
