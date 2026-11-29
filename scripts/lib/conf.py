@@ -310,6 +310,13 @@ class ConfigRead:
     def words(self, key: str) -> tuple[str, ...]:
         return self.value(key, lambda value: tuple(value.split()))
 
+    def keys(self) -> tuple[str, ...]:
+        """Return the key names, from the recovered file when the live file is unreadable. No value is checked."""
+        settings = self.settings
+        if isinstance(settings, _UnreadableFile):
+            settings = self._recover_file(settings)
+        return tuple(settings)
+
     def values(self, *keys: str, host_only_prefix: str = "") -> dict[str, str]:
         """Return all values when no keys are given. Add base keys for host overrides that match the prefix."""
         for key in keys:

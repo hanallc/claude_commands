@@ -59,6 +59,13 @@ class MainCheckoutPathTests(unittest.TestCase):
             self.assertIn(self.checkout, worktrees._migration_main_checkouts(self.root))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(worktree_records.configured_main_checkouts(), ())
 
+    def test_migration_skips_a_configured_checkout_with_an_upper_case_origin(self) -> None:
+        self.make_checkout()
+        _ = subprocess.run(["git", "-C", str(self.checkout), "remote", "set-url", "origin",
+                            "git@github.com:hanallc/MixedCase.git"], check=True, capture_output=True)
+        with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
+            self.assertEqual(worktree_records.configured_main_checkouts(), ())
+
     def write_config(self, *lines: str) -> None:
         _ = (self.root / "build_folders.conf").write_text("\n".join((
             "repo_word.claude_commands=claude", "main_checkout.nixos=~/nixos", *lines, "")))
