@@ -977,8 +977,8 @@ class ReviewSnapshotCache:
             item = review_items.normalize_times(item, current.zone)
             record_assets = retain_record_assets(item, change_page.DeliveryStatus(self.root), sources)
             assets.update(record_assets)
-            if (stamps is not None and current.records.get(key) == item and members == current.members
-                    and all(current.source_stamps.get(path) == stamp for path, stamp in stamps.items())
+            # A delivery receipt can change the source directory without changing the record.
+            if (stamps is not None and previous_key == key and previous == item and members == current.members
                     and key not in current.unavailable_cards
                     and all(assets.get(asset) == current.assets.get(asset) for asset in asset_keys)):
                 return current
@@ -1658,8 +1658,13 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
             else:
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
+
+                def validate_question() -> None:
+                    current = review_items.read_current(root, retained, members)
+                    _ = validate_revision(current, members, question_route=route)
+
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.ExactQuestionSave(validate), route=route)
+                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_question), route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):
@@ -2986,6 +2991,17 @@ function applyReviewIndex(payload){
  }
  for(const entry of index.values()){
   if(isInvestigation(entry)) pairs.set(entry.sourceOwner,{name:entry.sourceName,label:colored(entry.sourceName,entry.sourceHtml)});
+ }
+ const selected=ownerRow.querySelector('[aria-pressed="true"]');
+ const selectedId=selected && filterControl.ownerId(selected);
+ const selectedName=selected?.dataset.ownerName;
+ const stableSelection=selectedId && (selectedId!==selectedName || staffIdPattern.test(selectedId) ||
+  serviceRequesterKeys.has(selectedId));
+ if(stableSelection && !pairs.has(selectedId) && ![...pairs.values()].some(choice=>choice.name===selectedName)){
+  const name=selectedName;
+  const label=selected.cloneNode(true);
+  label.querySelector('b').remove();
+  pairs.set(selectedId,{name,label:label.innerHTML.trim()});
  }
  filterControl.updateOwners(ownerRow,new Map([...pairs].sort((a,b)=>a[1].name.localeCompare(b[1].name))));
  for(const [key,result] of saved){

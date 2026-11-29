@@ -8,6 +8,7 @@ import threading
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from types import SimpleNamespace
@@ -77,6 +78,8 @@ class ConsoleTests(unittest.TestCase):
             + "page.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
             + "page.review.url=python:scripts.review_links.review_page:page_url\n"
             + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+        configuration = self.configuration / "console.conf"
+        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.configuration), "REVIEW_LINKS_ROOT": str(self.root / "snapshots"),
             "REVIEW_LINKS_HOST": "127.0.0.1", "STAFF_FILE": str(self.root / "staff.json"),

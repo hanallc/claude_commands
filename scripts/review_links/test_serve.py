@@ -7816,7 +7816,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         log = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
         self.assertEqual(log.count(words.encode()), 1)
-        questions = page.partition(b'<h3>Answer from ')[2].partition(b'<div data-list-item-content>')[0]
+        questions = page.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
         self.assertEqual(page.count(words.encode()), 2)
 
@@ -9036,6 +9036,8 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(json.loads(body), {"available": False, "rebuild_machines": ["natedev", "mac"]})
 
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
+        configuration = conf.path("console")
+        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "STAFF_FILE": str(self.root.parent / "staff.json")})))

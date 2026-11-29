@@ -586,7 +586,7 @@ window.fetch=(url,options)=>{
  document.querySelector('[data-sort="3"]').click();
  const place=()=>{
   const params=new URLSearchParams(location.hash.slice(1));
-  for(const field of ['item','linked','reveal']) params.delete(field);
+  for(const field of ['item','item-kind','linked','reveal']) params.delete(field);
   return params.toString();
  };
  const form=await openCard(rows().find(item=>item.dataset.key===row.dataset.key));
