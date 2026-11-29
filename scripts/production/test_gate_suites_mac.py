@@ -9,7 +9,6 @@ import io
 import os
 from pathlib import Path
 import runpy
-import select
 import signal
 import subprocess
 import sys
@@ -38,56 +37,17 @@ from scripts.mac_test import claim_state, mac_gate
 from scripts.production import gate, mac_gate_process
 from scripts.copies import copies
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import MacGateCancellation, ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ModuleCoverage, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.gate_test_support import gate_suites
 
 
-MAC_MODULE = "scripts.production.test_gate_suites_mac"
+MAC_MODULE = "scripts.production.mac_route_test_support"
 HOOKS = "scripts/hooks/test_first.py"
 LIB_FIRST = "scripts/lib/test_first.py"
 LIB_SECOND = "scripts/lib/test_second.py"
 MESSAGE = "scripts/message/test_first.py"
 LIVE_PLACEMENT_STATUS = admission_client.placement_status
-
-
-def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
-          selected: TreeSelection, cancellation: MacGateCancellation) -> gate.GateRun | str:
-    """Run a fake Mac route in the real child."""
-    state = Path(os.environ["GATE_TEST_STATE"])
-    plan = cloud_gate.read(state / "mac-plan.json")
-    cloud_gate.save(state / "mac-call.json", {
-        "arguments": {"repo": str(repo), "mode": mode.value, "full": full, "limit": module_time_limit_s,
-                      "paths": list(selected.paths), "tree": selected.tree},
-        "pid": os.getpid(), "sid": os.getsid(0),
-    })
-    match plan["action"]:
-        case "return":
-            pass
-        case "await-result":
-            wait_for_file(state / "read-mac-result")
-            readable, _, _ = select.select([cancellation.caller_fd], [], [], 0)
-            assert not readable
-        case "check-recovery":
-            wait_for_file(state / "linux-registered")
-            assert isinstance(gate.ACTIVE_GATE_RECOVERY.get(), gate.NoGateRecovery)
-            _ = gate.checked_git(repo, "rev-parse", "HEAD")
-        case "cancel" | "hold":
-            assert os.read(cancellation.caller_fd, 1) == b""
-            (state / "cancelled").touch()
-            if plan["action"] == "hold":
-                _ = threading.Event().wait(TEST_HANG_GUARD_SECS)
-        case "crash":
-            os._exit(17)
-        case "empty":
-            os._exit(0)
-        case "invalid":
-            # The route command passes the result writer as its third argument.
-            _ = os.write(int(sys.argv[3]), b"invalid JSON")
-            os._exit(0)
-        case _:
-            raise ValueError("unknown Mac fixture action")
-    return gate_box.decode_run(plan["gate"]) if "gate" in plan else ledger.text(plan, "miss")
 
 
 TERM_PROBE = """
