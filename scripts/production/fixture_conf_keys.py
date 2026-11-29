@@ -21,7 +21,8 @@ from pathlib import Path, PurePosixPath
 import sys
 
 from scripts.lib import conf
-from scripts.production.affected_modules import GraphError, blob_texts, git_output, scope_nodes
+from scripts.production.affected_modules import GraphError, blob_texts, git_output
+from scripts.production.source_facts import scope_nodes
 from scripts.production.gate_modules import is_test_module
 from scripts.style.git_process import parse_tree_listing
 

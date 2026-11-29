@@ -25,7 +25,7 @@ from typing import TextIO, cast, override
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
-from scripts.aws_target import cloud_gate, hana_placement as hana, ledger as aws_ledger
+from scripts.aws_target import cloud_gate, gate_dispatch, hana_placement as hana, ledger as aws_ledger
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
@@ -420,11 +420,11 @@ class ManualSpendingReader(service.InProcessScalerReader):
     """Hold each AWS spending check until the test gives its answer."""
 
     def __init__(self) -> None:
-        self.checks: list[tuple[tuple[aws_ledger.GateDispatchBinding, ...],
+        self.checks: list[tuple[tuple[gate_dispatch.GateDispatchBinding, ...],
                                 Future[placement.AllowedHost | placement.TemporaryExclusion]]] = []
 
     @override
-    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
                  ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
         check: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
         check.add_done_callback(lambda _done: wake())
@@ -474,6 +474,46 @@ class AwsGatePlacementTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 self.assertIn(second.episode, fixture.server.current_assignments)
 
+    def test_natedev_waits_for_the_first_aws_answer_up_to_the_aws_call_limit(self) -> None:
+        """claude-aws comes before natedev, so a free natedev waits while the AWS reading or spending answer is due."""
+        for pending in ("reading", "spending"):
+            for answer in ("aws", "limit"):
+                with self.subTest(pending=pending, answer=answer), PlacementFixture() as fixture, mock.patch.dict(
+                        os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                                     "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                    fixture.configure(cloud_gate_slots=2)
+                    reader = ManualSpendingReader()
+                    fixture.server.scaler_reader = reader
+                    request = aws_gate_request(fixture)
+                    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n# range: 1..\napi_timeout_s=30\n")
+                    scaler, = request.constraints.candidates
+                    local = local_candidate(fixture)
+                    request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                                      constraints=replace(request.constraints, candidates=(scaler, local)))
+                    if pending == "spending":
+                        _ = read_aws_gate_evidence(fixture, request)
+
+                    waiting, = fixture.server.handle_request(request)
+                    self.assertIsInstance(waiting, wire.PlacementWait)
+                    fixture.clock.advance(29)
+                    _ = fixture.run_pass()
+                    self.assertEqual(fixture.server.current_assignments, {})
+                    self.assertNotIn(request.episode, fixture.server.reservations)
+
+                    if answer == "aws":
+                        if pending == "reading":
+                            _ = read_aws_gate_evidence(fixture, request)
+                            _ = fixture.run_pass()
+                        _, check = reader.checks[-1]
+                        check.set_result(ALLOWED_HOST)
+                        expected = scaler.destination
+                    else:
+                        fixture.clock.advance(1)
+                        expected = local.destination
+                    _ = fixture.run_pass()
+                    key = fixture.server.current_assignments[request.episode]
+                    self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
+
     def test_the_spending_child_gives_the_answer_of_the_service_process(self) -> None:
         from scripts.build_queue.scaler_reading import SPENDING_UNAVAILABLE, ScalerChild, aws_gate_spending
 
@@ -493,7 +533,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                                          expected)
                         self.assertTrue(woken.wait(TEST_HANG_GUARD_SECS))
                         # A request that does not pickle refuses the AWS gate, and the next request gets its answer.
-                        unpicklable = cast("tuple[aws_ledger.GateDispatchBinding, ...]", (threading.Lock(),))
+                        unpicklable = cast("tuple[gate_dispatch.GateDispatchBinding, ...]", (threading.Lock(),))
                         refused = child.spending(unpicklable, now, lambda: None).result(timeout=TEST_HANG_GUARD_SECS)
                         assert isinstance(refused, placement.TemporaryExclusion), refused
                         self.assertTrue(refused.reason.startswith(SPENDING_UNAVAILABLE), refused)
@@ -526,7 +566,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 aws_call.assert_not_called()
             local = request.local
             assert isinstance(local, wire.LocalAdmissionContext)
-            self.assertFalse(aws_ledger.gate_dispatch_binding_path(Path(local.sidecar)).exists())
+            self.assertFalse(gate_dispatch.gate_dispatch_binding_path(Path(local.sidecar)).exists())
 
     def test_aws_reading_lives_for_the_aws_call_limit(self) -> None:
         with PlacementFixture() as fixture:
@@ -543,13 +583,13 @@ class AwsGatePlacementTests(unittest.TestCase):
             self.assertEqual(fixture.server.host_evidence(key), evidence)
 
     def assigned_gate(self, fixture: PlacementFixture) -> tuple[wire.PlacementRequest, placement.PlacementAssignment,
-                                                                aws_ledger.GateDispatchBinding]:
+                                                                gate_dispatch.GateDispatchBinding]:
         request = aws_gate_request(fixture)
         evidence = read_aws_gate_evidence(fixture, request)
         self.assertEqual(evidence.eligibility, ALLOWED_HOST)
         assignment = assignment_for(fixture, request)
         assert isinstance(request.local, wire.LocalAdmissionContext)
-        binding = aws_ledger.GateDispatchBinding.read(aws_ledger.gate_dispatch_binding_path(Path(request.local.sidecar)))
+        binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(Path(request.local.sidecar)))
         self.assertEqual(binding.claim, placement.assigned_claim_reference(assignment))
         self.assertEqual(binding.journal.parent, fixture.server.state_dir)
         self.assertEqual(binding.directory, fixture.root / "queue-target-state" / "aws")
@@ -562,7 +602,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 request, assignment, binding = self.assigned_gate(fixture)
                 owner = request.owner
                 holder = placement.ClaimHolderIdentity(owner.host, owner.pid, owner.start_time)
-                aws_ledger.GateDispatchJournal(binding.journal).begin(binding, holder)
+                gate_dispatch.GateDispatchJournal(binding.journal).begin(binding, holder)
                 reply, = fixture.server.handle_request(
                     wire.ConsumePermission("consume", assignment, binding.claim, holder))
                 self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim))
@@ -586,7 +626,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     request, assignment, binding = self.assigned_gate(fixture)
                     owner = request.owner
                     holder = placement.ClaimHolderIdentity(owner.host, owner.pid, owner.start_time)
-                    journal = aws_ledger.GateDispatchJournal(binding.journal)
+                    journal = gate_dispatch.GateDispatchJournal(binding.journal)
                     journal.begin(binding, holder)
                     if consumed:
                         reply, = fixture.server.handle_request(
@@ -610,7 +650,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                                                   "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
                 request, assignment, binding = self.assigned_gate(fixture)
                 holder = placement.ClaimHolderIdentity(request.owner.host, request.owner.pid, request.owner.start_time)
-                aws_ledger.GateDispatchJournal(binding.journal).begin(binding, holder)
+                gate_dispatch.GateDispatchJournal(binding.journal).begin(binding, holder)
                 _ = write_config_fixture(binding.registry, "enabled.claude-aws=off\n")
 
                 reply, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
@@ -1054,7 +1094,7 @@ class PlacementTests(unittest.TestCase):
                 request = mac_linux_and_natedev_request(fixture) if guest else scaler_gate_request(fixture)
                 key = publish_candidate(fixture, request).key
                 assignment = assignment_for(fixture, request)
-                scaler: tuple[aws_ledger.GateDispatchBinding, Path] | None = None
+                scaler: tuple[gate_dispatch.GateDispatchBinding, Path] | None = None
                 if guest:
                     authorization, = consume_guest_permission(fixture, assignment, guest_gate(fixture, assignment))
                 else:
@@ -1077,7 +1117,7 @@ class PlacementTests(unittest.TestCase):
                 def record_reconcile(*_arguments: object) -> None:
                     reconcile_threads.append(threading.current_thread())
 
-                def reconcile_scaler(binding: aws_ledger.GateDispatchBinding) -> None:
+                def reconcile_scaler(binding: gate_dispatch.GateDispatchBinding) -> None:
                     record_reconcile(binding)
                     cloud_gate.reconcile_dispatch(binding)
 
@@ -1089,12 +1129,12 @@ class PlacementTests(unittest.TestCase):
                         guard.event(released)
                     return result
 
-                settle_journal = aws_ledger.GateDispatchJournal.settle
-                journal_reads: list[tuple[Path, aws_ledger.GateDispatchSettlement | placement.DispatchPathPending]] = []
+                settle_journal = gate_dispatch.GateDispatchJournal.settle
+                journal_reads: list[tuple[Path, gate_dispatch.GateDispatchSettlement | placement.DispatchPathPending]] = []
 
-                def settle_scaler(journal: aws_ledger.GateDispatchJournal, claim: placement.ProviderClaimReference,
+                def settle_scaler(journal: gate_dispatch.GateDispatchJournal, claim: placement.ProviderClaimReference,
                                   holder: placement.ClaimHolderIdentity
-                                  ) -> aws_ledger.GateDispatchSettlement | placement.DispatchPathPending:
+                                  ) -> gate_dispatch.GateDispatchSettlement | placement.DispatchPathPending:
                     if scaler is not None and threading.current_thread() is not threading.main_thread():
                         binding, folder = scaler
                         if isinstance(result, placement.Settled):
@@ -1114,7 +1154,7 @@ class PlacementTests(unittest.TestCase):
                 provider = mock.Mock(spec=["settlement", *hooks], settlement=settle, **hooks)
                 provider_name = "mac_linux_provider" if guest else "scaler_provider"
                 with (mock.patch.object(service, provider_name, return_value=provider),
-                      mock.patch.object(aws_ledger.GateDispatchJournal, "settle", settle_scaler),
+                      mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", settle_scaler),
                       mock.patch.object(cloud_gate, "time", mock.Mock(wraps=time, time=fixture.clock.now)),
                       mock.patch.object(cloud_gate, "start_reconcile_service") as start_reconcile,
                       mock.patch.object(service, "HostEvidenceWorker", SingleReadWorker)):
@@ -1335,7 +1375,7 @@ class PlacementTests(unittest.TestCase):
             request = mac_linux_and_natedev_request(fixture) if guest else scaler_gate_request(fixture)
             _ = publish_candidate(fixture, request)
             assignment = assignment_for(fixture, request)
-            scaler: tuple[aws_ledger.GateDispatchBinding, Path] | None = None
+            scaler: tuple[gate_dispatch.GateDispatchBinding, Path] | None = None
             if guest:
                 authorization, = consume_guest_permission(fixture, assignment, guest_gate(fixture, assignment))
             else:
@@ -1448,7 +1488,7 @@ class PlacementTests(unittest.TestCase):
                 assert isinstance(legacy_wait, wire.Wait), legacy_wait
                 self.assertIsInstance(legacy_wait.reason, wire.CloudSlotWait)
                 self.assertNotIn(legacy.episode, fixture.server.reservations)
-                journal = aws_ledger.GateDispatchJournal(binding.journal)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
                 self.assertIsInstance(journal.settle(claim, coordinator_holder(assignment)), placement.DispatchPathPending)
                 confirm_scaler_absent(binding, folder, fixture.clock.now())
                 _ = fixture.run_pass()

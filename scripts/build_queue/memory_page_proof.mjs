@@ -629,15 +629,18 @@ try {
     try {
       const temporary = join(profile, 'tmp');
       await mkdir(temporary);
-      const chrome = spawn(chromePath, [
+      // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
+      const sharedDebugger = process.env.CHROME_DEBUGGER;
+      const chrome = sharedDebugger ? undefined : spawn(chromePath, [
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
         '--no-first-run', '--disable-extensions', '--disable-background-networking',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
       ], {env:{...process.env,TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
       const exited = new Promise(resolve => {
-        chrome.once('exit', resolve);
-        chrome.once('error', resolve);
+        chrome?.once('exit', resolve);
+        chrome?.once('error', resolve);
       });
+      let targetId;
       let ws;
       let debuggerError;
       const pending = new Map();
@@ -649,10 +652,10 @@ try {
         pending.clear();
         events.clear();
       };
-      chrome.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
-      chrome.once('error', rejectPending);
+      chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
+      chrome?.once('error', rejectPending);
       browserProof: try {
-        const endpoint = await new Promise((resolve, reject) => {
+        const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
           let output = '';
           chrome.stderr.on('data', chunk => {
             output += chunk;
@@ -685,9 +688,13 @@ try {
           pending.set(next, {resolve,reject});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
-        const {targetId} = await send('Target.createTarget', {url:'about:blank'});
+        // A tab behind another tab in its window is hidden, and its animation frames never run.
+        // Its own window keeps the proof tab in front of the startup tab and of any other proof's tab.
+        ({targetId} = await send('Target.createTarget', {url:'about:blank',newWindow:true}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
+        // Only one window has the input focus; the focus checks need it in this window.
+        await call('Emulation.setFocusEmulationEnabled', {enabled:true});
         const evaluate = async expression => {
           const result = await call('Runtime.evaluate', {expression,returnByValue:true,awaitPromise:true});
           if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
@@ -1868,13 +1875,20 @@ try {
           await checkPage(navigate, evaluate, call);
         }
       } finally {
-        if (killProof && ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({id:0,method:'Browser.close'}));
+        if (!chrome) {
+          // A tab left open would keep its page timers running in the shared Chrome.
+          // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
+          if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+          ws?.close();
         } else {
-          if (ws) ws.close();
-          chrome.kill('SIGTERM');
+          if (killProof && ws?.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({id:0,method:'Browser.close'}));
+          } else {
+            if (ws) ws.close();
+            chrome.kill('SIGTERM');
+          }
+          await exited;
         }
-        await exited;
       }
 
       async function checkNewItem(navigate, evaluate, call) {
@@ -5212,7 +5226,9 @@ try {
       await rm(profile,{recursive:true,force:true,maxRetries:3});
     }
   } finally {
+    // A shared Chrome keeps its connections to this server open after its tab closes, and they keep node running.
     server.close();
+    server.closeAllConnections();
   }
 } finally {
   if (!callerFolder) await rm(folder,{recursive:true,force:true});

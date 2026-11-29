@@ -449,7 +449,7 @@ def fixed_remote_candidates(
     *, selection: TargetSelection,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
-    from scripts.aws_target import hana_placement, hana_placement_adapter
+    from scripts.aws_target import hana_placement
     from scripts.build_queue import placement
     from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
@@ -470,6 +470,8 @@ def fixed_remote_candidates(
             elif not isinstance(selection, Pinned) or selection.target != target.name:
                 policy = placement.FixedExclusion('This target requires --target hana-gpu')
             else:
+                # The adapter loads the Hana box module, so only a Hana target imports it.
+                from scripts.aws_target import hana_placement_adapter
                 policy = hana_placement_adapter.gpu_step(transport,
                     repository.key if isinstance(repository, eligibility.KnownRepository) else '',
                     package, kind, command, configuration=configuration)
@@ -478,6 +480,7 @@ def fixed_remote_candidates(
         if isinstance(transport, hana_placement.HanaControlTransport):
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
+            from scripts.aws_target import hana_placement_adapter
             route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
@@ -926,7 +929,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
     from scripts.mac_test import eligibility, mac_test
 
     session = claim_state.submitting_session(session)
-    from scripts.aws_target import hana_placement, hana_placement_adapter
+    from scripts.aws_target import hana_placement
     from scripts.build_targets import target_config
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
@@ -939,6 +942,8 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if not isinstance(selection, Pinned) or selection.target != target.name:
             return ExcludedTarget(target, 'This target requires --target hana-gpu')
         identity = eligibility.repository_identity(repo_root)
+        # The adapter loads the Hana box module, so only a Hana target imports it.
+        from scripts.aws_target import hana_placement_adapter
         policy = hana_placement_adapter.gpu_step(transport,
             identity.key if isinstance(identity, eligibility.KnownRepository) else '',
             package, kind, (), configuration=settings)

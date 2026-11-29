@@ -37,13 +37,14 @@ if TYPE_CHECKING:
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py", "scripts/lib/python_startup/sitecustomize.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
-                     "scripts/lib/conf_reads.py", "scripts/lib/build_folders.py", "scripts/lib/build_folder_lock.py",
+                     "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
+                     "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py",
                      "scripts/buildlog/repository.py", "scripts/buildlog/store.py", "scripts/production/staff.py",
                      "scripts/production/production_names.py",
                      "scripts/lib/boot_identity.py", "scripts/lib/process_start.py",
                      "scripts/lib/conf.py", "scripts/lib/git_files.py", "scripts/lib/testing_folders.py",
-                     "scripts/lib/session_folder.py", "scripts/lib/unit_runs.py",
+                     "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/unit_runs.py",
                      "config/build_folders.conf", "config/test_times.conf")
 _DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
@@ -540,6 +541,11 @@ def _begin_direct_test() -> None:
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if within_test_limit():
         return
+    # The session hook of another checkout selects that checkout in a test child whose folder
+    # is outside every checkout. Children keep this checkout's hook, and so import this checkout.
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
     from contextlib import AbstractContextManager, nullcontext
     from pathlib import Path
     from typing import cast
@@ -549,6 +555,9 @@ def _begin_direct_test() -> None:
     checkout = Path(sys.modules["_devtools_checkout"].__path__[0])
     has_test_folder = (checkout / "scripts/lib/testing_folders.py").is_file()
     if not (linux or has_test_folder):
+        return
+    # A test fixture can hold only the startup files, with no configuration reader.
+    if not (checkout / "scripts/lib/conf.py").is_file():
         return
 
     from scripts.lib import conf

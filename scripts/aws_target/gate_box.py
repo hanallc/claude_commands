@@ -330,10 +330,14 @@ try:
         cpu_started = busy_cpu_seconds()
         result['gate_started_at'] = time.time()
         if links.get('production'):
+            # The gate stops before the box life ends, so a hung module gives a red result that names it.
+            # The margin comes from the tested checkout, so the controller of an older main sends no new link.
+            from scripts.lib import conf
+            margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
+            life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
+            history_s = float(links.get('gate_time_limit_s', 0))
             gate = gate_runner.run_suites(repo, full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
-                                        time_limit=(gate_runner.gate_record.GateTimeLimit(float(links['gate_time_limit_s']))
-                                                    if float(links.get('gate_time_limit_s', 0)) > 0 else
-                                                    gate_runner.gate_record.NoGateTimeLimit('no passing history on the controller')),
+                                        time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
@@ -600,7 +604,8 @@ finally:
                     output.write('Cloud gate: uploading\n')
             content = b''.join(path.read_bytes() for path in (root / 'boot.log', log, root / 'timeline.log') if path.exists())
             try:
-                snapshot = subprocess.run(['ps', '-eo', 'etimes,pcpu,rss,args', '--sort=-etimes'], capture_output=True, text=True)
+                snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
+                                          capture_output=True, text=True)
                 rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
                 lines = [line[:200] for line in rows if 'curl' not in line][:60]
                 content += ('\n' + '\n'.join(lines) + '\n').encode()
@@ -639,7 +644,7 @@ SHELL_CURL = r'''gate_curl() {
 def log_upload(*, retry: bool = True) -> str:
     retries = shlex.join(BOX_CURL_RETRY) + ' ' if retry else ''
     return f'''{{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
-    ps -eo etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
+    ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
         awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
     printf '\\n'
     date -u '+UTC: %Y-%m-%dT%H:%M:%SZ'
@@ -651,10 +656,15 @@ MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {
 
 
 def log_push_loop(links: dict[str, str], interval_s: float) -> str:
-    lock_start = ('if [ -e "$box_dir/measure" ]; then continue; fi\n        (\n        flock -x 9\n'
-                  + '        if [ -e "$box_dir/measure" ]; then exit 0; fi\n'
-                  if links.get('paired') else '')
-    lock_end = ') 9> "$box_dir/upload.lock"' if links.get('paired') else ''
+    # Each upload holds the upload lock, so the boot failure stop can wait for an upload that runs.
+    upload_lock_start = '(\n        flock -x 9\n'
+    upload_lock_end = ') 9> "$box_dir/upload.lock"'
+    paired = bool(links.get('paired'))
+    lock_start = ('if [ -e "$box_dir/measure" ]; then continue; fi\n        ' + upload_lock_start
+                  + '        if [ -e "$box_dir/measure" ]; then exit 0; fi\n' if paired else '')
+    lock_end = upload_lock_end if paired else ''
+    # A paired loop holds the lock for the whole step, so the upload takes no second lock.
+    upload = log_upload() if paired else upload_lock_start + '        ' + log_upload() + '\n        ' + upload_lock_end
     return f'''push_logs() {{
     cpu_ticks() {{ awk '/^cpu / {{for (i=2;i<=9;i++) t+=$i; printf "%.0f %.0f\\n", t, $5+$6+$9; exit}}' /proc/stat; }}
     set -- $(cpu_ticks)
@@ -664,7 +674,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
         printf '%s loadavg=%s %s processes=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
-        {log_upload()}
+        {upload}
         {lock_end}
     done
 }}
@@ -687,7 +697,12 @@ def boot_trap(cold: str, warm: str, *, production: bool, private_tools: bool = F
     status=$?
     set +e
     trap - EXIT
-    if [ -n "${{log_push_pid:-}}" ]; then kill "$log_push_pid" 2>/dev/null || :; fi
+    if [ -n "${{log_push_pid:-}}" ]; then
+        kill "$log_push_pid" 2>/dev/null || :
+        wait "$log_push_pid" 2>/dev/null || :
+        # An upload that runs lives on after its loop; it must end before the final log PUT.
+        flock -x "$box_dir/upload.lock" true 2>/dev/null || :
+    fi
     if [ "$status" -ne 0 ]; then
         {destination}
         {log_upload(retry=False)}

@@ -13,10 +13,13 @@ import unittest
 import fcntl
 
 import io
+import importlib.util
 import json
 import os
+import py_compile
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -62,6 +65,16 @@ class GateModuleOwnerTests(unittest.TestCase):
                 self.assertEqual({name: environment[name] for name in admission_records.OWNER_VARIABLES
                                   if environment.get(name)}, owner)
 
+    def test_a_module_gets_private_roots_over_inherited_live_roots(self) -> None:
+        live = {"SHOWRUNNER_STATE_DIR": str(Path.home() / ".local/state/showrunner"),
+                "SESSION_TEMP_ROOT": "/session"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).absolute()
+            environment = gate.test_module_environment(root, {"PATH": os.defpath, **live})
+            self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
+            self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
+            self.assertFalse((root / "showrunner-state").exists())
+
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -77,6 +90,74 @@ class GateModuleOwnerTests(unittest.TestCase):
             child = cast(dict[str, str], start.call_args.kwargs["env"])
         self.assertEqual(child["PATH"], os.defpath)
         self.assertFalse(child.keys() & (environment.keys() - {"PATH"}))
+
+
+class GateBytecodeTests(unittest.TestCase):
+    def test_compile_writes_hash_checked_files_beside_the_sources_and_skips_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            (repo / "scripts/lib").mkdir(parents=True)
+            source, test = repo / "scripts/lib/helper.py", repo / "scripts/lib/test_helper.py"
+            _ = source.write_text("VALUE = 1\n")
+            _ = test.write_text("VALUE = 2\n")
+            previous = sys.pycache_prefix
+            with mock.patch.object(sys, "pycache_prefix", str(Path(temporary) / "inherited")):
+                gate.compile_bytecode(repo)
+                self.assertEqual(sys.pycache_prefix, str(Path(temporary) / "inherited"))
+            self.assertEqual(sys.pycache_prefix, previous)
+            self.assertFalse((Path(temporary) / "inherited").exists())
+            compiled = source.parent / "__pycache__" / f"helper.{sys.implementation.cache_tag}.pyc"
+            # Flags 3 mark a file that checks the hash of its source at each import.
+            self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
+            self.assertEqual(list(repo.rglob("*.pyc")), [compiled])
+
+    def test_a_second_compile_keeps_current_files_and_compiles_changed_and_stale_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            (repo / "scripts/lib").mkdir(parents=True)
+            sources = {name: repo / f"scripts/lib/{name}.py" for name in ("unchanged", "changed", "timestamp", "magic")}
+            for name, source in sources.items():
+                _ = source.write_text(f"NAME = {name!r}\n")
+            gate.compile_bytecode(repo)
+            compiled = {name: Path(importlib.util.cache_from_source(str(source))) for name, source in sources.items()}
+            _ = sources["changed"].write_text("NAME = 'changed again'\n")
+            _ = py_compile.compile(str(sources["timestamp"]), str(compiled["timestamp"]), doraise=True,
+                                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+            magic = compiled["magic"].read_bytes()
+            _ = compiled["magic"].write_bytes(bytes(4) + magic[4:])
+            before = {name: compiled[name].stat() for name in sources}
+            gate.compile_bytecode(repo)
+            after = {name: compiled[name].stat() for name in sources}
+            self.assertEqual((after["unchanged"].st_ino, after["unchanged"].st_ctime_ns),
+                             (before["unchanged"].st_ino, before["unchanged"].st_ctime_ns))
+            for name in ("changed", "timestamp", "magic"):
+                with self.subTest(source=name):
+                    self.assertNotEqual(after[name].st_ino, before[name].st_ino)
+                    header = compiled[name].read_bytes()[:16]
+                    self.assertEqual(header[:4], importlib.util.MAGIC_NUMBER)
+                    # Flags 3 mark a file that checks the hash of its source at each import.
+                    self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
+                    self.assertEqual(header[8:], importlib.util.source_hash(sources[name].read_bytes()))
+
+    def test_compile_writes_nothing_in_a_git_checkout_that_does_not_ignore_bytecode(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "scripts/lib").mkdir(parents=True)
+            _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
+            _ = (repo / ".gitignore").write_text("__pycache__/\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual([path.name for path in repo.rglob("*.pyc")], [f"helper.{sys.implementation.cache_tag}.pyc"])
+
+    def test_compile_writes_nothing_without_a_git_command(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"PATH": temporary}):
+            repo = Path(temporary)
+            (repo / "scripts/lib").mkdir(parents=True)
+            _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
 
 
 class DirectGatePlacementTests(unittest.TestCase):
@@ -436,8 +517,11 @@ class MergeGateCheckpointTests(MergeGateFixture):
     def install_rollback_prepare_hook(self, body: str) -> Path:
         hook = self.checkout / ".git/hooks/reference-transaction"
         marker = self.checkout / ".git/rollback-prepare"
-        self.write(hook, f'''#!{sys.executable}
-import sys
+        # Git runs the hook for each phase of each ref update; sh skips the phases the check ignores.
+        program = hook.with_name("reference-transaction.py")
+        self.write(hook, f'#!/bin/sh\n[ "$1" = prepared ] || exit 0\nexec {shlex.quote(sys.executable)} '
+                   + f'{shlex.quote(str(program))} "$@"\n')
+        self.write(program, f'''import sys
 from pathlib import Path
 
 rows = [line.split() for line in sys.stdin]

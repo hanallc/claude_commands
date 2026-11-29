@@ -1066,7 +1066,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                     documents[index] = response.body.replace(b"</body>", probe + b"</body>")
                     fixtures[index] = DialogFixture(self.root)
         self.assertEqual(len(documents), len(pages))
-        capture_dialogs(self.root.parent / "owner-dialogs.png", fixtures, pages=documents)
+        capture_dialogs(fixtures, pages=documents)
         for page, fixture in zip(pages, fixtures.values(), strict=True):
             with self.subTest(page=page):
                 self.assertEqual(fixture.results, [])
@@ -10458,15 +10458,13 @@ class ServerStartupTests(unittest.TestCase):
             tailscale = root / "tailscale"
             _ = tailscale.write_text("#!/bin/sh\necho 'Tailscale is down' >&2\nexit 1\n", encoding="utf-8")
             tailscale.chmod(0o755)
-            result = subprocess.run(
-                ["/bin/bash", str(Path(__file__).resolve().parents[1] / "lib/py"),
-                 str(Path(serve.__file__).resolve()), "--port", "0"],
-                env={**os.environ, "PATH": str(root), "CLAUDE_PYTHON": sys.executable,
-                     "REVIEW_LINKS_ROOT": str(root / "snapshots"), "SHOWRUNNER_STATE_DIR": str(root / "state")},
-                text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("tailscale", result.stderr.lower())
+            # The script start is tested in test_list_fixture_serves_private_records_and_exits_when_the_folder_is_removed.
+            with (patch.dict(os.environ, {"PATH": str(root), "REVIEW_LINKS_ROOT": str(root / "snapshots"),
+                                          "SHOWRUNNER_STATE_DIR": str(root / "state")}),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                result = serve.main(["--port", "0"])
+            self.assertNotEqual(result, 0)
+            self.assertIn("tailscale", errors.getvalue().lower())
 
 
 class ReviewLinksConfigTests(unittest.TestCase):

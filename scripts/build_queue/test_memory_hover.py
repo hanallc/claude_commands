@@ -5,7 +5,6 @@ from scripts.build_queue import admission_records
 from collections.abc import Mapping
 from dataclasses import replace
 import json
-import os
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -15,7 +14,6 @@ import select
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -28,10 +26,10 @@ from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import test_hang_guard
-from scripts.lib.process_group import stop_process_group
 from scripts.lib.build_steps import RECORDED_STEP_NAMES
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
+from scripts.review_links.browser_test_support import chrome_page_dom
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -217,107 +215,6 @@ def stop_fixture_evaluator(evaluator: subprocess.Popen[str]) -> None:
         evaluator.kill()
     _ = evaluator.wait()
 
-
-class PageBrowser:
-    """Keep one headless Chrome for the module and open each page in a new browser context.
-
-    A new Chrome for each page cost about 1 s of CPU to start.
-    A new browser context keeps no cookies, storage or cache from an earlier page, as a new profile does.
-    """
-
-    def __init__(self, chrome: str) -> None:
-        self.root: Path = Path(tempfile.mkdtemp(prefix="hover-chrome-"))
-        self.log: Path = self.root / "chrome.log"
-        with self.log.open("wb") as log:
-            # Chrome reads commands on fd 3 and writes replies on fd 4.
-            self.process: subprocess.Popen[bytes] = subprocess.Popen(
-                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "hover-chrome", chrome, "--headless", "--no-sandbox",
-                 "--disable-gpu", "--disable-background-networking", "--remote-debugging-pipe",
-                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, start_new_session=True)
-        self.pending: bytearray = bytearray()
-        self.sequence: int = 0
-        self.loaded: set[tuple[str, str]] = set()
-
-    def close(self) -> None:
-        stop_process_group(self.process)
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def read(self, deadline: float) -> dict[str, object]:
-        reader = self.process.stdout
-        assert reader is not None
-        while (end := self.pending.find(b"\0")) < 0:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer:\n" + self.log.read_text(errors="replace"))
-            chunk = os.read(reader.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError("Chrome stopped:\n" + self.log.read_text(errors="replace"))
-            self.pending.extend(chunk)
-        message = cast(dict[str, object], json.loads(self.pending[:end]))
-        del self.pending[:end + 1]
-        if message.get("method") == "Page.lifecycleEvent":
-            event = cast(dict[str, str], message["params"])
-            if event["name"] == "load":
-                self.loaded.add((cast(str, message["sessionId"]), event["loaderId"]))
-        return message
-
-    def command(self, method: str, parameters: Mapping[str, object], deadline: float, session: str = "") -> dict[str, object]:
-        self.sequence += 1
-        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
-        if session:
-            request["sessionId"] = session
-        writer = self.process.stdin
-        assert writer is not None
-        data = memoryview(json.dumps(request).encode() + b"\0")
-        while data:
-            data = data[os.write(writer.fileno(), data):]
-        while (reply := self.read(deadline)).get("id") != self.sequence:
-            pass
-        if "error" in reply:
-            raise RuntimeError(f"{method}: {reply['error']}")
-        return cast(dict[str, object], reply["result"])
-
-    def dom(self, page: Path, window_size: tuple[int, int] | None) -> subprocess.CompletedProcess[str]:
-        """Load the page as `chrome --dump-dom` does and return the DOM after the load event."""
-        deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
-        context = cast(str, self.command("Target.createBrowserContext", {}, deadline)["browserContextId"])
-        try:
-            target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": context}, deadline)
-            session = cast(str, self.command("Target.attachToTarget",
-                                             {"targetId": target["targetId"], "flatten": True}, deadline)["sessionId"])
-            for method, parameters in (("Page.enable", {}), ("Page.setLifecycleEventsEnabled", {"enabled": True}),
-                                       ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
-                _ = self.command(method, parameters, deadline, session)
-            if window_size is not None:
-                width, height = window_size
-                _ = self.command("Emulation.setDeviceMetricsOverride",
-                                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
-                                 deadline, session)
-            navigation = self.command("Page.navigate", {"url": page.as_uri()}, deadline, session)
-            if "errorText" in navigation:
-                raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
-            while (session, cast(str, navigation["loaderId"])) not in self.loaded:
-                _ = self.read(deadline)
-            result = self.command("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
-                                                       "returnByValue": True}, deadline, session)
-        finally:
-            _ = self.command("Target.disposeBrowserContext", {"browserContextId": context}, deadline)
-        return subprocess.CompletedProcess(page.as_uri(), 0, cast(str, cast(dict[str, object], result["result"])["value"]), "")
-
-
-_page_browser: list[PageBrowser] = []
-
-
-def page_dom(chrome: str, page: Path, window_size: tuple[int, int] | None = None) -> subprocess.CompletedProcess[str]:
-    """Load one page in the module's Chrome."""
-    if _page_browser and _page_browser[0].process.poll() is not None:
-        _page_browser.pop().close()
-    if not _page_browser:
-        browser = PageBrowser(chrome)
-        unittest.addModuleCleanup(browser.close)
-        _page_browser.append(browser)
-    return _page_browser[0].dom(page, window_size)
 
 class MemoryHoverTests(unittest.TestCase):
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
@@ -1451,7 +1348,7 @@ document.querySelector('#result').textContent = JSON.stringify({
 """
                 _ = page.write_text(page.read_text().replace("</body>", browser_test.replace(
                     "__READING__", memory_feed.page_json(page_reading)) + "</body>"))
-                result = page_dom(chrome, page, (1440, 900))
+                result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
                 layout = cast(dict[str, object], json.loads(output))
@@ -1648,7 +1545,7 @@ document.querySelector('#result').textContent = JSON.stringify([
             document = memory_feed.page_document(0).replace("</body>",
                 '<output id="result"></output><script>' + script + '</script></body>')
             _ = page.write_text(document, encoding="utf-8")
-            result = page_dom(chrome, page, (1440, 900))
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(output)), [["0.45"], ["0.45"], ["1", "1"], ["1", "1"]])
@@ -2978,7 +2875,7 @@ renderAwsHistory();
             document = memory_feed.page_document(0).replace("</body>",
                 '<output id="result"></output><script>' + script + probe + '</script></body>')
             _ = page.write_text(document, encoding="utf-8")
-            result = page_dom(chrome, page, (1440, 900))
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
 

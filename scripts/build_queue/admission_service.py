@@ -41,6 +41,7 @@ from scripts.build_queue import admission_wire as status_wire
 from scripts.lib import conf, inotify
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.path_within import path_within
 from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
@@ -76,7 +77,7 @@ from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 from scripts.accounts import outage_alerts
 
 if TYPE_CHECKING:
-    from scripts.aws_target import ledger as aws_ledger
+    from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import HeldClaim, RemoteJobClaim
@@ -157,10 +158,16 @@ def _provider_configuration() -> ProviderConfiguration:
     return ProviderConfiguration() if current is None else current
 
 
+def _aws_call_limit() -> float:
+    """Return the time limit in seconds for one AWS call."""
+    with conf.report_key_changes():
+        return _provider_configuration().read("cloud_gate").number("api_timeout_s")
+
+
 class CloudGateProvider(Protocol):
     def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
 
-    def reconcile_dispatch(self, binding: aws_ledger.GateDispatchBinding) -> None: ...
+    def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
 
 
 def scaler_provider() -> CloudGateProvider:
@@ -179,7 +186,7 @@ def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.Te
 class ScalerReader(Protocol):
     def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
 
-    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
                  ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
 
     def close(self) -> None: ...
@@ -191,7 +198,7 @@ class InProcessScalerReader:
     def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
         return scaler_availability(mode)
 
-    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
                  ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending
@@ -209,7 +216,7 @@ class InProcessScalerReader:
 @dataclass(frozen=True)
 class SpendingAnswer:
     """One AWS spending check for the AWS grants that the service held when the check started."""
-    bindings: tuple[aws_ledger.GateDispatchBinding, ...]
+    bindings: tuple[gate_dispatch.GateDispatchBinding, ...]
     started_at: float
     eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
 
@@ -2430,6 +2437,7 @@ class AdmissionServer:
             "The Mac Linux state root setup has not run.")
         self.manual_guest_settlement: set[str] = set()
         self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
+        self.aws_answer_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
@@ -4847,8 +4855,7 @@ class AdmissionServer:
             return 0.0
         if key.destination.provider == "scaler":
             # The AWS reading reads the spend ledger and can call AWS, so it lives for the AWS call limit.
-            with conf.report_key_changes():
-                return _provider_configuration().read("cloud_gate").number("api_timeout_s")
+            return _aws_call_limit()
         if key.destination.provider == "ssh" and key.destination.target == "mac-linux":
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
@@ -6076,9 +6083,10 @@ done
                                     and (pair[1].provider != "local" or pair[0] in self.waiters
                                          or pair[0] not in self.current_assignments)}
         needed = set(self.placement_host_keys.values()) | set(self.settlement_host_keys.values())
-        for pair in tuple(self.mac_linux_read_deadlines):
-            if pair[0] not in active:
-                del self.mac_linux_read_deadlines[pair]
+        for deadlines in (self.mac_linux_read_deadlines, self.aws_answer_deadlines):
+            for pair in tuple(deadlines):
+                if pair[0] not in active:
+                    del deadlines[pair]
         for key in set(self.host_readers) - needed:
             reader = self.host_readers.pop(key)
             reader.worker.remove(key)
@@ -6196,8 +6204,7 @@ done
         if isinstance(answer, NoSpendingAnswer):
             return None
         # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
-        with conf.report_key_changes():
-            lifetime = self._waiting_pass_interval() + _provider_configuration().read("cloud_gate").number("api_timeout_s")
+        lifetime = self._waiting_pass_interval() + _aws_call_limit()
         return answer.eligibility.result() if now - answer.started_at < lifetime else None
 
     def _wake_loop(self) -> None:
@@ -6207,14 +6214,14 @@ done
         except OSError:
             pass
 
-    def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> aws_ledger.GateDispatchBinding:
-        from scripts.aws_target import ledger as aws_ledger
+    def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> gate_dispatch.GateDispatchBinding:
+        from scripts.aws_target import gate_dispatch
         from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
         journal = self.state_dir / f"aws-gate-{claim.claim_id}.json"
         directory = target_config.ssh_target_state_directory("aws").resolve()
-        return aws_ledger.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
+        return gate_dispatch.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
                                                account_settings_path().resolve())
 
     def _require_enabled_scaler(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
@@ -6229,14 +6236,14 @@ done
 
     def _publish_aws_gate_binding(self, request: wire.PlacementRequest,
                                   assignment: placement.PlacementAssignment) -> None:
-        from scripts.aws_target import ledger as aws_ledger
+        from scripts.aws_target import gate_dispatch
 
         local = request.local
         if not isinstance(local, wire.LocalAdmissionContext) or not local.sidecar:
             raise ValueError("The AWS gate placement has no sidecar")
         binding = self._aws_gate_binding(assignment)
         self._require_enabled_scaler(request, assignment.destination, binding.registry)
-        path = aws_ledger.gate_dispatch_binding_path(Path(local.sidecar))
+        path = gate_dispatch.gate_dispatch_binding_path(Path(local.sidecar))
         self.writes.require(path)
         binding.publish(path)
 
@@ -6479,12 +6486,31 @@ done
         return shared
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
-        """Stop the list of choices at a guest that needs a reading."""
+        """Stop the list of choices at a guest that needs a reading, or at AWS while its answer is due."""
         candidates = self.placement_eligibility.get(request.episode, ())
         for index, candidate in enumerate(candidates):
             if is_mac_linux_guest(candidate.destination) and isinstance(candidate.eligibility, placement.EvidenceNeeded):
                 return candidates[:index + 1]
+            if (candidate.destination.provider == "scaler" and index + 1 < len(candidates)
+                    and self._aws_answer_due(request, candidate)):
+                return candidates[:index + 1]
         return candidates
+
+    def _aws_answer_due(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility) -> bool:
+        """Report whether a later target waits for the AWS reading or spending answer.
+
+        The registry order puts AWS first, so a later target waits for the answer up to the AWS call limit.
+        """
+        pair = (request.episode, candidate.destination)
+        eligibility = candidate.eligibility
+        due = (isinstance(eligibility, placement.EvidenceNeeded)
+               or isinstance(eligibility, placement.AllowedHost) and not self._cloud_slots_full()
+               and self._aws_gate_spending() is None)
+        if not due:
+            _ = self.aws_answer_deadlines.pop(pair, None)
+            return False
+        now = self.clock.monotonic()
+        return now < self.aws_answer_deadlines.setdefault(pair, now + _aws_call_limit())
 
     def _placement_preview_inputs(self, inputs: records.QueueInputs, owners: dict[str, wire.PlacementRequest],
                                   choices: dict[str, tuple[placement.CandidateEligibility, ...]]
@@ -6749,14 +6775,14 @@ done
                 except (OSError, ValueError) as error:
                     return self._placement_status(assignment, f"adoption evidence is unavailable: {error}")
         if destination.provider == "scaler":
-            from scripts.aws_target import ledger as aws_ledger
+            from scripts.aws_target import gate_dispatch
 
             binding = self._aws_gate_binding(assignment)
             if reference != binding.claim:
                 return self._placement_status(assignment, "the exact AWS claim does not match")
             try:
                 self._require_enabled_scaler(submitted, destination, binding.registry)
-                record = aws_ledger.GateDispatchJournal(binding.journal).require_open(reference, request.holder)
+                record = gate_dispatch.GateDispatchJournal(binding.journal).require_open(reference, request.holder)
                 if record.binding != binding:
                     raise ValueError("The AWS journal names a different binding")
             except (OSError, ValueError) as error:
@@ -6959,11 +6985,11 @@ done
     def _settle_aws_dispatch(self, saved: records.SavedPlacementAssignment, *,
                              persist_change: bool = True) -> bool:
         """Close an AWS assignment when its journal proves settlement."""
-        from scripts.aws_target import ledger as aws_ledger
+        from scripts.aws_target import gate_dispatch
 
         assignment = saved.assignment
         binding = self._aws_gate_binding(assignment)
-        journal = aws_ledger.GateDispatchJournal(binding.journal)
+        journal = gate_dispatch.GateDispatchJournal(binding.journal)
         report = saved.terminal_report
         holder = saved.holder
         try:
@@ -7003,7 +7029,7 @@ done
                     return placement.DispatchPathSettled()
                 reconcile = getattr(scaler_provider(), "reconcile_dispatch", None)
                 if callable(reconcile) and not self.closed and self.current_assignments.get(assignment.episode) == key:
-                    _ = cast(Callable[[aws_ledger.GateDispatchBinding], None], reconcile)(binding)
+                    _ = cast(Callable[[gate_dispatch.GateDispatchBinding], None], reconcile)(binding)
                 return observed
 
             probe = self._dispatch_settlement_probe(saved, read_dispatch)
@@ -8355,7 +8381,7 @@ done
             filename = cast(object, getattr(module, "__file__", None))
             if isinstance(filename, str):
                 path = Path(filename).resolve()
-                if path.suffix == admission_code.RELOAD_SOURCE_SUFFIX and path.is_relative_to(self.source_root):
+                if path.suffix == admission_code.RELOAD_SOURCE_SUFFIX and path_within(path, self.source_root):
                     paths.add(path)
         return paths
 

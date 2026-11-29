@@ -12,6 +12,14 @@ try:
 except FileNotFoundError:
     pass
 
+import sys
+
+from scripts.mac_test import mac_queue_worker
+
+if __name__ == "__main__" and mac_queue_worker.is_worker(sys.argv[1:]):
+    # A worker start loads only the worker module, not the queue client.
+    raise SystemExit(mac_queue_worker.main(sys.argv[1:]))
+
 import argparse
 from collections.abc import Generator
 import contextlib
@@ -19,15 +27,12 @@ import fcntl
 import json
 from dataclasses import dataclass
 import os
-import select
 import selectors
 import signal
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 from typing import NoReturn, TextIO, TypedDict, cast
@@ -339,27 +344,6 @@ SmokeResult = (SmokeNotReady | SmokeConnectionLost | SmokeFinalStatus | SmokeMis
                | SmokeInvalidStatus | SmokeStatusReadTimedOut)
 
 
-def smoke_status_path(episode: str) -> Path:
-    """Name the status file inside this run's Mac scratch folder."""
-    from scripts.lib import copy_record
-
-    if uuid.UUID(hex=episode).hex != episode:
-        raise ValueError("the Mac smoke run has an invalid episode")
-    return copy_record.root() / f"mac-smoke-{episode}" / "status"
-
-
-def take_smoke_status(episode: str) -> int:
-    """Return the status and remove its scratch folder."""
-    path = smoke_status_path(episode)
-    try:
-        status = path.read_bytes()
-    except FileNotFoundError:
-        return 1
-    shutil.rmtree(path.parent)
-    _ = sys.stdout.buffer.write(b"mac_smoke_status=" + status)
-    return 0
-
-
 def read_smoke_ready(output: TextIO, episode: str) -> bool:
     ready = f"mac_smoke_ready={episode}\n"
     for line in output:
@@ -392,80 +376,6 @@ def read_smoke_result(placement: MacPlacement, ssh_status: int, *, ready: bool) 
         if 1 <= len(status) <= 3 and status.isdigit() and int(status) <= 255:
             return SmokeFinalStatus(int(status))
     return SmokeInvalidStatus()
-
-
-def run_smoke_copy(command: list[str]) -> int:
-    """Publish the copy command's exit code after the lease closes."""
-    from scripts.lib import scratch
-
-    episode = os.environ["MAC_PLACEMENT"].partition("/")[0]
-    status_file = smoke_status_path(episode)
-    status_file.unlink(missing_ok=True)
-    result = subprocess.run(command)
-    status = result.returncode if result.returncode >= 0 else 128 - result.returncode
-    status_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    now = time.time()
-    # The hourly sweep lists an orphaned status folder for manual removal after it expires.
-    scratch.write_record(status_file.parent, scratch.task_or_default("", now), now, throwaway=True)
-    write_text_atomic(status_file, f"{status}\n", new_file_mode=0o600)
-    return 0
-
-
-def run_smoke_work(work: str, cleanup: str) -> int:
-    """Stop the smoke work on SSH EOF and settle the copy before its lease ends."""
-    from scripts.lib.build_folders import COPY_KEEP_ENV
-
-    episode = os.environ["MAC_PLACEMENT"].partition("/")[0]
-    home = Path.home()
-    incoming = sys.stdin.fileno()
-    if select.select([incoming], [], [], 0)[0]:
-        return 1
-    environment = dict(os.environ)
-    checkout = Path.cwd()
-    keep_file = Path(os.environ[COPY_KEEP_ENV])
-    _ = keep_file.write_text("Mac smoke checkout clearance is unconfirmed.\n")
-    descriptor, token = tempfile.mkstemp(prefix=".mac-smoke-launch-", dir=checkout)
-    os.close(descriptor)
-    environment["MAC_SMOKE_LAUNCH_TOKEN"] = token
-    os.chdir(home)
-    locks = tuple(int(number) for number in os.environ.get("COPIES_COMMAND_LEASE_FDS", "").split(",") if number)
-    group = subprocess.Popen(["/bin/zsh", "-c", work], cwd=checkout, start_new_session=True,
-                             env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, pass_fds=locks)
-    assert group.stdout is not None
-    output = group.stdout.fileno()
-    disconnected = False
-    try:
-        while True:
-            ready, _, _ = select.select([incoming, output], [], [])
-            if incoming in ready:
-                disconnected = True
-                break
-            chunk = os.read(output, 65536)
-            if not chunk:
-                _ = group.wait()
-                break
-            _ = sys.stdout.buffer.write(chunk)
-            _ = sys.stdout.buffer.flush()
-    finally:
-        if group.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                process_group.send_process_group(group.pid, signal.SIGKILL)
-            _ = group.wait()
-        _ = group.stdout.close()
-        cleared = subprocess.run(["/bin/zsh", "-c", cleanup, "cleanup-copy", str(checkout)], cwd=home,
-                                 env=environment, stdin=subprocess.DEVNULL)
-    if disconnected:
-        return 1
-    status = group.wait()
-    if status < 0:
-        status = 128 - status
-    status = status or (cleared.returncode if cleared.returncode >= 0 else 128 - cleared.returncode)
-    release_timeout = conf.read("production").whole("mac_run_status_grace_seconds")
-    print(f"\nmac_smoke_ready={episode}", flush=True)
-    if not select.select([incoming], [], [], release_timeout)[0]:
-        print(f"mac queue: the copy release timed out after {release_timeout}s", file=sys.stderr)
-        return status or 1
-    return status if os.read(incoming, 1) == b"\n" else status or 1
 
 
 def run(args: Arguments) -> int:
@@ -705,28 +615,6 @@ def run_attempt(
     return status
 
 
-CALLER_EXITED = 3
-
-
-def watch_caller(caller: int, queue: int) -> int:
-    """Report readiness and wait for a caller or queue exit."""
-    watch = select.poll()
-    try:
-        watch.register(queue, select.POLLIN)
-        watch.register(caller, select.POLLIN)
-        if watch.poll(0):
-            return 2
-        print("ready", flush=True)
-        events = dict(watch.poll())
-        if queue in events:
-            return 0
-        if events.get(caller, 0) & (select.POLLIN | select.POLLHUP):
-            return CALLER_EXITED
-    except OSError as error:
-        print(f"mac queue: caller watch failed: {error}", file=sys.stderr)
-    return 2
-
-
 def watcher_ready(output: int, timeout: float) -> bool:
     expected = b"ready\n"
     received = b""
@@ -775,7 +663,7 @@ def caller_watch(caller: int) -> Generator[None]:
                     status = watcher.wait()
                     if closing.is_set():
                         return
-                    if status != CALLER_EXITED:
+                    if status != mac_queue_worker.CALLER_EXITED:
                         print(f"mac queue: caller watch ended unexpectedly ({status})", file=sys.stderr, flush=True)
                         failed.set()
                     # Wake the queue thread if it is blocked reading SSH output.
@@ -795,7 +683,7 @@ def caller_watch(caller: int) -> Generator[None]:
                 except subprocess.TimeoutExpired:
                     status = 2
                 if status:
-                    if status != CALLER_EXITED:
+                    if status != mac_queue_worker.CALLER_EXITED:
                         failed.set()
                     raise ValueError(f"the Mac queue caller watch ended with status {status}")
             finally:
@@ -809,14 +697,8 @@ def caller_watch(caller: int) -> Generator[None]:
 
 def main(argv: list[str] | None = None) -> int:
     words = sys.argv[1:] if argv is None else argv
-    if len(words) == 3 and words[0] == "watch-caller":
-        return watch_caller(int(words[1]), int(words[2]))
-    if len(words) == 3 and words[0] == "smoke-work":
-        return run_smoke_work(words[1], words[2])
-    if len(words) > 1 and words[0] == "smoke-copy":
-        return run_smoke_copy(words[1:])
-    if len(words) == 2 and words[0] == "smoke-status":
-        return take_smoke_status(words[1])
+    if mac_queue_worker.is_worker(words):
+        return mac_queue_worker.main(words)
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--what", required=True)
     _ = parser.add_argument("--kind", choices=("shot", "install", "probe", "run"), required=True)

@@ -23,10 +23,9 @@ from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode
 
 from scripts.console_text.test_support import accepting_console_text
-from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, firefox_until_complete
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
-from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
@@ -64,8 +63,10 @@ class ImagesFixture(unittest.TestCase):
             settings, "delivery_pause_seconds=0\ndelivery_tries=3\nserver_port=8765\nmax_chars.image_title=80\n")
         self.root = self.temporary / "snapshots"
         self.status = change_page.DeliveryStatus(self.root)
+        # A private showrunner state root keeps server startup recovery off the live List.
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
+            "SHOWRUNNER_STATE_DIR": str(self.temporary / "showrunner-state"),
             "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York"})))
         runner = fixture_member("showrunner", name="shot-runner")
         self.owner = fixture_member("unit", name="shot-owner", parent=runner.id)
@@ -107,22 +108,18 @@ class ImagesFixture(unittest.TestCase):
                             changes={"producer": producer.id, "state": the_list.ItemState.WAITING_FOR_NATE})
         return keeper, producer, item
 
-    def run_firefox(self, handler: type[BaseHTTPRequestHandler], name: str, *, timeout: int = 45,
+    def run_firefox(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, *, timeout: int = 45,
                     release: Callable[[], None] = lambda: None) -> None:
-        """Serve one headless Firefox screenshot load; release frees held requests before the server stops."""
+        """Show the probe page in the shared Firefox until complete; release frees held requests before the server stops."""
         with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             # Join the handlers before the fixture folder is deleted.
             server.daemon_threads = False
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                profile = self.temporary / f"{name}-profile"
-                profile.mkdir()
-                run = run_process_group(["firefox", "--headless", "--no-remote", "--profile", str(profile),
-                                         "--window-size", "1200,900", "--screenshot", str(self.temporary / f"{name}.png"),
-                                         f"http://127.0.0.1:{server.server_port}/"],
-                                        timeout=timeout)
-                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertTrue(firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
+                                                       window_size=(1200, 900), timeout=timeout),
+                                "Firefox did not post the probe result.")
             finally:
                 release()
                 server.shutdown()
@@ -617,6 +614,11 @@ class ImagesTests(ImagesFixture):
                     self.send_response(204)
                     self.end_headers()
                     return
+                if probe_complete.is_set():
+                    # The shared Firefox closes the tab after the checks; the page then sends its held feedback.
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 fields = parse_qs(payload, keep_blank_values=True)
                 posts.append(fields)
                 words = fields["feedback"][0]
@@ -633,7 +635,7 @@ class ImagesTests(ImagesFixture):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self.run_firefox(BrowserProbe, "browser", release=probe_complete.set)
+        self.run_firefox(BrowserProbe, probe_complete, release=probe_complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
         self.assertEqual(len(gets), 12, "Load, update, reload, update, one refresh per POST, and the later update.")
         self.assertEqual([(post["action"], post["feedback"]) for post in posts], [
@@ -2197,7 +2199,7 @@ async (find, whenPageShows, check) => {
             complete.set()
             first_delivery_released.set()
 
-        self.run_firefox(Probe, 'question-browser', timeout=60, release=release)
+        self.run_firefox(Probe, complete, timeout=60, release=release)
         self.assertEqual(results, [[]])
         return requests
 
@@ -2421,7 +2423,7 @@ class ImagePairTests(ImagesFixture):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self.run_firefox(Probe, "pair-zoom", release=complete.set)
+        self.run_firefox(Probe, complete, release=complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -2814,7 +2816,7 @@ if (!sessionStorage.getItem('probe-phase')) {
                 self.end_headers()
                 _ = self.wfile.write(payload)
 
-        self.run_firefox(Probe, "retry-draft", release=complete.set)
+        self.run_firefox(Probe, complete, release=complete.set)
         self.assertEqual(results, [[]])
         self.assertEqual(len(self.sent), 2)
 

@@ -10,7 +10,6 @@ import re
 import shlex
 import select
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
@@ -18,7 +17,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Generator, Mapping
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +34,6 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
-from scripts.lib.process_group import run_process_group, stop_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -44,11 +42,12 @@ from scripts.review_links.test_page_question import FakeQuestionTransport, quest
 from scripts.production import (change_review, change_routing, delivery_state, investigation, record_store, repeat_rule,
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert)
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (browser_test_support, console, go_ledger, list_page, page_frame, serve, staff_names,
+from scripts.review_links import (console, go_ledger, list_page, page_frame, serve, staff_names,
                                   studio_page)
 from scripts.review_links import change_browser, change_page, new_item_dialog, page_question, question_record
 from scripts.review_links import review_items, review_link, review_page, search_fold, send_hold
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
+                                                       assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_record_table import save_notice_failures
@@ -65,7 +64,6 @@ OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "s
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
                         current_session=staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"))
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
-FIREFOX_MIN_SHARED_WIDTH = 500
 
 
 def without_scripts(markup: str) -> str:
@@ -166,36 +164,6 @@ async function checkReviewCardConflict(card,layout,check,advance){
 """
 
 
-def _private_firefox_command(profile: Path, width: int, height: int, *, dark: bool) -> tuple[list[str], dict[str, str]]:
-    profile.mkdir()
-    if dark:
-        _ = (profile / "user.js").write_text('user_pref("ui.systemUsesDarkTheme", 1);\n')
-    command = ["firefox", "--headless", "--no-remote", "--profile", str(profile), "--window-size", f"{width},{height}"]
-    return command, {**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)}
-
-
-class _Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
-        self.process: subprocess.Popen[bytes] = process
-        self.closed: bool = False
-        self.resources: ExitStack = ExitStack()
-        _ = self.resources.callback(stop_process_group, process)
-
-    def close(self) -> None:
-        if not self.closed:
-            self.closed = True
-            self.resources.close()
-
-    @contextmanager
-    def stop_on_error(self) -> Generator[None]:
-        try:
-            yield
-        except BaseException as error:
-            try:
-                self.close()
-            except BaseException as cleanup_error:
-                error.add_note(f"Browser cleanup failed: {cleanup_error}")
-            raise
 
 
 class _ChromeCommandError(RuntimeError):
@@ -204,7 +172,7 @@ class _ChromeCommandError(RuntimeError):
         self.error: dict[str, object] = error
 
 
-class _Chrome(_Browser):
+class _Chrome(Browser):
     """Keep one fixture tab and close the extra tabs after each test."""
 
     def __init__(self, root: Path) -> None:
@@ -397,101 +365,6 @@ class _Chrome(_Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
-class _Firefox(_Browser):
-    """Keep Firefox open and control its private profile through Marionette."""
-
-    def __init__(self, root: Path) -> None:
-        profile = root / "firefox"
-        profile.mkdir()
-        _ = (profile / "user.js").write_text(
-            'user_pref("marionette.port", 0);\n'
-            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
-            process = subprocess.Popen(
-                ["firefox", "--headless", "--no-remote", "--profile", str(profile),
-                 "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, start_new_session=True)
-        super().__init__(process)
-        with self.stop_on_error():
-            port_file = profile / "MarionetteActivePort"
-            deadline = time.monotonic() + 30
-            while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
-                time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
-            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
-            self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
-            _ = self.read()
-            self.sequence: int = 0
-            _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
-            initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
-            self.initial: str = initial["value"]
-
-    def read(self) -> object:
-        size = bytearray()
-        while (byte := self.stream.read(1)) != b":":
-            if not byte or not byte.isdigit():
-                raise RuntimeError("Firefox closed the Marionette connection")
-            size.extend(byte)
-        return cast(object, json.loads(self.stream.read(int(size))))
-
-    def command(self, method: str, parameters: dict[str, object] | None = None) -> object:
-        self.sequence += 1
-        message = json.dumps([0, self.sequence, method, parameters or {}]).encode()
-        self.connection.sendall(str(len(message)).encode() + b":" + message)
-        kind, sequence, error, result = cast(list[object], self.read())
-        if kind != 1 or sequence != self.sequence or error is not None:
-            raise RuntimeError(f"{method}: {error}")
-        return result
-
-    def script(self, source: str, arguments: list[object]) -> object:
-        result = cast(dict[str, object], self.command("WebDriver:ExecuteScript", {"script": source, "args": arguments}))
-        return result["value"]
-
-    @contextmanager
-    def page(self, destination: str, width: int, height: int, *, dark: bool = False,
-             reduced_motion: bool = False) -> Generator[None]:
-        with self.stop_on_error():
-            _ = self.command("Marionette:SetContext", {"value": "chrome"})
-            cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
-                "script": """
-Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
-Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
-const flags = Ci.nsIClearDataService;
-Services.clearData.deleteData(
-    flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[2]);
-""", "args": [int(dark), int(reduced_motion)],
-            }))
-            if cleared["value"] != 0:
-                raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
-            _ = self.command("Marionette:SetContext", {"value": "content"})
-            window = cast(dict[str, str], self.command("WebDriver:NewWindow", {"type": "tab", "focus": True}))
-            # If the switch fails, close the group to close the new tab.
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
-            dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
-            _ = self.command("WebDriver:SetWindowRect", {"width": width + dimensions[0], "height": height + dimensions[1]})
-            _ = self.command("WebDriver:Navigate", {"url": destination})
-            yield
-            _ = self.command("WebDriver:CloseWindow")
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": self.initial})
-
-    def screenshot(self, path: Path) -> None:
-        result = cast(dict[str, str], self.command("WebDriver:TakeScreenshot", {"full": False}))
-        _ = path.write_bytes(base64.b64decode(result["value"]))
-
-    def wait_for_load(self, destination: str) -> None:
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            if self.script("""
-// The console can change the query with history.replaceState.
-const navigation = performance.getEntriesByType('navigation')[0];
-return navigation?.name.split('#', 1)[0] === arguments[0] && document.readyState === 'complete';
-""", [destination.partition("#")[0]]) is True:
-                return
-            time.sleep(0.02)
-        raise TimeoutError(f"Firefox did not load {destination}")
 
 
 class ListPageTests(unittest.TestCase):
@@ -499,7 +372,7 @@ class ListPageTests(unittest.TestCase):
     browser_root: ClassVar[Path]
     _chrome: ClassVar[_Chrome | None] = None
     _test_chrome: _Chrome | None = None
-    _firefox: ClassVar[_Firefox | None] = None
+    _firefox: ClassVar[MarionetteFirefox | None] = None
 
     @classmethod
     @override
@@ -562,28 +435,15 @@ class ListPageTests(unittest.TestCase):
         return browser
 
     @classmethod
-    def firefox(cls) -> _Firefox:
-        if cls._firefox is not None:
-            if not cls._firefox.closed and cls._firefox.process.poll() is None:
-                return cls._firefox
-            cls._firefox.close()
-        root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="firefox-"))
-        cls._firefox = _Firefox(root)
-        cls.addClassCleanup(cls._firefox.close)
+    def firefox(cls) -> MarionetteFirefox:
+        # The process shares one Firefox; a test that closes it to free memory gets a new one later.
+        cls._firefox = shared_firefox()
         return cls._firefox
 
     def firefox_view(self, destination: str, path: Path | None, width: int, height: int,
                      complete: threading.Event | None = None, *, dark: bool = False
                      ) -> subprocess.CompletedProcess[str]:
-        if width < FIREFOX_MIN_SHARED_WIDTH:
-            if self._chrome is not None:
-                self._chrome.close()
-            with tempfile.TemporaryDirectory(dir=self.root, prefix="firefox-view-") as temporary:
-                root = Path(temporary)
-                command, environment = _private_firefox_command(root / "profile", width, height, dark=dark)
-                screenshot = path if path is not None else root / "page.png"
-                return run_process_group([*command, "--screenshot", str(screenshot), destination],
-                                         timeout=45, env=environment)
+        # The shared Firefox also shows a page narrower than its window.
         try:
             browser = self.firefox()
             with browser.page(destination, width, height, dark=dark):
@@ -598,13 +458,7 @@ class ListPageTests(unittest.TestCase):
         return subprocess.CompletedProcess(destination, 0, "", "")
 
     def firefox_probe(self, page: bytes, *, window_size: tuple[int, int] | None = None) -> list[list[str]]:
-        width, height = window_size or (1366, 768)
-
-        def load(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            return self.firefox_view(arguments[-1], None, width, height)
-
-        with patch.object(browser_test_support, "run_process_group", side_effect=load):
-            return firefox_probe_results(page, window_size=(width, height))
+        return firefox_probe_results(page, window_size=window_size or (1366, 768))
 
     def test_review_links_use_the_card_body_for_every_state(self) -> None:
         source = review_items.ProposalLedgerSource(self.root / "proposals.md")
@@ -1539,10 +1393,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 })();'''
         page = page.replace(b"</body>", b"<script>" + (WINDOW_PROBE + probe).encode() + b"</script></body>", 1)
         card = b'<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>'
-        # The probe starts a private browser. Close the idle shared browsers first.
-        for cached in (self._chrome, self._firefox):
-            if cached is not None:
-                cached.close()
+        # The probe uses the module Chrome and the shared Firefox. Close the idle fixture Chrome first.
+        if self._chrome is not None:
+            self._chrome.close()
         for browser in WINDOW_BROWSERS:
             with self.subTest(browser=browser):
                 self.assertEqual(window_probe_results({list_page.PAGE_PATH: page, review_page.PAGE_PATH: card},
@@ -2221,6 +2074,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
  if(event.source!==parent || event.origin!==location.origin || !event.data.clickListLink) return;
+ // The status line grows in the same task as the click, before the frozen top is measured again.
+ if(event.data.tallBanner){
+  document.querySelector('[data-page-status]').style.minHeight='60px';
+  document.documentElement.dataset.topAtClick=String(scrollY);
+ }
  if(event.data.pendingWords){
   const search=document.querySelector('#list-search');
   search.value=event.data.pendingWords;search.dispatchEvent(new Event('input'));
@@ -2278,7 +2136,6 @@ frame.addEventListener('load',async()=>{
    check(win.scrollY===270,'the previous page can scroll to 270');
   }
   const banner=doc.querySelector('[data-page-status]');
-  if(scenario==='banner') banner.style.minHeight='60px';
   const originalTop=win.scrollY,beforeJump=win.location.href;
   const original=new URL(beforeJump),params=new URLSearchParams(original.hash.slice(1));
   if(pendingWords){params.set('q',pendingWords);original.hash=String(params);}
@@ -2296,7 +2153,7 @@ frame.addEventListener('load',async()=>{
    addEventListener('message',record);
    const timeout=setTimeout(done,1500);
   });
-  win.postMessage({clickListLink:number,pendingWords},location.origin);await updated;await frames(win);
+  win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
   if(debounced){
    await debounced;
    check(!target.hidden && expanded(target) && search.value==='','the target stays open after the pending input settles');
@@ -2367,7 +2224,9 @@ frame.addEventListener('load',async()=>{
     check(win.scrollY===270,'Back restores scroll to 270, got '+win.scrollY);
    }else{
     check(win.location.href===originalPlace,'Back restores the frame address');
-    check(inView(link) && Math.abs(win.scrollY-originalTop)<=1,'Back restored scroll '+win.scrollY+' instead of '+originalTop);
+    // The taller status line moves the page before the click, so Back returns to the place at the click.
+    const clickTop=scenario==='banner' ? Number(doc.documentElement.dataset.topAtClick) : originalTop;
+    check(inView(link) && Math.abs(win.scrollY-clickTop)<=1,'Back restored scroll '+win.scrollY+' instead of '+clickTop);
    }
    check(selected('show')===originalShow && !source.hidden && expanded(source),'Back restores the open source');
    check(filters().every((value,index)=>value===originalFilters[index]),'Back restores the staff chips, search and switch.');
@@ -6624,11 +6483,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             _ = self.add(f"List item {number}", number=number)
         with patch.object(list_page, "counts_strip", return_value=""):
             page = list_page.render(self.root / "reviews")
-        def load(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            return self.firefox_view(arguments[-1], None, 1366, 768)
-
-        with patch.object(browser_test_support, "run_process_group", side_effect=load):
-            self.assertEqual(save_notice_failures(page, 'remove'), [[]])
+        self.assertEqual(save_notice_failures(page, 'remove'), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_keeps_the_question_request_after_a_service_failure(self) -> None:
@@ -10305,14 +10160,7 @@ window.fetch=async(_path,options={})=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_shared_page_status_uses_the_real_list_loader(self) -> None:
         _ = self.add("Check the List loader")
-
-        def screenshot(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            path = Path(arguments[arguments.index("--screenshot") + 1])
-            width, _, height = arguments[arguments.index("--window-size") + 1].partition(",")
-            return self.firefox_view(arguments[-1], path, int(width), int(height))
-
-        with patch.object(browser_test_support, "run_process_group", side_effect=screenshot):
-            assert_status_states(self, list_page.render(self.root / "reviews", include_counts=False).decode(), 15)
+        assert_status_states(self, list_page.render(self.root / "reviews", include_counts=False).decode(), 15)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_sort_filters_hash_refresh_open_rows_and_phone_cards(self) -> None:

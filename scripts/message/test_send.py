@@ -6754,7 +6754,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 "--timeout", "0.5", "--key", "review:codex", "--recipient-key", "stable-staff",
                 "--review-delivery", "--repeat-minutes", "60"]
         recipient.socket.parent.mkdir(parents=True, exist_ok=True)
+        # The Sent line names the minute. Both sends use one minute, so a minute boundary cannot change the request.
         with (FakeDaemon(recipient.socket, daemon, repeat=True),
+              mock.patch.object(send, "now", return_value=send.now()),
               mock.patch.object(roster, "roster", return_value=self.recipient_roster([row], []))):
             first = io.StringIO()
             with redirect_stdout(first):
