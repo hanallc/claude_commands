@@ -6,12 +6,17 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+import tempfile
 from typing import BinaryIO
+import unittest
 from unittest.mock import patch
 
 from scripts.direct import verify_temp
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 from scripts.lib import build_folders
+from scripts.lib.helper_tree_test_support import verify_test_environment
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.worktree import worktree_records, worktrees
 
@@ -226,3 +231,58 @@ wait() {
         self.assertEqual(self.fixture.local_runs(), [])
         self.assertNotIn("verify.sh: using TMPDIR", result.stderr)
         self.assertFalse((run / "tmp").exists())
+
+
+VERIFY = Path(__file__).with_name("verify.sh")
+# The stub fails its first start. A second start exits 0, so an old restart loop ends.
+FAILING_GROUP_HELPER = """import sys
+from pathlib import Path
+starts = Path(sys.argv[0]).with_name("starts")
+count = len(starts.read_text().splitlines()) if starts.exists() else 0
+with starts.open("a") as file:
+    _ = file.write(" ".join(sys.argv[1:]) + "\\n")
+if count == 0:
+    print("verify_temp: forced failure", file=sys.stderr)
+    raise SystemExit(2)
+"""
+
+
+class StepGroupWaitErrorTests(unittest.TestCase):
+    def run_failing_group_wait(self, body: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "direct").mkdir()
+            _ = (root / "direct" / "verify_temp.py").write_text(FAILING_GROUP_HELPER)
+            (root / "lib").mkdir()
+            (root / "record").mkdir()
+            group_helper = root / "lib" / "py"
+            # Exit 3 tells stop_verify_step that the step group is gone.
+            _ = group_helper.write_text("#!/bin/sh\nexit 3\n")
+            group_helper.chmod(0o755)
+            functions = shell_functions(VERIFY, "wait_for_verify_child", "wait_for_verify_step_group", "stop_verify_step")
+            script = ("set -euo pipefail\n" + functions + "release_token() { :; }\n"
+                      + 'exec 9</dev/null; VERIFY_SESSION_TEMP_FD=9; true & step=$!\n' + body)
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                env={**verify_test_environment(), "PATH": "/usr/bin:/bin:" + str(Path(sys.executable).parent),
+                     "PY": sys.executable, "BUILD_HELPER_ROOT": str(root),
+                     "STEP_RECORD_SCRIPT": str(root / "record" / "record.py")},
+            )
+            starts = (root / "direct" / "starts").read_text().splitlines()
+        return result, starts
+
+    def test_a_failed_group_wait_returns_its_status_after_one_start(self) -> None:
+        result, starts = self.run_failing_group_wait(
+            'status=0; wait_for_verify_step_group "$step" || status=$?; echo "status=$status"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "status=2\n", result.stderr)
+        self.assertEqual(len(starts), 1, starts)
+        self.assertIn("verify_temp: forced failure", result.stderr)
+        self.assertIn("verify.sh: the step group wait for group", result.stderr)
+
+    def test_a_failed_group_wait_in_the_stop_path_sets_the_exit_status(self) -> None:
+        result, starts = self.run_failing_group_wait(
+            'EXIT_STATUS=143; RUN_STEP_PID=$step; stop_verify_step TERM; echo "exit=$EXIT_STATUS"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "exit=2\n", result.stderr)
+        self.assertEqual(len(starts), 1, starts)
