@@ -793,7 +793,20 @@ def _union(values: list[PythonValue]) -> PythonValue:
 
 
 def _join_bindings(target: dict[str, PythonValue], branches: list[dict[str, PythonValue]]) -> None:
-    for key in {key for branch in branches for key in branch}:
+    first, *rest = branches
+    keys = set(first)
+    for branch in rest:
+        keys.update(branch)
+    for key in keys:
+        value = first.get(key)
+        # Branches copy one incoming scope, so most names keep one value; its union is that value.
+        if value is not None:
+            for branch in rest:
+                if branch.get(key) is not value:
+                    break
+            else:
+                target[key] = value
+                continue
         target[key] = _union([branch[key] if key in branch else ScalarValue(UnknownArgument(key)) for branch in branches])
 
 
@@ -869,13 +882,13 @@ class GitForwarder:
 
 
 def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
-    """Nodes in one lexical scope, including nested definitions but not their bodies."""
-    yield node
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            yield child
-        else:
-            yield from _scope_nodes(child)
+    """Nodes in one lexical scope in source order, including nested definitions but not their bodies."""
+    pending = [node]
+    while pending:
+        part = pending.pop()
+        yield part
+        if part is node or not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            pending.extend(reversed(list(ast.iter_child_nodes(part))))
 
 
 def _git_forwarder(node: ast.FunctionDef | ast.AsyncFunctionDef) -> GitForwarder | None:
@@ -893,13 +906,16 @@ def _git_forwarder(node: ast.FunctionDef | ast.AsyncFunctionDef) -> GitForwarder
     return None
 
 
-def _local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """Collect names that shadow enclosing bindings throughout a function."""
+def _function_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple[str, ...], set[str]]:
+    """Read in one walk the global declarations in order and the names that shadow enclosing bindings."""
     names: set[str] = set()
     declarations: set[str] = set()
+    global_names: list[str] = []
     for part in _scope_nodes(node):
         if isinstance(part, (ast.Global, ast.Nonlocal)):
             declarations.update(part.names)
+            if isinstance(part, ast.Global):
+                global_names.extend(part.names)
         elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
             names.add(part.id)
         elif part is not node and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -914,7 +930,7 @@ def _local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
         names.add(node.args.vararg.arg)
     if node.args.kwarg is not None:
         names.add(node.args.kwarg.arg)
-    return names
+    return tuple(global_names), names
 
 
 @dataclass(frozen=True)
@@ -951,6 +967,9 @@ class PythonPolicy:
         self.final_executions: deque[tuple[DeferredFunction, FunctionExecution]] = deque()
         self.scopes: tuple[LexicalScopeSnapshot, ...] = ()
         self.scope_functions: list[DeferredFunction] = []
+        # A definition is read again for each branch and execution; its scope facts do not change.
+        self.forwarders: dict[ast.FunctionDef | ast.AsyncFunctionDef, GitForwarder | None] = {}
+        self.function_names: dict[ast.FunctionDef | ast.AsyncFunctionDef, tuple[tuple[str, ...], set[str]]] = {}
         # Verified public signature: copies.git(repo, *arguments) forwards
         # ["git", "-C", str(repo), *arguments]. Local definitions override it.
         self.standard_git: GitForwarder = GitForwarder(("repo",), "arguments", cast(ast.List,
@@ -1039,7 +1058,9 @@ class PythonPolicy:
         self.scopes = (*scopes[:-1], LexicalScopeSnapshot(scopes[-1].scope, bindings, helpers))
         for statement in statements:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                signature = _git_forwarder(statement)
+                if statement not in self.forwarders:
+                    self.forwarders[statement] = _git_forwarder(statement)
+                signature = self.forwarders[statement]
                 if statement not in self.deferred_functions:
                     self.deferred_functions[statement] = DeferredFunction(statement, self.scopes[-1].scope)
                 pending = self.deferred_functions[statement]
@@ -1121,14 +1142,15 @@ class PythonPolicy:
         self.scopes = execution.enclosing_scopes
         local = dict(self.scopes[-1].bindings)
         local_helpers = dict(self.scopes[-1].helpers)
-        for part in _scope_nodes(statement):
-            if isinstance(part, ast.Global):
-                for name in part.names:
-                    local[name] = module.bindings.get(name, ScalarValue(UnknownArgument(name)))
-                    _ = local_helpers.pop(name, None)
-                    if name in module.helpers:
-                        local_helpers[name] = module.helpers[name]
-        for name in _local_names(statement):
+        if statement not in self.function_names:
+            self.function_names[statement] = _function_names(statement)
+        declared, names = self.function_names[statement]
+        for name in declared:
+            local[name] = module.bindings.get(name, ScalarValue(UnknownArgument(name)))
+            _ = local_helpers.pop(name, None)
+            if name in module.helpers:
+                local_helpers[name] = module.helpers[name]
+        for name in names:
             local[name] = ScalarValue(UnknownArgument(name))
             _ = local_helpers.pop(name, None)
         if statement.args.vararg is not None:

@@ -1941,7 +1941,8 @@ class StaffTests(StaffCommandTestCase):
             result = subprocess.run(["ssh", "-o", "BatchMode=yes", "natedev",
                 "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
                 + "producer-creation read --name=Dwight --marker= --profile= --json"],
-                capture_output=True, text=True, check=True)
+                # The old caller also gave ssh no input. An open stdin keeps the fake ssh read from its end.
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, json.dumps(marker) + "\n")
 
     def test_new_caller_reads_a_marker_from_the_old_owner(self) -> None:

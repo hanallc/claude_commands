@@ -39,6 +39,7 @@ from scripts.buildlog import machine_facts, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -55,28 +56,14 @@ CHECKOUT = Path(__file__).resolve().parents[2]
 
 SSH_FIXTURE = '''import os
 from pathlib import Path
-import re
 import shlex
-import signal
-import socket
 import subprocess
 import sys
-import time
 
 host, command = sys.argv[-2:]
 connect_timeout = next(arg for arg in sys.argv if arg.startswith('ConnectTimeout='))
 if os.environ.get('FIXTURE_CHECK_SIDECAR'):
     assert 'BUILDLOG_PLACEMENT_SIDECAR' not in os.environ
-if host == 'fixture-mac':
-    environment = dict(os.environ, TMPDIR=str(Path(os.environ['FIXTURE_SSH_TRACE']).parent),
-                       FIXTURE_MAC_CONNECT_TIMEOUT=connect_timeout)
-    if 'bundle unbundle -' in command:
-        time.sleep(float(os.environ.get('FIXTURE_MAC_STREAM_DELAY', '0')))
-    mac_shell = os.environ.get('FIXTURE_MAC_SHELL', 'bash')
-    status = subprocess.call([mac_shell, '-c', command], env=environment)
-    if status == 254 and 'bundle unbundle -' in command and os.environ.get('FIXTURE_MASK_STREAM_STATUS'):
-        status = 0
-    sys.exit(status)
 assert host == 'fixture-guest'
 assert sys.argv[-4:-2] == ['-l', os.environ['FIXTURE_GUEST_USER']]
 shell = shlex.split(command)[-1]
@@ -111,6 +98,7 @@ if fault in ('reset', 'refused', 'denied'):
         print(errors[fault], file=sys.stderr)
     sys.exit(255)
 if fault == 'slow-connect':
+    import time
     timing = trace_path.with_name('connect-timing')
     timing.write_text(f"{os.environ['FIXTURE_MAC_CONNECT_TIMEOUT']} {connect_timeout} {time.monotonic()}\\n")
     time.sleep(7)
@@ -165,6 +153,7 @@ assert 'O_NOFOLLOW' in shell
 assert 'EPOCHREALTIME' not in shell
 outer_seconds = int(os.environ['FIXTURE_RUN_SECONDS']) + int(os.environ['FIXTURE_TRANSFER_SECONDS'])
 assert f'timeout --signal=KILL {outer_seconds} python3' in shell
+import re
 offset = re.search(r'^head -c ([0-9]+) [|] tar', shell, re.M)
 assert offset
 bootstrap_bytes = int(offset[1])
@@ -200,12 +189,9 @@ guest = subprocess.Popen(['bash', '-c', shell], stdin=guest_input,
 os.close(guest_input)
 os.close(link)
 if before_copy or lost_reply:
-    import selectors
-
-    with selectors.DefaultSelector() as ready:
-        ready.register(guest.stderr, selectors.EVENT_READ)
-        assert ready.select(3), 'The guest gave no start diagnostic.'
+    # A wait with a time limit here fails on a slow machine; the guest time limit ends a guest that writes nothing.
     first_line = guest.stderr.readline()
+    assert first_line, 'The guest gave no start diagnostic.'
     accepted = first_line.startswith(b'mac-linux command accepted ')
     if accepted:
         sys.stderr.buffer.write(first_line)
@@ -225,6 +211,7 @@ if before_copy:
     assert guest.stderr.readline() == b'fixture pause before take_copy\\n'
     record_bundle()
     if scenario == 'interrupted-before-copy':
+        import signal
         print('fixture local SSH is still active', file=sys.stderr, flush=True)
         signal.pause()
     os._exit(255)
@@ -237,6 +224,113 @@ if status == 0 and fault == 'reset-after-start':
     print(reset, file=sys.stderr)
     sys.exit(255)
 sys.exit(status)
+'''
+
+
+# Each SSH fixture hop runs in bash, as a shell starts in a few milliseconds. The natedev-to-Mac hop runs the
+# command in the Mac shell. A guest hop runs the plain identity, probe, arm, fence and cleanup stages with the
+# checks of SSH_FIXTURE. It goes on to SSH_FIXTURE for the run stage, for a stage with a fault list, and for a
+# scenario with its own guest path, before it writes the trace.
+SSH_MAC_HOP = '''#!/usr/bin/env bash
+host=${@: -2:1}
+command=${@: -1}
+fail() {
+    echo "fixture SSH: $1" >&2
+    exit 1
+}
+connect_timeout=
+for argument; do
+    if [[ $argument == ConnectTimeout=* ]]; then
+        connect_timeout=$argument
+        break
+    fi
+done
+[[ -n $connect_timeout ]] || fail 'no ConnectTimeout option'
+if [[ -n ${FIXTURE_CHECK_SIDECAR:-} && -n ${BUILDLOG_PLACEMENT_SIDECAR+set} ]]; then
+    fail "BUILDLOG_PLACEMENT_SIDECAR reached the $host hop"
+fi
+if [[ $host != fixture-mac ]]; then
+    sq="'" dq='"'
+    # shlex.quote writes each quote in the text as this group, so a command with another quote is not its form.
+    group=$sq$dq$sq$dq$sq
+    prefix="bash -c $sq"
+    shell=
+    if [[ $command == "$prefix"*"$sq" ]]; then
+        quoted=${command:${#prefix}:${#command}-${#prefix}-1}
+        rest=${quoted//"$group"/}
+        [[ $rest == *"$sq"* ]] || shell=${quoted//"$group"/"$sq"}
+    fi
+    identity=
+    [[ $shell == *"printf 'checkout %s %s"* ]] && identity=1
+    stage=run
+    if [[ $shell == *'prove_end()'* ]]; then
+        stage=cleanup
+    elif [[ $shell == *'full_suffix, window, lock_name, descriptor = sys.argv[1:]'* ]]; then
+        stage=arm
+        [[ $shell == *' recover mac-linux-armed mac-linux-cancel '* ]] && stage=fence
+    elif [[ -n $shell && $shell != *'bundle unbundle -'* ]]; then
+        stage=probe
+    fi
+    case $stage in
+        probe) to_fixture=${FIXTURE_SSH_PROBE+set} ;;
+        arm) to_fixture=${FIXTURE_SSH_ARM+set} ;;
+        fence) to_fixture=${FIXTURE_SSH_FENCE+set} ;;
+        cleanup) to_fixture=${FIXTURE_SSH_CLEANUP+set} ;;
+        *) to_fixture=set ;;
+    esac
+    case $FIXTURE_GUEST_RESULT in
+        offline | main-probe-failure | missing-arm-ack | disconnect-before-copy | interrupted-before-copy)
+            to_fixture=set ;;
+    esac
+    if [[ -n $to_fixture ]]; then
+        exec __PYTHON__ -I -S -B __GUEST_HOP__ "$@"
+    fi
+    [[ $host == fixture-guest ]] || fail "the guest host is $host"
+    (( $# >= 4 )) && [[ ${@: -4:1} == -l && ${@: -3:1} == "$FIXTURE_GUEST_USER" ]] || fail 'no -l FIXTURE_GUEST_USER'
+    [[ $shell == *'checkout="$HOME/.claude"'* ]] || fail 'the guest shell sets no checkout="$HOME/.claude"'
+    others=${shell//'$HOME'/}
+    (( ${#shell} - ${#others} == 5 )) || fail 'the guest shell does not name $HOME once'
+    if [[ -z $identity ]]; then
+        echo "$stage" >> "$FIXTURE_SSH_TRACE" || exit 1
+    fi
+    export HOME=$FIXTURE_GUEST_HOME
+    if [[ -n ${FIXTURE_GUEST_PATH+set} ]]; then
+        export PATH=$FIXTURE_GUEST_PATH
+    fi
+    if [[ -n ${FIXTURE_GUEST_MACHINE+set} ]]; then
+        # The machine id goes into the shell as shlex.quote writes it.
+        machine=$FIXTURE_GUEST_MACHINE
+        if [[ -z $machine || $machine == *[!A-Za-z0-9_@%+=:,./-]* ]]; then
+            machine=$sq${machine//"$sq"/"$group"}$sq
+        fi
+        shell=${shell//'cat /etc/machine-id'/"printf %s $machine"}
+    fi
+    if [[ -z $identity && $stage == probe ]]; then
+        [[ $shell != *mkdir* ]] || fail 'a probe makes a directory'
+        if [[ -n ${FIXTURE_PROBED_MAIN+set} ]]; then
+            printf '%s\\n' "$FIXTURE_PROBED_MAIN"
+            exit 0
+        fi
+    fi
+    # The guest shell stays a child, as with SSH_FIXTURE.
+    bash -c "$shell" < /dev/null
+    exit "$?"
+fi
+export TMPDIR="${FIXTURE_SSH_TRACE%/*}" FIXTURE_MAC_CONNECT_TIMEOUT="$connect_timeout"
+stream=
+if [[ $command == *'bundle unbundle -'* ]]; then
+    stream=1
+    if [[ -n ${FIXTURE_MAC_STREAM_DELAY:-} ]]; then
+        sleep "$FIXTURE_MAC_STREAM_DELAY"
+    fi
+fi
+# The Mac shell stays a child, as on a real link, so a kill of this hop does not end the Mac command.
+"${FIXTURE_MAC_SHELL:-bash}" -c "$command"
+status=$?
+if [[ -n $stream && -n ${FIXTURE_MASK_STREAM_STATUS:-} && $status == 254 ]]; then
+    status=0
+fi
+exit "$status"
 '''
 
 
@@ -1017,6 +1111,7 @@ FIXTURE_CLAIM = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + '
 
 class MacLinuxRouteTests(unittest.TestCase):
     bootstrap_cache: ClassVar[Path]
+    dataclass_cache: ClassVar[Path]
     root: Path = Path()
     guest_home: Path = Path()
     trace: Path = Path()
@@ -1035,11 +1130,13 @@ class MacLinuxRouteTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         cls.bootstrap_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-bytecode-'))).resolve()
+        cls.dataclass_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-dataclass-'))).resolve()
         _ = subprocess.run(
             [sys.executable, '-I', '-X', f'pycache_prefix={cls.bootstrap_cache}', '-c',
              'import sys\n'
              + 'sys.path.insert(0, sys.argv[1])\n'
              + 'from scripts.aws_target import gate_box, ledger\n'
+             + 'from scripts.lib.python_startup import sitecustomize\n'
              + 'from scripts.build_targets import mac_linux\n'
              + 'from scripts.copies import copies\n'
              + 'from scripts.production import gate_modules, gate_routes\n'
@@ -1059,11 +1156,17 @@ class MacLinuxRouteTests(unittest.TestCase):
         account = pwd.getpwuid(os.getuid()).pw_name
         binaries = self.root / 'bin'
         binaries.mkdir()
-        self.executable(binaries / 'ssh', f'#!{sys.executable} -B\n' + SSH_FIXTURE)
+        guest_hop = self.root / 'ssh-guest-hop.py'
+        _ = guest_hop.write_text(SSH_FIXTURE, encoding='utf-8')
+        self.executable(binaries / 'ssh', SSH_MAC_HOP.replace('__PYTHON__', shlex.quote(sys.executable))
+                        .replace('__GUEST_HOP__', shlex.quote(str(guest_hop))))
         self.executable(binaries / 'bwrap', f'#!{sys.executable} -B\n' + BWRAP_FIXTURE)
         (binaries / 'chromium').symlink_to(sys.executable)
         self.executable(binaries / 'basedpyright', f'#!{sys.executable} -B\n' + TYPE_CHECK_FIXTURE)
         (binaries / 'uv').symlink_to(sys.executable)
+        # The real dbus-run-session starts a bus daemon for each gate; test_valid_guest_reply_uses_completed_run_once
+        # keeps the real one.
+        self.executable(binaries / 'dbus-run-session', '#!/bin/sh\n[ "$1" = -- ] && shift\nexec "$@"\n')
         config = self.root / 'config'
         config.mkdir()
         self.registry = config / 'build_targets.conf'
@@ -1143,7 +1246,11 @@ if [[ "$1" == "-X" ]]; then
 fi
 """
         self.executable(self.repo / 'scripts/lib/py', shim
-                        + f'cd {package_root}\nexport PYTHONPATH={package_root}\n'
+                        # The startup hook gives each guest start the dataclass code cache, as scripts/lib/py does.
+                        # The guest run shell turns the cache off; the fixture guest uses a cache of this class.
+                        + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
+                        + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
+                        + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(self.dataclass_cache))}\n'
                         + f'exec {shlex.quote(sys.executable)} -B "${{options[@]}}" -X {cache_option}'
                         + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
         _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
@@ -1414,6 +1521,7 @@ fi
         self.assertEqual(errors.getvalue(), 'Mac Linux guest completion report failed: no answer in 1 s\n')
 
     def test_valid_guest_reply_uses_completed_run_once(self) -> None:
+        (self.root / 'bin/dbus-run-session').unlink()
         with patch.object(mac_linux, 'completed_run', wraps=mac_linux.completed_run) as validate:
             result = self.route()
         assert isinstance(result, GateRun), result
@@ -2465,6 +2573,29 @@ fi
         result = self.run_guest_stream(program, sidecar)
         self.assertEqual((result.stdout, result.stderr), (b'reply\n', diagnostics))
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 3))
+
+    def test_guest_use_record_reaches_the_remote_use_file_and_not_the_reply(self) -> None:
+        from scripts.build_queue import remote_use
+
+        sidecar = self.root / 'placement.cgroup'
+        records: tuple[object, ...] = ({'use': {'vcpus': 8, 'used': 3 << 30, 'pid': 4242}},
+                                       'Runner: 2 modules, whole machine, 8 CPUs',
+                                       {'use': {'vcpus': 8, 'used': None, 'pid': 4242}})
+        stream = '\n'.join(mac_linux.GUEST_PROGRESS + json.dumps(record) for record in records)
+        start = mac_linux.run_start_line('stream-attempt')
+        program = f'import sys; print({start!r}, file=sys.stderr); print({stream!r}); print("reply")'
+        with patch.object(mac_linux, 'time', return_value=50.0):
+            result = self.run_guest_stream(program, sidecar)
+        self.assertEqual(result.stdout, b'reply\n')
+        self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 2))
+        self.assertEqual(remote_use.read(sidecar), remote_use.RemoteUse(8, remote_use.UnknownUse(), 4242, 50.0))
+
+    def test_guest_use_is_total_minus_available_memory(self) -> None:
+        meminfo = 'MemTotal:       16000 kB\nMemFree:  1000 kB\nMemAvailable:    6000 kB\n'
+        with patch.object(Path, 'read_text', return_value=meminfo):
+            self.assertEqual(mac_linux.guest_used_bytes(), 10000 * 1024)
+        with patch.object(Path, 'read_text', return_value='MemTotal: 16000 kB\n'):
+            self.assertIsNone(mac_linux.guest_used_bytes())
 
     def test_guest_progress_parses_each_record_once(self) -> None:
         from scripts.aws_target import cloud_gate
@@ -3724,7 +3855,9 @@ with (patch.object(conf, 'read', read_config),
         helper = Path(process_group.__file__)
         read_text = Path.read_text
         now = 0.0
-        started = time.monotonic()
+        # A whole-second start keeps each clock sum exact; near a power of two, started + 2.25 can round
+        # and leave a connect budget just under one second.
+        started = float(int(time.monotonic()))
 
         def read_with_delay(path: Path, **options: str | None) -> str:
             nonlocal now

@@ -912,6 +912,7 @@ Promotion without tests uses natedev.
 When a passing AWS gate requests type checks, natedev runs those checks.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `cloud_gate_slots`.
+The AWS limit of the Builds page counts these slots.
 The route checks `enabled` in `cloud_gate.conf` before it reads deployment state.
 The worker checks both switches before it sends a launch request.
 
@@ -1000,7 +1001,13 @@ Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` fr
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
 The gate box gets `packages` from `config/cloud_gate.conf` at the deployment host's locked nixpkgs revision.
-The list includes bubblewrap.
+The list includes bubblewrap, and the packages that the natedev tests need: noto-fonts and hack-font for the page width checks, imagemagick for `magick`, and firefox.
+The user approved these four packages on 2026-11-28: "add the fonts, the image tool and firefox to  the tools of the aws machine if it needs them".
+The box has no fonts of its own, so the boot script writes `fonts.conf` with the `share/fonts` folder of each pinned package and includes `/etc/fonts/fonts.conf`.
+`FONTCONFIG_FILE` names that file for `gate-trial`.
+The boot script links each pinned tool into the system profile `/run/current-system/sw/bin`, and that folder comes first on the `gate-trial` PATH.
+So tools and `sys.executable` have the natedev paths, as the test fixtures expect.
+The boot script also makes `/build` (root:users 1775) and `/session` (gate-trial:users 755), the natedev folder layout.
 Before `guest.py` starts, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
 Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.

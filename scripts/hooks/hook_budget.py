@@ -55,6 +55,13 @@ def _exit_hook_process(run: Callable[[], int]) -> NoReturn:
             os._exit(status)
 
 
+def _fork() -> int:
+    # A child copies the unwritten stream buffers, and its exit writes them. Write them once, first.
+    _ = sys.stdout.flush()
+    _ = sys.stderr.flush()
+    return os.fork()
+
+
 def _signal_worker(pid: int) -> None:
     # Stop the worker even if it has yet to create its process group.
     with suppress(ProcessLookupError):
@@ -95,7 +102,7 @@ def _supervise_hook(work: Callable[[], None], owner: BinaryIO, deadline: float, 
     _ = os.setsid()
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as completion, os.fdopen(writer, "wb") as running:
-        pid = os.fork()
+        pid = _fork()
         if pid == 0:
             owner.close()
             completion.close()
@@ -120,7 +127,7 @@ def run_hook_with_budget(work: Callable[[], None]) -> None:
     deadline = time.monotonic() + budget
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as owner, os.fdopen(writer, "wb") as owned:
-        pid = os.fork()
+        pid = _fork()
         if pid == 0:
             owned.close()
             _exit_hook_process(lambda: _supervise_hook(work, owner, deadline, budget))

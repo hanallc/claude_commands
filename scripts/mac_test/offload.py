@@ -40,7 +40,7 @@ from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_protocol
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state
-from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, WaitClaimCheck, claim_worktree_path
+from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, ClaimReleaseDeadline, WaitClaimCheck, claim_worktree_path
 from scripts.mac_test.claim_state import pending_start_key as pending_start_key
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records as records, placement
@@ -989,16 +989,6 @@ class CommandTimeLimit:
     """Maximum seconds allowed for one child command."""
 
     seconds: float
-
-
-@dataclass(frozen=True)
-class ClaimReleaseDeadline:
-    """The monotonic deadline for the release helper and its SSH work."""
-
-    expires_at: float
-
-    def remaining(self) -> float:
-        return max(0.0, self.expires_at - time.monotonic())
 
 
 class NoCommandTimeLimit:
@@ -2088,6 +2078,30 @@ def release_claim(
         pending_start_path(target, identity, scope_key=controller.claim_scope_key).unlink(missing_ok=True)
         return ClaimReleaseConfirmed()
     return ClaimReleaseUnconfirmed("the provider did not confirm exact release")
+
+
+def give_back_claim(controller: ProcessController, target: str = "") -> None:
+    """Give a taken-over claim back to its ended owner when this cleanup cannot end it.
+
+    The claim then shows an ended owner, so the watcher rechecks the Mac each pass.
+    """
+    identity = controller.claim_identity
+    if not isinstance(controller.pending, SettledDispatchOperations) or isinstance(identity, claim_state.NoClaimIdentity):
+        return
+    result = controller.capture([
+        str(Path(__file__).resolve().parents[1] / "lib/py"),
+        str(Path(__file__).with_name("mac_test.py")),
+        "give-back",
+        "--pid", str(os.getpid()),
+        "--claim-id", identity.claim_id,
+        "--episode", identity.episode,
+        "--attempt", identity.attempt,
+        *(["--target", target] if target else []),
+    ])
+    if isinstance(result, CommandOutput) and result.status == 0:
+        controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
+    elif isinstance(result, CommandOutput):
+        print(result.stderr.strip() or f"give-back exited {result.status}", file=sys.stderr)
 
 
 def save_lost_native_fence(controller: ProcessController, target: str) -> bool:
@@ -4217,12 +4231,15 @@ def cleanup_taken_over_claim(controller: ProcessController, config: OffloadConfi
     report_leftover_check(checked, request)
     if isinstance(checked, LeftoverCheckFailed):
         write_backoff(time.time() + config.unreachable_backoff_s, request.target)
+        give_back_claim(controller, request.target)
         return declined("unreachable", started)
     if isinstance(checked, LeftoversRemain) or isinstance(controller.pending, PendingStartOperation):
         controller.attempt_evidence.cleanup = "unconfirmed"
+        give_back_claim(controller, request.target)
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
     released = release_claim(controller, request.target)
     if isinstance(released, ClaimReleaseUnconfirmed):
+        give_back_claim(controller, request.target)
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
     return released
 
@@ -4288,6 +4305,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     request = replace(request, admission=UnclaimedMacRun())
     if isinstance(claim, (TakenOverMacClaim, TakeoverHostUnreadable)):
         if not cleanup_takeover:
+            give_back_claim(controller, request.target)
             return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
         lease.close()
         if isinstance(claim, TakenOverMacClaim):

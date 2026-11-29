@@ -108,6 +108,7 @@ class RegistrationFixture(unittest.TestCase):
         cls.command_snapshot = cls.fixture_root.with_name("command")
         builder = cls()
         try:
+            _ = builder.enterContext(mock.patch.object(os, "fsync", return_value=None))
             builder.bind_fixture(cls.fixture_root)
             builder.build_fixture()
             if cls.needs_command_copy:
@@ -119,6 +120,8 @@ class RegistrationFixture(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
         self.enterContext(accepting_console_text())
         self.addCleanup(shutil.rmtree, self.fixture_root)
         _ = shutil.copytree(self.fixture_snapshot, self.fixture_root)

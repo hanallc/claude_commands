@@ -27,6 +27,8 @@ from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.rename_unit_test_support import FolderRenameFixture, FolderSessionFixture
 from scripts.production.rename_rerun_test_support import file_versions, saved_fixture
+# RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
+from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders
@@ -2093,8 +2095,6 @@ class FolderMoveReviewTests(FolderRenameFixture):
         self.assertEqual((backend.starts, backend.stops), ([], []))
 
     def test_f009_pending_move_refuses_another_worktree_on_the_requested_branch(self) -> None:
-        from scripts.production.rename_test_support import RenameDisplays
-
         _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
         renamed = self.owner
         _ = self.git("worktree", "remove", "--force", "--force", str(self.source))
@@ -2116,8 +2116,6 @@ class FolderMoveReviewTests(FolderRenameFixture):
         self.assertEqual(displays.commands, [])
 
     def test_f019_folder_move_and_rename_recover_as_distinct_pending_operations(self) -> None:
-        from scripts.production.rename_test_support import RenameDisplays
-
         for operation in ("folder", "rename"):
             with self.subTest(operation=operation), saved_fixture(self.root) as restore, ExitStack() as recovery:
                 _ = recovery.callback(restore)

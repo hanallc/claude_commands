@@ -179,7 +179,7 @@ class ClientTests(unittest.TestCase):
 
     def test_placement_status_cli_reads_current_closed_and_unknown_over_the_socket(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -210,7 +210,7 @@ class ClientTests(unittest.TestCase):
 
     def test_launch_permission_cli_reads_available_consumed_not_started_and_unknown(self) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -3023,7 +3023,7 @@ class ClientTests(unittest.TestCase):
 
     def test_placement_control_waits_for_slow_answers_after_a_memory_handoff(self) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, adopt_assignment, assignment_for, consume_permission, placement_request, publish_candidate,
         )
 
@@ -3799,7 +3799,7 @@ class ClientTests(unittest.TestCase):
 
     def test_local_placement_diagnostics_precede_request(self) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import local_candidate, placement_request
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
 
         for failure in (BrokenPipeError("diagnostic output closed"), KeyboardInterrupt("write interrupted"), None):
             with self.subTest(failure=failure), AdmissionFixture() as fixture:

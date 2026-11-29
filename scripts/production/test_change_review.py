@@ -3640,7 +3640,8 @@ class CommitTest(unittest.TestCase):
         log = self.repo.parent / "index-leases"
         binary = shutil.which("git")
         assert binary is not None
-        write_python_tool(tools / "git", """import fcntl, os, sys
+        lease_check = tools / "git-index-lease"
+        write_python_tool(lease_check, """import fcntl, os, sys
 from pathlib import Path
 from scripts.lib import build_folders
 index = os.environ.get("GIT_INDEX_FILE", "")
@@ -3660,6 +3661,11 @@ if index and Path(index).parent.name.startswith("change-review-index"):
         output.write(build_folders.build_folder_state(folder) + "\\n")
 os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
 """)
+        # Only a call with a review index can need the lease check, so the other git calls start no Python process.
+        stand_in = tools / "git"
+        _ = stand_in.write_text('#!/bin/bash\n[[ "${GIT_INDEX_FILE-}" == *change-review-index* ]] && '
+                                + f'exec {shlex.quote(str(lease_check))} "$@"\nexec {shlex.quote(binary)} "$@"\n')
+        stand_in.chmod(0o755)
         self.enterContext(mock.patch.dict(os.environ, {
             "TMPDIR": str(self.repo.parent), "PATH": str(tools) + os.pathsep + os.environ.get("PATH", ""),
         }))

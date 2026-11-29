@@ -124,6 +124,13 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
                                "humanTurn": True, "commandMode": "prompt", "timestamp": "2026-11-27T17:47:57.687Z",
                                "source_uuid": "fixture-source", "delivery_id": "fixture-delivery", **attachment_fields}}
 
+    def queued_prompt(self, text: str, **attachment: object) -> dict[str, object]:
+        """Return the attachment row Claude Code writes for a prompt typed while the session works."""
+        return {"type": "attachment", "isSidechain": False, "timestamp": "2026-11-25T23:30:00-08:00",
+                "attachment": {"type": "queued_command", "prompt": text, "source_uuid": "fixture",
+                               "commandMode": "prompt", "origin": {"kind": "human"},
+                               "timestamp": "2026-11-25T23:30:00-08:00", "humanTurn": True, **attachment}}
+
     def transcript(self, *turns: dict[str, object]) -> Path:
         path = self.home / ".claude/projects/fixture/conversation.jsonl"
         return self.write(path, "".join(json.dumps(turn) + "\n" for turn in turns))
@@ -456,6 +463,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         for case, turn, quote, expected in (
             ("queued human", queued, queued_words, behavior_review.NateRequest),
             ("queued peer", {**queued, "origin": {"kind": "peer"}}, queued_words, behavior_review.NateSpecified),
+            ("typed during a turn", self.queued_prompt(queued_words), queued_words, behavior_review.NateRequest),
             ("lowercase after a period", self.typed_turn(sentences), "show the unassigned count.", behavior_review.NateRequest),
             ("lowercase after a question", self.typed_turn("is this clear? keep the row. next item."),
              "keep the row.", behavior_review.NateRequest),
@@ -595,13 +603,27 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("cross-session", {**typed, "origin": {"kind": "peer"}}),
             ("hook", {**typed, "promptSource": "system"}),
             ("forwarded", {**typed, "turnOrigin": "forwarded"}),
-            ("paste", self.typed_turn(f"<pasted_content>{quote}</pasted_content>")),
+            ("paste", self.typed_turn(f"<pasted_content>\n{quote}\n</pasted_content>")),
             ("paste metadata", {**typed, "pastedContents": {"1": quote}}),
             ("missing provenance", {"type": "user", "timestamp": typed["timestamp"], "message": typed["message"]}),
             ("missing date", {**typed, "timestamp": ""}),
             ("missing quote", self.typed_turn("The move starts at once.")),
             ("sentence fragment", self.typed_turn("Do not move at once.")),
             ("abbreviation", self.typed_turn("Use no such instruction, e.g. Move at once.")),
+            ("attachment peer", {**self.queued_prompt(quote, origin={"kind": "peer"}, humanTurn=None), "isMeta": True}),
+            ("attachment peer with humanTurn", self.queued_prompt(quote, origin={"kind": "peer"})),
+            ("attachment task result", self.queued_prompt(quote, origin={"kind": "task-notification"},
+                                                          commandMode="task-notification")),
+            ("attachment without humanTurn", self.queued_prompt(quote, humanTurn=None)),
+            ("attachment humanTurn text", self.queued_prompt(quote, humanTurn="true")),
+            ("attachment meta", {**self.queued_prompt(quote), "isMeta": True}),
+            ("attachment sidechain", {**self.queued_prompt(quote), "isSidechain": True}),
+            ("attachment command mode", self.queued_prompt(quote, commandMode="bash")),
+            ("attachment extra field", self.queued_prompt(quote, sender="nate")),
+            ("attachment other type", self.queued_prompt(quote, type="edited_text_file")),
+            ("attachment paste", self.queued_prompt(f"<pasted_content>\n{quote}\n</pasted_content>")),
+            ("attachment missing date", {**self.queued_prompt(quote), "timestamp": ""}),
+            ("attachment prompt parts", self.queued_prompt(quote, prompt=[{"type": "text", "text": quote}])),
         ):
             with self.subTest(case=case):
                 source = self.transcript(turn)
