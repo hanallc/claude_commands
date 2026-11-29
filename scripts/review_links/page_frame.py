@@ -1639,7 +1639,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed){
+function holdCard(card,changed,{hideDuringUndo=true}={}){
  let held=false,motion;
  function setHeld(value){
   if(held===value) return false;
@@ -1655,7 +1655,7 @@ function holdCard(card,changed){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,()=>setHeld(true),id),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
   restore:()=>setHeld(false),
  };
 }

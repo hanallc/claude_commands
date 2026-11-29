@@ -724,11 +724,14 @@ The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
-It checks the pinned process before SIGSTOP and again before SIGKILL.
-One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
+It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
+It sends SIGKILL to each verified process.
+One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
