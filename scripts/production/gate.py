@@ -1231,12 +1231,12 @@ def save_measures(path: Path, measures: dict[str, float] | dict[str, list[float]
             temporary.unlink(missing_ok=True)
 
 
-def reap_gate_job(job: RunningGateJob) -> None:
+def reap_gate_job(job: RunningGateJob, *, block: bool = False) -> None:
     """Collect the leader's status and CPU once, including children it waited for."""
     if job.process.returncode is not None:
         return
     with cancellation.defer_cleanup_signals():
-        pid, status, usage = os.wait4(job.process.pid, os.WNOHANG)
+        pid, status, usage = os.wait4(job.process.pid, 0 if block else os.WNOHANG)
         if pid:
             job.process.returncode = os.waitstatus_to_exitcode(status)
             job.cpu_seconds = usage.ru_utime + usage.ru_stime
