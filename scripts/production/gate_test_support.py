@@ -474,6 +474,32 @@ class MergeGateFixture(unittest.TestCase):
             snapshot = self.fixture_snapshot / str(len(self.fixture_seeds))
             _ = shutil.copytree(self.fixture_root, snapshot)
             seal_runtime(snapshot)
+            import hashlib
+
+            def tools_digest() -> str:
+                digest = hashlib.sha256()
+                for folder, folders, files in sorted(os.walk(snapshot / "tools")):
+                    folders.sort()
+                    for name in sorted(files):
+                        path = os.path.join(folder, name)
+                        info = os.lstat(path)
+                        digest.update(f"{os.path.relpath(path, snapshot)} {info.st_mode:o}\n".encode())
+                        if stat.S_ISLNK(info.st_mode):
+                            digest.update(os.readlink(path).encode())
+                        else:
+                            with open(path, "rb") as stream:
+                                digest.update(stream.read())
+                return digest.hexdigest()
+
+            before = tools_digest()
+
+            def record_digest() -> None:
+                row = {"class": type(self).__qualname__, "module": type(self).__module__,
+                       "seed": str(snapshot), "before": before, "after": tools_digest()}
+                with (Path(__file__).resolve().parents[2] / "gtt-digest.jsonl").open("a") as stream:
+                    _ = stream.write(json.dumps(row) + "\n")
+
+            type(self).addClassCleanup(record_digest)
             self.fixture_seeds[folders] = GateFixtureSeed(snapshot, self.base, self.checkpoint)
         else:
             # Git worktree metadata has absolute paths. Each copy must return
