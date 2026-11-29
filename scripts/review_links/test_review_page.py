@@ -888,7 +888,7 @@ window.fetch=(url,options)=>{
   const end=performance.now()+8000;
   while((content.dataset.version!==empty.version || !findDraft()?.closest('section')?.textContent.includes(reason))
    && performance.now()<end)
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   const draft=findDraft();
   if(form.isConnected || content.dataset.version!==empty.version || !draft?.getClientRects().length ||
    !draft.readOnly || draft.value!==words ||
@@ -998,7 +998,6 @@ window.fetch=(url,options)=>{
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const requests=[],filings=[];
  window.fetch=(url,options)=>{
   if(url===reviewSaveFailurePath)
@@ -1021,7 +1020,7 @@ window.fetch=(url,options)=>{
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
-  await paint();
+  await nextFrame(2);
   const cardKey=CARD_KEY;
   const card=cardKey ? row(cardKey) : content.querySelector('[data-list-item][data-type="response"]');
   const key=card.dataset.key,form=await open(card);
@@ -1255,18 +1254,18 @@ window.fetch=(url,options)=>{
   reviewSaveReports.add(other,{body:new URLSearchParams({row:key,failure_attempt:other})});
   const replacement=pending.get(attempt);
   original.reply(Response.json({}, {status:403}));
-  await paint();
+  await nextFrame(2);
   check(pending.get(attempt)===replacement,'The older 403 leaves the replacement report queued.');
   checks.find(check=>check.body===body).reply(Response.json({}, {status:400}));
   checks.find(check=>check.body.get('failure_attempt')===other).reply(Response.json({outcome:'pending'},{status:202}));
-  await paint();
+  await nextFrame(2);
   check(!pending.has(attempt) && pending.has(other),'Remove the terminal report and keep the pending report.');
   for(const [id,callback] of [...timers]){timers.delete(id);callback();}
-  await paint();
+  await nextFrame(2);
   checks.at(-1).reply(Response.json({outcome:'undone'}));
-  await paint();
+  await nextFrame(2);
   window.dispatchEvent(new Event('online'));
-  await paint();
+  await nextFrame(2);
   check(checks.filter(check=>check.body.get('failure_attempt')===attempt).length===2,
    'Timer expiry and reconnect do not retry either terminal report.');
   check(checks.filter(check=>check.body.get('failure_attempt')===other).length===2,'The other report retries on time.');
@@ -1565,13 +1564,13 @@ function installCardTransport(view){
   entry(key).querySelector('button').click();
   await until(()=>requests.length===2,'The list did not retry.');
   const start=scrollY;
-  scrollBy(0,innerHeight+80);await paint();
+  scrollBy(0,innerHeight+80);await nextFrame(2);
   check(scrollY-start>=innerHeight,'The page scrolls a viewport during the retry.');
   const other=[...content.querySelectorAll('[data-list-item][data-type="change"]')]
    .find(item=>item.getBoundingClientRect().top>200 && item.getBoundingClientRect().top<400);
   await open(other);
   await until(()=>row(key) || !content.querySelector('[data-record-motion]'),'The pending card did not settle.');
-  scrollTo(0,start);await paint();
+  scrollTo(0,start);await nextFrame(2);
   await until(()=>row(key)?.querySelector('.list-toggle'),'The pending card did not return.');
   const reopened=await open(row(key));
   check(recordIsOpen(row(key)) && reopened.elements.feedback.value===words,'The reopened card shows the words.');
@@ -1878,7 +1877,6 @@ function installCardTransport(view){
 (async()=>{
  const {realFetch:fetchPage,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const words='Use the compact layout on narrow screens.\nKeep the wide layout on desktop.';
  const refusal='this item changed while Review was open.',laterRefusal='The item changed again.';
  const indexData=JSON.parse(content.querySelector('[data-review-index]').textContent);
@@ -1909,7 +1907,7 @@ function installCardTransport(view){
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
-  await paint();
+  await nextFrame(2);
   check(area?.hidden,'The count starts hidden.');
   const sort=content.querySelector('[data-sort="1"]');
   sort.click();
@@ -1921,7 +1919,7 @@ function installCardTransport(view){
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>posts.length===1,'Got it did not submit.');
-  scrollTo(0,1250);await paint();
+  scrollTo(0,1250);await nextFrame(2);
   const other=[...content.querySelectorAll('[data-list-item][data-type="change"]')]
    .find(row=>row.getBoundingClientRect().top>200 && row.getBoundingClientRect().top<400);
   other.querySelector('.list-toggle').click();
@@ -1990,11 +1988,10 @@ function installCardTransport(view){
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],host=top.document;
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
   host.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
-  await paint();
+  await nextFrame(2);
   const response=document.querySelector('[data-list-item][data-type="response"]');
   response.querySelector('.list-toggle').click();
   const form=await readyReviewCard(response);
@@ -2002,11 +1999,11 @@ function installCardTransport(view){
   form.requestSubmit(form.querySelector('[value="question"]'));
   const stack=()=>host.querySelector('[data-send-undo-stack]');
   await until(()=>stack()?.querySelector('button'),'Undo did not show.');
-  await paint();
+  await nextFrame(2);
   const undo=stack().querySelector('button'),before=stack().getBoundingClientRect();
   const toggle=document.querySelector('[data-review-draft-toggle]');
   if(!toggle?.getClientRects().length) throw new Error('The Not saved button is missing.');
-  toggle.click();await paint();
+  toggle.click();await nextFrame(2);
   const area=toggle.parentElement.getBoundingClientRect(),after=stack().getBoundingClientRect();
   check(stack().parentElement===host.body && area.bottom<=after.top &&
    area.right>after.left && Math.abs(area.right-document.documentElement.clientWidth+16)<1 &&
@@ -9346,7 +9343,7 @@ window.fetch=async(url,options={})=>{
   const search=document.querySelector('#list-search');
   search.value=bug.dataset.number;
   search.dispatchEvent(new Event('input',{bubbles:true}));
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
   if(visible().length!==1 || visible()[0].dataset.key!==bug.dataset.key)
    failures.push('An ID search finds the legacy Bug row.');
  }
@@ -9889,13 +9886,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  check(redraws===1,'The deferred redraw runs once after the fade.');
  observer.disconnect();
  const bottomFade=async words=>{
-  scrollTo(0,document.scrollingElement.scrollHeight);await frame();
+  scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   const last=rows().at(-1),lastForm=await openCard(last);
   lastForm.elements.feedback.value=words;
-  scrollTo(0,document.scrollingElement.scrollHeight);await frame();
+  scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   send(lastForm);
   const key=motionKey(last),clip=copy(key),exit=clip.getAnimations()[0];
-  scrollTo(0,document.scrollingElement.scrollHeight);await frame();
+  scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   const bottom=scrollY,position=top(clip);
   check(near(bottom,document.scrollingElement.scrollHeight-innerHeight),'The paused fade is at the page bottom.');
   return {key,exit,stays:()=>near(top(clip),position) && scrollY===bottom};
@@ -9904,16 +9901,16 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const first=await bottomFade(words),notice=document.querySelector('[data-review-notice]');
  const draft=()=>document.querySelector('[data-unsaved-review-key="'+CSS.escape(first.key)+'"]');
  showReviewDraftNotice(first.key,notice);
- await frame();
+ await nextFrame(2);
  check(!draft() && first.stays(),'Inserting a draft copy waits until the fade ends.');
- first.exit.finish();await first.exit.finished;await frame();
+ first.exit.finish();await first.exit.finished;await nextFrame(2);
  check(draft()?.previousElementSibling===notice && draft().querySelector('textarea').value===words,
   'The draft copy shows after the Review notice when the fade ends.');
  const second=await bottomFade('');
  hideReviewDraftNotice(first.key);
- await frame();
+ await nextFrame(2);
  check(draft() && second.stays(),'Removing a draft copy waits until the fade ends.');
- second.exit.finish();await second.exit.finished;await frame();
+ second.exit.finish();await second.exit.finished;await nextFrame(2);
  check(!draft(),'The draft copy disappears after the fade.');
 """)
 
