@@ -164,7 +164,7 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
 
 def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, ...]:
     """Report unavailable placement as a blocked checkpoint."""
-    # Each promotion.py start imports this module; first_step adds about 0.06 CPU s (cache on).
+    # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
         return gate_targets(command, folder)

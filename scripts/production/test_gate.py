@@ -37,7 +37,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, scratch
+from scripts.lib import build_folders, conf, process_group, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
@@ -90,6 +90,43 @@ class GateModuleOwnerTests(unittest.TestCase):
             child = cast(dict[str, str], start.call_args.kwargs["env"])
         self.assertEqual(child["PATH"], os.defpath)
         self.assertFalse(child.keys() & (environment.keys() - {"PATH"}))
+
+
+# A tree of five processes: this Python, a child that one of its threads starts, and a shell with two children.
+PROCESS_TREE_FIXTURE = """
+import subprocess, sys, threading, time
+started = threading.Event()
+def worker():
+    _ = subprocess.Popen(["sleep", "60"])
+    started.set()
+    time.sleep(60)
+threading.Thread(target=worker, daemon=True).start()
+_ = started.wait(60)
+_ = subprocess.Popen(["sh", "-c", 'sleep 60 & sleep 60 & : > "$1"; wait', "sh", sys.argv[1]])
+time.sleep(60)
+"""
+
+
+@unittest.skipUnless(Path("/proc/self/task").is_dir(), "The process tree reads /proc")
+class GateProcessTreeTests(unittest.TestCase):
+    def test_the_children_walk_finds_the_same_tree_as_the_full_scan(self) -> None:
+        self.assertTrue(gate._children_files_exist())  # pyright: ignore[reportPrivateUsage]
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "ready"
+            fixture = subprocess.Popen([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)], start_new_session=True)
+            try:
+                wait_until(lambda: ready.exists() or fixture.poll() is not None, Path(temporary), processes=(fixture,))
+                self.assertIsNone(fixture.poll())
+                roots = {os.getpid(), fixture.pid}
+                walked = gate.process_tree(roots)
+                with mock.patch.object(gate, "_children_files_exist", return_value=False):
+                    scanned = gate.process_tree(roots)
+                self.assertEqual(walked, scanned)
+                self.assertEqual(len(walked[fixture.pid]), 5)
+                self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
+                self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
+            finally:
+                process_group.stop_process_group(fixture)
 
 
 class GateBytecodeTests(unittest.TestCase):
