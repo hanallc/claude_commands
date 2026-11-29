@@ -2268,6 +2268,26 @@ class TheListTests(unittest.TestCase):
                              (0, "", ""))
             self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
 
+    def test_legacy_park_receipt_reads_an_older_answer(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WORKING})
+        until = START + timedelta(days=1)
+        _ = the_list.park(MORTY.id, item.id, until, source="nate")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask", "question", "Is it ready?"), status)
+        with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
+            self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Yes.")[0], 0)
+        self.assertEqual(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)), {"Q1"})
+
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        receipt = {"time": (START + timedelta(minutes=2)).isoformat(), "source": the_list.PAGE_SOURCE,
+                   "receipt": {"request": "park-again", "action": "park", "words": "Parked until tomorrow."}}
+        with path.open("a", encoding="utf-8") as log:
+            _ = log.write(f"\n- {json.dumps(receipt)}\n")
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_park_receipt(saved, "park-again"))
+        self.assertEqual(saved.parked_until, until)
+        self.assertEqual(the_list.unread_answer_ids(saved), set())
+
     def test_delivery_does_not_clear_a_saved_date(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         date = "2026-11-17"
