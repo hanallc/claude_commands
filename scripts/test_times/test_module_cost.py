@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -983,6 +984,29 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         light_row = next(line for line in commands if str(light) in line)
         self.assertGreater(float(commands[0].split()[-1]), float(light_row.split()[-1]))
         self.assertRegex(commands[-1], r"^unassigned [+-]\d+\.\d+ CPU s$")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux is required")
+    def test_counts_leave_out_only_the_exact_direct_scope_check(self) -> None:
+        # The exact sitecustomize deadline check is left out; a busctl call with other arguments stays in the counts.
+        scope = "/org/freedesktop/systemd1/unit/claude_2ddirect_2dtest_2d" + "0" * 32 + "_2escope"
+        check = [*module_cost.SCOPE_CHECK_START, scope, *module_cost.SCOPE_CHECK_END]
+        other = [*check[:-1], "Result"]
+        program = shutil.which("true")
+        assert program is not None
+        _ = adopt_descendants()
+        counts: list[task_cpu.TaskCPU] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            for calls in ([check, other], [other]):
+                script = tree / "calls.py"
+                _ = script.write_text("import subprocess\n" + "".join(
+                    f"subprocess.run({call!r}, executable={program!r}, check=False)\n" for call in calls))
+                counts.append(task_cpu.measure([sys.executable, str(script)], cwd=tree, environment=dict(os.environ),
+                                               leave_out=module_cost.is_direct_scope_check))
+        with_check, without_check = counts
+        self.assertEqual((with_check.left_out, without_check.left_out), (1, 0))
+        self.assertEqual((with_check.processes, with_check.execs), (without_check.processes, without_check.execs))
+        self.assertEqual([row.starts for row in with_check.commands if row.command == "busctl"], [1])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_reports_costs_for_a_module_that_starts_two_children(self) -> None:
