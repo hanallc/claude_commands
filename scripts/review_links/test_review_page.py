@@ -3345,7 +3345,12 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
     def start_firefox(cls) -> Generator[Callable[..., object]]:
         with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
             profile = Path(temporary)
-            _ = (profile / 'user.js').write_text('user_pref("marionette.port", 0);\n')
+            # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
+            # All test pages come from 127.0.0.1, so one content process serves every tab of this browser.
+            _ = (profile / 'user.js').write_text('user_pref("marionette.port", 0);\n'
+                                                 'user_pref("fission.autostart", false);\n'
+                                                 'user_pref("dom.ipc.processCount", 1);\n'
+                                                 'user_pref("dom.ipc.processPrelaunch.enabled", false);\n')
             environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': '1600', 'MOZ_HEADLESS_HEIGHT': '1100',
                            'XDG_CACHE_HOME': str(profile / 'cache'), 'XDG_STATE_HOME': str(profile / 'state')}
             with subprocess.Popen(['firefox', '--headless', '--no-remote', '--profile', str(profile),
