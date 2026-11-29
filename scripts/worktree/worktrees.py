@@ -450,11 +450,13 @@ def ensure_output_folder(output: Path) -> None:
     raise FileNotFoundError(f"{output}: the build folder parent changed")
 
 
-def worktree_output(path: Path) -> RecordedWorktreeOutput | UnassignedOutput:
+def worktree_output(path: Path, *, require_record: bool = False) -> RecordedWorktreeOutput | UnassignedOutput:
     """Read the output assignment for this exact checkout."""
     try:
         record = read_record(record_file(path))
     except FileNotFoundError:
+        if require_record:
+            raise
         return UnassignedOutput()
     if Path(record.path) != path:
         raise ValueError(f"{path}: worktree record names a different path")
@@ -3752,9 +3754,9 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
 def _moved_output(checkout: Path, publication: MigrationPublication) -> Path | str:
     """Give the recorded output of a moved checkout, or the reason its target stays."""
     try:
-        layout = worktree_output(checkout)
+        layout = worktree_output(checkout, require_record=True)
         if isinstance(layout, UnassignedOutput):
-            return "already moved; the record names no output for the real target"
+            return _ALREADY_MOVED
         output = checked_output(layout)
         form = build_folders.parse_form(output)
         if not isinstance(form, build_folders.WorktreeOutput):

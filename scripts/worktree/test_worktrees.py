@@ -1803,6 +1803,34 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual((new / "target").readlink(), output)
         self.assertEqual((output / "debug/artifact").read_text(), "warm")
 
+    def test_migration_finishes_a_retired_move_with_a_real_target_and_no_output(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.add_linked_tree(main, self.trees / "retired-source", "retired-source")
+        self.migration_unit("former-unit", staff.RemovedWorktree(host_name(), old))
+        _ = self.real_target(old)
+        listed = self.root / "list"
+        _ = listed.write_text(f"{old} former-unit check\n")
+        moved = self.command(self.root, self.migration_command("--list", listed))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        new = self.trees / "origin/former-unit/check"
+        self.assertFalse(os.path.lexists(old))
+        with patch.dict(os.environ, self.environment, clear=True):
+            record = worktrees.record_file(new)
+            journal = worktrees.read_move(worktrees.move_file(old))
+            self.assertEqual(journal.move.output, worktrees.MoveOutput.RETIRED_UNIT)
+            self.assertEqual(journal.stage, worktrees.MoveStage.FINISHED)
+            self.assertIsInstance(worktrees.worktree_output(new), worktrees.UnassignedOutput)
+        before = record.read_bytes()
+        for flags in (["--dry-run"], []):
+            result = self.command(self.root, self.migration_command("--repo", "origin", *flags))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"keep {new}: already moved", result.stdout.splitlines())
+            self.assertFalse((new / "target").is_symlink())
+            self.assertEqual((new / "target/debug/artifact").read_text(), "warm")
+            self.assertEqual(record.read_bytes(), before)
+            self.assertFalse((self.root / "build/origin/former-unit/check").exists())
+
     def test_migration_keeps_a_checkout_whose_new_target_appears_after_the_save_and_goes_on(self) -> None:
         self.layout_fixture()
         main, _lock = self.real_main_target()

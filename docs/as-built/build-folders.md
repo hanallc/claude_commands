@@ -108,7 +108,9 @@ A new unit or style production uses `worktree` as its main short name. The branc
   `--dry-run` takes no claim, needs no natedev main checkout, and passes `--dry-run` to the Mac.
   `--host` needs `--repo`, takes no `--list`, and is refused on the Mac.
 - Before migration links a real `target` folder to its output, it checks the target.
-  This applies to a main checkout and to an already moved worktree whose `target` is a real folder or is missing. That worktree links to the output in its worktree record.
+  This applies to a main checkout and to an already moved worktree whose `target` is a real folder or is missing.
+  Migration links the worktree to the output in its record.
+  If the record has no output assignment, migration leaves the target in place and reports `already moved`.
   A linked moved worktree prints only `output <checkout> -> <output>`.
   1. Migration takes a non-blocking exclusive flock on each Cargo lock (`sweep.LOCK_NAMES`) at any depth under `target`. The walk reads only folder and file names. It stops at a folder with a lock and skips Cargo output folders (`sweep.HASHED_DIRS`, `incremental`, `doc`). A held lock keeps the checkout as `kept: <lock> held`.
   2. A process scan of the target must find no holder. A holder keeps the checkout as `target in use (pids …)`. The flocks come first, so a cargo that waits on one keeps the lock file open and the scan finds it.
