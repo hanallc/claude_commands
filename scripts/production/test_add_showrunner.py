@@ -45,6 +45,7 @@ from scripts.lib import operation_deadline, script_prompts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import sessions
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
@@ -130,6 +131,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def setUp(self) -> None:
         super().setUp()
         self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
+        # The startup hook gives the Python fixture starts the dataclass code cache, as scripts/lib/py does.
+        self.env["PYTHONPATH"] = startup_pythonpath(self.env.get("PYTHONPATH", ""))
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
         _ = fixture_member("showrunner", name="top", doc=staff.LiveDoc("natedev", self.doc("top")))
