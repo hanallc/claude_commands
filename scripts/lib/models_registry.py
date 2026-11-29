@@ -305,8 +305,8 @@ def _git(repo: Path, *arguments: str, input_text: str | None = None,
 
 
 def _publish_repository(path: Path) -> SharedRegistry | UnpublishedRegistry:
-    from scripts.lib import main_publish
     if path.match(REGISTRY_PATH):
+        from scripts.lib import main_publish
         found = main_publish.git(path.parent, "rev-parse", "--show-toplevel", "--absolute-git-dir")
         if not found.returncode:
             top_level, git_directory = found.stdout.splitlines()
@@ -501,7 +501,6 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, preserve_producer_rows: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
-    from scripts.lib import main_push_lock, waiting_rows
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
@@ -524,6 +523,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
         if isinstance(target, SharedRegistry):
+            from scripts.lib import waiting_rows
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = registry_text(path)
@@ -544,6 +544,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
     if publish == "later":
         return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
+    from scripts.lib import main_push_lock
     try:
         with ExitStack() as locks:
             if _on_main(target):

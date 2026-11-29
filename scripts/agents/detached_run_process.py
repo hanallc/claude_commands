@@ -24,13 +24,15 @@ class ProcessArgumentsUnavailable:
 
 @dataclass(frozen=True)
 class ProcessAbsent:
-    """The ps process check found no process."""
+    """The process check found no process."""
 
 
 def process_args(pid: int) -> list[str] | ProcessCommandText | ProcessArgumentsUnavailable | ProcessAbsent:
     """Read the process arguments or report absence or failure."""
     if Path("/proc/self").exists():
-        return _proc_args(Path(f"/proc/{pid}"))
+        process = Path(f"/proc/{pid}")
+        parts = _proc_args(process)
+        return parts if any(parts) else _empty_arguments(process)
     timeout = conf.read("detached_runs").whole("process_check_seconds")
     try:
         shown = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
@@ -50,6 +52,25 @@ def _proc_args(process: Path) -> list[str]:
         return (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
     except OSError:
         return []
+
+
+_KERNEL_THREAD_FLAG = 0x00200000  # PF_KTHREAD in include/linux/sched.h
+
+
+def _empty_arguments(process: Path) -> ProcessArgumentsUnavailable | ProcessAbsent:
+    """Keep a live user process with empty arguments possibly live.
+
+    The kernel shows empty arguments while an exec is in progress, and Popen returns before the exec ends.
+    A kernel thread has empty arguments for its whole life, so it is never the recorded process.
+    """
+    try:
+        fields = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()
+    except OSError:
+        return ProcessAbsent()
+    # After the command name: field 3 is the state and field 9 is the flags.
+    if len(fields) < 7 or fields[0] in ("Z", "X") or not fields[6].isdecimal() or int(fields[6]) & _KERNEL_THREAD_FLAG:
+        return ProcessAbsent()
+    return ProcessArgumentsUnavailable()
 
 
 def _command_match(pid: int, command: Sequence[str]) -> bool | ProcessArgumentsUnavailable:
