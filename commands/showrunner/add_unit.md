@@ -31,7 +31,6 @@ Staff stores `unit_type` and selects `/unit:direct`, `/unit:merge`, or `/unit:st
 It writes the plan, port, and responsibilities to untracked `.unit.toml`.
 The director profile comes from `/default_models production.director`.
 Use `--resume` with `--cwd` to restore a stopped conversation.
-Use `--check` to inspect the request without writes or launch.
 For a trust refusal, show its `Run:` command.
 The user runs that command on the launch account before a retry.
 Show the script's output and any refusal.

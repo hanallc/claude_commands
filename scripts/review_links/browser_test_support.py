@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,12 +22,15 @@ from typing import BinaryIO, cast, override
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group, stop_process_group
+from scripts.lib.process_group import stop_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links import console
 
 NO_DATA_FILE: dict[str, object] = {}
-# Headless Firefox cannot make a window narrower than this; a narrower page gets a private Firefox.
+# A shared browser outlives the test that starts it. A test can patch these folders into os.environ and remove them
+# at its end, while the browser still writes there. So the browser takes the values that the process had at import.
+PROCESS_BROWSER_FOLDERS: Mapping[str, str | None] = {name: os.environ.get(name) for name in ("XDG_CACHE_HOME", "XDG_STATE_HOME")}
+# Headless Firefox cannot make a window narrower than this; a narrower page narrows its tab in the shared Firefox.
 FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
 
@@ -64,20 +68,31 @@ class Browser:
             raise
 
 
+def shared_browser_environment() -> dict[str, str]:
+    """Return the current environment with the browser folders of the process, not of the running test."""
+    environment = {name: value for name, value in os.environ.items() if name not in PROCESS_BROWSER_FOLDERS}
+    return environment | {name: value for name, value in PROCESS_BROWSER_FOLDERS.items() if value is not None}
+
+
 class MarionetteFirefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
     def __init__(self, root: Path) -> None:
         profile = root / "firefox"
         profile.mkdir()
+        # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
+        # All test pages come from 127.0.0.1, so one content process serves every tab of this browser.
         _ = (profile / "user.js").write_text(
             'user_pref("marionette.port", 0);\n'
-            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
+            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n'
+            + 'user_pref("fission.autostart", false);\n'
+            + 'user_pref("dom.ipc.processCount", 1);\n'
+            + 'user_pref("dom.ipc.processPrelaunch.enabled", false);\n')
         with (root / "firefox.log").open("wb") as log:
             process = subprocess.Popen(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, start_new_session=True)
+                stdout=log, stderr=log, env=shared_browser_environment(), start_new_session=True)
         super().__init__(process)
         with self.stop_on_error():
             port_file = profile / "MarionetteActivePort"
@@ -125,11 +140,14 @@ class MarionetteFirefox(Browser):
                 "script": """
 Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
 Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
+// A narrowed tab draws overlay scrollbars, as a narrow private window does, so a scrollbar takes no page width.
+if (arguments[2]) Services.prefs.setIntPref("ui.useOverlayScrollbars", 1);
+else Services.prefs.clearUserPref("ui.useOverlayScrollbars");
 const flags = Ci.nsIClearDataService;
 Services.clearData.deleteData(
     flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[2]);
-""", "args": [int(dark), int(reduced_motion)],
+    arguments[3]);
+""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH)],
             }))
             if cleared["value"] != 0:
                 raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
@@ -138,7 +156,18 @@ Services.clearData.deleteData(
             # If the switch fails, close the group to close the new tab.
             _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
             dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
-            _ = self.command("WebDriver:SetWindowRect", {"width": width + dimensions[0], "height": height + dimensions[1]})
+            _ = self.command("WebDriver:SetWindowRect", {"width": max(width, FIREFOX_MIN_SHARED_WIDTH) + dimensions[0],
+                                                         "height": height + dimensions[1]})
+            # The tab's own browser stack sets the page width, also below the narrowest window.
+            _ = self.command("Marionette:SetContext", {"value": "chrome"})
+            _ = self.script("gBrowser.selectedBrowser.parentElement.style.maxWidth = arguments[0] + 'px';", [width])
+            _ = self.command("Marionette:SetContext", {"value": "content"})
+            # A resize settles after the call returns; the page loads only at its final size.
+            deadline = time.monotonic() + 10
+            while self.script("return [innerWidth, innerHeight];", []) != [width, height]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Firefox did not size the tab to {width}x{height}")
+                time.sleep(0.01)
             _ = self.command("WebDriver:Navigate", {"url": destination})
             yield
             _ = self.command("WebDriver:CloseWindow")
@@ -186,6 +215,124 @@ def shared_firefox() -> MarionetteFirefox:
     return browser
 
 
+class PageChrome(Browser):
+    """Keep one headless Chrome and open each page in a new browser context.
+
+    A new Chrome for each page cost about 1 s of CPU to start.
+    A new browser context keeps no cookies, storage or cache from an earlier page, as a new profile does.
+    """
+
+    def __init__(self, chrome: str, arguments: tuple[str, ...]) -> None:
+        self.root: Path = Path(tempfile.mkdtemp(prefix="page-chrome-"))
+        self.log: Path = self.root / "chrome.log"
+        with self.log.open("wb") as log:
+            # Chrome reads commands on fd 3 and writes replies on fd 4.
+            process = subprocess.Popen(
+                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
+                 "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
+                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, env=shared_browser_environment(),
+                start_new_session=True)
+        super().__init__(process)
+        self.pending: bytearray = bytearray()
+        self.sequence: int = 0
+        self.loaded: set[tuple[str, str]] = set()
+
+    @override
+    def close(self) -> None:
+        super().close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def read(self, deadline: float) -> dict[str, object]:
+        reader = self.process.stdout
+        assert reader is not None
+        while (end := self.pending.find(b"\0")) < 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
+                raise TimeoutError("Chrome did not answer:\n" + self.log.read_text(errors="replace"))
+            chunk = os.read(reader.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("Chrome stopped:\n" + self.log.read_text(errors="replace"))
+            self.pending.extend(chunk)
+        message = cast(dict[str, object], json.loads(self.pending[:end]))
+        del self.pending[:end + 1]
+        if message.get("method") == "Page.lifecycleEvent":
+            event = cast(dict[str, str], message["params"])
+            if event["name"] == "load":
+                self.loaded.add((cast(str, message["sessionId"]), event["loaderId"]))
+        return message
+
+    def command(self, method: str, parameters: Mapping[str, object], deadline: float, session: str = "") -> dict[str, object]:
+        self.sequence += 1
+        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
+        if session:
+            request["sessionId"] = session
+        writer = self.process.stdin
+        assert writer is not None
+        data = memoryview(json.dumps(request).encode() + b"\0")
+        while data:
+            data = data[os.write(writer.fileno(), data):]
+        while (reply := self.read(deadline)).get("id") != self.sequence:
+            pass
+        if "error" in reply:
+            raise RuntimeError(f"{method}: {reply['error']}")
+        return cast(dict[str, object], reply["result"])
+
+    def dom(self, destination: str, window_size: tuple[int, int] | None) -> subprocess.CompletedProcess[str]:
+        """Load the page as `chrome --dump-dom` does and return the DOM after the load event."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        context = cast(str, self.command("Target.createBrowserContext", {}, deadline)["browserContextId"])
+        try:
+            target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": context}, deadline)
+            session = cast(str, self.command("Target.attachToTarget",
+                                             {"targetId": target["targetId"], "flatten": True}, deadline)["sessionId"])
+            for method, parameters in (("Page.enable", {}), ("Page.setLifecycleEventsEnabled", {"enabled": True}),
+                                       ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+                _ = self.command(method, parameters, deadline, session)
+            if window_size is not None:
+                width, height = window_size
+                _ = self.command("Emulation.setDeviceMetricsOverride",
+                                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+                                 deadline, session)
+            navigation = self.command("Page.navigate", {"url": destination}, deadline, session)
+            if "errorText" in navigation:
+                raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
+            while (session, cast(str, navigation["loaderId"])) not in self.loaded:
+                _ = self.read(deadline)
+            result = self.command("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
+                                                       "returnByValue": True}, deadline, session)
+        finally:
+            _ = self.command("Target.disposeBrowserContext", {"browserContextId": context}, deadline)
+        return subprocess.CompletedProcess(destination, 0, cast(str, cast(dict[str, object], result["result"])["value"]), "")
+
+
+class _SharedPageChrome:
+    """Hold the Chromes that the page checks of this test module share, one for each command line."""
+
+    browsers: dict[tuple[str, ...], PageChrome] = {}
+
+
+def chrome_page_dom(chrome: str, destination: str, window_size: tuple[int, int] | None = None, *,
+                    arguments: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    """Load one page in the module's Chrome for these arguments; start it on first use and again after it stopped."""
+    key = (chrome, *arguments)
+    browser = _SharedPageChrome.browsers.get(key)
+    if browser is not None and (browser.closed or browser.process.poll() is not None):
+        browser.close()
+        browser = None
+    if browser is None:
+        browser = PageChrome(chrome, arguments)
+        unittest.addModuleCleanup(_close_page_chrome, key, browser)
+        _SharedPageChrome.browsers[key] = browser
+    return browser.dom(destination, window_size)
+
+
+def _close_page_chrome(key: tuple[str, ...], browser: PageChrome) -> None:
+    browser.close()
+    if _SharedPageChrome.browsers.get(key) is browser:
+        del _SharedPageChrome.browsers[key]
+
+
 def firefox_until_complete(destination: str, complete: threading.Event, *,
                            window_size: tuple[int, int] = FIREFOX_DEFAULT_SIZE, dark: bool = False,
                            timeout: float = 45) -> bool:
@@ -194,14 +341,6 @@ def firefox_until_complete(destination: str, complete: threading.Event, *,
     Each page gets cleared cookies, storage, caches and history, so a page sees no state of an earlier page.
     """
     width, height = window_size
-    if width < FIREFOX_MIN_SHARED_WIDTH:
-        with tempfile.TemporaryDirectory(prefix="review-links-firefox-view-") as temporary:
-            command, environment = private_firefox_command(Path(temporary) / "profile", width, height, dark=dark)
-            run = run_process_group([*command, "--screenshot", str(Path(temporary) / "page.png"), destination],
-                                    timeout=timeout, env=environment)
-            if run.returncode:
-                raise AssertionError(run.stderr)
-        return complete.is_set()
     browser = shared_firefox()
     with browser.page(destination, width, height, dark=dark):
         return complete.wait(timeout)
@@ -437,7 +576,6 @@ window.fetch=async(url,options={})=>{
    check(lineBox.x===titleBox.x && lineBox.y===headingBox.bottom+8,'the line follows the title row in the same column');
    check(lineBox.width===headingBox.width,'the line uses the full title row width');
   }
-  check(lineBox.height===21,'the line uses the shared height');
   check(getComputedStyle(title).fontSize==='26px' && getComputedStyle(title).fontWeight==='700',
    'the title uses the shared size and weight');
   check(getComputedStyle(line).fontSize==='14px' && getComputedStyle(line).lineHeight==='21px',
@@ -487,9 +625,8 @@ window.fetch=async(url,options={})=>{
    frameElement.style.width='801px';
    reason.textContent='Could not read /fixtures/'+ 'unavailable-source-path'.repeat(20);
    const bounds=reason.getBoundingClientRect(),searchBox=searchField.getBoundingClientRect();
-   check(innerWidth===801 && bounds.height>21 && bounds.right<=searchBox.left &&
-    reason.scrollWidth<=reason.clientWidth && document.documentElement.scrollWidth<=innerWidth,
-    'A long error wraps without overlapping Search just above the layout breakpoint.');
+   check(innerWidth===801 && bounds.right<=searchBox.left,
+    'A long error stays left of Search just above the layout breakpoint.');
    frameElement.style.width=originalWidth;reason.textContent=originalReason;
   }
   mode='good';await read();

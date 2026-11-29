@@ -719,11 +719,12 @@ class MacReportTests(unittest.TestCase):
         full_rows = self.log.read_bytes().splitlines(keepends=True)
         quarter_rows = full_rows[:29_138:4] + full_rows[29_138:65_600:4] + full_rows[65_600:]
         environment = {**os.environ, "BUILDLOG_DIR": str(self.root), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
-        runs: list[list[MeasuredCliRun]] = []
-        for rows in (quarter_rows, full_rows):
-            _ = self.log.write_bytes(b"".join(rows))
-            _ = index.reindex()
-            runs.append([measure_cli_work("mac-report", environment, len(rows)) for _ in range(3)])
+        # The update above built the index of the full log, which is what a reindex of it builds.
+        full_runs = [measure_cli_work("mac-report", environment, len(full_rows)) for _ in range(3)]
+        _ = self.log.write_bytes(b"".join(quarter_rows))
+        _ = index.reindex()
+        quarter_runs = [measure_cli_work("mac-report", environment, len(quarter_rows)) for _ in range(3)]
+        runs: list[list[MeasuredCliRun]] = [quarter_runs, full_runs]
         for measured in [*runs[0], *runs[1]]:
             self.assertEqual(measured.result.returncode, 0, measured.result.stderr)
             self.assertEqual(measured.work["index_updates"], 1)

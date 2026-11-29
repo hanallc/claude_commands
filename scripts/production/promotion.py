@@ -7,16 +7,14 @@ try:
 except FileNotFoundError:
     pass
 
-import argparse
 import re
-import subprocess
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.lib import land_main, main_push_lock, waiting_rows
-from scripts.production import checkpoint_gate, production_doc, staff, unit_lookup
+from scripts.production import checkpoint_gate, integration_push, production_doc, staff, unit_lookup
+from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
 
 
@@ -77,13 +75,15 @@ class PublishedMain:
     sha: str
 
 
+def stop(step: str, error: integration_push.PushStop) -> checkpoint_gate.Stop:
+    return checkpoint_gate.Stop(step, error.state, error.detail, error.message)
+
+
 def git(checkout: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(checkout), *arguments],
-                            capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise checkpoint_gate.Stop("promote", "failed", result.stderr.strip() or f"git {arguments[0]} failed",
-                                   "inspect Git and retry promotion")
-    return result.stdout.strip()
+    try:
+        return integration_push.git(checkout, *arguments)
+    except integration_push.PushStop as error:
+        raise stop("promote", error) from error
 
 
 def ci_workflow_paths(source: Path, tip: str) -> list[str]:
@@ -144,31 +144,29 @@ def is_main_branch(branch: str) -> bool:
 def integration_push_script(production: production_doc.ProductionDocument) -> str:
     if is_main_branch(production.merge_branch) and isinstance(production.merge_checkout, production_doc.LegacyProduction):
         return ""
-    return str(Path(__file__).resolve())
+    return str(Path(integration_push.__file__).resolve())
 
 
 def require_exact_commit(source: Path, tip: str) -> None:
-    if (not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", tip)
-            or git(source, "rev-parse", "--verify", f"{tip}^{{commit}}") != tip):
-        raise checkpoint_gate.Stop("promote", "held", f"expected a full commit SHA, got {tip}",
-                                   "specify the exact commit and retry promotion")
-
-
-type PushCommand = Callable[[Path, str, str, str], str]
+    try:
+        integration_push.require_exact_commit(source, tip)
+    except integration_push.PushStop as error:
+        raise stop("promote", error) from error
 
 
 def _push_exact(source: Path, tip: str, destination: str, run_push: PushCommand) -> None:
-    require_exact_commit(source, tip)
-    _ = git(source, "check-ref-format", destination)
-    _ = run_push(source, "push", "origin", f"{tip}:{destination}")
+    try:
+        integration_push.push_exact(source, tip, destination, run_push)
+    except integration_push.PushStop as error:
+        raise stop("promote", error) from error
 
 
 def push_integration(source: Path, tip: str, branch: str, *, run_push: PushCommand = git) -> None:
     """Push the exact commit to a named integration branch."""
-    destination = f"refs/heads/{branch.removeprefix('refs/heads/')}"
-    if is_main_branch(branch):
-        raise checkpoint_gate.Stop("push", "held", f"{destination} is not an integration branch",
-                                   "publish through production promotion")
+    try:
+        destination = integration_push.integration_destination(branch)
+    except integration_push.PushStop as error:
+        raise stop("push", error) from error
     try:
         _push_exact(source, tip, destination, run_push)
     except checkpoint_gate.Stop as error:
@@ -204,25 +202,6 @@ def publish_legacy_main(source: Path, tip: str,
         return PublishedMain(tip)
 
 
-class IntegrationPushArguments(argparse.Namespace):
-    checkout: Path = Path()
-    commit: str = ""
-    branch: str = ""
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=push_integration.__doc__)
-    _ = parser.add_argument("--checkout", type=Path, required=True)
-    _ = parser.add_argument("--commit", required=True)
-    _ = parser.add_argument("--branch", required=True)
-    args = parser.parse_args(namespace=IntegrationPushArguments())
-    try:
-        push_integration(args.checkout, args.commit, args.branch)
-    except checkpoint_gate.Stop as error:
-        print(error.detail, file=sys.stderr)
-        return 1
-    return 0
-
-
+# push_direct.sh starts integration_push.py; this start runs the same command line.
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(integration_push.main())

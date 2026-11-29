@@ -21,7 +21,7 @@ from unittest import mock
 from scripts.herdr import fake_herdr
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.rename_test_support import bind_staff_fixture
+from scripts.production.bind_staff_test_support import bind_staff_fixture
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, StaffTestCase
 from scripts.production import staff, unit_config, fake_unit_host
 from scripts.lib.atomic_file import write_text_atomic
