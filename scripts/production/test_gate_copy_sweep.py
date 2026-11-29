@@ -10,11 +10,13 @@ import select
 import subprocess
 import sys
 import tempfile
+from typing import cast, override
 import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_records
 from scripts.copies import copies
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.lib import scratch
 from scripts.lint import sweep as folder_sweep
 from scripts.lib.build_copies_test_support import private_copy_config
@@ -23,6 +25,14 @@ from scripts.production.gate_modules import GateRefused
 
 
 class NightlyCopySweepTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # A run inside copies.py run --targets inherits its gate targets and placement, and
+        # gate.main then asks the caller's queue for a placement. MergeGateFixture removes them too.
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ)))
+        for key in CALLER_RUN_VARIABLES:
+            _ = os.environ.pop(key, None)
+
     def test_nightly_requires_a_unit_or_production_before_work_starts(self) -> None:
         with (mock.patch.object(gate, "nightly_git") as git,
               mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
