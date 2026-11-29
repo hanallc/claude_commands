@@ -179,17 +179,44 @@ def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.Te
 class ScalerReader(Protocol):
     def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
 
+    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
+
     def close(self) -> None: ...
 
 
 class InProcessScalerReader:
-    """Read AWS availability on the calling thread, through the provider of this module."""
+    """Read AWS availability and check AWS spending on the calling thread."""
 
     def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
         return scaler_availability(mode)
 
+    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
+        """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
+        from scripts.build_queue.scaler_reading import aws_gate_spending
+
+        _ = wake
+
+        answer: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+        answer.set_result(aws_gate_spending(bindings, now))
+        return answer
+
     def close(self) -> None:
         pass
+
+
+@dataclass(frozen=True)
+class SpendingAnswer:
+    """One AWS spending check for the AWS grants that the service held when the check started."""
+    bindings: tuple[aws_ledger.GateDispatchBinding, ...]
+    started_at: float
+    eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
+
+
+@dataclass(frozen=True)
+class NoSpendingAnswer:
+    """No AWS spending check has started."""
 
 
 @dataclass(frozen=True)
@@ -2419,6 +2446,9 @@ class AdmissionServer:
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         self.scaler_readings: dict[tuple[str, SuiteMode], ScalerReading] = {}
         self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
+        # The newest finished AWS spending check, and the check that runs.
+        self.aws_spending: SpendingAnswer | NoSpendingAnswer = NoSpendingAnswer()
+        self.aws_spending_check: SpendingAnswer | NoSpendingAnswer = NoSpendingAnswer()
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -6127,39 +6157,46 @@ done
         self.current_assignments[request.episode] = key
         return assignment
 
-    def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion:
-        """Include grants that the worker has yet to book."""
-        from scripts.aws_target import ledger as aws_ledger
-        from scripts.aws_target.config import account_settings_path
+    def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion | None:
+        """Give the spending answer for the current AWS grants, or None while the check for them runs.
 
+        The check runs off the loop thread. An answer applies only to the grants that it read, so a new grant makes
+        the next AWS gate wait for a new answer. A new check starts after each waiting pass.
+        """
         try:
-            directory = target_config.ssh_target_state_directory("aws").resolve()
-            book = aws_ledger.CostLedger(directory)
-            evidence = book.read_snapshot()
-            booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
-            values = conf.read_or_repository("cloud_gate")
-            now = int(self.clock.now())
-            offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
-            for key in self.current_assignments.values():
-                assignment = self.assignments[key].assignment
-                if assignment.destination.provider != "scaler":
-                    continue
-                binding = self._aws_gate_binding(assignment)
-                journal = aws_ledger.GateDispatchJournal(binding.journal)
-                try:
-                    record = journal.read()
-                except FileNotFoundError:
-                    pass
-                else:
-                    if record.binding != binding:
-                        raise ValueError("The AWS journal names a different binding")
-                    if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
-                        continue
-                evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-            reason = book.gate_booking_refusal(evidence, account_settings_path(), offered)
+            bindings = tuple(sorted((self._aws_gate_binding(self.assignments[key].assignment)
+                for key in self.current_assignments.values()
+                if self.assignments[key].assignment.destination.provider == "scaler"),
+                key=lambda binding: binding.claim.claim_id))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
-        return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
+        now = self.clock.now()
+        check = self.aws_spending_check
+        if isinstance(check, SpendingAnswer) and check.eligibility.done():
+            self.aws_spending, self.aws_spending_check = check, NoSpendingAnswer()
+        answer = self.aws_spending
+        if isinstance(answer, SpendingAnswer) and answer.bindings != bindings:
+            answer = NoSpendingAnswer()
+        if isinstance(self.aws_spending_check, NoSpendingAnswer) and (
+                isinstance(answer, NoSpendingAnswer) or now - answer.started_at >= self._waiting_pass_interval()):
+            check = SpendingAnswer(bindings, now, self.scaler_reader.spending(bindings, int(now), self._wake_loop))
+            if check.eligibility.done():
+                self.aws_spending = answer = check
+            else:
+                self.aws_spending_check = check
+        if isinstance(answer, NoSpendingAnswer):
+            return None
+        # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
+        with conf.report_key_changes():
+            lifetime = self._waiting_pass_interval() + _provider_configuration().read("cloud_gate").number("api_timeout_s")
+        return answer.eligibility.result() if now - answer.started_at < lifetime else None
+
+    def _wake_loop(self) -> None:
+        """Make a pass due from another thread."""
+        try:
+            os.eventfd_write(self.reading_events, 1)
+        except OSError:
+            pass
 
     def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> aws_ledger.GateDispatchBinding:
         from scripts.aws_target import ledger as aws_ledger
@@ -6538,6 +6575,9 @@ done
                     if self._cloud_slots_full():
                         continue
                     spending = self._aws_gate_spending()
+                    if spending is None:
+                        # The check for the current AWS grants runs; its answer wakes the loop.
+                        continue
                     if isinstance(spending, placement.TemporaryExclusion):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=spending) if item.destination == destination else item
