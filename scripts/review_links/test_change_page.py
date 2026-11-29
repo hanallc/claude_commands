@@ -1563,6 +1563,7 @@ class ChangePageTests(unittest.TestCase):
             _ = change_page.deliver_with_outcome(delivery, status)
         self.assertEqual(send.call_count, 4)
         [alert] = status.closeout_fields(self.page, "C1").get("pending_alerts", [])
+        assert "recipient" in alert
         self.assertEqual(alert["recipient"], self.showrunner_id)
         self.assertIn("works", alert["message"])
         key = alert.get("key", "")
@@ -1849,7 +1850,11 @@ class ChangePageTests(unittest.TestCase):
         calls: list[str] = []
         with patch.object(change_page, "send_message", side_effect=self.fail_all_but_alerts(calls)), patch.object(time, "sleep") as pause:
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
-        self.assertEqual(len(calls), 2)
+        first, second, alert = calls
+        self.assertEqual(first, second)
+        self.assertIn("Change review page-owner/C1: works", first)
+        self.assertIn("delivery needs attention", alert)
+        self.assertEqual(self.messages, [("page-owner", change_page.SENDER, alert)])
         pause.assert_called_once_with(0)
 
     def test_pending_and_legacy_failed_records_have_no_delivery_controls_on_either_page(self) -> None:
@@ -4922,8 +4927,12 @@ class ChangePageTests(unittest.TestCase):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
         (feature_log.state_dir() / "proposals/page-owner/C1.json").unlink()
         self.assert_no_delivery_controls(self.request(self.page_path, {}).body)
-        change_page.recover_pending(change_page.DeliveryStatus(self.root))
-        self.assertEqual([target for target, _, _ in self.messages], [])
+        for _ in range(2):
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        [(target, sender, alert)] = self.messages
+        self.assertEqual((target, sender), ("page-owner", change_page.SENDER))
+        self.assertIn("delivery needs attention", alert)
+        self.assertIn("socket unavailable", alert)
 
     def test_other_projects_close_the_row_without_a_feature_log_proposal(self) -> None:
         _ = self.git("remote", "add", "origin", "https://github.com/hanallc/nixos.git")
