@@ -2294,6 +2294,266 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(directories.by_worker[earlier.id][0], ended)
         self.assertEqual(ended_state.read_bytes(), before)
 
+    def test_held_astra_dispatch_uses_the_explicit_run_when_two_runs_are_open(self) -> None:
+        parent = self.fixture.parent
+        run = self.run_dir.with_name("z-explicit")
+        run.mkdir()
+        _ = (run / unit_runs.STATE_FILE).write_bytes((self.run_dir / unit_runs.STATE_FILE).read_bytes())
+        ended = self.run_dir.with_name("a-ended")
+        ended.mkdir()
+        _ = (ended / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: parent.id,
+            "status": "completed", "finished_at": 1}))
+        router = PaneCommandRouter()
+        router.setup(self, self.fixture.root)
+
+        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
+            "--parent", str(parent.id), "--to", "held-reviewer", "--phase", "8", "--session-dir", str(run),
+            "--prompt", str(self.prompt), "--reply-file", str(self.reply)]
+        environment = dict(os.environ, UNIT_RUN_DIR=str(ended), ROSTER_RUN_ROOT=str(run.parent))
+        with self.fixture.world.process_starts():
+            result = invoke_cli(assign, assign.main, arguments, environment, self.fixture.root)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fixture.world.requests[-1][2]["UNIT_RUN_DIR"], str(run))
+        reviewer, = staff.snapshot().find(kind="worker", parent=parent.id)
+        self.assertEqual(worker_panes.worker_pass(reviewer, run)["status"], "active")
+
+    def test_dispatch_restarts_a_worker_from_another_run(self) -> None:
+        opened = self.opened()
+        world = self.fixture.world
+        old_pid = world.foreground[opened.pane][0]
+        run = self.run_dir.with_name("z-dispatch")
+        run.mkdir()
+        _ = (run / unit_runs.STATE_FILE).write_bytes((self.run_dir / unit_runs.STATE_FILE).read_bytes())
+        self.run_dir = run
+
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        self.assertNotEqual(world.foreground[opened.pane][0], old_pid)
+        self.assertEqual(world.requests[-1][2]["UNIT_RUN_DIR"], str(run))
+        self.assertEqual(worker_panes.worker_pass(opened.row, run)["status"], "active")
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        self.assertEqual(len(world.launches), 2)
+        self.assertEqual(len(self.agent.submitted), 1)
+
+    def test_unnamed_assignment_starts_the_team_only_in_its_open_run(self) -> None:
+        run = self.run_dir.with_name("z-team")
+        run.mkdir()
+        state_path = run / unit_runs.STATE_FILE
+        state = unit_runs.read_run_fields(self.run_dir)
+        _ = state_path.write_text(json.dumps({**state, "status": "completed", "finished_at": 1}))
+
+        def assign_team() -> worker.DispatchSubmission | worker.ExitCode:
+            return worker.assign(self.fixture.parent.id, "impl", self.prompt, session_dir=run,
+                                 slot="impl", phase="8", kind="assign", launcher_command=["assign.sh"])
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertIs(assign_team(), worker.ExitCode.REFUSED)
+        self.assertIn("the run has ended dispatch admission", errors.getvalue())
+        self.assertEqual(self.fixture.world.launches, [])
+        _ = state_path.write_text(json.dumps(state))
+
+        self.assertIs(assign_team(), worker.DispatchSubmission.SUBMITTED)
+        self.assertEqual(len(self.fixture.world.launches), 4)
+        self.assertEqual({request[2]["UNIT_RUN_DIR"] for request in self.fixture.world.requests}, {str(run)})
+
+    def test_dispatch_refuses_a_run_owned_by_another_parent(self) -> None:
+        parent = self.fixture.parent
+        foreign = staff.snapshot().parent_of(parent)
+        assert foreign is not None
+        run = self.run_dir.with_name("foreign")
+        run.mkdir()
+        state = unit_runs.read_run_fields(self.run_dir)
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, unit_runs.OWNER_FIELD: foreign.id}))
+        self.run_dir = run
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertIs(self.dispatch(), worker.ExitCode.REFUSED)
+        self.assertIn("run is not owned by", errors.getvalue())
+        self.assertEqual(self.fixture.world.launches, [])
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_durable_launch_refuses_a_run_owned_by_another_parent(self) -> None:
+        parent = self.fixture.parent
+        foreign = staff.snapshot().parent_of(parent)
+        assert foreign is not None
+        run = self.run_dir.with_name("foreign-review")
+        run.mkdir()
+        state = unit_runs.read_run_fields(self.run_dir)
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, unit_runs.OWNER_FIELD: foreign.id}))
+        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
+                                              "astra-reviewer", worker_panes.DispatchRun(run))
+        result = worker.launch(target, worker_panes.launch_policy(target.role))
+
+        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run is not owned by {parent.id}"))
+        self.assertEqual(self.fixture.world.launches, [])
+
+    def test_durable_launch_refuses_an_ended_run(self) -> None:
+        parent = self.fixture.parent
+        run = self.run_dir.with_name("ended-review")
+        run.mkdir()
+        state = unit_runs.read_run_fields(self.run_dir)
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, "status": "completed", "finished_at": 1}))
+        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
+                                              "astra-reviewer", worker_panes.DispatchRun(run))
+        result = worker.launch(target, worker_panes.launch_policy(target.role))
+
+        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run has ended dispatch admission"))
+        self.assertEqual(self.fixture.world.launches, [])
+
+    def test_durable_launch_refuses_a_run_without_an_owner(self) -> None:
+        parent = self.fixture.parent
+        run = self.run_dir.with_name("ownerless-review")
+        run.mkdir()
+        state = unit_runs.read_run_fields(self.run_dir)
+        del state[unit_runs.OWNER_FIELD]
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps(state))
+        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
+                                              "astra-reviewer", worker_panes.DispatchRun(run))
+        result = worker.launch(target, worker_panes.launch_policy(target.role))
+
+        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run is not owned by {parent.id}"))
+        self.assertEqual(self.fixture.world.launches, [])
+
+    def test_explicit_start_keeps_working_worker_on_policy_and_family_changes(self) -> None:
+        for family in ("codex", "claude"):
+            with self.subTest(family=family), ExitStack() as cleanup:
+                case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
+                opened = case.opened()
+                case.fixture.completed_dispatch(opened.row, "impl")
+                world = case.fixture.world
+                world.locations[opened.pane]["agent_status"] = "working"
+                run = case.run_dir.with_name("other-run")
+                run.mkdir()
+                _ = (run / unit_runs.STATE_FILE).write_bytes((case.run_dir / unit_runs.STATE_FILE).read_bytes())
+                policy = worker_panes.launch_policy("review", family="claude" if family == "claude" else "codex")
+                result = worker_panes.start_or_resume(case.fixture.parent.id, staff.WorkerName.parse(opened.row.name),
+                    "review", policy=policy, dispatch_run=worker_panes.DispatchRun(run))
+
+                self.assertEqual(result, worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE,
+                    "agent state is working"))
+                self.assertEqual(world.stops, [])
+                self.assertEqual(world.closed, [])
+                self.assertEqual(len(world.launches), 1)
+
+    def test_explicit_start_refuses_conflicting_saved_owner_and_staff_pointer(self) -> None:
+        parent = self.fixture.parent
+        other = fixture_member("unit", name="other-unit", parent=parent.parent)
+        _ = staff.clear_run(parent.id, self.run_dir)
+        _ = staff.set_run(other.id, staff.OpenRun(self.run_dir))
+
+        result = worker_panes.start_or_resume(parent.id, staff.WorkerName.parse("impl"), "impl",
+            dispatch_run=worker_panes.DispatchRun(self.run_dir))
+
+        self.assertIsInstance(result, worker_panes.AdmissionRefused)
+        assert isinstance(result, worker_panes.AdmissionRefused)
+        self.assertIn(f"saved owner {parent.name} conflicts with the run pointer of {other.name}", result.reason)
+        self.assertEqual(self.fixture.world.launches, [])
+
+    def test_explicit_start_serializes_pane_launch_with_run_end(self) -> None:
+        parent = self.fixture.parent
+        run = self.run_dir
+        name = staff.WorkerName.parse("impl")
+        request = progress_history.RunEndRequested("completed")
+        launch = cast(Callable[..., herdr.AgentLaunched], herdr.launch_prepared_agent)
+
+        def launch_during_finish(*args: object, **kwargs: object) -> herdr.AgentLaunched:
+            with file_lock.exclusive(pass_recorder.recorder_lock_path(run), wait=False) as recorder:
+                finish_can_write = recorder is file_lock.LockResult.ACQUIRED
+            if finish_can_write:
+                _ = progress_history.end_run(run, request)
+            self.assertFalse(unit_runs.terminal_run(unit_runs.read_run_fields(run)))
+            return launch(*args, **kwargs)
+
+        with worker_panes.worker_lock(parent.id, name) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            with patch.object(herdr, "launch_prepared_agent", side_effect=launch_during_finish):
+                opened = worker_panes.start_or_resume(parent.id, name, "impl", lock=hold,
+                    dispatch_run=worker_panes.DispatchRun(run))
+            self.assertIsInstance(opened, worker_panes.OpenWorker)
+            pending = progress_history.end_run(run, request)
+            self.assertIsInstance(pending, unit_runs.RunExecutionBlocker)
+            assert isinstance(pending, unit_runs.RunExecutionBlocker)
+            self.assertIn("a worker operation is in progress", pending.reason)
+
+        refused = worker_panes.start_or_resume(parent.id, staff.WorkerName.parse("test"), "test",
+            dispatch_run=worker_panes.DispatchRun(run))
+        self.assertIsInstance(refused, worker_panes.AdmissionRefused)
+        assert isinstance(refused, worker_panes.AdmissionRefused)
+        self.assertIn("the run has ended dispatch admission", refused.reason)
+        self.assertEqual(len(self.fixture.world.launches), 1)
+
+    def test_explicit_start_reuses_a_worker_with_the_legacy_run_variable(self) -> None:
+        opened = self.opened()
+        world = self.fixture.world
+        pid = world.foreground[opened.pane][0]
+        environment = world.processes[pid].environment
+        environment["PLAN_DELEGATE_BOARD_DIR"] = environment.pop("UNIT_RUN_DIR")
+
+        reused = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse(opened.row.name),
+            "impl", dispatch_run=worker_panes.DispatchRun(self.run_dir))
+
+        self.assertIsInstance(reused, worker_panes.OpenWorker)
+        self.assertEqual(world.foreground[opened.pane][0], pid)
+        self.assertEqual(len(world.launches), 1)
+
+    def test_explicit_restart_refuses_the_legacy_running_status(self) -> None:
+        opened = self.opened()
+        world = self.fixture.world
+        world.locations[opened.pane]["agent_status"] = herdr.AgentStatus.RUNNING.value
+        policy = worker_panes.launch_policy("review", family="codex")
+
+        result = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse(opened.row.name),
+            "review", policy=policy, dispatch_run=worker_panes.DispatchRun(self.run_dir))
+
+        self.assertEqual(result, worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE,
+            "agent state is running"))
+        self.assertEqual(world.stops, [])
+        self.assertEqual(len(world.launches), 1)
+
+    def test_explicit_start_releases_the_recorder_before_the_first_turn_wait(self) -> None:
+        world = self.fixture.world
+        run = self.run_dir
+        wait = world.wait_turn_end
+
+        def finish_during_wait(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
+            with file_lock.exclusive(pass_recorder.recorder_lock_path(run), wait=False) as recorder:
+                self.assertIs(recorder, file_lock.LockResult.ACQUIRED)
+            pending = progress_history.end_run(run, progress_history.RunEndRequested("completed"))
+            self.assertIsInstance(pending, unit_runs.RunExecutionBlocker)
+            assert isinstance(pending, unit_runs.RunExecutionBlocker)
+            self.assertIn("a worker operation is in progress", pending.reason)
+            self.assertTrue(unit_runs.terminal_run(unit_runs.read_run_fields(run)))
+            return wait(pane, timeout_ms)
+
+        policy = worker_panes.launch_policy("impl", family="codex")
+        with patch.object(world, "wait_turn_end", side_effect=finish_during_wait) as first_turn:
+            result = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse("impl"),
+                "impl", policy=policy, dispatch_run=worker_panes.DispatchRun(run))
+
+        first_turn.assert_called_once()
+        self.assertIsInstance(result, worker_panes.OpenWorker)
+
+    def test_dispatch_refuses_a_run_without_a_saved_owner_before_launch(self) -> None:
+        fields = unit_runs.read_run_fields(self.run_dir)
+        del fields[unit_runs.OWNER_FIELD]
+        _ = (self.run_dir / unit_runs.STATE_FILE).write_text(json.dumps(fields))
+
+        with redirect_stderr(io.StringIO()) as errors:
+            result = self.dispatch()
+
+        self.assertIs(result, worker.ExitCode.REFUSED, errors.getvalue())
+        self.assertEqual(self.fixture.world.launches, [])
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_explicit_start_refuses_a_run_without_a_recorder_file(self) -> None:
+        (self.run_dir / unit_runs.STATE_FILE).unlink()
+
+        result = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse("impl"),
+            "impl", dispatch_run=worker_panes.DispatchRun(self.run_dir))
+
+        self.assertIsInstance(result, worker_panes.AdmissionRefused)
+        self.assertEqual(self.fixture.world.launches, [])
+
     def test_launched_agent_reads_the_kept_launch_settings(self) -> None:
         row = fixture_worker("called-agent", self.fixture.parent.id)
         codex = pane_launch.launch("w1:p9", str(row.current_session), str(self.fixture.root), {},

@@ -1005,15 +1005,24 @@ def start_durable(args: Arguments) -> int:
     claim = (staff.DesignWorkerClaim.parse(args.design_role) if args.design_role
              else design_roles.claim_for_worker_name(name_arg))
     with ExitStack() as locks:
+        run = Path(args.session_dir).expanduser().resolve() if args.session_dir else None
         if isinstance(claim, staff.DesignWorkerClaim):
             if args.policy != f"astra-{claim.role}":
                 refuse("the design role differs from the launch policy")
-            instance = locks.enter_context(design_roles.start_claim(claim))
+            startup = locks.enter_context(design_roles.start_claim(claim))
+            instance = startup.instance
             if not isinstance(instance.parent, str):
                 refuse("the design role has no recorded parent")
+            if args.parent and args.parent != instance.parent:
+                refuse(f"{startup.run}: the run is not owned by {args.parent}")
+            owner = staff.snapshot().by_id(instance.parent)
+            if owner is None or owner.current_session != staff.runtime_id():
+                refuse("only the recorded parent may start the design role")
+            if run is not None and run != startup.run:
+                refuse("the supplied run is not the recorded design run")
             parent, name_arg = instance.parent, instance.name
+            run = startup.run if isinstance(startup.binding, design_roles.DesignUnbound) else None
         else:
-            run = Path(args.session_dir) if args.session_dir else None
             record = staff.snapshot()
             if args.parent:
                 owner = record.by_id(staff.StaffId(args.parent))
@@ -1025,7 +1034,9 @@ def start_durable(args: Arguments) -> int:
         name = staff.WorkerName.parse(name_arg)
         role = cast(staff.WorkerRole, args.policy)
         policy = pane_policy(args.policy, model=args.model, effort=args.effort)
-        current = launch(worker_panes.DurableDesignRole(parent, name, role, claim), policy, phase=args.phase or None)
+        dispatch_run = worker_panes.DispatchRun(run) if run is not None else worker_panes.HolderRun.CURRENT
+        target = worker_panes.DurableDesignRole(parent, name, role, dispatch_run, claim=claim)
+        current = launch(target, policy, phase=args.phase or None)
         if not isinstance(current, worker_panes.OpenWorker):
             return staff_worker.startup_result(name, current)
         print(json.dumps(current.row.to_json()))
@@ -1060,7 +1071,8 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
             return recorded.returncode
     parent = worker_admission.parent(staff.snapshot(), run=run)
     private_helper = unit_runs.read_run_fields(run).get(unit_runs.PRIVATE_HELPER_SLOT) == args.new_worker
-    target = worker_panes.StaffWorker(parent.id, staff.WorkerName.parse(args.new_worker), "astra-reviewer")
+    target = worker_panes.StaffWorker(parent.id, staff.WorkerName.parse(args.new_worker), "astra-reviewer",
+                                      worker_panes.DispatchRun(run))
     policy = pane_policy(args.policy or "astra-reviewer", model=args.model, effort=args.effort)
     before = staff_worker.rows_before_launch()
     with ExitStack() as notices, worker_panes.worker_lock(target.parent, target.name) as hold, ExitStack() as cleanup:
