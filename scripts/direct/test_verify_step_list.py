@@ -58,6 +58,8 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         })
         self.fixture.environment["TEST_METADATA"] = json.dumps(metadata)
         self.fixture.environment["BUILDLOG_OFF"] = "0"
+        # Synchronous records go through the per-run helper and exist when verify.sh exits.
+        self.fixture.environment["BUILDLOG_SYNC"] = "1"
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
         with self.capture_placement_requests() as requests:
             result = self.run_verify(

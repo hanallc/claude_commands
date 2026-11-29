@@ -4474,8 +4474,13 @@ sys.exit(shell_status(subprocess.call(command)))
 eval "$(declare -f buildlog_exec | sed '1s/buildlog_exec/buildlog_exec_unowned/')"
 eval "$(declare -f buildlog_write_step | sed '1s/buildlog_write_step/buildlog_write_worktree_step/')"
 
-# The step context and step records run in the per-run helper, so no Python process of their own starts.
+# The step context and synchronous step records run in the per-run helper, so no Python process of their own starts.
+# An unsynchronized record can outlive verify.sh, and the helper stops with verify.sh, so it starts its own process.
 buildlog_python() {
+    if [[ "$1" == "$BUILDLOG_RECORD" && "${BUILDLOG_SYNC:-0}" != 1 ]]; then
+        "$BUILD_HELPER_ROOT/lib/py" "$@"
+        return
+    fi
     verify_helper --stdin "$@"
 }
 
