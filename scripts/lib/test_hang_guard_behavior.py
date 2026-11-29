@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import test_hang_guard
+from scripts.lib import process_group, test_hang_guard
 
 
 class HangGuardTests(unittest.TestCase):
@@ -69,7 +69,7 @@ class HangGuardTests(unittest.TestCase):
         leader = subprocess.Popen(["sh", "-c", "(sleep 60 &); echo ready; exec sleep 61"],
                                   stdout=subprocess.PIPE, text=True, process_group=0)
         self.addCleanup(leader.wait)
-        self.addCleanup(os.killpg, leader.pid, signal.SIGKILL)
+        self.addCleanup(process_group.send_process_group, leader.pid, signal.SIGKILL)
         assert leader.stdout is not None
         self.assertEqual(leader.stdout.readline(), "ready\n")
         written = io.StringIO()
