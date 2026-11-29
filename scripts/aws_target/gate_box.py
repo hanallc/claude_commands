@@ -651,10 +651,15 @@ MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {
 
 
 def log_push_loop(links: dict[str, str], interval_s: float) -> str:
-    lock_start = ('if [ -e "$box_dir/measure" ]; then continue; fi\n        (\n        flock -x 9\n'
-                  + '        if [ -e "$box_dir/measure" ]; then exit 0; fi\n'
-                  if links.get('paired') else '')
-    lock_end = ') 9> "$box_dir/upload.lock"' if links.get('paired') else ''
+    # Each upload holds the upload lock, so the boot failure stop can wait for an upload that runs.
+    upload_lock_start = '(\n        flock -x 9\n'
+    upload_lock_end = ') 9> "$box_dir/upload.lock"'
+    paired = bool(links.get('paired'))
+    lock_start = ('if [ -e "$box_dir/measure" ]; then continue; fi\n        ' + upload_lock_start
+                  + '        if [ -e "$box_dir/measure" ]; then exit 0; fi\n' if paired else '')
+    lock_end = upload_lock_end if paired else ''
+    # A paired loop holds the lock for the whole step, so the upload takes no second lock.
+    upload = log_upload() if paired else upload_lock_start + '        ' + log_upload() + '\n        ' + upload_lock_end
     return f'''push_logs() {{
     cpu_ticks() {{ awk '/^cpu / {{for (i=2;i<=9;i++) t+=$i; printf "%.0f %.0f\\n", t, $5+$6+$9; exit}}' /proc/stat; }}
     set -- $(cpu_ticks)
@@ -664,15 +669,12 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
         printf '%s loadavg=%s %s processes=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
-        {log_upload()}
+        {upload}
         {lock_end}
     done
 }}
-# The pusher gets its own process group, so the stop also ends an upload that runs.
-set -m
 push_logs &
 log_push_pid=$!
-set +m
 '''
 
 
@@ -691,8 +693,10 @@ def boot_trap(cold: str, warm: str, *, production: bool, private_tools: bool = F
     set +e
     trap - EXIT
     if [ -n "${{log_push_pid:-}}" ]; then
-        kill -- "-$log_push_pid" 2>/dev/null || :
+        kill "$log_push_pid" 2>/dev/null || :
         wait "$log_push_pid" 2>/dev/null || :
+        # An upload that runs lives on after its loop; it must end before the final log PUT.
+        flock -x "$box_dir/upload.lock" true 2>/dev/null || :
     fi
     if [ "$status" -ne 0 ]; then
         {destination}

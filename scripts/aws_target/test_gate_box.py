@@ -1039,8 +1039,8 @@ elif name == 'runuser':
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
-    def test_boot_failure_ends_the_log_upload_that_runs(self) -> None:
-        # Before this stop, the log upload that ran at the failure lived on after the boot script ended.
+    def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
+        # Before this wait, the log upload that ran at the failure lived on after the boot script ended.
         # It wrote into the box folder later, and a late log PUT could replace the final log.
         box = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tools = box / 'bin'
@@ -1048,7 +1048,7 @@ elif name == 'runuser':
         curl = tools / 'curl'
         _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
                             + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
-                            + '    exec sleep 60\nfi\n')
+                            + '    sleep 0.5\n    echo pusher >> "$box_dir/puts"\nelse\n    echo final >> "$box_dir/puts"\nfi\n')
         curl.chmod(0o700)
         _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
         # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
@@ -1060,8 +1060,12 @@ elif name == 'runuser':
         reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
                                timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
         self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
+        # The upload of the loop ends first; the final log PUT and the error record PUT follow it.
+        puts = (box / 'puts').read_text().split()
+        self.assertEqual(puts[0], 'pusher')
+        self.assertEqual(set(puts[1:]), {'final'})
         upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
-        # A killed upload can stay a zombie until its new parent reaps it.
+        # An ended upload can stay a zombie until its new parent reaps it.
         state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
         self.assertIn(state, ('gone', 'Z'))
 
