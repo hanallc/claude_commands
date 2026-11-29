@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 
-from scripts.lib import conf, conf_reads
+from scripts.lib import conf, conf_fixture, conf_reads
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -396,7 +396,9 @@ conf_reads.record('disabled')
         repository = self.root / "repository-config/machines.conf"
         _ = repository.write_text("aliases=mac\nmac.hosts=Remote.example\n", encoding="utf-8")
 
+        # Without pins, the fixture rules omit every machines.conf word.
         with (mock.patch.object(conf, "_repository_path", return_value=repository),
+              mock.patch.dict(conf_fixture.TEST_CONFIG_DEFAULTS, {"machines.conf": ""}),
               mock.patch("socket.gethostname", return_value="Local.example")):
             self.assertEqual(conf.known_host_names(), frozenset({"local", "mac", "remote"}))
             _ = conf_reads.set_shift_read_log(str(self.root / "shift-reads"))
@@ -448,23 +450,23 @@ conf_reads.record('disabled')
         self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
         self.history()
         repository = self.directory / "accounts.conf"
-        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nlogin_probe_directory=/tmp\n")
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nunpinned_directory=/tmp\n")
         _ = self.git("add", "config/accounts.conf")
         _ = self.git("commit", "-qm", "Add the repository configuration")
         os.environ["CONF_DIR"] = str(self.root / "missing-config")
 
         with mock.patch.object(conf, "_repository_path", return_value=repository), redirect_stderr(io.StringIO()):
             settings = conf.read_or_repository("accounts")
-            self.assertNotIn("login_probe_directory", settings.values())
+            self.assertNotIn("unpinned_directory", settings.values())
             with self.assertRaisesRegex(conf.Unusable, "key is missing"):
-                _ = settings.text("login_probe_directory")
+                _ = settings.text("unpinned_directory")
 
             repository.unlink()
             settings = conf.read_or_repository("accounts")
             values = settings.values()
             self.assertEqual(values["count"], "43")
             self.assertEqual(values["notes_directory"], "~/rust/hanadocs/agents")
-            self.assertNotIn("login_probe_directory", values)
+            self.assertNotIn("unpinned_directory", values)
             self.assertEqual(settings.whole("count"), 43)
         self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
 
