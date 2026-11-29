@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, land_main, origin_branches, scratch, session_folder,
+    git_exclude, git_files, land_main, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -75,6 +75,7 @@ from scripts.worktree.worktree_records import (
 )
 
 if TYPE_CHECKING:
+    from scripts.lib import scratch
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -3435,6 +3436,9 @@ def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitSt
             raise MigrationInUse(f"kept: {lease.lock} held")
         if isinstance(lease, build_folders.RefusedRemovalLease):
             raise MigrationInUse(f"copy lease unavailable at {source}")
+    # Only a migration takes busy locks; the scratch import costs about 35 ms for each other start.
+    from scripts.lib import scratch
+
     try:
         idle = locks.enter_context(scratch.busy_locks(
             source, create=create, scope=marks, inherited_fds=fds, raise_if_held=True))
@@ -3445,6 +3449,8 @@ def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitSt
 
 
 def _probe_migration_locks(source: Path, folders: MigrationFolders) -> str:
+    from scripts.lib import scratch
+
     try:
         with ExitStack() as locks:
             _take_migration_locks(source, folders, locks, scratch.BusyMarkScope(), set(), [], create=False)
@@ -3526,6 +3532,8 @@ def _hold_worktree_relocation(
         if isinstance(source_lease, build_folders.HeldFolderRemovalLease):
             leased.add(source_lease.folder)
             fds.extend((source_lease.directory, source_lease.descriptor))
+        from scripts.lib import scratch
+
         marks = scratch.BusyMarkScope()
         for source in paths:
             if reason := _migration_build_keep(source, folders):
