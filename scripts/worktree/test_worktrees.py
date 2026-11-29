@@ -536,6 +536,159 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(made.returncode, 0, made.stderr)
         return Path(made.stdout.strip())
 
+    def test_next_flat_reports_no_items(self) -> None:
+        self.layout_fixture()
+        result = self.next_flat_command()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "No old flat paths.\n", ""))
+        self.assertEqual(self.next_flat_json(), {"left": 0})
+
+    def next_flat_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return self.command(self.root, [sys.executable, str(WORKTREES), "next-flat", *arguments])
+
+    def next_flat_json(self) -> dict[str, object]:
+        result = self.next_flat_command("--json")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return cast(dict[str, object], json.loads(result.stdout))
+
+    def test_next_flat_reports_one_link_then_the_other_kinds_in_order(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        checkout = self.add_linked_tree(main, self.trees / "a checkout", "old")
+        spare = self.trees / "b unused"
+        spare.mkdir()
+        repo_link = self.trees / "origin/c link"
+        repo_link.parent.mkdir()
+        repo_link.symlink_to(self.root / "missing")
+        (repo_link.parent / "fixture-unit/worktree").mkdir(parents=True)
+        top_link = self.trees / "z link"
+        top_link.symlink_to(checkout)
+        for link, left in ((repo_link, 3), (top_link, 2)):
+            fields = {"path": str(link), "kind": "old link", "owner": "none",
+                      "fix": shlex.join(["rm", str(link)]), "left": left}
+            self.assertEqual(self.next_flat_json(), fields)
+            self.assertEqual(self.next_flat_json(), fields)
+            link.unlink()
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(checkout), "kind": "old flat checkout", "owner": "none",
+            "fix": None, "reason": "missing unit word", "left": 1,
+        })
+        _ = checkout.rename(self.root / "outside")
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(spare), "kind": "unused folder", "owner": "none",
+            "fix": shlex.join(["/worktree_delete", str(spare)]), "left": 0,
+        })
+
+    def test_next_flat_reports_the_move_for_a_staffed_unit(self) -> None:
+        self.layout_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "old unit", "legacy-unit")
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        unit = next(row for row in snapshot.rows if row.kind == "unit")
+        updated = replace(unit, worktree=staff.PresentWorktree(host_name(), folder))
+        _ = staff_file.write_text(replace(snapshot, rows=(updated, *(row for row in snapshot.rows if row != unit))).encode())
+        destination = self.trees / "origin/fixture-unit/worktree"
+        fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
+                          str(self.home / ".claude/scripts/production/unit_move.py"),
+                          "move-folder", "--unit", str(unit.id), "--to", str(destination)])
+        result = self.next_flat_command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, f"Path: {folder}\nKind: old flat checkout\nOwner: {unit.id}\n"
+                                        + f"Fix: {fix}\nItems left: 0\n")
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(folder), "kind": "old flat checkout", "owner": str(unit.id), "fix": fix, "left": 0,
+        })
+
+    def test_next_flat_reports_a_repo_link_without_a_model_checkout(self) -> None:
+        self.layout_fixture()
+        link = self.trees / "retired-repo/old-worktree"
+        link.parent.mkdir()
+        link.symlink_to(self.root / "missing")
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(link), "kind": "old link", "owner": "none", "fix": shlex.join(["rm", str(link)]), "left": 0,
+        })
+
+    def test_next_flat_reports_the_move_for_a_showrunner_document(self) -> None:
+        self.layout_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "old production", "legacy-production")
+        doc = folder / "docs/production.md"
+        _ = doc.write_text(f"# Fixture production\n- **Showrunner checkout:** `{folder}`\n")
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        showrunner = next(row for row in snapshot.rows if row.kind == "showrunner")
+        updated = replace(showrunner, doc=staff.LiveDoc(host_name(), doc))
+        _ = staff_file.write_text(replace(snapshot, rows=tuple(
+            updated if row == showrunner else row for row in snapshot.rows)).encode())
+        destination = self.trees / "origin/fixture-production/worktree"
+        fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
+                          str(self.home / ".claude/scripts/production/unit_move.py"),
+                          "move-folder", "--unit", str(showrunner.id), "--to", str(destination)])
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(folder), "kind": "old flat checkout", "owner": str(showrunner.id), "fix": fix, "left": 0,
+        })
+
+    def test_next_flat_reads_the_unit_and_short_name_from_an_unstaffed_checkout(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        folder = self.add_linked_tree(main, self.trees / "origin-fixture-unit-review path", "review")
+        fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
+                          str(self.home / ".claude/scripts/worktree/worktrees.py"),
+                          "move", str(folder), "fixture-unit", "review path"])
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(folder), "kind": "old flat checkout", "owner": "none", "fix": fix, "left": 0,
+        })
+
+    def test_next_flat_excludes_a_model_checkout_and_its_parents(self) -> None:
+        self.layout_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "origin/fixture-unit/worktree", "model")
+        _ = self.add_linked_tree(self.repository, folder / "child", "nested")
+        link = self.trees / "other/fixture-unit/worktree"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.root / "missing")
+        self.assertEqual(self.next_flat_json(), {"left": 0})
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a fixture process folder")
+    def test_next_flat_keeps_folders_with_staff_or_live_sessions(self) -> None:
+        self.layout_fixture()
+        staffed = self.trees / "a staffed"
+        staffed.mkdir()
+        self.migration_unit("staffed", staff.PresentWorktree(host_name(), staffed))
+        live = self.trees / "b live"
+        (live / "child").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(live, target_is_directory=True)
+        process = self.proc / "123"
+        process.mkdir()
+        _ = (process / "cmdline").write_bytes(b"claude\0")
+        _ = (process / "environ").write_bytes(f"PWD={alias / 'child'}\0".encode())
+        unused = self.trees / "c unused"
+        (unused / "child").mkdir(parents=True)
+        self.assertEqual(self.next_flat_json(), {
+            "path": str(unused), "kind": "unused folder", "owner": "none",
+            "fix": shlex.join(["/worktree_delete", str(unused)]), "left": 0,
+        })
+
+    def test_next_flat_changes_no_fixture_file(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        folder = self.add_linked_tree(main, self.trees / "origin-fixture-unit-review", "review")
+        (self.trees / "spare").mkdir()
+        self.environment["CONF_READ_LOG"] = str(self.root / "config-reads")
+
+        def tree_state() -> dict[Path, tuple[int, int, bytes | Path]]:
+            result: dict[Path, tuple[int, int, bytes | Path]] = {}
+            for path in self.root.rglob("*"):
+                status = path.lstat()
+                contents = path.readlink() if path.is_symlink() else path.read_bytes() if path.is_file() else b""
+                result[path] = (status.st_mode, status.st_mtime_ns, contents)
+            return result
+
+        before = tree_state()
+        result = self.next_flat_command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(str(folder), result.stdout)
+        self.assertEqual(self.next_flat_json()["path"], str(folder))
+        self.assertEqual(tree_state(), before)
+
     def test_move_worktree_leaves_no_old_path(self) -> None:
         self.layout_fixture()
         old = self.trees / "legacy"

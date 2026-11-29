@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import sys
 
-if __name__ == "__main__" and "--dry-run" in sys.argv:
+if __name__ == "__main__" and ("--dry-run" in sys.argv or sys.argv[1:2] == ["next-flat"]):
     sys.dont_write_bytecode = True
     _ = os.environ.pop("CONF_READ_LOG", None)
 
@@ -1360,22 +1360,42 @@ def record_branch(checkout: Path) -> tuple[str, str]:
         return record.branch, branch
 
 
+@dataclass(frozen=True)
+class WorktreePathNames:
+    repo: str
+    unit: str
+    short_name: str
+
+    def checked_path(self) -> Path:
+        return build_folders.worktree_path(self.repo, self.unit, self.short_name)
+
+
+class OutsideWorktreeLayout(Enum):
+    PATH = "outside the worktree layout"
+
+
+def _worktree_path_names(path: Path, root: Path) -> WorktreePathNames | OutsideWorktreeLayout:
+    if path.is_relative_to(root):
+        match path.relative_to(root).parts:
+            case (repo, unit, short_name):
+                return WorktreePathNames(repo, unit, short_name)
+            case _:
+                pass
+    return OutsideWorktreeLayout.PATH
+
+
 def unit_folder_rename(old: Path, new: Path) -> UnitFolderRename | None:
     """Read the unit folders from two paths in the current worktree layout."""
-    root = Path(conf.read_or_repository("build_folders").text("roots.workspace")).expanduser().resolve()
-    if not old.is_relative_to(root) or not new.is_relative_to(root):
+    root = copy_record.worktree_root()
+    source, destination = _worktree_path_names(old, root), _worktree_path_names(new, root)
+    if not isinstance(source, WorktreePathNames) or not isinstance(destination, WorktreePathNames):
         return None
-    parts = old.relative_to(root).parts
-    destination = new.relative_to(root).parts
-    if len(parts) != 3 or len(destination) != 3:
+    if (source.repo != destination.repo or source.short_name != destination.short_name
+            or source.unit == destination.unit):
         return None
-    repo, old_unit, short_name = parts
-    new_repo, new_unit, new_short = destination
-    if repo != new_repo or short_name != new_short or old_unit == new_unit:
-        return None
-    _ = build_folders.worktree_path(repo, old_unit, short_name)
-    _ = build_folders.worktree_path(repo, new_unit, short_name)
-    return UnitFolderRename(repo, old_unit, new_unit, old.parent, new.parent)
+    _ = source.checked_path()
+    _ = destination.checked_path()
+    return UnitFolderRename(source.repo, source.unit, destination.unit, old.parent, new.parent)
 
 
 def unit_rename_destination(folder: Path, old_unit: str, new_unit: str) -> Path | None:
@@ -2951,6 +2971,222 @@ def _paths_overlap(first: Path, second: Path) -> bool:
     return first.is_relative_to(second) or second.is_relative_to(first)
 
 
+class FlatPathKind(Enum):
+    LINK = "old link"
+    CHECKOUT = "old flat checkout"
+    UNUSED = "unused folder"
+
+
+@dataclass(frozen=True)
+class FlatPath:
+    path: Path
+    kind: FlatPathKind
+
+
+class FlatStaffLocationKind(Enum):
+    WORKTREE = "worktree"
+    DOCUMENT = "document"
+    LAUNCH = "launch folder"
+
+
+@dataclass(frozen=True)
+class FlatStaffLocation:
+    row: staff.StaffRow
+    path: Path
+    resolved: Path
+    kind: FlatStaffLocationKind
+
+
+def _flat_staff_locations(snapshot: staff.StaffSnapshot, machine: str) -> tuple[FlatStaffLocation, ...]:
+    from scripts.production import staff
+
+    locations: list[FlatStaffLocation] = []
+    for row in snapshot.all_rows:
+        for kind, location in ((FlatStaffLocationKind.WORKTREE, row.worktree),
+                               (FlatStaffLocationKind.DOCUMENT, row.doc),
+                               (FlatStaffLocationKind.LAUNCH, row.launch_folder)):
+            if (isinstance(location, (staff.PresentWorktree, staff.RemovedWorktree,
+                                      staff.LiveDoc, staff.WrappedDoc, staff.SessionLaunchFolder))
+                    and location.machine == machine):
+                locations.append(FlatStaffLocation(row, location.path, location.path.resolve(), kind))
+    return tuple(locations)
+
+
+def _is_model_worktree(path: Path, root: Path) -> bool:
+    names = _worktree_path_names(path, root)
+    if not isinstance(names, WorktreePathNames):
+        return False
+    try:
+        _ = names.checked_path()
+    except build_folders.InvalidFolderForm:
+        return False
+    return True
+
+
+def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...]) -> list[FlatPath]:
+    links: list[Path] = []
+    checkouts: list[Path] = []
+    folders: list[Path] = []
+    protected: set[Path] = set()
+    pending = [root]
+    while pending:
+        folder = pending.pop()
+        if folder != root:
+            try:
+                _ = git_files.at(folder)
+            except git_files.NotACheckout:
+                folders.append(folder)
+            except git_files.GitFilesError:
+                protected.add(folder)
+                continue
+            else:
+                checkouts.append(folder)
+                protected.add(folder)
+                continue
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if _is_model_worktree(path, root):
+                        protected.add(path)
+                    elif entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif (folder == root or folder.parent == root) and entry.is_symlink():
+                        links.append(path)
+        except FileNotFoundError:
+            protected.add(folder)
+        except OSError:
+            if folder == root:
+                raise
+            protected.add(folder)
+
+    candidates = [FlatPath(path, FlatPathKind.LINK) for path in sorted(links, key=str)]
+    candidates.extend(FlatPath(path, FlatPathKind.CHECKOUT) for path in sorted(checkouts, key=str))
+    if not folders:
+        return candidates
+    sessions = worktree_links.live_session_starts()
+    if sessions.unreadable:
+        return candidates
+    occupied = {path for location in staff_locations for path in (location.path, location.resolved)}
+    for session in sessions.sessions:
+        occupied.update(path for start in session.paths for path in (start, start.resolve()))
+    kept_parents = {parent for path in (*protected, *links, *occupied) for parent in (path, *path.parents)}
+    unused: set[Path] = set()
+    for folder in sorted(folders, key=str):
+        if (folder not in kept_parents and not any(parent in unused or parent in occupied for parent in folder.parents)):
+            candidates.append(FlatPath(folder, FlatPathKind.UNUSED))
+            unused.add(folder)
+    return candidates
+
+
+class NoFlatOwner(Enum):
+    NONE = "none"
+
+
+def _flat_owner(item: FlatPath, locations: tuple[FlatStaffLocation, ...]) -> staff.StaffRow | NoFlatOwner:
+    matches: dict[staff.StaffId, staff.StaffRow] = {}
+    for location in locations:
+        paths = (location.path, location.resolved) if item.kind is FlatPathKind.CHECKOUT else (location.path,)
+        if location.kind is FlatStaffLocationKind.WORKTREE and item.path in paths:
+            matches[location.row.id] = location.row
+        if location.kind is FlatStaffLocationKind.DOCUMENT and any(path.is_relative_to(item.path) for path in paths):
+            matches[location.row.id] = location.row
+    return min(matches.values(), key=lambda row: (row.kind not in ("unit", "showrunner"), row.id),
+               default=NoFlatOwner.NONE)
+
+
+@dataclass(frozen=True)
+class FlatFixCommand:
+    command: str
+
+
+@dataclass(frozen=True)
+class FlatFixUnavailable:
+    reason: str
+
+
+def _flat_fix(item: FlatPath, owner: staff.StaffRow | NoFlatOwner,
+              snapshot: staff.StaffSnapshot, machine: str) -> FlatFixCommand | FlatFixUnavailable:
+    path = item.path
+    if item.kind is FlatPathKind.LINK:
+        return FlatFixCommand(shlex.join(["rm", str(path)]))
+    if item.kind is FlatPathKind.UNUSED:
+        return FlatFixCommand(shlex.join(["/worktree_delete", str(path)]))
+
+    from scripts.production import staff
+
+    checkout = git_files.at(path)
+    if checkout.git_dir == checkout.common_dir:
+        return FlatFixUnavailable("move requires a linked Git worktree")
+    try:
+        store = main_checkout(path)
+        repo = _repository_names(store, follow_local_origin=False)
+    except (build_folders.InvalidFolderForm, Refused):
+        return FlatFixUnavailable("missing repository word")
+    scripts = Path.home() / ".claude/scripts"
+    python = str(scripts / "lib/py")
+    if isinstance(owner, staff.StaffRow):
+        if owner.kind not in ("unit", "showrunner"):
+            return FlatFixUnavailable(f"move-folder cannot move a {owner.kind} row")
+        try:
+            destination = _move_destination(repo.word, owner.name, UNIT_WORKTREE_NAME)
+        except ValueError as error:
+            return FlatFixUnavailable(str(error))
+        return FlatFixCommand(shlex.join([python, str(scripts / "production/unit_move.py"),
+                                         "move-folder", "--unit", str(owner.id), "--to", str(destination)]))
+
+    saved = checkout_record(path)
+    known_owner = _staff_unit_owner(snapshot, machine, path, saved)
+    if isinstance(known_owner, StaffUnitName):
+        unit = known_owner.name
+    elif saved is not None and isinstance(saved.layout, RecordedWorktreeOutput):
+        unit = saved.layout.unit
+    else:
+        unit = max((row.name for row in snapshot.rows if row.kind == "unit"
+                    and _without_name(path.name, row.name) != path.name), key=lambda name: (len(name), name), default="")
+        if not unit:
+            return FlatFixUnavailable("missing unit word")
+    head = git_files.head(checkout)
+    tree = RegisteredTree(store, path, head.name if isinstance(head, git_files.OnBranch) else "")
+    names, _ = _migration_names([tree], {store: repo}, (store,), snapshot, machine)
+    short_name = names.for_tree(tree, repo, unit)
+    try:
+        _ = WorktreePathNames(repo.word, unit, short_name).checked_path()
+    except build_folders.InvalidFolderForm as error:
+        return FlatFixUnavailable(f"cannot use the proposed unit or short name. {error}")
+    return FlatFixCommand(shlex.join([python, str(scripts / "worktree/worktrees.py"), "move", str(path), unit, short_name]))
+
+
+def next_flat(*, as_json: bool) -> None:
+    from scripts.agents.remote import local_machine
+
+    with conf_reads.without_recording():
+        snapshot = staff_record()
+        machine = local_machine()
+        locations = _flat_staff_locations(snapshot, machine)
+        items = _flat_candidates(copy_record.worktree_root(), locations)
+        if not items:
+            print('{"left": 0}' if as_json else "No old flat paths.")
+            return
+        item = items[0]
+        owner = _flat_owner(item, locations)
+        fix = _flat_fix(item, owner, snapshot, machine)
+    owner_name = owner.value if isinstance(owner, NoFlatOwner) else str(owner.id)
+    left = len(items) - 1
+    if as_json:
+        fields: dict[str, object] = {
+            "path": str(item.path), "kind": item.kind.value, "owner": owner_name,
+            "fix": fix.command if isinstance(fix, FlatFixCommand) else None, "left": left,
+        }
+        if isinstance(fix, FlatFixUnavailable):
+            fields["reason"] = fix.reason
+        print(json.dumps(fields))
+    else:
+        print(f"Path: {item.path}\nKind: {item.kind.value}\nOwner: {owner_name}")
+        print(f"Fix: {fix.command}" if isinstance(fix, FlatFixCommand) else f"Fix unavailable: {fix.reason}")
+        print(f"Items left: {left}")
+
+
 def _migration_leases(folders: MigrationFolders, paths: tuple[Path, ...]) -> tuple[build_folders.HeldFolderLease, ...]:
     if not any(_paths_overlap(path, folders.build_root) for path in paths):
         return ()
@@ -3885,6 +4121,8 @@ def main() -> int:
     _ = move.add_argument("path", type=Path)
     _ = move.add_argument("unit")
     _ = move.add_argument("short_name", metavar="short-name")
+    flat = commands.add_parser("next-flat", help="show one old worktree path and its fix")
+    _ = flat.add_argument("--json", action="store_true")
     repair_branch = commands.add_parser("record-branch")
     _ = repair_branch.add_argument("path", type=Path)
     remove = commands.add_parser("remove")
@@ -4016,6 +4254,8 @@ def main() -> int:
         return 0
     try:
         match cast(str, arguments.command):
+            case "next-flat":
+                next_flat(as_json=cast(bool, arguments.json))
             case "migrate":
                 scope = cast(MigrationScope, arguments.scope)
                 list_file = cast(Path | None, arguments.list)
