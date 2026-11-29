@@ -159,9 +159,13 @@ def registered_checkout(path: Path, repo: Path, branch: str) -> bool:
 
 
 def main_checkout_path(repo: str) -> Path:
+    """Return the main checkout of a repo word: its main_checkout key, ~/.claude for claude, else ~/rust/<word>."""
     alias_key = "repo_word.claude_commands"
-    alias = conf.read_or_repository("build_folders").values(alias_key).get(alias_key)
-    return Path.home() / (".claude" if repo == alias else f"rust/{repo}")
+    checkout_key = f"main_checkout.{repo}"
+    settings = conf.read_or_repository("build_folders").values(alias_key, checkout_key)
+    if checkout := settings.get(checkout_key):
+        return Path(checkout).expanduser()
+    return Path.home() / (".claude" if repo == settings.get(alias_key) else f"rust/{repo}")
 
 
 def main_checkout_for_word(repo: str) -> Path:
