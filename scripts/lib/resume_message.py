@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
-from scripts.direct import assign_gate, phase_reservation, progress_history
+from scripts.direct import assign_gate
 from scripts.lib.script_envelope import script_prompt
 from scripts.production import staff
 from scripts.whoami import quota_state
@@ -166,6 +166,7 @@ def resume_worker_command(seat: ClaudeChildResume, cwd: str) -> str:
         except ValueError:
             pass
     options = {"--role": seat["role"]}
+    from scripts.direct import progress_history
     dispatch = progress_history.last_dispatch(staff.StaffId(seat["staff_id"]))
     if isinstance(dispatch, progress_history.RecordedDispatch):
         options.update({option: value for option, value in (
@@ -181,6 +182,7 @@ def _assignment_command(seat: ClaudeChildResume, cwd: str, prompt: str, options:
     if role == "fix" and "--fix-cause" not in values:
         options.append(("--fix-cause", "resume after a move"))
     if role != "review" and "--paths" not in values and (phase := values.get("--phase")):
+        from scripts.direct import phase_reservation
         options.append(("--paths", str(phase_reservation.phase_directory(Path(seat["run_dir"]), phase)
                                      / phase_reservation.FILES_FILE)))
     refreshed = {"--to": seat["seat"], "--session-dir": seat["run_dir"], "--cwd": cwd, "--prompt": prompt}

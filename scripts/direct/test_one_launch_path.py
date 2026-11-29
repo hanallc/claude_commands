@@ -224,7 +224,7 @@ class ResumeAssignmentTests(unittest.TestCase):
     def test_worker_without_a_saved_launcher_uses_assign_and_the_recorded_phase(self) -> None:
         seat = ClaudeChildResume(run_dir="/run", seat="worker", role="test", staff_id="worker-id",
                           turn_live=True, launcher_command=[])
-        with patch("scripts.lib.resume_message.progress_history.last_dispatch", return_value=RecordedDispatch(
+        with patch("scripts.direct.progress_history.last_dispatch", return_value=RecordedDispatch(
                 "test", "3t", DispatchDetailNotRecorded.UNRECORDED, "/run/phases/3t/files")):
             command = shlex.split(resume_message.resume_worker_command(seat, "/tree"))
         self.assertEqual(command[:2], ["bash", str(ROOT / "scripts/direct/assign.sh")])
