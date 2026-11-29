@@ -11,6 +11,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -152,9 +153,51 @@ DETACHED_FIXTURE_DEAD_PID = 2 ** 22 + 12345
 DETACHED_FIXTURE_MAX_PID = 2_147_483_647
 
 
+SUPERVISOR_RECORDS = detached_run_process.supervisor_records
+
+
+def launch_settings_key(args: list[str], options: dict[str, object]) -> tuple[object, ...]:
+    """Name every input of one models_config.sh launch-settings read: arguments, table, environment and files."""
+    environment = cast(dict[str, str], options.get("env") or os.environ)
+    home = Path(environment.get("HOME", str(Path.home())))
+    catalogs = Path(environment.get("CLAUDE_CONFIG_DIR", str(home / ".claude"))) / "cache/model-catalog"
+    claude = shutil.which("claude", path=environment.get("PATH"))
+    files = [Path(environment.get(name, str(home / default))) for name, default in (
+        ("CODEX_CONFIG_FILE", ".codex/config.toml"), ("CODEX_MODELS_CACHE_FILE", ".codex/models_cache.json"),
+        ("CODEX_CATALOG_SYNC_STATE_FILE", ".local/state/codex-agent-catalog-sync/last_success"),
+        ("CODEX_PACER_TIER_FILE", ".local/state/codex-pacer/tier"),
+        ("MODELS_CONFIG_FILE", ".claude/config/models.conf"))]
+    files.extend(sorted(catalogs.glob("*-cc.json")))
+    files.extend([Path(args[4])] + ([Path(claude)] if claude else []))
+
+    def signature(path: Path) -> tuple[str, int, int] | str:
+        try:
+            status = path.stat()
+        except OSError:
+            return str(path)
+        return str(path), status.st_mtime_ns, status.st_size
+
+    return (tuple(args), options.get("input"), tuple(sorted(environment.items())),
+            tuple(signature(path) for path in files))
+
+
+def own_processes() -> list[Path]:
+    """List this test process and its descendants: the only supervisors a fixture starts."""
+    pending, found = [os.getpid()], list[Path]()
+    while pending:
+        process = Path(f"/proc/{pending.pop()}")
+        found.append(process)
+        for children in process.glob("task/*/children"):
+            try:
+                pending.extend(int(pid) for pid in children.read_text().split())
+            except OSError:
+                continue
+    return found
+
+
 @contextmanager
 def detached_fixture_processes() -> Generator[None]:
-    """Report the synthetic supervisor as absent without asking the host."""
+    """Report the synthetic supervisor as absent and scan only this test's processes for supervisors."""
     read = detached_run_process.process_args
 
     def process_args(pid: int) -> (
@@ -164,7 +207,8 @@ def detached_fixture_processes() -> Generator[None]:
         absent = pid in (DETACHED_FIXTURE_DEAD_PID, DETACHED_FIXTURE_MAX_PID)
         return detached_run_process.ProcessAbsent() if absent else read(pid)
 
-    with patch.object(detached_run_process, "process_args", side_effect=process_args):
+    with (patch.object(detached_run_process, "process_args", side_effect=process_args),
+          patch.object(detached_run_process, "supervisor_records", new=lambda: SUPERVISOR_RECORDS(own_processes()))):
         yield
 
 
@@ -202,6 +246,7 @@ class DispatchAgent:
         self.after_complete: Callable[[str], None] = lambda pane: None
         self.consultation_delivery: Literal["prompt", "second wait", "never"] = "prompt"
         self.run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        self.launch_settings: dict[tuple[object, ...], subprocess.CompletedProcess[str]] = {}
 
     def row(self, pane: str) -> staff.StaffRow:
         record = staff.snapshot()
@@ -361,6 +406,11 @@ class DispatchAgent:
         _ = case.enterContext(patch.object(os, "kill", side_effect=self.fixture.world.signal))
 
     def run(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[:1] == ["bash"] and args[3:4] == ["launch-settings"]:
+            key = launch_settings_key(args, kwargs)
+            if key not in self.launch_settings:
+                self.launch_settings[key] = self.run_process(args, **kwargs)
+            return self.launch_settings[key]
         if args[0] != MISSING_HERDR_BIN:
             return self.run_process(args, **kwargs)
         action, pane = args[4:6]
