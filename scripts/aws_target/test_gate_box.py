@@ -1052,6 +1052,32 @@ elif name == 'runuser':
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
+    def test_boot_failure_ends_the_log_upload_that_runs(self) -> None:
+        # Before this stop, the log upload that ran at the failure lived on after the boot script ended.
+        # It wrote into the box folder later, and a late log PUT could replace the final log.
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
+                            + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
+                            + '    exec sleep 60\nfi\n')
+        curl.chmod(0o700)
+        _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
+        # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\nexec >> "$box_dir/boot.log" 2>&1\n'
+                  + 'safe_gate_record() {\n    cat\n}\n' + gate_box.SHELL_CURL
+                  + gate_box.boot_trap('boot-error', 'boot-error', production=False)
+                  + gate_box.log_push_loop({}, 0.01)
+                  + 'until [ -e "$box_dir/upload-pid" ]; do sleep 0.01; done\nexit 1\n')
+        reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
+                               timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
+        upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
+        # A killed upload can stay a zombie until its new parent reaps it.
+        state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
+        self.assertIn(state, ('gone', 'Z'))
+
 
 class GateResourcesTests(unittest.TestCase):
     def template(self) -> dict[str, object]:
