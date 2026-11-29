@@ -25,7 +25,8 @@ TEST_HANG_GUARD_SECS = 600
 def write_process_tree(name: str) -> None:
     """Write the process tree of this test process to stderr before a hang fails the test.
 
-    Each line gives pid, parent, state, age in seconds and command. The scan reads /proc and starts no process.
+    Each line gives pid, parent, state, age and CPU in seconds, write calls and command.
+    CPU and write calls show a process that spins with no output. The scan reads /proc and starts no process.
     """
     proc = Path("/proc")
     if not (proc / "uptime").is_file():
@@ -33,7 +34,7 @@ def write_process_tree(name: str) -> None:
         return
     ticks = os.sysconf("SC_CLK_TCK")
     uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
-    rows: dict[int, tuple[int, str, float, str]] = {}
+    rows: dict[int, tuple[int, str, float, float, str, str]] = {}
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
@@ -42,20 +43,26 @@ def write_process_tree(name: str) -> None:
             command = (entry / "cmdline").read_bytes()
         except OSError:
             continue  # The process ended during the scan.
+        try:
+            io = (entry / "io").read_text(encoding="ascii")
+            writes = next((line.split()[1] for line in io.splitlines() if line.startswith("syscw:")), "-")
+        except OSError:
+            writes = "-"  # Another user's process, or the process ended.
         fields = stat[stat.rindex(")") + 2:].split()
         text = command.replace(b"\0", b" ").decode(errors="replace").strip() or stat[stat.index("(") + 1:stat.rindex(")")]
-        rows[int(entry.name)] = (int(fields[1]), fields[0], uptime - int(fields[19]) / ticks, text)
+        cpu = (int(fields[11]) + int(fields[12])) / ticks
+        rows[int(entry.name)] = (int(fields[1]), fields[0], uptime - int(fields[19]) / ticks, cpu, writes, text)
     children: dict[int, list[int]] = {}
-    for pid, (parent, _, _, _) in rows.items():
+    for pid, (parent, *_) in rows.items():
         children.setdefault(parent, []).append(pid)
-    lines = [f"{name}: process tree before the hang fails the test (pid parent state age_s command)"]
+    lines = [f"{name}: process tree before the hang fails the test (pid parent state age_s cpu_s syscw command)"]
     pending = [(os.getpid(), 0)]
     while pending:
         pid, depth = pending.pop()
         if (row := rows.get(pid)) is None:
             continue
-        parent, state, age, text = row
-        lines.append(f"{'  ' * depth}{pid} {parent} {state} {age:.0f} {text[:300]}")
+        parent, state, age, cpu, writes, text = row
+        lines.append(f"{'  ' * depth}{pid} {parent} {state} {age:.0f} {cpu:.2f} {writes} {text[:300]}")
         pending.extend((child, depth + 1) for child in sorted(children.get(pid, []), reverse=True))
     print("\n".join(lines), file=sys.stderr, flush=True)
 
