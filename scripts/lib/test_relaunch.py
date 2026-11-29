@@ -27,6 +27,7 @@ from scripts.production import staff, worker
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.lib.resume_message import AccountMove, ResumeWorkers, resume_message
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.worktree import worktree_records
 
 SUPERVISOR = Path(__file__).with_name("relaunch.py")
 
@@ -446,6 +447,30 @@ class RelaunchTests(ShutdownTestCase):
         request = self.request(process.pid)
         _ = (self.root / "release").touch()
         self.assert_relaunched(process, request)
+
+    def test_staged_request_relaunches_in_the_worktrees_new_folder(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        old = self.root / "next cwd"
+        new = self.root / "moved cwd"
+        identity = worktree_records.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktree_records.WorktreeMove(old, new, "fixture", "unit", "edit",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        journal = worktree_records.MoveJournal(move, identity, identity, "", Path(".git"), (),
+                                               worktree_records.MoveStage.FINISHED)
+        state = self.root / ".local/state/worktrees"
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(state)}):
+            worktree_records.write_move(journal)
+        self.assertFalse(os.path.lexists(old))
+        _ = (self.root / "release").touch()
+        _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 11, errors)
+        observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
+        self.assertEqual(observed["cwd"], str(new))
+        self.assertFalse(request.exists())
+        self.assertFalse(os.path.lexists(old))
 
     def test_hold_keeps_supervisor_alive_until_a_late_request_arrives(self) -> None:
         process = self.start(self.waiting_child())
