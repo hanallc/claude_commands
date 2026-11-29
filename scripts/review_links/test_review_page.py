@@ -536,7 +536,7 @@ window.fetch=(url,options)=>{
  const motion=copy(id)?.getAnimations()[0];
  if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',state,type:action==='read'?'response':'question',later:0})});
- motion.finish();await frame();
+ motion.finish();await nextFrame(2);
  check(postCount===1 && !rows().some(item=>item.dataset.type==='response'),
   'The Response leaves the view after one submit.');
  check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
@@ -5105,7 +5105,7 @@ let reads=0;
 window.setInterval=()=>0;window.clearInterval=()=>{};
 window.fetch=async()=>{reads++;throw new Error('An index filter requested the server.');};
 </script>"""
-        probe = r"""<script>
+        probe = '<script>' + NEXT_FRAME_SCRIPT + r"""
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const expected=EXPECTED;
@@ -5156,7 +5156,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     checkCounts(show,type);
    }
   }
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
   check(reads===0,'Owner counts update without a server request.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -7138,7 +7138,7 @@ window.fetch=async(url)=>{
         owner = replace(self.ready_submission_recipient(), name='Review and console delivery')
         markup = page_frame.with_owner(review_page.build_snapshot(self.root).page, 'review', owner,
                                        staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        probe = b'''<script>
+        probe = '<script>' + NEXT_FRAME_SCRIPT + r'''
 (async()=>{
  const failures=[];
  try{
@@ -7149,7 +7149,7 @@ window.fetch=async(url)=>{
   await document.fonts.ready;
   for(const width of [1280,390,320]){
    frameElement.style.width=width+'px';
-   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+   await nextFrame(2);
    const n=bounds(name), o=bounds(owner), r=bounds(row);
    const atRight=Math.abs(o.right-r.right)<=1;
    if(innerWidth!==width || row.querySelector('button') || actions.querySelectorAll('button').length!==1 ||
@@ -7163,7 +7163,7 @@ window.fetch=async(url)=>{
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
-        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe.encode() + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
@@ -7247,14 +7247,14 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
- scrollTo(0,4800);await frame();
+ scrollTo(0,4800);await nextFrame(2);
  const row=rows().find(node=>top(node)>120 && top(node)<420);
  if(!row) throw new Error('A card must be in the viewport.');
  const panel=motionKey(row),next=row.nextElementSibling;
  const before=top(row);
  row.querySelector('.list-toggle').click();
  const form=await readyReviewCard(row);
- await frame();
+ await nextFrame(2);
  const following=top(next);
  check(near(top(row),before) && following>before+recordDetails(row).getBoundingClientRect().height,
   'The row opens below its summary and leaves the summary in place.');
@@ -7263,21 +7263,21 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  check(clip && near(top(clip),before),'The summary copy starts at the original position.');
  check(next.isConnected && near(top(next),following),'The visible next card keeps its position.');
  const exit=clip.getAnimations()[0];
- halfway(exit);dispatchEvent(new Event('scroll'));await frame();
+ halfway(exit);dispatchEvent(new Event('scroll'));await nextFrame(2);
  check(near(top(clip),before),'The shrinking copy keeps its place after a redraw.');
  check(next.isConnected && top(next)<following,'The next card stays mounted while it moves up.');
  const saveTop=scrollY,height=clip.getBoundingClientRect().height,key=row.dataset.key;
  let redraws=0;
  const observer=new MutationObserver(records=>redraws+=records.length);
  observer.observe(document.querySelector('[data-filter-row="owner"] [data-filter-value="all"] b'),{childList:true});
- scrollBy(0,innerHeight+50);await frame();
+ scrollBy(0,innerHeight+50);await nextFrame(2);
  check(scrollY-saveTop>=innerHeight,'The page scrolls one viewport during the save.');
  check(copy(panel)===clip && near(clip.getBoundingClientRect().height,height),
   'A scroll during the save keeps the same fade at the same height.');
- scrollTo(0,saveTop);await frame();
+ scrollTo(0,saveTop);await nextFrame(2);
  check(redraws===0 && !rows().some(row=>row.dataset.key===key),
   'The pending card stays out of the window during the fade.');
- exit.finish();await exit.finished;await frame();
+ exit.finish();await exit.finished;await nextFrame(2);
  check(!copy(panel),'The summary copy disappears when the fade ends.');
  check(redraws===1,'The deferred redraw runs once after the fade.');
  observer.disconnect();
@@ -7315,13 +7315,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  halfway(exit);
  const position=top(clip);
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'later',state:'Open',later:Date.now()+3600000})});
- await frame();
+ await nextFrame(2);
  check(selected()===owner && !owner.hidden,'The last owner stays selected and visible during the fade.');
  check(copy(panel)===clip && near(top(clip),position) && !rows().length,
   'The fading card keeps its position and the other owner’s card stays out of view.');
  if(CANCEL) document.querySelector('[data-sort="3"]').click();
  else exit.finish();
- await frame();
+ await nextFrame(2);
  check(!copy(panel) && selected()===owner && !owner.hidden,
   'The Owner filter stays selected after the fade.');
  check(!rows().length && posts.size===1,'Later hides the last card in this view.');
@@ -7357,7 +7357,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',state:action.state,later:0})});
- motion?.finish();await frame();
+ motion?.finish();await nextFrame(2);
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');
  const place=new URLSearchParams(location.hash.slice(1));
@@ -7412,7 +7412,6 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const spacer=document.createElement('div');spacer.style.height='400vh';document.body.append(spacer);
@@ -7427,10 +7426,10 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    }else form.querySelector('[value=validate]').click();
    const top=scrollY;
    await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Undo did not show.');
-   scrollTo(0,top+innerHeight*2);await frame();
+   scrollTo(0,top+innerHeight*2);await nextFrame(2);
    if(scrollY-top<innerHeight) failures.push('The page did not scroll far enough.');
    await until(()=>!document.querySelector('[data-record-motion]'),'The departure animation did not finish.');
-   scrollTo(0,top);await frame();
+   scrollTo(0,top);await nextFrame(2);
    if(row()) failures.push(action+' must stay hidden while held.');
    await undo();
    await until(()=>row() && recordIsOpen(row()),'Undo did not restore the card.');
@@ -7565,7 +7564,7 @@ window.fetch=async(url,options)=>{
  const height=firstClip.getBoundingClientRect().height,opacity=Number(getComputedStyle(firstClip).opacity);
  const following=top(next);
  posts.get(first.dataset.key)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
- await frame();
+ await nextFrame(2);
  const restored=copy(firstPanel);
  check(restored && restored!==firstClip,'The refused card reverses its fade.');
  check(restored?.getAnimations()[0]?.effect.getTiming().duration===
@@ -7588,20 +7587,20 @@ window.fetch=async(url,options)=>{
  const secondClip=copy(secondPanel),secondExit=secondClip.getAnimations()[0];
  halfway(secondExit);
  posts.get(firstKey)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
- await frame();
+ await nextFrame(2);
  const returning=copy(firstPanel),returnFade=returning.getAnimations()[0];
  check(returnFade!==firstExit,'The refused card starts its return fade.');
  const jumped=()=>rows().find(row=>row.dataset.key===firstKey)?.querySelector('[data-record-highlight]');
  const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
  location.hash=new URLSearchParams({jump:firstKey});
- await changed;await frame();
+ await changed;await nextFrame(2);
  check(copy(firstPanel)===returning && copy(secondPanel)===secondClip && !jumped(),
   'The link waits while both cards fade.');
- returnFade.finish();await returnFade.finished;await frame();
+ returnFade.finish();await returnFade.finished;await nextFrame(2);
  check(!copy(firstPanel) && copy(secondPanel)===secondClip && !jumped(),
   'The link waits for the second card after the first card returns.');
  if(secondClip.isConnected) secondExit.finish();
- await frame();
+ await nextFrame(2);
  check(!copy(secondPanel) && jumped(),'The link opens the first card after both fades end.');
 """)
 
@@ -7617,10 +7616,10 @@ window.fetch=async(url,options)=>{
  const position=top(clip),following=top(next);
  check(top(first)<position && position<following,'The departing card starts between its neighbors.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',state:'Done',later:0})});
- await frame();
+ await nextFrame(2);
  check(copy(panel)===clip && near(top(clip),position),'The saved card keeps its position during the fade.');
  check(near(top(next),following),'The next card keeps its position when the save completes.');
- exit.finish();await exit.finished;await frame();
+ exit.finish();await exit.finished;await nextFrame(2);
  check(!copy(panel) && top(next)<following,'The next card fills the gap when the fade ends.');
 """)
 
@@ -7638,21 +7637,21 @@ window.fetch=async(url,options)=>{
  check(posts.has(key) && !row.isConnected,'The pending save removes the original row.');
  const firstExit=copy(panel)?.getAnimations()[0];
  if(!firstExit) throw new Error('The original row must animate when it leaves.');
- scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});await frame();
+ scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});await nextFrame(2);
  check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
- firstExit.finish();await firstExit.finished;await frame();
+ firstExit.finish();await firstExit.finished;await nextFrame(2);
  check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
- scrollTo({top:0,behavior:'instant'});await frame();
+ scrollTo({top:0,behavior:'instant'});await nextFrame(2);
  const remounted=current();
  if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
  const form=await readyReviewCard(remounted);
  check(form.dataset.sending==='true','The remounted form shows the pending save.');
  posts.get(key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',state:'Done',later:0})});
- await frame();
+ await nextFrame(2);
  check(!current(),'The completed row leaves the table.');
  const exit=copy(panel)?.getAnimations()[0];
  if(!exit) throw new Error('The remounted row must animate when it leaves.');
- exit.finish();await exit.finished;await frame();
+ exit.finish();await exit.finished;await nextFrame(2);
  check(!current() && !document.querySelector('[data-record-motion]'),'The animation leaves no row or spacer.');
 """)
 
@@ -7675,7 +7674,6 @@ Element.prototype.animate=function(...args){
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const rows=()=>[...document.querySelectorAll('[data-list-item]')];
  const top=node=>node.getBoundingClientRect().top;
  const halfway=animation=>{animation.currentTime=animation.effect.getTiming().duration/2;};
@@ -7687,7 +7685,7 @@ Element.prototype.animate=function(...args){
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   document.documentElement.style.overflowAnchor='none';
-  await frame();
+  await nextFrame(2);
 """ + steps + r"""
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -7946,17 +7944,17 @@ window.fetch=(url,options={})=>{
  }
  async function settle(key,form,response=Response.json({answer:'saved',state:'Done'})){
   finishSave.get(key)(response);
-  while(form.dataset.sending) await new Promise(resolve=>requestAnimationFrame(resolve));
+  while(form.dataset.sending) await nextFrame();
  }
  const afterFades=async()=>{
   const fades=[...content.querySelectorAll('.record-motion-clip')].flatMap(node=>node.getAnimations());
   await Promise.allSettled(fades.map(animation=>animation.finished));
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  await nextFrame(2);
  };
  try{
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
   frameElement.style.width='1280px';frameElement.style.height='820px';
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
   const change='page-owner/C1',question=content.querySelector('[data-type="question"][data-list-item]').dataset.key;
   const changeForm=await start(change,'works'),questionForm=await start(question,'answer');
   const panel=recordFromDetail(questionForm).dataset.key;
@@ -8157,7 +8155,7 @@ window.fetch=(url,options={})=>{
      'The link waits for the fade after the save.');
     if(clip.isConnected){
      exit.finish();await exit.finished;
-     await new Promise(resolve=>requestAnimationFrame(resolve));
+     await nextFrame();
     }
    }
    await saved;
