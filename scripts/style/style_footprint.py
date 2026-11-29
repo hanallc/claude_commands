@@ -367,13 +367,26 @@ def changes_between(repo: Path, base: str, head: str) -> tuple[FileChange, ...]:
         rows.append((status, old_path, next(entries) if status.startswith(("R", "C")) else old_path))
     texts = revision_texts(repo, [name for status, old_path, path in rows for name in (
         *(() if status == "A" else (f"{base}:{old_path}",)), *(() if status == "D" else (f"{head}:{path}",)))])
+    patches = file_patches(repo, base, head, rows)
     result: list[FileChange] = []
-    for status, old_path, path in rows:
+    for (status, old_path, path), patch in zip(rows, patches, strict=True):
         before = "" if status == "A" else texts[f"{base}:{old_path}"]
         after = "" if status == "D" else texts[f"{head}:{path}"]
-        patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--", old_path, path)
         result.append(FileChange(FileStatus(status[0]), old_path, path, before, after, parse_hunks(patch)))
     return tuple(result)
+
+
+def file_patches(repo: Path, base: str, head: str, rows: list[tuple[str, str, str]]) -> list[str]:
+    """Split one whole diff into the patch of each name-status row, in the same order.
+
+    A block whose header does not name the row's paths gets its own diff of those paths.
+    """
+    arguments = ("diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--")
+    blocks = [block for block in re.split(r"(?m)^(?=diff --git )", git(repo, *arguments) if rows else "") if block]
+    if len(blocks) != len(rows):
+        blocks = [""] * len(rows)
+    return [block if block.startswith(f"diff --git a/{old_path} b/{path}\n") else git(repo, *arguments, old_path, path)
+            for block, (_, old_path, path) in zip(blocks, rows, strict=True)]
 
 
 def select_hunks(change: FileChange, selected: tuple[Hunk, ...]) -> FileChange:
@@ -4259,6 +4272,9 @@ def main(argv: list[str] | None = None) -> int:
         changes = changes_between(repo, base, head)
         findings = (Finding(WholeDiff(), changes),) if finding_map is None else finding_groups(finding_map, changes)
         before = RevisionTree(repo, base)
+        # changes_between already read each changed file at base.
+        before.cache.update((change.old_path, change.before) for change in changes
+                            if change.status is not FileStatus.ADDED)
         needs_review = False
         for finding in findings:
             decision = judge(finding, before, approved_documentation)
