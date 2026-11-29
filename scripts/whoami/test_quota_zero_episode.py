@@ -1192,7 +1192,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
 
         with mock.patch.object(accounts, "pick", wraps=accounts.pick) as pick:
             _ = self.alert(spare_left=50)
-        pick.assert_called_once()
+        self.assertEqual(pick.call_count, 2)
         self.swap.assert_called_once_with("workers", "codex2",
             why="codex1 weekly usage used; move to room", cause="auto", included_only=True, worker_moves="detach")
         entries = moves.read_moves()
