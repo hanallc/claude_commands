@@ -31,7 +31,9 @@ from scripts.buildlog import repository, treekey
 from scripts.build_queue.admission_test_support import AdmissionFixture, private_caller_provider
 from scripts.build_targets import target_config
 from scripts.copies import copies
-from scripts.copies.copies_test_support import AdmissionWaitReached, copies_environment, stop_before_copy
+from scripts.copies.copies_test_support import (
+    CALLER_RUN_VARIABLES, AdmissionWaitReached, copies_environment, stop_before_copy,
+)
 from scripts.build_queue import step_estimator
 from scripts.mac_test import eligibility, offload
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
@@ -255,6 +257,10 @@ class CopyOrderTests(unittest.TestCase):
         # Reuse child imports in a private cache outside the checkout.
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        # An outer copies.py run --targets gives BUILDLOG_GATE_TARGETS: the launcher then takes a copy
+        # before admission, and the peer gets the next copy.
+        for key in CALLER_RUN_VARIABLES:
+            _ = os.environ.pop(key, None)
         self.queue = self.enterContext(AdmissionFixture(root=Path(environment["CONF_DIR"])))
         server = self.queue.server
         provider_probe = server.host_probe

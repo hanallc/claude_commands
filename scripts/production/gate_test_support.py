@@ -10,7 +10,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_queue import admission_records
 
 from scripts.agents import remote
-from scripts.copies.copies_test_support import copies_environment
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment
 
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
@@ -61,12 +61,6 @@ memory_stop_reruns=1
 MAC_GATE_TEST_SETTINGS = (
     "admission_client_command=" + shlex.join((sys.executable, "-c", "raise SystemExit(125)"))
     + "\n# range: 5e-324..\nterminate_grace_seconds=3\n"
-)
-# copies.py run and a first step export these to their command. The fixture has its own runs.
-CALLER_RUN_VARIABLES = (
-    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN",
-    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
-    "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR",
 )
 
 

@@ -13,6 +13,14 @@ from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
 
 
+# copies.py run and a first step export these to their command. The fixture has its own runs.
+CALLER_RUN_VARIABLES = (
+    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN",
+    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
+    "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR",
+)
+
+
 class AdmissionWaitReached(RuntimeError):
     """Stop a private caller after its first admission wait."""
 
