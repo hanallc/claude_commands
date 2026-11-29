@@ -5,18 +5,21 @@ from scripts.build_queue import admission_records
 from collections.abc import Mapping
 from dataclasses import replace
 import json
+import os
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from random import Random
 import re
+import select
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
-from typing import cast
+from typing import TypedDict, cast
 from scripts.accounts import accounts
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
@@ -25,6 +28,7 @@ from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import test_hang_guard
+from scripts.lib.process_group import stop_process_group
 from scripts.lib.build_steps import RECORDED_STEP_NAMES
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
@@ -162,6 +166,158 @@ def aws_cost_fixture() -> dict[str, object]:
                 {"name": "Hana data disk", "month_usd": "27.20"},
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
 
+
+def write_page_proof_fixture(folder: Path) -> None:
+    """Write every fixture file of the browser proof: the readings, the RAM legend, the AWS costs and the framed page."""
+    test_memory_feed.write_browser_fixture(folder)
+    _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
+    _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
+    page = folder / "memory_live.html"
+    _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
+                                               staff.StaffSnapshot(()), new_item_dialog.render))
+
+
+class EvaluatorReply(TypedDict, total=False):
+    output: str
+    error: str
+
+
+_fixture_evaluator: list[subprocess.Popen[str]] = []
+
+
+def evaluate_page_script(prefix: str, script: str, payload: str) -> EvaluatorReply:
+    """Run one page fixture script in the module's node evaluator.
+
+    One node process serves every call, and each call gets a new V8 context.
+    A new node process for each call cost about 0.15 s of CPU, mostly to compile the page functions.
+    """
+    if _fixture_evaluator and _fixture_evaluator[0].poll() is not None:
+        _ = _fixture_evaluator.pop()
+    if not _fixture_evaluator:
+        evaluator = subprocess.Popen([test_memory_feed.node_executable(), str(Path(__file__).with_name("fixture_evaluator.cjs"))],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        unittest.addModuleCleanup(stop_fixture_evaluator, evaluator)
+        _fixture_evaluator.append(evaluator)
+    evaluator = _fixture_evaluator[0]
+    assert evaluator.stdin is not None and evaluator.stdout is not None
+    _ = evaluator.stdin.write(json.dumps({"prefix": prefix, "script": script, "input": payload}) + "\n")
+    evaluator.stdin.flush()
+    ready, _, _ = select.select([evaluator.stdout], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)
+    line: str = evaluator.stdout.readline() if ready else ""
+    if not line:
+        stop_fixture_evaluator(evaluator)
+        stderr = evaluator.stderr.read() if evaluator.stderr is not None else ""
+        return {"error": "The node evaluator gave no reply:\n" + stderr}
+    return cast(EvaluatorReply, json.loads(line))
+
+
+def stop_fixture_evaluator(evaluator: subprocess.Popen[str]) -> None:
+    """Stop the node evaluator and wait for its exit."""
+    if evaluator.poll() is None:
+        evaluator.kill()
+    _ = evaluator.wait()
+
+
+class PageBrowser:
+    """Keep one headless Chrome for the module and open each page in a new browser context.
+
+    A new Chrome for each page cost about 1 s of CPU to start.
+    A new browser context keeps no cookies, storage or cache from an earlier page, as a new profile does.
+    """
+
+    def __init__(self, chrome: str) -> None:
+        self.root: Path = Path(tempfile.mkdtemp(prefix="hover-chrome-"))
+        self.log: Path = self.root / "chrome.log"
+        with self.log.open("wb") as log:
+            # Chrome reads commands on fd 3 and writes replies on fd 4.
+            self.process: subprocess.Popen[bytes] = subprocess.Popen(
+                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "hover-chrome", chrome, "--headless", "--no-sandbox",
+                 "--disable-gpu", "--disable-background-networking", "--remote-debugging-pipe",
+                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, start_new_session=True)
+        self.pending: bytearray = bytearray()
+        self.sequence: int = 0
+        self.loaded: set[tuple[str, str]] = set()
+
+    def close(self) -> None:
+        stop_process_group(self.process)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def read(self, deadline: float) -> dict[str, object]:
+        reader = self.process.stdout
+        assert reader is not None
+        while (end := self.pending.find(b"\0")) < 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
+                raise TimeoutError("Chrome did not answer:\n" + self.log.read_text(errors="replace"))
+            chunk = os.read(reader.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("Chrome stopped:\n" + self.log.read_text(errors="replace"))
+            self.pending.extend(chunk)
+        message = cast(dict[str, object], json.loads(self.pending[:end]))
+        del self.pending[:end + 1]
+        if message.get("method") == "Page.lifecycleEvent":
+            event = cast(dict[str, str], message["params"])
+            if event["name"] == "load":
+                self.loaded.add((cast(str, message["sessionId"]), event["loaderId"]))
+        return message
+
+    def command(self, method: str, parameters: Mapping[str, object], deadline: float, session: str = "") -> dict[str, object]:
+        self.sequence += 1
+        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
+        if session:
+            request["sessionId"] = session
+        writer = self.process.stdin
+        assert writer is not None
+        data = memoryview(json.dumps(request).encode() + b"\0")
+        while data:
+            data = data[os.write(writer.fileno(), data):]
+        while (reply := self.read(deadline)).get("id") != self.sequence:
+            pass
+        if "error" in reply:
+            raise RuntimeError(f"{method}: {reply['error']}")
+        return cast(dict[str, object], reply["result"])
+
+    def dom(self, page: Path, window_size: tuple[int, int] | None) -> subprocess.CompletedProcess[str]:
+        """Load the page as `chrome --dump-dom` does and return the DOM after the load event."""
+        deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+        context = cast(str, self.command("Target.createBrowserContext", {}, deadline)["browserContextId"])
+        try:
+            target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": context}, deadline)
+            session = cast(str, self.command("Target.attachToTarget",
+                                             {"targetId": target["targetId"], "flatten": True}, deadline)["sessionId"])
+            for method, parameters in (("Page.enable", {}), ("Page.setLifecycleEventsEnabled", {"enabled": True}),
+                                       ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+                _ = self.command(method, parameters, deadline, session)
+            if window_size is not None:
+                width, height = window_size
+                _ = self.command("Emulation.setDeviceMetricsOverride",
+                                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+                                 deadline, session)
+            navigation = self.command("Page.navigate", {"url": page.as_uri()}, deadline, session)
+            if "errorText" in navigation:
+                raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
+            while (session, cast(str, navigation["loaderId"])) not in self.loaded:
+                _ = self.read(deadline)
+            result = self.command("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
+                                                       "returnByValue": True}, deadline, session)
+        finally:
+            _ = self.command("Target.disposeBrowserContext", {"browserContextId": context}, deadline)
+        return subprocess.CompletedProcess(page.as_uri(), 0, cast(str, cast(dict[str, object], result["result"])["value"]), "")
+
+
+_page_browser: list[PageBrowser] = []
+
+
+def page_dom(chrome: str, page: Path, window_size: tuple[int, int] | None = None) -> subprocess.CompletedProcess[str]:
+    """Load one page in the module's Chrome."""
+    if _page_browser and _page_browser[0].process.poll() is not None:
+        _page_browser.pop().close()
+    if not _page_browser:
+        browser = PageBrowser(chrome)
+        unittest.addModuleCleanup(browser.close)
+        _page_browser.append(browser)
+    return _page_browser[0].dom(page, window_size)
 
 class MemoryHoverTests(unittest.TestCase):
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
@@ -1295,10 +1451,7 @@ document.querySelector('#result').textContent = JSON.stringify({
 """
                 _ = page.write_text(page.read_text().replace("</body>", browser_test.replace(
                     "__READING__", memory_feed.page_json(page_reading)) + "</body>"))
-                result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
-                    "--disable-background-networking", f"--user-data-dir={folder}/chrome",
-                    "--window-size=1440,900", "--dump-dom", page.as_uri()], capture_output=True, text=True,
-                    timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+                result = page_dom(chrome, page, (1440, 900))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
                 layout = cast(dict[str, object], json.loads(output))
@@ -2579,7 +2732,7 @@ if (window.frameElement) window.frameElement.hidden = false;
 listener({source: parent, origin: location.origin, data: "console-shown"});
 process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(0, 2)]));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = test_memory_feed.node_executable()
         reads = ["memory.json", "/memory_live.html"]
         for frame, expected in (("null", [2, 2, 4, reads]), ('{"hidden": false}', [2, 2, 4, reads]),
                                 ('{"hidden": true}', [0, 0, 2, reads])):
@@ -2623,7 +2776,7 @@ async function check() {
 }
 void check();
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = test_memory_feed.node_executable()
         current, changed = "v1", "v2"
         for initial, shown, expected in ((current, current, [0, 0, 0]), (current, changed, [0, 1, 1]),
                                          (changed, changed, [1, 1, 1]), (None, current, [0, 0, 0])):
@@ -2689,7 +2842,7 @@ if (line.dataset.state === "Paused") throw new Error("Resume must clear the shar
 steps.push(typed);
 process.stdout.write(JSON.stringify(steps));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = test_memory_feed.node_executable()
         result = subprocess.run([executable, "-e", javascript], text=True, capture_output=True,
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2789,10 +2942,7 @@ renderAwsHistory();
             document = memory_feed.page_document(0).replace("</body>",
                 '<output id="result"></output><script>' + script + probe + '</script></body>')
             _ = page.write_text(document, encoding="utf-8")
-            result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
-                "--disable-background-networking", f"--user-data-dir={folder}/chrome",
-                "--window-size=1440,900", "--dump-dom", page.as_uri()], capture_output=True,
-                text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+            result = page_dom(chrome, page, (1440, 900))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
 
@@ -3052,10 +3202,9 @@ renderWalk = reading => { painted = reading; };
             start = html.index("const swapView =")
             functions += html[start:html.index('document.addEventListener("click", (e) => {', start)]
             constants += "function placeLimitLabels() {}\nconst document = {querySelectorAll: () => []};\n"
-        javascript = functions + constants + "\nconst data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
+        script = "const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
             "if (data.zone) awsZone = data.zone;\n") + (
             "process.stdout.write(JSON.stringify(" + expression + "));\n")
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         payload: dict[str, object] = {"walk": [], "waiters": [], "swap_by": [], "ram": RAM_FIXTURE,
                                       "swap": SWAP_FIXTURE, **cast(dict[str, object], data)}
         for kind, rows in (("run", payload["walk"]), ("wait", payload["waiters"])):
@@ -3063,13 +3212,10 @@ renderWalk = reading => { painted = reading; };
                 _ = row.setdefault("key", f"fixture-{kind}-{index}")
                 _ = row.setdefault("title", {"unit": "", "step": row.get("ci_label") or row["name"]})
                 _ = row.setdefault("unit", "")
-        with tempfile.TemporaryDirectory(prefix="memory-hover-") as directory:
-            script = Path(directory) / "fixture.cjs"
-            _ = script.write_text(javascript, encoding="utf-8")
-            result = subprocess.run([executable, str(script)], input=json.dumps(payload),
-                text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return cast(object, json.loads(result.stdout))
+        reply = evaluate_page_script(functions + constants + "\n", script, json.dumps(payload))
+        error = reply.get("error")
+        self.assertIsNone(error, error)
+        return cast(object, json.loads(reply.get("output", "")))
 
     def test_each_wait_state_has_a_page_hover_reason(self) -> None:
         for reason, expected in ((admission_records.PressureUnavailable("cannot read PSI"), "memory"),

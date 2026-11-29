@@ -17,6 +17,7 @@ import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
 from unittest import mock
@@ -96,26 +97,47 @@ def legacy_overlapping_tickets() -> Generator[None]:
         yield
 
 
+@dataclass(frozen=True)
+class _StaffRecordTemplate:
+    """A written style staff record and the folders that its paths name."""
+    root: Path
+    repo: Path
+    text: str
+
+
+# The first fixture of each assignment set writes the record through the staff API (about 50 writes).
+# Later fixtures write the same record with their own folders in its paths.
+_staff_records: dict[tuple[StyleUnitAssignment, ...], _StaffRecordTemplate] = {}
+
+
 @contextmanager
 def style_staff_fixture(root: Path, repo: Path,
                         assignments: tuple[StyleUnitAssignment, ...] = DEFAULT_STYLE_ASSIGNMENTS) -> Generator[None]:
     """Create private ticket owners for the copied repository."""
-    with isolated_staff_file(root / "staff.json", {}), mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
-        owner = fixture_member("showrunner", name="sample-style")
-        members = (staff.SeedMember("owner", "showrunner", owner.name, owner.id, staff.RootSeedParent()), *(
-            staff.SeedMember(name, "unit", name, staff.NewSeedMember(), staff.SeedParent("owner"), style_unit_id(name))
-            for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
-        ))
-        record = staff.apply_seed(staff.SeedInput(tuple(members)))
-        for row in record.find(kind="unit", parent=owner.id):
-            _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
-                                  expected=row.worktree)
+    record_file = root / "staff.json"
+    with isolated_staff_file(record_file, {}), mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
         document = repo / ".git/style-production.md"
         document.parent.mkdir(exist_ok=True)
         _ = document.write_text("# Style production\n- **Kind:** style\n- **Branch point:** main\n" +
                                 f"- **Merge branch:** main\n- **Showrunner checkout:** {repo}\n")
         write_style_units(document, assignments)
-        _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
+        template = _staff_records.get(assignments)
+        if template is None:
+            owner = fixture_member("showrunner", name="sample-style")
+            members = (staff.SeedMember("owner", "showrunner", owner.name, owner.id, staff.RootSeedParent()), *(
+                staff.SeedMember(name, "unit", name, staff.NewSeedMember(), staff.SeedParent("owner"), style_unit_id(name))
+                for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
+            ))
+            record = staff.apply_seed(staff.SeedInput(tuple(members)))
+            for row in record.find(kind="unit", parent=owner.id):
+                _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
+                                      expected=row.worktree)
+            _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
+            _staff_records[assignments] = _StaffRecordTemplate(root, repo, record_file.read_text(encoding="utf-8"))
+        else:
+            text = template.text.replace(json.dumps(str(template.repo))[1:-1], json.dumps(str(repo))[1:-1])
+            _ = record_file.write_text(text.replace(json.dumps(str(template.root))[1:-1], json.dumps(str(root))[1:-1]),
+                                       encoding="utf-8")
         yield
 
 
