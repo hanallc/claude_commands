@@ -76,7 +76,7 @@ models_registry_store() {
     local registry="$1" description="${2:-update registry}" result=0 assignments
     local extra=()
     [[ "${3:-}" != additive-catalog ]] || extra+=(--additive-catalog)
-    assignments="$("$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" store \
+    assignments="$("$MODELS_CONFIG_DIR/../lib/py" -m scripts.lib.models_registry store \
         --registry "$MODELS_CONFIG_FILE" --after "$registry" \
         --before <(printf '%s' "$MODELS_REGISTRY_BASE") --description "$description" \
         "${extra[@]}")" || result=$?
@@ -119,7 +119,8 @@ _models_registry_parse() {
             case "$argument" in --registry|--registry=*) registry=(); break ;; esac
         done
     fi
-    assignments="$("$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" shell "${registry[@]}" "$@")" || return 1
+    # -m loads the cached bytecode; a script path compiles the whole module at each start.
+    assignments="$("$MODELS_CONFIG_DIR/../lib/py" -m scripts.lib.models_registry shell "${registry[@]}" "$@")" || return 1
     _models_table_load "$assignments"
 }
 
