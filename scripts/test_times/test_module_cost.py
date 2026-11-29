@@ -824,7 +824,8 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                     self.assertEqual(counts.status, 0)
                     self.assertEqual(counts.processes, 2)
                     self.assertEqual(counts.execs, 2)
-                    self.assertEqual(sum(row.starts for row in counts.commands), 3 if command_rows else 0)
+                    # The fork, the failed exec child, starts.py and the python -c that replaces it are four starts.
+                    self.assertEqual(sum(row.starts for row in counts.commands), 4 if command_rows else 0)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_failed_trace_attachment_reaps_the_child_before_the_next_module(self) -> None:
@@ -1075,6 +1076,28 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         self.assertEqual((with_check.left_out, without_check.left_out), (1, 0))
         self.assertEqual((with_check.processes, with_check.execs), (without_check.processes, without_check.execs))
         self.assertEqual([row.starts for row in with_check.commands if row.command == "busctl"], [1])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux is required")
+    def test_each_exec_stage_keeps_its_cpu_under_its_own_command(self) -> None:
+        # A Python script that ends with an exec of another program keeps its own CPU and start in its own row.
+        program = shutil.which("true")
+        assert program is not None
+        _ = adopt_descendants()
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            script = tree / "burn_then_exec.py"
+            _ = script.write_text(
+                "import os, time\n"
+                + "end = time.process_time() + 0.3\n"
+                + "while time.process_time() < end: pass\n"
+                + f"os.execv({program!r}, ['true'])\n")
+            measured = task_cpu.measure([sys.executable, str(script)], cwd=tree, environment=dict(os.environ))
+        rows = {row.command: row for row in measured.commands}
+        python = rows[task_cpu.command_name([sys.executable, str(script)])]
+        self.assertGreaterEqual(python.cpu_s, 0.25)
+        self.assertEqual(python.starts, 1)
+        self.assertEqual(rows["true"].starts, 1)
+        self.assertLess(rows["true"].cpu_s, python.cpu_s)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_reports_costs_for_a_module_that_starts_two_children(self) -> None:
