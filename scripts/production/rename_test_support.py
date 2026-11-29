@@ -40,6 +40,7 @@ from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+# The real reader, kept at import. A test module imports this file before it patches Herdr.panes.
 READ_HERDR_PANES = herdr.Herdr.panes
 NATIVE_PANE_CLIENT = herdr.Herdr
 NATIVE_PROCESS_ENVIRONMENT = herdr.process_environment
