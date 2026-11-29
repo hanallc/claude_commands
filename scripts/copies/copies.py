@@ -1976,43 +1976,47 @@ def _list_holder_name(mirror: RemoteMirror, pid: int, staff_names: ListStaffName
 
 
 def list_remote_leases(mirrors: Sequence[RemoteMirror], staff_names: ListStaffNames) -> list[tuple[RemoteMirror, MirrorLeaseState]]:
-    """Read the lock table once and preserve each mirror's held, idle, or unavailable state."""
+    """Read the lock table for all mirrors and preserve each mirror's held, idle, or unavailable state."""
     if not mirrors:
         return []
+    devices: list[str | MirrorLeaseState] = []
+    for mirror in mirrors:
+        try:
+            devices.append(file_lock.device_key(remote_lease_path(mirror)))
+        except FileNotFoundError:
+            devices.append(IdleMirrorLease())
+        except OSError:
+            devices.append(UnavailableMirrorLease())
     try:
-        devices = file_lock.held_flock_keys()
+        held = file_lock.held_flock_pids([device for device in devices if isinstance(device, str)])
     except OSError:
         return [(mirror, UnavailableMirrorLease()) for mirror in mirrors]
     leases: list[tuple[RemoteMirror, MirrorLeaseState]] = []
-    for mirror in mirrors:
-        try:
-            device = file_lock.device_key(remote_lease_path(mirror))
-        except FileNotFoundError:
-            state: MirrorLeaseState = IdleMirrorLease()
-        except OSError:
-            state = UnavailableMirrorLease()
+    for mirror, device in zip(mirrors, devices, strict=True):
+        if not isinstance(device, str):
+            state = device
+        elif (pid := held.get(device)) is None:
+            state = IdleMirrorLease()
         else:
-            pid = devices.get(device)
-            state = IdleMirrorLease() if pid is None else HeldMirrorLease(pid, _list_holder_name(mirror, pid, staff_names))
+            state = HeldMirrorLease(pid, _list_holder_name(mirror, pid, staff_names))
         leases.append((mirror, state))
     return leases
 
 
 def held_remote_mirrors() -> tuple[floor_claims.HeldMirror, ...]:
-    """Read the kernel lock table once for all registered mirrors."""
-    try:
-        devices = file_lock.held_flock_keys(file_lock.PROC_LOCKS)
-    except OSError:
-        return ()
-    held: list[floor_claims.HeldMirror] = []
+    """Read the kernel lock table for all registered mirrors."""
+    devices: list[tuple[RemoteMirror, str]] = []
     for mirror in remote_mirrors():
         try:
-            device = file_lock.device_key(remote_lease_path(mirror))
+            devices.append((mirror, file_lock.device_key(remote_lease_path(mirror))))
         except OSError:
             continue
-        if device in devices:
-            held.append(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path), mirror.session))
-    return tuple(held)
+    try:
+        pids = file_lock.held_flock_pids([device for _, device in devices])
+    except OSError:
+        return ()
+    return tuple(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path), mirror.session)
+                 for mirror, device in devices if device in pids)
 
 
 def register_remote(mirror: RemoteMirror) -> None:
