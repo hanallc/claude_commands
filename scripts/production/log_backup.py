@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from types import FrameType
 from enum import Enum
+from functools import cache
 
 from scripts.agents import remote
 from scripts.lib import conf, git_files
@@ -62,25 +63,36 @@ class BackupMirror:
     destination: str
     maintenance: Callable[[bool], str]
     prepare: Callable[[], None]
-    # Seconds each remote step may take; None waits without a limit.
-    timeout: float | None = None
 
 
-def command(*arguments: str, env: Mapping[str, str] | None = None, timeout: float | None = None) -> str:
-    try:
-        result = subprocess.run(arguments, capture_output=True, text=True, check=False, env=env, timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        raise OSError(f"{arguments[0]} passed its {timeout:g} s limit") from error
+@cache
+def step_timeout() -> int:
+    """Seconds each git, ssh or du step may take, from production_backup.conf."""
+    return conf.read("production_backup").whole("command_timeout_seconds")
+
+
+def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
+    timeout = step_timeout()
+    # Its own process group, so a step past its limit ends with every child, such as the ssh of a push.
+    with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, env=env, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            os.killpg(process.pid, signal.SIGKILL)
+            _ = process.communicate()
+            raise OSError(f"{arguments[0]} passed its {timeout} s limit") from error
+    result = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
     if result.returncode:
         raise OSError(result.stderr.strip() or f"{arguments[0]} exited with code {result.returncode}")
     return result.stdout.strip()
 
 
-def git(repository: Path, *arguments: str, timeout: float | None = None) -> str:
+def git(repository: Path, *arguments: str) -> str:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
     return command("git", "-C", str(repository), "-c", "gc.auto=0", "-c", "core.autocrlf=false",
-                   "-c", "core.hooksPath=/dev/null", *arguments, env=environment, timeout=timeout)
+                   "-c", "core.hooksPath=/dev/null", *arguments, env=environment)
 
 
 def _check_directory(path: Path) -> None:
@@ -267,7 +279,7 @@ def mirror_setup(home: str, root: PurePosixPath, identity: staff.StaffId) -> str
     ))
 
 
-def mac_mirror(identity: staff.StaffId, peer: str, timeout: float) -> BackupMirror:
+def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
     relative = (BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix()
     remote_path = '"$HOME"/' + shlex.quote(relative)
 
@@ -275,14 +287,12 @@ def mac_mirror(identity: staff.StaffId, peer: str, timeout: float) -> BackupMirr
         measure = f"du -sk -- {remote_path}"
         check = f"test -d {remote_path}/objects"
         collect = f"git --git-dir={remote_path} gc --no-prune"
-        return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]),
-                       timeout=timeout)
+        return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]))
 
     def prepare() -> None:
-        _ = command(*SSH_OPTIONS, peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity),
-                    timeout=timeout)
+        _ = command(*SSH_OPTIONS, peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity))
 
-    return BackupMirror(f"{peer}:{relative}", maintenance, prepare, timeout)
+    return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
 
 
 def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
@@ -304,7 +314,7 @@ def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -
         else:
             mirror.prepare()
             _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
-                    "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}", timeout=mirror.timeout)
+                    "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
             size = mirror.maintenance(repack)
         if repack:
             write_text_atomic(marker, f"{total}\n")
@@ -373,7 +383,7 @@ def main(arguments: list[str]) -> int:
 
     def time_limit(_signal: int, _frame: FrameType | None) -> None:
         # The notifier sends TERM at its time limit and waits. Let the run finish: a killed git or ssh
-        # step can leave a lock or a half-made checkout. Each remote step has its own time limit.
+        # step can leave a lock or a half-made checkout. Each step has its own limit (step_timeout).
         nonlocal late
         late = True
 
@@ -404,10 +414,9 @@ def run(arguments: list[str]) -> int:
             print("log_backup: run this job on natedev", file=sys.stderr)
             return 1
         peer = remote.other_machine()
-        settings = conf.read("production_backup")
-        timeout = settings.whole("remote_command_timeout_seconds")
-        return backup_all(root, state, staff.local_snapshot(), lambda identity: mac_mirror(identity, peer, timeout),
-                          settings.whole("repack_after_commits"), hourly=arguments == ["--hourly"])
+        repack_after_commits = conf.read("production_backup").whole("repack_after_commits")
+        return backup_all(root, state, staff.local_snapshot(), lambda identity: mac_mirror(identity, peer),
+                          repack_after_commits, hourly=arguments == ["--hourly"])
     except BlockingIOError:
         print("log_backup: another backup is active", file=sys.stderr)
         return 1
