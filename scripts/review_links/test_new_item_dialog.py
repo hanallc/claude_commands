@@ -16,12 +16,15 @@ from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.build_queue import memory_feed, memory_files
 from scripts.console_text.test_support import accepting_console_text
+from scripts.lib import conf
 from scripts.lib.process_group import run_process_group
 from scripts.production import investigation, record_store, staff
-from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_tokens, review_page,
+from scripts.review_links import (change_page, console, console_theme, images, new_item_dialog, page_frame, reply_tokens, review_page,
                                   review_submissions, serve)
-from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.browser_test_support import firefox_probe_results, status_configuration
+from scripts.review_links.test_page_frame import WINDOW_PROBE, window_probe_results
 from scripts.review_links.test_review_submissions import EVIDENCE, OWNER, PNG, identify_fixture_image
 
 ENDPOINT = "/console/review/new-item"
@@ -2168,7 +2171,119 @@ def capture_dialogs(output: Path, fixtures: dict[int, DialogFixture], *, pages: 
             thread.join(1)
 
 
+UNSENT_WORDS_REFRESH_PROBE = r"""
+(async () => {
+ const mode = __REFRESH_MODE__;
+ const frame = document.querySelector('iframe:not([hidden])');
+ const child = frame.contentWindow;
+ const words = 'Keep these unsent words.';
+ let reads = 0;
+ async function openItem() {
+  const doc = child.document;
+  const fetchPage = child.fetch.bind(child);
+  child.fetch = (path, options) => {
+   const request = new URL(path, child.location.href);
+   if (request.pathname === '/console/review/new-item') {
+    return Promise.resolve(options?.body ? Response.json({}, {status:503}) :
+     Response.json({token:'test', page_owner:__OWNER__, recipients:__RECIPIENTS__}));
+   }
+   if (request.pathname === child.location.pathname) {
+    if (mode === 'Builds version change' && options?.method === 'HEAD') {
+     reads++;
+     return Promise.resolve(new Response(null, {headers:{'X-Builds-Page-Version':'new-version'}}));
+    }
+    if (mode.startsWith('Images')) {
+     reads++;
+     return fetchPage('/fresh.html', options);
+    }
+   }
+   return fetchPage(path, options);
+  };
+  doc.querySelector('[data-owner-new]').click();
+  const dialog = doc.querySelector('#review-new-item');
+  await until(() => dialog.open && dialog.querySelector('[data-recipients-loading]').hidden, 'New item is ready');
+  return dialog.querySelector('textarea[name="words"]');
+ }
+ try {
+  await until(() => child.document.readyState === 'complete' &&
+   child.document.querySelector('[data-owner-new]'), 'the console page');
+  const before = child.document;
+  const field = await openItem();
+  field.focus();
+  field.value = words;
+  field.dispatchEvent(new child.Event('input', {bubbles:true}));
+  if (mode === 'Console frame address change') {
+   const place = new URLSearchParams({page:'images', 'at.images':child.location.pathname+'?view=next'});
+   const link = before.createElement('a');
+   link.target = '_top';
+   link.href = '/console/?' + place;
+   before.body.append(link);
+   link.click();
+  } else {
+   document.querySelector('[data-page="disks"]').click();
+   check(frame.hidden, 'The console hides the frame.');
+   document.querySelector('[data-page="' + frame.dataset.consolePage + '"]').click();
+  }
+  if (mode === 'Images list replacement') {
+   await until(() => child.document.querySelector('[data-refreshed-image-list]'), 'the replacement image list');
+   check(child.document === before, 'Images replaces only the list.');
+   check(field.isConnected && field.closest('dialog').open, 'The same New item window stays open.');
+   check(field.value === words, 'The replacement lost the unsent words: ' + JSON.stringify(field.value));
+  } else {
+   await until(() => child.document !== before && child.document.readyState === 'complete' &&
+    child.document.querySelector('[data-owner-new]'), 'the new frame document');
+   if (mode === 'Console frame address change') {
+    check(child.location.search === '?view=next', 'The console loads the requested frame address.');
+   } else {
+    check(reads > 0, 'The page checked for a newer version.');
+   }
+   const after = await openItem();
+   check(after.value === words, 'The reload lost the unsent words: ' + JSON.stringify(after.value));
+  }
+ } catch (error) { failures.push(String(error)); }
+ await report();
+})();
+"""
+
+
 class NewItemDialogTests(unittest.TestCase):
+    def test_new_item_keeps_unsent_words_when_the_page_refreshes(self) -> None:
+        status = change_page.DeliveryStatus(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
+        members = staff.StaffSnapshot((owner,))
+        repository = Path(__file__).resolve().parents[2]
+        builds_path = f"/console/{memory_files.PAGE_NAME}"
+        with status_configuration():
+            _ = conf.path("review_links").write_bytes((repository / "config/review_links.conf").read_bytes())
+            with (patch.object(staff, "snapshot", return_value=members),
+                  patch.object(images, "console_token", return_value="test")):
+                images_page = page_frame.with_owner(
+                    images.render(status), "images", owner, members, new_item_dialog.render)
+            builds = memory_feed.page_document(15).replace(
+                "</head>", '<meta name="builds-page-version" content="old-version"></head>', 1)
+            builds_page = page_frame.with_owner(builds.encode(), "builds", owner, members, new_item_dialog.render)
+            disks = console.ConsolePage("disks", "Disks", "hard-drive", "Disks", console.AvailablePage("/disks.html"))
+            for mode, identity, label, icon, path, page in (
+                ("Images list replacement", "images", "Images", "image", images.PAGE_PATH, images_page),
+                ("Images version change", "images", "Images", "image", images.PAGE_PATH, images_page),
+                ("Builds version change", "builds", "Builds", "hammer", builds_path, builds_page),
+                ("Console frame address change", "images", "Images", "image", images.PAGE_PATH, images_page),
+            ):
+                with self.subTest(refresh=mode):
+                    entry = console.ConsolePage(identity, label, icon, label, console.AvailablePage(path))
+                    shell = console.render((entry, disks), console.AvailablePage("/rebuilds.html"))
+                    probe = (UNSENT_WORDS_REFRESH_PROBE.replace("__REFRESH_MODE__", json.dumps(mode))
+                             .replace("__OWNER__", json.dumps(OWNER)).replace("__RECIPIENTS__", json.dumps(RECIPIENTS)))
+                    shell = shell.replace(b"</body>", b"<script>" + (WINDOW_PROBE + probe).encode() + b"</script></body>", 1)
+                    fresh = page.replace(b"data-images data-script=", b"data-images data-refreshed-image-list data-script=", 1)
+                    if mode == "Images version change":
+                        fresh = fresh.replace(f'data-script="{images.SCRIPT_VERSION}"'.encode(), b'data-script="new-version"', 1)
+                    documents = {
+                        "/console/": shell, path: page, "/fresh.html": fresh,
+                        "/disks.html": b"<!doctype html><title>Disks</title>",
+                    }
+                    self.assertEqual(window_probe_results(documents, "/console/", "chrome"), [[]])
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_producer_route_and_assignee_change_in_the_browser(self) -> None:
         script = r"""
