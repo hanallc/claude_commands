@@ -58,6 +58,7 @@ A new unit or style production uses `worktree` as its main short name. The branc
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
 - `worktrees.py next-flat` lists one old path with its kind, staff owner, fix command, and the count of other items.
   It lists old links first, old flat checkouts second, and unused folders last. It sorts paths within each kind.
+  For an unused folder, it prints `rm -r -- '<path>'` with shell quoting for the path.
   An unused folder contains no checkout, model path, staff location, or live session start path.
   The command reports only the largest unused folder in each unused subtree.
   It names the missing information when it cannot give a fix command.

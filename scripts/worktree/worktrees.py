@@ -3111,7 +3111,7 @@ def _flat_fix(item: FlatPath, owner: staff.StaffRow | NoFlatOwner,
     if item.kind is FlatPathKind.LINK:
         return FlatFixCommand(shlex.join(["rm", str(path)]))
     if item.kind is FlatPathKind.UNUSED:
-        return FlatFixCommand(shlex.join(["/worktree_delete", str(path)]))
+        return FlatFixCommand(shlex.join(["rm", "-r", "--", str(path)]))
 
     from scripts.production import staff
 

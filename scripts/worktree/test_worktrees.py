@@ -575,7 +575,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = checkout.rename(self.root / "outside")
         self.assertEqual(self.next_flat_json(), {
             "path": str(spare), "kind": "unused folder", "owner": "none",
-            "fix": shlex.join(["/worktree_delete", str(spare)]), "left": 0,
+            "fix": shlex.join(["rm", "-r", "--", str(spare)]), "left": 0,
         })
 
     def test_next_flat_reports_the_move_for_a_staffed_unit(self) -> None:
@@ -664,7 +664,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         (unused / "child").mkdir(parents=True)
         self.assertEqual(self.next_flat_json(), {
             "path": str(unused), "kind": "unused folder", "owner": "none",
-            "fix": shlex.join(["/worktree_delete", str(unused)]), "left": 0,
+            "fix": shlex.join(["rm", "-r", "--", str(unused)]), "left": 0,
         })
 
     def test_next_flat_changes_no_fixture_file(self) -> None:
