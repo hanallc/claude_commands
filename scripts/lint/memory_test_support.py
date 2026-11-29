@@ -39,10 +39,14 @@ def admission_policy_fixture() -> AdmissionPolicy:
     return admission_configuration_fixture().policy
 
 
+# The committed configuration folder; each fixture copy reads its templates here.
+_CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
+
+
 def _template(name: str) -> Path:
     if name == ADMISSION_CONFIG_FIXTURE.name:
         return ADMISSION_CONFIG_FIXTURE
-    return Path(__file__).resolve().parents[2] / "config" / name
+    return _CONFIG_ROOT / name
 
 
 # Every SSH route reads this build target registry key. 45 seconds gives an SSH keepalive count of 3.
@@ -368,9 +372,12 @@ def shifted_config_lines(source: str) -> tuple[str, ...]:
 def fixture_config_lines(source: Path, existing: str, overrides: str) -> list[str]:
     """Shift inherited settings and keep explicit fixture settings."""
     text = source.read_text() if source.exists() else ""
-    explicit = source == ADMISSION_CONFIG_FIXTURE
+    return _merged_config_lines(source.name, text, source == ADMISSION_CONFIG_FIXTURE, existing, overrides)
+
+
+def _merged_config_lines(name: str, text: str, explicit: bool, existing: str, overrides: str) -> list[str]:
     lines = text.splitlines() if explicit else list(shifted_config_lines(text))
-    defaults = "" if explicit else TEST_CONFIG_DEFAULTS.get(source.name, "")
+    defaults = "" if explicit else TEST_CONFIG_DEFAULTS.get(name, "")
     limit_prefixes = ("# whole:", "# range:", "# one of:")
     for layer, keep_shifts in ((defaults, False), (existing, True), (overrides, False)):
         previous = before_limit = ""
@@ -411,13 +418,21 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one committed config with its inherited numeric values shifted."""
     if source.name in TEST_CONFIG_DEFAULTS:
-        contents = "\n".join(fixture_config_lines(source, "", "")) + "\n"
+        text = source.read_text() if source.exists() else ""
     else:
         text = source.read_text(encoding="utf-8")
-        lines = shifted_config_lines(text)
-        contents = text if lines == tuple(text.splitlines()) else "\n".join(lines) + "\n"
-    _ = destination.write_text(contents, encoding="utf-8")
+    _ = destination.write_text(_copied_config_text(source.name, text, source == ADMISSION_CONFIG_FIXTURE),
+                               encoding="utf-8")
     return destination
+
+
+@lru_cache(maxsize=256)
+def _copied_config_text(name: str, text: str, explicit: bool) -> str:
+    """Keep each merged copy by its source text: every fixture copies the same templates many times."""
+    if name in TEST_CONFIG_DEFAULTS:
+        return "\n".join(_merged_config_lines(name, text, explicit, "", "")) + "\n"
+    lines = shifted_config_lines(text)
+    return text if lines == tuple(text.splitlines()) else "\n".join(lines) + "\n"
 
 
 def copy_config_fixture(source: Path, destination: Path) -> Path:
