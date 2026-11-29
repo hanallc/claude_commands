@@ -28,6 +28,7 @@ from functools import cache
 from scripts.agents import remote
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.process_group import run_process_group
 from scripts.production import showrunners, staff
 from scripts.production.production_doc import (
     EnrolledPaths, Refusal, production_backup_checkout, production_backup_root, read_production, resolve_production_paths,
@@ -75,16 +76,10 @@ def limited(arguments: tuple[str, ...], env: Mapping[str, str] | None = None) ->
     """Run one step with the step limit; past it, end the step's process group and raise OSError."""
     timeout = step_timeout()
     # Its own process group, so a step past its limit ends with every child, such as the ssh of a push.
-    with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, env=env, start_new_session=True) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as error:
-            os.killpg(process.pid, signal.SIGKILL)
-            # Do not read the pipes again: a child outside the group can keep them open.
-            _ = process.wait()
-            raise OSError(f"{arguments[0]} passed its {timeout} s limit") from error
-    return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+    try:
+        return run_process_group(arguments, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"{arguments[0]} passed its {timeout} s limit") from error
 
 
 def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
