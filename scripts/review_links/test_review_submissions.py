@@ -30,6 +30,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, urgency
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -65,6 +66,10 @@ EVIDENCE = submissions.BuildStepEvidence(
          submissions.TipField("Peak RSS", "9.3 GiB"),
          submissions.TipField("Swap", "0.0 GiB"),
          submissions.TipDetail("Run 18 · Test shard 2 of 4")))
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(fsync_skipped())
 
 
 def identify_fixture_image(extension: str, path: Path) -> subprocess.CompletedProcess[bytes]:
