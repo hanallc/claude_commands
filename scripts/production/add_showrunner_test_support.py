@@ -6,6 +6,7 @@ from scripts.lib.checkout_test_support import write_python_tool
 
 from scripts.agents import remote
 
+import functools
 import json
 import os
 import shutil
@@ -16,7 +17,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import CodeType, ModuleType, SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
 
@@ -68,6 +69,13 @@ with open(os.environ["TEST_SENT"], "a") as handle:
 
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+@functools.cache
+def tool_code(path: str, source: str) -> CodeType:
+    """Compile a fixture tool once for each source; one test runs the same tool many times."""
+    return compile(source, path, "exec")
+
 
 def write_guard_proof(root: Path, state: Path, repository: Path) -> None:
     settings = root / "guard-settings.json"
@@ -413,7 +421,7 @@ class AddShowrunnerFixture(unittest.TestCase):
                 fake.__file__ = str(script)
 
                 def main() -> int:
-                    exec(compile(script.read_text(), str(script), "exec"), {**vars(fake), "__name__": "__main__"})
+                    exec(tool_code(str(script), script.read_text()), {**vars(fake), "__name__": "__main__"})
                     return 0
 
                 result = invoke_cli(fake, main, args, child_env, child_cwd)

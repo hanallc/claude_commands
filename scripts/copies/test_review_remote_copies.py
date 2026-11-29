@@ -28,7 +28,7 @@ from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import mirror_arguments, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport, warm_claim_servers
+from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import build_folders, conf, scratch
 from scripts.lib import process_start as process_identity
@@ -88,6 +88,7 @@ class RemoteEntryTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, private.environment))
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.enterContext(warm_claim_servers())
+        self.enterContext(own_cgroup_process_scan())
         _ = self.enterContext(mock.patch("scripts.mac_test.offload", offload))
         self.source = self.root / "checkout"
         self.source_seed.copy_to(self.source, self.root / "origin.git")

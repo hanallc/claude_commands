@@ -26,6 +26,16 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 TASK = re.compile(r"(?P<kind>run|phase|row|gate|until|landed):(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_./-]+)?)")
 
 
+COPY_ERROR_STATUS = 2
+
+
+# fast_track and admission_records share this error, so it stays in this light leaf module.
+class CopyError(Exception):
+    """An invalid request or an unavailable checkout."""
+
+    exit_code: int = COPY_ERROR_STATUS
+
+
 @dataclass(frozen=True)
 class Registered:
     """The copy registration holds its task and saved fields."""

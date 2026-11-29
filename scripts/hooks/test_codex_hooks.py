@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast, override
@@ -25,6 +26,40 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 
 
 INSTALLER = Path(__file__).with_name("codex_hooks.py")
+# Run the registered policy script once for many payloads. The script is the
+# copy_guard module, so the driver imports it once and runs each payload in a forked child.
+POLICY_DRIVER = r"""
+import io, json, os, sys, traceback
+from pathlib import Path
+from scripts.copies import copy_guard
+assert Path(sys.argv[1]).resolve() == Path(copy_guard.__file__).resolve(), sys.argv[1]
+results = []
+for payload in json.load(sys.stdin):
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        sys.stdin, sys.stdout, sys.stderr = io.StringIO(payload), stdout, stderr
+        try:
+            copy_guard.main()
+            code = 0
+        except SystemExit as error:
+            code = error.code if isinstance(error.code, int) else 0 if error.code is None else 1
+            if not isinstance(error.code, int) and error.code is not None:
+                print(error.code, file=stderr)
+        except BaseException:
+            traceback.print_exc()
+            code = 1
+        with os.fdopen(write, "w") as report:
+            json.dump([code, stdout.getvalue(), stderr.getvalue()], report)
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read) as report:
+        results.append(json.load(report))
+    _ = os.waitpid(pid, 0)
+print(json.dumps(results))
+"""
 FN_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-fn-length.py"'
 RETIRED_COMMAND = FN_COMMAND.replace("fn-length", "mul-add")
 FN_HANDLER: dict[str, object] = {"type": "command", "command": FN_COMMAND, "timeout": 10}
@@ -213,13 +248,29 @@ class CodexHookInstallerTests(unittest.TestCase):
         return invoke_cli(codex_hooks, codex_hooks.main, [action], self.environment,
                           cwd if cwd is not None else Path.cwd())
 
-    def run_bash_policy(self, command: str | list[str]) -> subprocess.CompletedProcess[str]:
+    def bash_policy_script(self) -> str:
         hook = next(hook for hook in codex_hooks.HOOKS if hook.name == "scratch-guard")
-        script = shlex.split(hook.command)[-1].replace("$HOME/.claude", str(INSTALLER.resolve().parents[2]))
-        return subprocess.run([str(INSTALLER.parents[1] / "lib/py"), script], input=json.dumps({
-            "tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/"}),
+        return shlex.split(hook.command)[-1].replace("$HOME/.claude", str(INSTALLER.resolve().parents[2]))
+
+    @staticmethod
+    def bash_payload(command: str | list[str]) -> str:
+        return json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/"})
+
+    def run_bash_policy(self, command: str | list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(INSTALLER.parents[1] / "lib/py"), self.bash_policy_script()],
+            input=self.bash_payload(command), env={**self.environment, "PATH": os.environ["PATH"]}, text=True,
+            capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+
+    def run_bash_policies(self, commands: Sequence[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
+        """Run the registered policy script for each command in one driver process."""
+        script = self.bash_policy_script()
+        result = subprocess.run([str(INSTALLER.parents[1] / "lib/py"), "-c", POLICY_DRIVER, script],
+            input=json.dumps([self.bash_payload(command) for command in commands]),
             env={**self.environment, "PATH": os.environ["PATH"]}, text=True,
             capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
+        return [subprocess.CompletedProcess([script], code, stdout, stderr) for code, stdout, stderr in outcomes]
 
     def test_registered_bash_policy_refuses_clones_and_allows_the_checkout_service(self) -> None:
         hook = next(hook for hook in codex_hooks.HOOKS if hook.name == "scratch-guard")
@@ -233,9 +284,10 @@ class CodexHookInstallerTests(unittest.TestCase):
                     self.assertIn("copies.py run", result.stderr)
 
     def test_registered_policy_distinguishes_literal_and_executable_substitutions(self) -> None:
-        for case in shell_policy_cases():
+        cases = shell_policy_cases()
+        results = self.run_bash_policies([case.command for case in cases])
+        for case, result in zip(cases, results, strict=True):
             with self.subTest(command=case.command):
-                result = self.run_bash_policy(case.command)
                 self.assertEqual(result.returncode, 2 if case.operation else 0, result.stderr)
                 if case.operation:
                     self.assertTrue(result.stderr.startswith(case.operation + ":"), result.stderr)
@@ -243,21 +295,22 @@ class CodexHookInstallerTests(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
 
     def test_interpreter_vectors_and_unresolved_programs_reach_the_codex_policy(self) -> None:
-        for command, operation in argv_policy_cases():
+        vectors = argv_policy_cases()
+        for (command, operation), result in zip(vectors, self.run_bash_policies([case[0] for case in vectors]), strict=True):
             with self.subTest(command=command):
-                result = self.run_bash_policy(command)
                 self.assertEqual(result.returncode, 2 if operation else 0, result.stderr)
                 self.assertEqual(result.stderr.split(":", 1)[0] if result.stderr else "", operation)
-        for command, reason in unresolved_policy_cases():
+        unresolved = unresolved_policy_cases()
+        for (command, reason), result in zip(unresolved, self.run_bash_policies([case[0] for case in unresolved]), strict=True):
             with self.subTest(command=command):
-                result = self.run_bash_policy(command)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertTrue(result.stderr.startswith("unresolved relevant operation: " + reason + ":"), result.stderr)
 
     def test_recorded_commands_and_interpreter_descriptor_context_matrix(self) -> None:
-        for case in repair_policy_cases():
+        cases = repair_policy_cases()
+        results = self.run_bash_policies([case.command for case in cases])
+        for case, result in zip(cases, results, strict=True):
             with self.subTest(case=case.name, provenance=case.provenance):
-                result = self.run_bash_policy(case.command)
                 self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)
                 if case.expected:
                     self.assertTrue(result.stderr.startswith(case.expected + ":"), result.stderr)

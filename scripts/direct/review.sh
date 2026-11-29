@@ -70,8 +70,11 @@ while [[ "${1:-}" == --* ]]; do
   shift 2
 done
 SESSION_DIR="${1:?Usage: review.sh <session_dir> [working_dir] [prompt_file] [task] [role_description]}"
-# Resolve the owner before this launcher writes artifacts.
-"${BASH_SOURCE[0]%/*}/../lib/py" - "${BASH_SOURCE[0]}" "${SESSION_DIR}" <<'PYOWNER'
+LENS="${REQUESTED_LENS:-${8:-}}"
+# One Python start resolves the owner before this launcher writes artifacts, then names the team slot.
+# An unknown lens prints its refusal in place of the slot; the refusal keeps its place below.
+TEAM_SLOT="$("${BASH_SOURCE[0]%/*}/../lib/py" - "${BASH_SOURCE[0]}" "${SESSION_DIR}" "${LENS}" "${PHASE_ID}" <<'PYSTART'
+import hashlib
 import sys
 from pathlib import Path
 
@@ -80,12 +83,22 @@ with open(Path(sys.argv[1]).resolve().parents[2] / "scripts/lib/package_root.py"
 
 from scripts.direct import pass_record, recorder_state
 from scripts.production import staff
+from scripts.usage.agents_log import PHASE_REVIEW_LENSES
 
 try:
     pass_record.require_ordinary_review_run(Path(sys.argv[2]))
 except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffUnreadable, staff.StaffRefused) as error:
     raise SystemExit(f"review.sh: {error}. Use assign.sh --role review --style-since.") from error
-PYOWNER
+lens, phase = sys.argv[3:]
+if lens and lens not in PHASE_REVIEW_LENSES:
+    print(f"ERROR: unknown review lens '{lens}' ({', '.join(PHASE_REVIEW_LENSES)})")
+elif phase:
+    digest = hashlib.sha256(phase.encode()).hexdigest()[:24]
+    print(f"review-{lens or 'single'}-{digest}")
+else:
+    print({"adversary": "test", "contract": "impl", "": ""}.get(lens, "review"))
+PYSTART
+)"
 
 # A named phase keeps its review files in its own directory, so two phases reviewing at once
 # never write the same pass's findings, status or log. Run-wide files stay in the session.
@@ -113,7 +126,6 @@ SUBTASK="${4:-review}"
 ROLE_DESC="${5:-blind review of the current diff against its spec}"
 PASS_ACTIVITY="${6:-reviewing the current diff against its work order}"
 PASS_INDEX="${7:-1}"
-LENS="${REQUESTED_LENS:-${8:-}}"
 EARLY_READY_FILE="${9:-}"
 if [[ -n "${EARLY_REVIEW_PASS_ID}" && -z "${EARLY_READY_FILE}" ]]; then
   echo "ERROR: --early-review-pass-id requires an early-ready file." >&2
@@ -131,23 +143,10 @@ esac
 
 # A closed set, like the pass kinds: an unrecognized lens would suffix artifacts
 # nobody reads and record a pass under a worker no column renders, both silently.
-TEAM_SLOT="$("${BASH_SOURCE[0]%/*}/../lib/py" - "${BASH_SOURCE[0]}" "${LENS}" "${PHASE_ID}" <<'PYLENS'
-import hashlib
-import sys
-from pathlib import Path
-with open(Path(sys.argv[1]).resolve().parents[2] / "scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
-from scripts.usage.agents_log import PHASE_REVIEW_LENSES
-lens, phase = sys.argv[2:]
-if lens and lens not in PHASE_REVIEW_LENSES:
-    print(f"ERROR: unknown review lens '{lens}' ({', '.join(PHASE_REVIEW_LENSES)})", file=sys.stderr)
-    sys.exit(2)
-if phase:
-    digest = hashlib.sha256(phase.encode()).hexdigest()[:24]
-    print(f"review-{lens or 'single'}-{digest}")
-else:
-    print({"adversary": "test", "contract": "impl", "": ""}.get(lens, "review"))
-PYLENS
-)"
+if [[ "${TEAM_SLOT}" == ERROR:* ]]; then
+  echo "${TEAM_SLOT}" >&2
+  exit 2
+fi
 
 SUFFIX="${LENS:+_${LENS}}"
 # Give each lens a separate tag in the shared activity log.

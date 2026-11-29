@@ -6,6 +6,7 @@ import configparser
 import fcntl
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -782,7 +783,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         binaries = self.root / "bin"
         binaries.mkdir()
         count = self.root / "push-count"
-        wrapper = binaries / "git"
+        wrapper = binaries / "git-push-race.py"
         _ = wrapper.write_text('''#!/usr/bin/env python3
 import os
 import pathlib
@@ -852,6 +853,12 @@ if "push" in arguments:
 os.execv(real, [real, *arguments])
 ''')
         wrapper.chmod(0o755)
+        # Only a push needs the race, so the other git calls start no Python process.
+        stand_in = binaries / "git"
+        _ = stand_in.write_text('#!/bin/bash\nfor argument in "$@"; do\n'
+                                + f'  [[ "$argument" == push ]] && exec python3 {shlex.quote(str(wrapper))} "$@"\n'
+                                + 'done\nexec "$TEST_REAL_GIT" "$@"\n')
+        stand_in.chmod(0o755)
         self.environment.update(PATH=str(binaries) + os.pathsep + self.environment["PATH"],
                                 TEST_REAL_GIT=GIT, TEST_PUSH_COUNT=str(count),
                                 TEST_COMPETITOR=str(self.competitor), TEST_REJECT_ALL="1" if always_refuse else "0",

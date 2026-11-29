@@ -429,9 +429,7 @@ owner.verify=verify
                            subprocess.run)
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-            if len(command) == 5 and command[:4] == [
-                merge_checkpoint.PYTHON, str(merge_checkpoint.ZONE_SCRIPT), "drain", "--pulled",
-            ]:
+            if command == [merge_checkpoint.PYTHON, str(merge_checkpoint.ZONE_SCRIPT), "drain"]:
                 zone_args = command[2:]
                 return invoke_cli(zone, lambda: zone.main(zone_args), zone_args, dict(os.environ), Path.cwd())
             return run_process(command, **options)
