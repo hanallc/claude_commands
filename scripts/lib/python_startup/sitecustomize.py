@@ -550,6 +550,9 @@ def _begin_direct_test() -> None:
     has_test_folder = (checkout / "scripts/lib/testing_folders.py").is_file()
     if not (linux or has_test_folder):
         return
+    # A test fixture can hold only the startup files, with no configuration reader.
+    if not (checkout / "scripts/lib/conf.py").is_file():
+        return
 
     from scripts.lib import conf
 
