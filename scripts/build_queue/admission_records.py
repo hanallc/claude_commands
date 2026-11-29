@@ -34,6 +34,7 @@ from scripts.build_targets.target_config import LocalRequired, StepRoute
 from scripts.buildlog import parse
 from scripts.buildlog.store import host_name
 from scripts.lib import conf, copy_record
+from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.lib.showrunner_state import state_root
@@ -2243,15 +2244,6 @@ class ActiveGate:
 
 
 ACTIVE_GATES: ContextVar[tuple[ActiveGate, ...]] = ContextVar("active_gate_checkouts", default=())
-
-
-COPY_ERROR_STATUS = 2
-
-
-class CopyError(Exception):
-    """An invalid request or an unavailable checkout."""
-
-    exit_code: int = COPY_ERROR_STATUS
 
 
 def checked_owner(owner: str) -> str:
