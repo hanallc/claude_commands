@@ -59,13 +59,14 @@ class CodexHardStopTests(unittest.TestCase):
             (31, 1, b"/opt/codex", b"HOME=" + os.fsencode(root / "legacy")),
             (32, 1, b"/opt/codex", b"HOME=" + os.fsencode(remote)),
             (33, 1, b"/opt/codex", other + b"\0HOME=" + os.fsencode(root / "legacy")),
+            (34, 25, b"/usr/bin/git", account),
         ):
             environ = write_process(root, pid, parent, command, environment,
                                      executable="/bin/bash" if pid == 27 else "")
             if pid == 19:
                 environ.unlink()
                 environ.mkdir()
-            if pid in (28, 30):
+            if pid in (28, 30, 34):
                 process_root = environ.with_name("root")
                 process_root.unlink()
                 if pid == 28:
