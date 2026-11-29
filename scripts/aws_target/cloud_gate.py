@@ -159,8 +159,7 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         quotas = {}
     live = snapshot.live_gate_vcpus(now)
-    refused = frozenset(row.pool for row in snapshot.gate_quota_refusals
-                        if row.is_active(live.get(row.pool, 0), now, cooldown))
+    refused = frozenset(row.pool for row in snapshot.gate_quota_refusals if row.within_cooldown(now, cooldown))
     return GateQuotaCapacity(quotas, live, refused)
 
 
@@ -202,8 +201,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
             return Unavailable('Every gate type and region has a median gate time above max_gate_minutes')
-        quotas = gate_quota_capacity(directory, snapshot, now, max_age=policy.whole('price_max_age_seconds'),
-                                     cooldown=cooldown)
+        quotas = gate_quota_capacity(directory, snapshot, checked_at,
+                                     max_age=policy.whole('price_max_age_seconds'), cooldown=cooldown)
         ready = [variant for variant in eligible.variants if (fit := quotas.fit(variant)).known
                  and not fit.full and not fit.recently_refused]
         if not ready:
@@ -901,7 +900,8 @@ class GateWorker:
             snapshot = self.book.read_snapshot()
         except ledger.LedgerUnavailable:
             snapshot = ledger.LedgerEvidence()
-        quotas = gate_quota_capacity(self.book.directory, snapshot, now, max_age=max_age, cooldown=cooldown)
+        quotas = gate_quota_capacity(self.book.directory, snapshot, now,
+                                     max_age=max_age, cooldown=cooldown)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
             fit = quotas.fit(variant)
@@ -968,7 +968,8 @@ class GateWorker:
         attempt = ledger.text(request, 'attempt')
         self.book.require_gate_launchable(attempt)
         path = folder / 'launch.json'
-        launch: dict[str, object] = read(path) if path.exists() else {}
+        resuming = path.exists()
+        launch: dict[str, object] = read(path) if resuming else {}
         if 'arguments' in launch:
             arguments = ledger.mapping(launch['arguments'])
             # Keep the marker the dispatch journal uses. Remove user data from old records.
@@ -987,11 +988,11 @@ class GateWorker:
             if deployed.unsupported_types:
                 print(f'Cloud gate skips {" ".join(deployed.unsupported_types)}: the stack does not allow it. Run deploy.py up.',
                       flush=True)
-            if len(deployed.unsupported_types) == len(sizes) and not path.exists():
+            if len(deployed.unsupported_types) == len(sizes) and not resuming:
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                 return CloudDeclined('The stack allows no configured gate type; run deploy.py up')
         variants: Sequence[GateLaunchVariant] = deployed.variants
-        if not path.exists():
+        if not resuming:
             if 'retry_launch' in request:
                 launch = ledger.mapping(request['retry_launch'])
             else:
@@ -1013,11 +1014,18 @@ class GateWorker:
         regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
         index = ledger.instant(launch, 'variant') if launch else 0
         unreachable: set[str] = set()
+        refused_pools = {
+            ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))
+            for row in (self.book.launches() if resuming else ())
+            if row.get('attempt') == attempt and row.get('result') == 'refused'
+            and row.get('error_code') in run_cost.QUOTA_REFUSALS
+        }
         fresh_assignment = request.get('placement_claim') is not None
         for offset in range(index, len(variants)):
             earlier_call_may_have_launched = False
             variant = variants[offset]
-            if variant.instance_type in unauthorized or variant.region in unreachable:
+            pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
+            if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
                 continue
             regional = regional_rows[variant.region]
             size = variant.instance_type
@@ -1103,6 +1111,7 @@ class GateWorker:
                             if retry == 0:
                                 save(path, launch)
                             self.book.require_gate_launchable(attempt)
+                            sent_at = self.clock()
                             try:
                                 reply = api.call('run-instances', '--cli-input-json', launch_json)
                             except subprocess.TimeoutExpired as error:
@@ -1115,7 +1124,9 @@ class GateWorker:
                                 raise AwsUnavailable('The launch reply has no unique instance')
                             instance = ledger.text(instances[0], 'InstanceId')
                             save(path, {**launch, 'instance': instance})
-                            self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
+                            # A retry of an uncertain call can return the earlier launch.
+                            self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
+                                launch_sent_at=ledger.NO_GATE_LAUNCH_SEND if earlier_call_may_have_launched else sent_at)
                             self.box_zone = zone
                             return instance
                     except AwsUnavailable as error:
@@ -1138,6 +1149,8 @@ class GateWorker:
                 if earlier_call_may_have_launched:
                     raise
                 if capacity_error(str(error)):
+                    if launch_error_code(str(error)) in run_cost.QUOTA_REFUSALS:
+                        refused_pools.add(pool)
                     launch = {**saved_order, 'variant': offset + 1}
                     save(path, launch)
                     continue
