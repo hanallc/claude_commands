@@ -111,6 +111,14 @@ class GateBytecodeTests(unittest.TestCase):
             gate.compile_bytecode(repo)
             self.assertEqual([path.name for path in repo.rglob("*.pyc")], [f"helper.{sys.implementation.cache_tag}.pyc"])
 
+    def test_compile_writes_nothing_without_a_git_command(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"PATH": temporary}):
+            repo = Path(temporary)
+            (repo / "scripts/lib").mkdir(parents=True)
+            _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
+
 
 class DirectGatePlacementTests(unittest.TestCase):
     def checkout(self, folder: str) -> Path:

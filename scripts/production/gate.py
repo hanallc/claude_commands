@@ -1313,10 +1313,14 @@ def compile_bytecode(repo: Path) -> None:
     Each file checks the hash of its source at import, so a changed source compiles again.
     A file that does not compile stays out, and its import reports the error.
     A Git checkout that does not ignore __pycache__ gets no files, so the gate sees no change to its tree.
+    Without a git command, the folder gets no files, because no check can prove that Git ignores them.
     """
     probe = f"scripts/__pycache__/probe.{sys.implementation.cache_tag}.pyc"
-    ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe],
-                             stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    try:
+        ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe],
+                                 stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    except FileNotFoundError:
+        return
     if ignored.returncode == 1:
         return
     previous = sys.pycache_prefix
