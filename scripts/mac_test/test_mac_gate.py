@@ -31,6 +31,7 @@ from scripts.lib import build_folders, scratch
 from scripts.lib.checkout_test_support import fixture_shim_source, write_stdlib_tool
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test import mac_gate
@@ -1195,7 +1196,9 @@ print(json.dumps(sys.argv[1:]))
                        **fixture_zsh_environment(),
                        **copies_environment(root),
                        'PATH': os.pathsep.join((str(root), os.defpath)),
-                       'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])}
+                       'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2]),
+                       # The startup hook gives the route and callback starts the dataclass code cache.
+                       'PYTHONPATH': startup_pythonpath(os.environ.get('PYTHONPATH', ''))}
         python_shim = root / '.claude/scripts/lib/py'
         python_shim.parent.mkdir(parents=True)
         _ = python_shim.write_text(fixture_shim_source())
