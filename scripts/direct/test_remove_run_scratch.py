@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from typing import override, cast
 from unittest import mock
 
@@ -23,6 +23,7 @@ from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
 SCRIPT = Path(__file__).parent / "remove_run_scratch.py"
@@ -47,11 +48,7 @@ class RemoveRunScratchTests(unittest.TestCase):
 
     def run_script(self, run: Path) -> subprocess.CompletedProcess[str]:
         """Run main for one run folder in this process, with the argv and output of a script run."""
-        arguments = [str(SCRIPT), str(run)]
-        output, errors = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, "argv", arguments), redirect_stdout(output), redirect_stderr(errors):
-            code = remove_run_scratch.main()
-        return subprocess.CompletedProcess(arguments, code, output.getvalue(), errors.getvalue())
+        return invoke_cli(remove_run_scratch, remove_run_scratch.main, [str(run)], dict(os.environ), Path.cwd())
 
     def make_run(self) -> tuple[Path, Path]:
         """A run folder with copies at several depths, and a folder outside it."""

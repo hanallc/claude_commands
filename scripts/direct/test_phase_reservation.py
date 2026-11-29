@@ -30,6 +30,7 @@ from scripts.lib import atomic_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_member, fixture_unit_location, isolated_staff_file
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.worktree import worktree_records, worktrees
@@ -1463,17 +1464,7 @@ class PhaseRepairTests(unittest.TestCase):
     def run_verb(self, verb: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         """Run the verb through main in this process, with the environment and exit status of a script run."""
         command = [verb, "--session-dir", str(self.session), "--phase", "34h", "--repo", str(self.repo), *arguments]
-        stdout = io.StringIO()
-        stderr = io.StringIO()
-        with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(stdout), \
-                contextlib.redirect_stderr(stderr):
-            try:
-                status = phase_reservation.main(command)
-            except SystemExit as stop:
-                if isinstance(stop.code, str):
-                    print(stop.code, file=sys.stderr)
-                status = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
-        return subprocess.CompletedProcess(command, status, stdout.getvalue(), stderr.getvalue())
+        return invoke_cli(phase_reservation, lambda: phase_reservation.main(command), command, self.environment, Path.cwd())
 
     def state(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.directory / phase_reservation.STATE_FILE).read_text()))
