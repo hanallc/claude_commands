@@ -5412,6 +5412,8 @@ class CloudAdmissionTests(unittest.TestCase):
                     evidence.gate_reservations.append(ledger.GateReservation(folder.name, now, now + 60,
                                                                              Decimal(0), Decimal(20)))
                 override_fixture_settings(gate_settings, "attempt_allowance_usd=10\n")
+                # A spending answer lives for one waiting pass, and the next check reads the booking.
+                fixture.clock.advance(fixture.server._waiting_pass_interval())  # pyright: ignore[reportPrivateUsage]
                 _ = read_aws_gate_evidence(fixture, second)
                 self.assertIsInstance(fixture.server.handle_request(second)[0], wire.Assignment)
                 self.assertEqual(len(book.read_snapshot().gate_reservations), 1)
