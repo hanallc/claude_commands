@@ -629,15 +629,18 @@ try {
     try {
       const temporary = join(profile, 'tmp');
       await mkdir(temporary);
-      const chrome = spawn(chromePath, [
+      // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
+      const sharedDebugger = process.env.CHROME_DEBUGGER;
+      const chrome = sharedDebugger ? undefined : spawn(chromePath, [
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
         '--no-first-run', '--disable-extensions', '--disable-background-networking',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
       ], {env:{...process.env,TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
       const exited = new Promise(resolve => {
-        chrome.once('exit', resolve);
-        chrome.once('error', resolve);
+        chrome?.once('exit', resolve);
+        chrome?.once('error', resolve);
       });
+      let targetId;
       let ws;
       let debuggerError;
       const pending = new Map();
@@ -649,10 +652,10 @@ try {
         pending.clear();
         events.clear();
       };
-      chrome.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
-      chrome.once('error', rejectPending);
+      chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
+      chrome?.once('error', rejectPending);
       browserProof: try {
-        const endpoint = await new Promise((resolve, reject) => {
+        const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
           let output = '';
           chrome.stderr.on('data', chunk => {
             output += chunk;
@@ -685,7 +688,7 @@ try {
           pending.set(next, {resolve,reject});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
-        const {targetId} = await send('Target.createTarget', {url:'about:blank'});
+        ({targetId} = await send('Target.createTarget', {url:'about:blank'}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
         const evaluate = async expression => {
@@ -1868,13 +1871,22 @@ try {
           await checkPage(navigate, evaluate, call);
         }
       } finally {
-        if (killProof && ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({id:0,method:'Browser.close'}));
+        if (!chrome) {
+          // A tab left open would keep its page timers running in the shared Chrome.
+          if (targetId && ws.readyState === WebSocket.OPEN) await new Promise((resolve, reject) => {
+            pending.set(-1, {resolve,reject});
+            ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+          });
+          ws?.close();
         } else {
-          if (ws) ws.close();
-          chrome.kill('SIGTERM');
+          if (killProof && ws?.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({id:0,method:'Browser.close'}));
+          } else {
+            if (ws) ws.close();
+            chrome.kill('SIGTERM');
+          }
+          await exited;
         }
-        await exited;
       }
 
       async function checkNewItem(navigate, evaluate, call) {
