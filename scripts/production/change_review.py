@@ -1372,6 +1372,8 @@ def _publication_docs(production: Path, record: staff.StaffSnapshot) -> list[Pat
 
 def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.StaffId | UnknownProducer, str]]:
     """Read each checkpoint's recorded owner once for a publication scan."""
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     recorded: dict[str, tuple[staff.StaffId | UnknownProducer, str]] = {}
     events, _ = load_events({"checkpoint"}, record=record)
     for event in events:
@@ -1384,7 +1386,8 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
         else:
             owner_row = unit_runs.run_owner(event, record)
             unit = (owner_row if isinstance(owner_row, staff.StaffRow) and owner_row.kind == "unit"
-                    else record.unit_by_worktree(remote.local_machine(), Path(str(event.get("working_dir", "")))))
+                    else record.unit_by_worktree(remote.local_machine(),
+                                                 resolve_saved_path(Path(str(event.get("working_dir", ""))))))
             producer = unit.id if unit is not None else UNKNOWN_PRODUCER
         recorded[checkpoint] = producer, str(event.get("unit", ""))
     return recorded
