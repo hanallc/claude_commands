@@ -24,6 +24,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, removal_guard, scratch
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_hold import override_guard
 from scripts.build_hold.test_override_guard import installed_script
@@ -156,7 +157,9 @@ def queue_fixture(root: Path, ssh_source: str = SSH) -> dict[str, str]:
     environment = {**os.environ, **config_environment(root / "config"), "FAKE_QUEUE_STATE": str(root),
                    "PATH": str(root) + os.pathsep + os.environ["PATH"], "HOME": str(root),
                    "MAC_TEST_STATE_DIR": str(root / "mac-test"), "STAFF_FILE": str(root / "staff.json"),
-                   "COPIES_COMMAND_LEASE_FDS": ""}
+                   "COPIES_COMMAND_LEASE_FDS": "",
+                   # The startup hook gives the fixture Python starts the dataclass code cache, as scripts/lib/py does.
+                   "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", ""))}
     _ = write_config_fixture(root / "config/mac_gate.conf", "admission_client_command="
                              + shlex.join(["/bin/sh", str(queue)]) + "\n")
     return environment
