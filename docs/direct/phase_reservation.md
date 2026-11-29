@@ -65,8 +65,39 @@ The main checkout must list it on the branch in the record and share its Git com
 Its model path must name the unit that owns the run.
 Pending release, a release marker, or any other board status prevents this reset.
 An unreadable board for either the recorded reservation or a mapped reservation also prevents this reset.
-Never supply reservation or run ids by hand.
+For a lost record, let `repair` read the reservation and run ids from the board.
 An existing live record stays unchanged.
+
+Use `repair --to <reservation-id>` to move an open phase to a named Active reservation.
+Pass the checkout that holds the target in `--repo`.
+If it differs from the phase's checkout, it must be a model worktree of the run's unit.
+The target must belong to the recorded coordination run.
+Its scopes must cover every path in a nonempty phase files list.
+Repair validates any retained baseline in the new checkout.
+If the phase has no baseline, repair reads the new baseline after it validates the target.
+Claim records the selected checkout before it reads a fresh baseline.
+The Git status read uses no optional locks in either command.
+Repair records a pending move before it maps a different checkout.
+Repair also records a pending move when it must restore the mapping for a matching record.
+The marker records the original session mapping or its confirmed absence when repair can read the map.
+Repair reads the target's scopes without a session identity.
+Repair uses `cargo-berth check --reservation <target> --rebind-run <run>` with a protected path.
+Berth validates the target in the named run and checkout.
+Berth checks the session's claim in the journal before it publishes the mapping.
+Berth can restore a malformed map or select a reservation that another session claimed.
+While the move is pending, the edit hook refuses edits in both checkouts.
+The checkpoint and release commands also refuse and print the retry command.
+If berth refuses the target and the original mapping state remains, repair clears the pending move and keeps the record.
+If berth refuses the target and repair cannot verify the original mapping state, the move stays pending.
+Repair requires berth to confirm the mapping before it completes a pending move.
+Repair saves the new checkout under the phase lock.
+The phase uses an override for a separate checkout and no override for the unit's home.
+Repair confirms directory sync before it clears the pending move.
+It also confirms directory sync before it reports success on a retry that makes no writes.
+If a write fails, run the printed retry command.
+A completed repair reports that the reservation is already recorded and leaves the files unchanged.
+Before it skips the rebind, repair asks berth to read the full session index.
+
 `CheckpointReleaseConfirmationPending` is durable proof that the
 checkpoint commit succeeded and only release confirmation remains: never create
 or reconstruct it from conversation or from `git rev-parse HEAD` read at a later
