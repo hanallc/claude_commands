@@ -35,65 +35,84 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 
 
+# A shell start costs about a tenth of a Python start, and most cases start this stand-in two times.
+# Each event line holds the arguments, each one ended by a unit separator.
 QUEUE = r'''
-import json, os, sys, time
-from pathlib import Path
-args = sys.argv[1:]
-root = Path(os.environ["FAKE_QUEUE_STATE"])
-def option(name):
-    return args[args.index(name)+1]
-with (root / "events").open("a") as stream:
-    stream.write(json.dumps(args)+"\n")
-if args[0] == "place-step":
-    if os.environ.get("FAKE_QUEUE_BUSY") == "1":
-        print("waiting for the Mac")
-        raise SystemExit(78)
-    if os.environ.get("FAKE_QUEUE_WAIT") == "1":
-        (root / "waiting").write_text("waiting")
-        time.sleep(60)
-    if os.environ.get("FAKE_QUEUE_REFUSE") == "1":
-        print("refused\tclosed")
-        raise SystemExit(2)
-    pending = root / "block-on-placement.json"
-    if pending.exists():
-        pending.rename(Path(os.environ["MAC_TEST_STATE_DIR"]) / "block.json")
-    receipt = Path(option("--assignment-file"))
-    if os.environ.get("FAKE_QUEUE_SIDECARS") == "1":
-        for suffix in (".wait", ".queued"):
-            receipt.with_name(receipt.name + suffix).touch()
-    receipt.write_text(json.dumps({"episode":option("--episode"),"attempt":"attempt"}))
-    print("mac\tmac\tfake-mac\t0\t"+option("--episode")+"\tattempt")
-else:
-    if os.environ.get("FAKE_RETURN_FAIL") == "1":
-        raise SystemExit(3)
-    print('{"state":"closed"}')
+root=$FAKE_QUEUE_STATE
+{ for arg in "$@"; do printf '%s\037' "$arg"; done; printf '\n'; } >> "$root/events"
+if [ "$1" = place-step ]; then
+    if [ "$FAKE_QUEUE_BUSY" = 1 ]; then
+        echo "waiting for the Mac"
+        exit 78
+    fi
+    if [ "$FAKE_QUEUE_WAIT" = 1 ]; then
+        printf waiting > "$root/waiting"
+        sleep 60
+    fi
+    if [ "$FAKE_QUEUE_REFUSE" = 1 ]; then
+        printf 'refused\tclosed\n'
+        exit 2
+    fi
+    if [ -e "$root/block-on-placement.json" ]; then
+        mv "$root/block-on-placement.json" "$MAC_TEST_STATE_DIR/block.json"
+    fi
+    receipt= episode= previous=
+    for arg in "$@"; do
+        case $previous in
+            --assignment-file) [ -n "$receipt" ] || receipt=$arg ;;
+            --episode) [ -n "$episode" ] || episode=$arg ;;
+        esac
+        previous=$arg
+    done
+    if [ "$FAKE_QUEUE_SIDECARS" = 1 ]; then
+        : > "$receipt.wait"
+        : > "$receipt.queued"
+    fi
+    printf '{"episode":"%s","attempt":"attempt"}' "$episode" > "$receipt"
+    printf 'mac\tmac\tfake-mac\t0\t%s\tattempt\n' "$episode"
+else
+    if [ "$FAKE_RETURN_FAIL" = 1 ]; then
+        exit 3
+    fi
+    echo '{"state":"closed"}'
+fi
 '''
 
-SSH = r'''
-import json, os, shlex, sys
-from pathlib import Path
-root = Path(os.environ["FAKE_QUEUE_STATE"])
-args = shlex.split(sys.argv[-1])
-if "mac_stopped=" in args[-1]:
-    (root / "stop").write_text(args[-1])
-    if os.environ.get("FAKE_STOP_FAIL") == "1":
-        raise SystemExit(255)
-    print("mac_stopped=4567", flush=True)
-    raise SystemExit(0)
-(root / "remote").write_text(json.dumps(args))
-print("mac_group=4567", flush=True)
-if os.environ.get("FAKE_SSH_HOLD") == "1":
-    print("Mac command started", flush=True)
+# The stand-in for ssh is a shell script for the same start cost as QUEUE.
+# It saves the remote command text, which is the last argument; the host comes before it.
+SSH_REMOTE_LINE = 'printf \'%s\' "$last" > "$root/remote"\n'
+SSH = r'''#!/bin/sh
+root=$FAKE_QUEUE_STATE
+host=
+last=
+for arg; do host=$last; last=$arg; done
+case $last in *mac_stopped=*)
+    printf '%s' "$last" > "$root/stop"
+    [ "$FAKE_STOP_FAIL" = 1 ] && exit 255
+    echo mac_stopped=4567
+    exit 0;;
+esac
+''' + SSH_REMOTE_LINE + r'''echo mac_group=4567
+if [ "$FAKE_SSH_HOLD" = 1 ]; then
+    echo 'Mac command started'
     # The real ssh sends the end of its input to the Mac wrapper, which stops the work.
-    _ = sys.stdin.read()
-    (root / "input_closed").write_text("closed")
-    raise SystemExit(255)
-status = int(os.environ.get("FAKE_MAC_STATUS","0"))
-print("Mac output", flush=True)
-if status == 125:
-    print("mac cargo gate refused: placement closed; run it through mac_queue_run.py", file=sys.stderr)
-print(f"mac_exit={status}", flush=True)
+    cat > /dev/null
+    printf closed > "$root/input_closed"
+    exit 255
+fi
+status=${FAKE_MAC_STATUS:-0}
+echo 'Mac output'
+if [ "$status" = 125 ]; then
+    echo 'mac cargo gate refused: placement closed; run it through mac_queue_run.py' >&2
+fi
+echo "mac_exit=$status"
 '''
+# This ssh stand-in runs the remote command text on this machine.
+SSH_LOCAL = '#!/bin/sh\nfor last; do :; done\nexec /bin/zsh -c "$last"\n'
+
+
+def python_stub(source: str) -> str:
+    return f"#!{sys.executable}\n" + source
 
 
 def plain_ssh_builds(root: Path) -> list[str]:
@@ -128,16 +147,16 @@ def signal_handlers(root: Path, names: tuple[str, ...]) -> list[str]:
 
 
 def queue_fixture(root: Path, ssh_source: str = SSH) -> dict[str, str]:
-    queue = root / "queue.py"
+    queue = root / "queue.sh"
     _ = queue.write_text(QUEUE)
     ssh = root / "ssh"
-    _ = ssh.write_text(f"#!{sys.executable}\n" + ssh_source)
+    _ = ssh.write_text(ssh_source)
     ssh.chmod(0o755)
     environment = {**os.environ, **config_environment(root / "config"), "FAKE_QUEUE_STATE": str(root),
                    "PATH": str(root) + os.pathsep + os.environ["PATH"], "HOME": str(root),
                    "MAC_TEST_STATE_DIR": str(root / "mac-test"), "STAFF_FILE": str(root / "staff.json")}
     _ = write_config_fixture(root / "config/mac_gate.conf", "admission_client_command="
-                             + shlex.join([sys.executable, str(queue)]) + "\n")
+                             + shlex.join(["/bin/sh", str(queue)]) + "\n")
     return environment
 
 
@@ -232,7 +251,7 @@ class QueueRunTests(unittest.TestCase):
                 "/bin/zsh", "-c", "cargo build -p hana; printf '%s' 'quoted value'"]
 
     def events(self, root: Path) -> list[list[str]]:
-        return [cast(list[str], json.loads(line)) for line in (root / "events").read_text().splitlines()]
+        return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
 
     def write_block(self, path: Path, *, expired: bool = False, ci: mac_test.CiSwitch = "not_configured",
                     session: str = "holder-session") -> None:
@@ -590,7 +609,7 @@ if sys.argv[1] == "prepare":
             _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
             _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
                                 f"https://example.test/{worktree}"], check=True, capture_output=True)
-        environment = queue_fixture(root, ssh_source="import os, sys\nos.execl('/bin/zsh', 'zsh', '-c', sys.argv[-1])\n")
+        environment = queue_fixture(root, ssh_source=SSH_LOCAL)
         _ = write_config_fixture(root / "config/mac_test.conf", "mirror_root=~/mirrors\nfloor_sweep_timeout_s=5\n")
         mirror = root / "mirrors" / mirror_name
         workdir = mirror / "subdir"
@@ -601,6 +620,18 @@ if sys.argv[1] == "prepare":
         shim.parent.mkdir(parents=True)
         _ = shim.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
         shim.chmod(0o755)
+        # The real /proc scan reads every process on the machine, so this test reads only its own process.
+        # RemoteCopiesTests.test_open_file_below_mirror_keeps_the_mirror_busy keeps the real scan covered.
+        own_proc = root / "proc"
+        own_proc.mkdir()
+        (own_proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+        real_scan = tmp_sweep.process_paths
+
+        def own_process_paths(_proc: str, prefix: str | tuple[str, ...]
+                              ) -> tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable:
+            return real_scan(str(own_proc), prefix)
+
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "process_paths", own_process_paths))
         started = root / "started"
         lease = floor_claims.mirror_lock_path(mirror)
         group = lease.with_name(lease.name + build_folders.MacFloorLeaseFile.GROUP.value)
@@ -645,7 +676,7 @@ with Path(sys.argv[2]).open() as lock:
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
                             "https://example.test/source"], check=True, capture_output=True)
-        environment = queue_fixture(root, ssh_source="import os, sys\nos.execl('/bin/zsh', 'zsh', '-c', sys.argv[-1])\n")
+        environment = queue_fixture(root, ssh_source=SSH_LOCAL)
         _ = write_config_fixture(root / "config/mac_test.conf", "mirror_root=~/mirrors\nfloor_sweep_timeout_s=0.2\n")
         shim = root / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
@@ -699,7 +730,7 @@ with Path(sys.argv[2]).open() as lock:
             self.assertFalse((root / "remote").exists())
         else:
             self.assertEqual(released[released.index("--reason") + 1], f"the Mac run ended with status {status}")
-            remote = cast(list[str], json.loads((root / "remote").read_text()))
+            remote = shlex.split((root / "remote").read_text())
             wrapper = shlex.split(remote[2])
             work = shlex.split(wrapper[0].removeprefix("work="))
             self.assertEqual(work[0], "MAC_PLACEMENT=" + placed[placed.index("--episode") + 1] + "/attempt")
@@ -928,7 +959,7 @@ else:
             self.assertFalse(saved.exists())
 
     def smoke_fixture(self, root: Path, work: str) -> tuple[dict[str, str], list[str]]:
-        environment = queue_fixture(root, """
+        environment = queue_fixture(root, python_stub("""
 import json, os, shlex, signal, subprocess, sys
 from pathlib import Path
 root = Path(os.environ["FAKE_QUEUE_STATE"])
@@ -972,7 +1003,7 @@ else:
             status.write_text("256" + chr(10))
 (root / "input_closed").touch()
 raise SystemExit(0)
-""")
+"""))
         (root / "checkout").mkdir()
         write_stdlib_tool(root / "copies.py", """
 import os, subprocess, sys
@@ -1169,15 +1200,12 @@ else:
     def check_legacy_scratch_cleanup(self, *, clear: bool, checkout_known: bool = True) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            environment = queue_fixture(root, SSH.replace(
-                '(root / "remote").write_text(json.dumps(args))',
-                """
-if "stop-checkout" in sys.argv[-1]:
-    (root / "legacy-host").write_text(sys.argv[-2])
-    subprocess.run(["/bin/zsh", "-c", sys.argv[-1]], check=False)
-    raise SystemExit(0)
-(root / "remote").write_text(json.dumps(args))
-""").replace("import json,", "import subprocess, json,"))
+            environment = queue_fixture(root, SSH.replace(SSH_REMOTE_LINE, """case $last in *stop-checkout*)
+    printf '%s' "$host" > "$root/legacy-host"
+    /bin/zsh -c "$last"
+    exit 0;;
+esac
+""" + SSH_REMOTE_LINE))
             directory = root / mac_queue_run.RUNS / "legacy"
             directory.mkdir(parents=True)
             (directory / "lock").touch()
