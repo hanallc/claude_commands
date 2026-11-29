@@ -1362,6 +1362,22 @@ sys.exit(1)
                 ps.assert_called_once_with(["ps", "-p", "4321", "-o", "args="],
                                            capture_output=True, text=True, check=False, timeout=7)
 
+    def test_empty_arguments_keep_only_a_live_process_possibly_live(self) -> None:
+        record = self.root / "r1.json"
+        # A process shows empty arguments while its exec is in progress.
+        with patch.object(detached_run_process, "_proc_args", return_value=[""]):
+            self.assertEqual(detached_run_process.supervisor_match(os.getpid(), record),
+                             detached_run_process.ProcessArgumentsUnavailable())
+            self.assertTrue(detached_run_process.supervises(os.getpid(), record))
+        child = subprocess.Popen(["true"])
+        _ = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        try:
+            self.assertIsInstance(detached_run_process.process_args(child.pid), detached_run_process.ProcessAbsent)
+            self.assertFalse(detached_run_process.supervises(child.pid, record))
+        finally:
+            _ = child.wait()
+        self.assertIsInstance(detached_run_process.process_args(child.pid), detached_run_process.ProcessAbsent)
+
     def test_a_live_supervisor_is_not_ended(self) -> None:
         path = self.live_run(["bash", "verify.sh", "check"])
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])

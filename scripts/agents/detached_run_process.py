@@ -24,13 +24,15 @@ class ProcessArgumentsUnavailable:
 
 @dataclass(frozen=True)
 class ProcessAbsent:
-    """The ps process check found no process."""
+    """The process check found no process."""
 
 
 def process_args(pid: int) -> list[str] | ProcessCommandText | ProcessArgumentsUnavailable | ProcessAbsent:
     """Read the process arguments or report absence or failure."""
     if Path("/proc/self").exists():
-        return _proc_args(Path(f"/proc/{pid}"))
+        process = Path(f"/proc/{pid}")
+        parts = _proc_args(process)
+        return parts if any(parts) else _empty_arguments(process)
     timeout = conf.read("detached_runs").whole("process_check_seconds")
     try:
         shown = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
@@ -50,6 +52,18 @@ def _proc_args(process: Path) -> list[str]:
         return (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
     except OSError:
         return []
+
+
+def _empty_arguments(process: Path) -> ProcessArgumentsUnavailable | ProcessAbsent:
+    """Keep a live process with empty arguments possibly live.
+
+    The kernel shows empty arguments while an exec is in progress, and Popen returns before the exec ends.
+    """
+    try:
+        state = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()[:1]
+    except OSError:
+        return ProcessAbsent()
+    return ProcessAbsent() if state in (["Z"], ["X"], []) else ProcessArgumentsUnavailable()
 
 
 def _command_match(pid: int, command: Sequence[str]) -> bool | ProcessArgumentsUnavailable:
