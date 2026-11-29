@@ -550,6 +550,7 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 Hover over a running local Hana nextest step with a program memory trace to see Compile and Test charts.
 The charts show program memory without file cache.
+On a viewport 900 px or wider, the tooltip is 36rem wide, and each chart fills its width at the normal text size.
 Blue shows this run, and purple shows the latest whole run with the same build shape.
 Each chart has its own elapsed time axis and a dashed line for the phase reserve when known.
 The Compile chart scales this run to the past run's time axis and labels the scale.
