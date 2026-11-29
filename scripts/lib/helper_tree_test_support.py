@@ -47,18 +47,26 @@ COPY_TIMES: list[CopyTime] = []
 def runtime_files() -> tuple[Path, ...]:
     """List runtime files and the test modules that fixture copies need."""
     helpers = {"test_hang_guard.py", "test_models_registry.py", "test_support.py", "test_phase.py"}
-    return tuple(path.relative_to(SOURCE) for folder in ("scripts", "config")
-                 for path in sorted((SOURCE / folder).rglob("*"))
-                 if (path.is_file() or path.is_symlink() and path.is_dir()) and "__pycache__" not in path.parts
-                 and (path.suffix != ".py" or not path.name.startswith("test_") or path.name in helpers))
+    listed: list[Path] = []
+    for folder in ("scripts", "config"):
+        found: list[str] = []
+        # os.walk enters no folder link; it lists each link as a folder, as the catalog needs.
+        for directory, folders, names in os.walk(SOURCE / folder):
+            folders[:] = [name for name in folders if name != "__pycache__"]
+            found.extend(link for name in folders if os.path.islink(link := os.path.join(directory, name)))
+            found.extend(path for name in names
+                         if (not name.endswith(".py") or not name.startswith("test_") or name in helpers)
+                         and os.path.isfile(path := os.path.join(directory, name)))
+        listed.extend(path.relative_to(SOURCE) for path in sorted(map(Path, found)))
+    return tuple(listed)
 
 
 @cache
 def helper_files(folders: tuple[str, ...]) -> tuple[Path, ...]:
     """Use the shared runtime catalog for the selected folders."""
-    selected = tuple(Path(name) for name in ("scripts/lib", *folders))
+    selected = tuple(Path(name).parts for name in ("scripts/lib", *folders))
     return tuple(relative for relative in runtime_files()
-                 if any(relative.is_relative_to(folder) for folder in selected))
+                 if any(relative.parts[:len(parts)] == parts for parts in selected))
 
 
 def copy_helpers(home: Path, *folders: str) -> Path:
