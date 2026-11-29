@@ -85,6 +85,9 @@ class VerifyTokenWaitFixture(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         _ = shutil.copytree(self.fixture_snapshot, self.root, symlinks=True)
         self.environment = self.fixture_environment.copy()
+        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_snapshot.parent / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)

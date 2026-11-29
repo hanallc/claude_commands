@@ -243,6 +243,9 @@ class VerifyLintScopeFixture(unittest.TestCase):
         self.events = self.root / "cargo-events.jsonl"
         self.taplo_events = self.root / "taplo-events.jsonl"
         self.environment = self.fixture_environment.copy()
+        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         _ = caller_admission(self, self.root, self.environment)
 
     def build_fixture(self) -> None:
