@@ -761,7 +761,6 @@ placement_once
         self.queue.allow_next_start()
         request_offset = len(self.requests)
         granted, deliver = threading.Event(), threading.Event()
-        self.addCleanup(deliver.set)
         observe_reply = self.queue.server.reply_filter
 
         def pause_grant(reply: wire.Reply) -> wire.Reply:
@@ -771,7 +770,10 @@ placement_once
                     raise AssertionError("the test did not release the admission reply")
             return observe_reply(reply)
 
-        with mock.patch.object(self.queue.server, "reply_filter", side_effect=pause_grant):
+        # A failure before the release must not leave the admission loop in pause_grant: the next
+        # subtest waits for a loop turn, and a held loop hangs it to the hang guard.
+        with ExitStack() as release, mock.patch.object(self.queue.server, "reply_filter", side_effect=pause_grant):
+            _ = release.callback(deliver.set)
             started_at = time.time()
             process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"), since_age=since_age)
             self.assertTrue(granted.wait(TEST_HANG_GUARD_SECS))
