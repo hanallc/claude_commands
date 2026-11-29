@@ -80,9 +80,14 @@ class MarionetteFirefox(Browser):
     def __init__(self, root: Path) -> None:
         profile = root / "firefox"
         profile.mkdir()
+        # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
+        # All test pages come from 127.0.0.1, so one content process serves every tab of this browser.
         _ = (profile / "user.js").write_text(
             'user_pref("marionette.port", 0);\n'
-            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
+            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n'
+            + 'user_pref("fission.autostart", false);\n'
+            + 'user_pref("dom.ipc.processCount", 1);\n'
+            + 'user_pref("dom.ipc.processPrelaunch.enabled", false);\n')
         with (root / "firefox.log").open("wb") as log:
             process = subprocess.Popen(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
