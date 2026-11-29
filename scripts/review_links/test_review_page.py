@@ -51,7 +51,7 @@ from scripts.review_links import change_browser, change_page, console, for_you, 
 from scripts.review_links import question_path, question_record, review_link
 from scripts.review_links import list_page, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
 from scripts.statusline import counts_row, rebuild_row
@@ -198,6 +198,10 @@ STEPS
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
+
+
+# The shared Firefox session opens its window at this size; a probe that needs another size sets it on its tab.
+SESSION_WINDOW = (1600, 1100)
 
 
 def snapshot_probe_page(page: str, snapshots: dict[str, dict[str, object]], steps: str) -> bytes:
@@ -579,7 +583,7 @@ window.fetch=(url,options)=>{
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = browser_markup(self.root).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_response_delivery_failure_keeps_the_card_and_words(self) -> None:
@@ -669,7 +673,7 @@ window.fetch=(url,options)=>{
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = browser_markup(self.root).replace('</body>', probe.replace('LOST', json.dumps(lost))+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_words_require_explicit_save_confirmation(self) -> None:
@@ -722,7 +726,7 @@ window.fetch=(url,options)=>{
                 result = {'answer': 'marked read', 'detail_closed': True, 'state': 'Done', **fields}
                 case = dict(key=key, action=action, words=words, result=result, expected=expected)
                 page = markup.replace('</body>', probe.replace('CASE', json.dumps(case))+'</body>')
-                self.assertEqual(firefox_probe_results(page.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_refresh_keeps_unsent_words_when_a_response_disappears(self) -> None:
@@ -756,7 +760,7 @@ window.fetch=(url,options)=>{
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = browser_markup(self.root).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_missing_response_shows_the_refusal_with_a_copy_of_the_words(self) -> None:
@@ -793,7 +797,7 @@ window.fetch=(url,options)=>{
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        self.assertEqual(firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_refused_response_shows_its_words_while_another_card_is_open(self) -> None:
@@ -864,7 +868,7 @@ window.fetch=(url,options)=>{
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = browser_markup(self.root).replace('</body>', probe.replace('RETRY', json.dumps(retry))+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     def long_review_with_response(self) -> str:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
@@ -929,12 +933,10 @@ window.fetch=(url,options)=>{
         script = probe.replace('CARD_KEY', json.dumps(card_key)).replace('STEPS', steps)
         markup = self.long_review_with_response().replace('</body>', script+'</body>')
         if listing is None:
-            self.assertEqual(firefox_probe_results(markup.encode(), window_size=(1440, 900)), [[]])
+            self.assertEqual(self.firefox_probe_results(markup.encode(), window_size=(1440, 900)), [[]])
         else:
-            from scripts.review_links.test_page_frame import window_probe_results
-
             pages = {review_page.PAGE_PATH: markup.encode(), list_page.PAGE_PATH: listing}
-            self.assertEqual(window_probe_results(pages, review_page.PAGE_PATH, 'firefox'), [[]])
+            self.assertEqual(self.window_probe_results(pages, review_page.PAGE_PATH), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_shows_the_bug_number_on_the_card_line(self) -> None:
@@ -1139,8 +1141,6 @@ window.fetch=(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_linked_review_card_reports_a_lost_save_after_it_reopens(self) -> None:
-        from scripts.review_links.test_page_frame import window_probe_results
-
         key = 'page-owner/C1'
         snapshot = review_page.build_snapshot(self.root)
         card = snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()
@@ -1195,8 +1195,8 @@ function installCardTransport(view){
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        self.assertEqual(window_probe_results(
-            {'/list': markup.encode(), review_page.PAGE_PATH: card.encode()}, '/list', 'firefox'), [[]])
+        self.assertEqual(self.window_probe_results(
+            {'/list': markup.encode(), review_page.PAGE_PATH: card.encode()}, '/list'), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_reports_an_undo_admission_refusal(self) -> None:
@@ -1430,7 +1430,7 @@ function installCardTransport(view){
    return entry;
   };
 """
-        self.assertEqual(firefox_probe_results(snapshot_probe_page(
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, setup+steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -1597,7 +1597,7 @@ function installCardTransport(view){
                 ('state only', state_changed, 'Validating', 'Ask question'),
                 ('action removed', action_changed, 'Open', None)):
             with self.subTest(change=change):
-                self.assertEqual(firefox_probe_results(snapshot_probe_page(
+                self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
                     page, {'initial': initial, 'fresh': snapshot},
                     steps.replace('STATE', json.dumps(state)).replace('LABEL', json.dumps(label)))), [[]])
 
@@ -1708,7 +1708,7 @@ function installCardTransport(view){
  await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = self.long_review_with_response().replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode(), window_size=(1440, 900)), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode(), window_size=(1440, 900)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_keeps_undo_a_direct_child_of_the_page_and_modal(self) -> None:
@@ -1756,7 +1756,7 @@ function installCardTransport(view){
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = browser_markup(self.root).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode(), window_size=(390, 330)), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode(), window_size=(390, 330)), [[]])
 
     def test_page_feedback_uses_the_native_review_reply_and_keeps_its_data(self) -> None:
         owner = self.ready_submission_recipient()
@@ -4593,7 +4593,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
             profile = Path(temporary)
             _ = (profile / 'user.js').write_text('user_pref("marionette.port", 0);\n')
-            environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': '1600', 'MOZ_HEADLESS_HEIGHT': '1100',
+            width, height = SESSION_WINDOW
+            environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': str(width), 'MOZ_HEADLESS_HEIGHT': str(height),
                            'XDG_CACHE_HOME': str(profile / 'cache'), 'XDG_STATE_HOME': str(profile / 'state')}
             with subprocess.Popen(['firefox', '--headless', '--no-remote', '--profile', str(profile),
                                    '--marionette', 'about:blank'], env=environment, start_new_session=True,
@@ -4669,7 +4670,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             yield command
 
     @contextmanager
-    def firefox_commands(self, url: str) -> Generator[Callable[..., object]]:
+    def firefox_commands(self, url: str, window_size: tuple[int, int] | None = None
+                         ) -> Generator[Callable[..., object]]:
         def window_handle(result: object, field: str) -> str:
             handle = cast(dict[str, object], result).get(field) if isinstance(result, dict) else None
             if not isinstance(handle, str) or not handle:
@@ -4683,6 +4685,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                 if tab == original:
                     raise AssertionError('Firefox returned the original window as the new tab.')
                 _ = send('WebDriver:SwitchToWindow', handle=tab)
+                if window_size is not None:
+                    _ = send('WebDriver:SetWindowRect', width=window_size[0], height=window_size[1])
                 _ = send('WebDriver:Navigate', url=url)
                 return original
             except Exception as error:
@@ -4704,6 +4708,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         finally:
             send, original = opened
             if self.browser_session is not None and send is self.browser_session[0]:
+                if window_size is not None:
+                    _ = send('WebDriver:SetWindowRect', width=SESSION_WINDOW[0], height=SESSION_WINDOW[1])
                 _ = send('WebDriver:CloseWindow')
                 _ = send('WebDriver:SwitchToWindow', handle=original)
 
@@ -4732,12 +4738,12 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             self.assertEqual(calls, ['WebDriver:GetWindowHandle', 'WebDriver:NewWindow'])
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
-                          route: str = '/') -> None:
+                          route: str = '/', window_size: tuple[int, int] | None = None) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}'):
+                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}', window_size):
                     self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS), 'The browser did not post the probe result.')
             finally:
                 server.shutdown()
@@ -4746,7 +4752,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
 
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
-                              legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
+                              legacy_pages: Mapping[str, bytes] | None = None,
+                              window_size: tuple[int, int] | None = None) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -4788,7 +4795,47 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self.run_browser_probe(Probe, complete)
+        self.run_browser_probe(Probe, complete, window_size=window_size)
+        return results
+
+    def window_probe_results(self, documents: Mapping[str, bytes], start: str) -> list[list[str]]:
+        """Show the start path in a 1100 x 700 frame of the shared Firefox and return the failure lists of the probe."""
+        results: list[list[str]] = []
+        complete = threading.Event()
+        outer = (f'<!doctype html><body style="margin:0"><iframe src="{html.escape(start, quote=True)}" '
+                 + 'style="border:0;width:1100px;height:700px"></iframe></body>').encode()
+
+        class WindowProbe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                path = self.path.partition('?')[0]
+                if path == '/':
+                    body, kind = outer, 'text/html; charset=utf-8'
+                elif path in documents:
+                    body = documents[path]
+                    kind = 'image/svg+xml' if path.endswith('.svg') else 'text/html; charset=utf-8'
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', kind)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                if self.path == '/results':
+                    results.append(cast(list[str], json.loads(body)))
+                    complete.set()
+                self.send_response(204)
+                self.end_headers()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.run_browser_probe(WindowProbe, complete, window_size=(1440, 900))
         return results
 
     def test_reader_projects_states_without_copying_the_records(self) -> None:
@@ -8825,7 +8872,7 @@ window.fetch=async(url,options={})=>{
             with self.subTest(address=address):
                 setup = '<script>history.replaceState(null,"",'+json.dumps(address)+');</script>'
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
                              matches_filters: bool = False, hold_review_only: bool = False) -> bytes:
@@ -9004,7 +9051,7 @@ window.fetch=async(url,options={})=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_only_question_fades_during_undo(self) -> None:
         page = self.new_item_filter_page(new_item_dialog.SubmissionKind.QUESTION, hold_review_only=True)
-        self.assertEqual(firefox_probe_results(page), [[]])
+        self.assertEqual(self.firefox_probe_results(page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_new_item_opens_when_it_matches_every_review_filter(self) -> None:
@@ -9599,7 +9646,7 @@ window.fetch=async(url,options)=>{
 })();
 </script>"""
         markup = browser_markup(self.root).replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_undo_keeps_the_card_words_and_a_second_send_posts_again(self) -> None:
