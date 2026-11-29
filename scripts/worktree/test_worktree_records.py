@@ -28,15 +28,25 @@ class MainCheckoutPathTests(unittest.TestCase):
         _ = (self.root / "build_folders.conf").write_text("\n".join((
             "repo_word.claude_commands=claude", "main_checkout.nixos=~/nixos",
             f"main_checkout.nixos.fixturehost={self.checkout}", "")))
+        # clear=True drops an inherited GIT_DIR; COPIES_CONFIG would name the live copies config.
+        environment = {name: value for name, value in fixture_git_environment(self.root).items()
+                       if name != "COPIES_CONFIG"}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **fixture_git_environment(self.root), "CONF_DIR": str(self.root), "HOME": str(self.root)})))
+            **environment, "CONF_DIR": str(self.root), "HOME": str(self.root)}, clear=True)))
+        _ = cast(object, self.enterContext(mock.patch.object(conf, "local_host_key_name", return_value="otherhost")))
 
     def test_a_main_checkout_key_selects_the_folder_with_its_host_override(self) -> None:
         self.assertEqual(worktree_records.main_checkout_path("nixos"), self.root / "nixos")
         with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):
             self.assertEqual(worktree_records.main_checkout_path("nixos"), self.checkout)
+            self.assertEqual(worktree_records.configured_main_checkouts(), (self.checkout,))
         self.assertEqual(worktree_records.main_checkout_path("claude"), self.root / ".claude")
         self.assertEqual(worktree_records.main_checkout_path("hana"), self.root / "rust/hana")
+
+    def test_a_word_that_cannot_be_a_key_uses_the_rust_folder(self) -> None:
+        self.assertEqual(worktree_records.main_checkout_path("nixos.fixturehost"),
+                         self.root / "rust/nixos.fixturehost")
+        self.assertEqual(worktree_records.main_checkout_path("NixOS"), self.root / "rust/NixOS")
 
     def test_the_word_finds_a_main_checkout_outside_rust(self) -> None:
         self.checkout.mkdir(parents=True)
