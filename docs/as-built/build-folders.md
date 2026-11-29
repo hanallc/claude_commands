@@ -157,9 +157,11 @@ On the live `/proc`, the scan can skip a thread after it reads the leader withou
 It skips the thread only when `kcmp` confirms that it shares the leader's descriptor table and filesystem state.
 The comparison runs before the scan reads the thread's status.
 The scan reads the other threads if the leader has exited or the comparison fails.
-After `EACCES`, the scan checks the owner of the working directory link in `/proc`.
-It also checks whether the process has a permitted capability the caller lacks.
-Either check can explain why the kernel hides the paths.
+After `EACCES` on the leader or on a thread, the scan first checks whether the task has a permitted capability the caller lacks.
+If it has none, the scan checks the owner of that task's working directory link in `/proc`.
+Either check can explain why the kernel hides the paths. A thread can hold a capability that its leader lacks.
+The kernel also refuses `kcmp` for such a thread, so the scan cannot read whether it shares the leader's paths.
+A hidden thread counts as a hidden process, the same as a hidden leader.
 Migration prints `not checked (hidden by the kernel): <pid> <comm>` once per hidden process.
 Other read errors for processes of the current user keep every candidate.
 An incomplete process scan keeps every candidate on either host.
