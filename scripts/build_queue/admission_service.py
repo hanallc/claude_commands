@@ -157,6 +157,12 @@ def _provider_configuration() -> ProviderConfiguration:
     return ProviderConfiguration() if current is None else current
 
 
+def _aws_call_limit() -> float:
+    """Return the time limit in seconds for one AWS call."""
+    with conf.report_key_changes():
+        return _provider_configuration().read("cloud_gate").number("api_timeout_s")
+
+
 class CloudGateProvider(Protocol):
     def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
 
@@ -2430,6 +2436,7 @@ class AdmissionServer:
             "The Mac Linux state root setup has not run.")
         self.manual_guest_settlement: set[str] = set()
         self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
+        self.aws_answer_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
@@ -4847,8 +4854,7 @@ class AdmissionServer:
             return 0.0
         if key.destination.provider == "scaler":
             # The AWS reading reads the spend ledger and can call AWS, so it lives for the AWS call limit.
-            with conf.report_key_changes():
-                return _provider_configuration().read("cloud_gate").number("api_timeout_s")
+            return _aws_call_limit()
         if key.destination.provider == "ssh" and key.destination.target == "mac-linux":
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
@@ -6076,9 +6082,10 @@ done
                                     and (pair[1].provider != "local" or pair[0] in self.waiters
                                          or pair[0] not in self.current_assignments)}
         needed = set(self.placement_host_keys.values()) | set(self.settlement_host_keys.values())
-        for pair in tuple(self.mac_linux_read_deadlines):
-            if pair[0] not in active:
-                del self.mac_linux_read_deadlines[pair]
+        for deadlines in (self.mac_linux_read_deadlines, self.aws_answer_deadlines):
+            for pair in tuple(deadlines):
+                if pair[0] not in active:
+                    del deadlines[pair]
         for key in set(self.host_readers) - needed:
             reader = self.host_readers.pop(key)
             reader.worker.remove(key)
@@ -6196,8 +6203,7 @@ done
         if isinstance(answer, NoSpendingAnswer):
             return None
         # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
-        with conf.report_key_changes():
-            lifetime = self._waiting_pass_interval() + _provider_configuration().read("cloud_gate").number("api_timeout_s")
+        lifetime = self._waiting_pass_interval() + _aws_call_limit()
         return answer.eligibility.result() if now - answer.started_at < lifetime else None
 
     def _wake_loop(self) -> None:
@@ -6479,12 +6485,30 @@ done
         return shared
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
-        """Stop the list of choices at a guest that needs a reading."""
+        """Stop the list of choices at a guest that needs a reading, or at AWS while its answer is due."""
         candidates = self.placement_eligibility.get(request.episode, ())
         for index, candidate in enumerate(candidates):
             if is_mac_linux_guest(candidate.destination) and isinstance(candidate.eligibility, placement.EvidenceNeeded):
                 return candidates[:index + 1]
+            if candidate.destination.provider == "scaler" and self._aws_answer_due(request, candidate):
+                return candidates[:index + 1]
         return candidates
+
+    def _aws_answer_due(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility) -> bool:
+        """Report whether a later target waits for the AWS reading or spending answer.
+
+        The registry order puts AWS first, so a later target waits for the answer up to the AWS call limit.
+        """
+        pair = (request.episode, candidate.destination)
+        eligibility = candidate.eligibility
+        due = (isinstance(eligibility, placement.EvidenceNeeded)
+               or isinstance(eligibility, placement.AllowedHost) and not self._cloud_slots_full()
+               and self._aws_gate_spending() is None)
+        if not due:
+            _ = self.aws_answer_deadlines.pop(pair, None)
+            return False
+        now = self.clock.monotonic()
+        return now < self.aws_answer_deadlines.setdefault(pair, now + _aws_call_limit())
 
     def _placement_preview_inputs(self, inputs: records.QueueInputs, owners: dict[str, wire.PlacementRequest],
                                   choices: dict[str, tuple[placement.CandidateEligibility, ...]]
