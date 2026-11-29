@@ -68,6 +68,8 @@ The next prompt or session start delivers any messages still held.
 Use `/tune` to set `review_hold=on` when message holding can resume.
 
 `send.py` keeps local messages during an open review and returns `KEPT` with the held messages file path.
+A kept send with `--recipient-key` does not enter the repeat window; the release records it.
+So an `--urgent` retry of a kept key delivers at once.
 The hold ends when the review ends (count 0), or after `review_hold_idle_minutes` with no user prompt.
 Each user prompt restarts that time.
 `scripts/message/review_hold.py end-now` ends the current session's hold and uses the idle release.

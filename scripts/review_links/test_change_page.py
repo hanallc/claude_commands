@@ -1663,9 +1663,19 @@ class ChangePageTests(unittest.TestCase):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
                                                              key="review:fixture")
                 self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
-                    runner.id, "The review hold kept the message.")])
+                    runner.id, "The sender has not confirmed delivery.")])
                 self.assertEqual(transport.call_count, 2)
                 self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
+
+    def test_a_refusal_before_transport_stays_a_failure_that_alerts(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=refused)):
+            failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
+        self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
+        self.assertNotIsInstance(failures[0], change_page.UnconfirmedDeliveryFailure)
 
     def test_server_start_delivers_a_legacy_pending_verdict_without_page_context(self) -> None:
         self.assertEqual(self.request(self.page_path, self.answer()).status, 303)

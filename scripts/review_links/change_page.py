@@ -793,8 +793,7 @@ def ready_question(path: Path, record: QuestionAttempt, saved: SavedQuestionDeli
     return VerifiedQuestionAttempt(ready, saved)
 
 
-def send_question(recipient: staff.StaffId, message: str, message_id: str
-                  ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
+def send_question(recipient: staff.StaffId, message: str, message_id: str) -> tuple[ConsoleWordsOutcome, str]:
     """Pass the same message ID to the transport on every attempt."""
     member = staff.snapshot().by_id(recipient)
     if member is None:
@@ -2289,20 +2288,30 @@ def review_send_options(key: str, recipient_key: str) -> tuple[str, ...]:
             "--repeat-minutes", "52560000")
 
 
-def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str
-                         ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
+@dataclass(frozen=True)
+class UnprovedDelivery:
+    """The sender answered, but its answer does not prove that the session has the words."""
+
+    reason: str
+
+
+ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
+
+
+def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str,
+                          *options: str) -> tuple[ConsoleWordsOutcome, str]:
     """Send the user's words through a review hold and check session delivery."""
     outcome, error = unrouted_alert.message_outcome(
-        recipient, sender, message, *review_send_options(key, recipient_key), "--urgent")
+        recipient, sender, message, *options, *review_send_options(key, recipient_key), "--urgent")
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
         if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
-            return send_result.UnconfirmedSendOutcome(), "The review hold kept the message."
+            return UnprovedDelivery("The review hold kept the message."), error
         if header.outcome == "skipped":
             detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
             if not detail.startswith("postmaster confirmed delivery of entry "):
-                # A repeat-window skip can also match a kept or queued copy.
-                return send_result.UnconfirmedSendOutcome(), "A prior send has no session delivery confirmation."
+                # A repeat-window skip can also match a queued copy.
+                return UnprovedDelivery("A prior send has no session delivery confirmation."), error
     return outcome, error
 
 
@@ -2320,10 +2329,13 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
+    outcome: ConsoleWordsOutcome
     if purpose == "console words":
         outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    if isinstance(outcome, UnprovedDelivery):
+        return "pending"
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):
         raise UnconfirmedSend(error)
     result = outcome.header.outcome
@@ -2707,8 +2719,6 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                     failures.append(UnconfirmedDeliveryFailure(target, "The sender has not confirmed delivery."))
                 if result == "skipped" and skipped is not None:
                     skipped.add(target)
-            except UnconfirmedSend as error:
-                failures.append(UnconfirmedDeliveryFailure(target, str(error)))
             except errors as error:
                 failures.append(DeliveryFailure(target, str(error)))
         remaining = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))

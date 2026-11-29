@@ -2411,6 +2411,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Other update.", self.held_text())
         self.assertNotIn("Old update.", self.held_text())
 
+    def test_urgent_retry_of_a_kept_logical_send_delivers_through_the_open_review(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "review_hold=on")
+        self.session("recipient", "Recipient")
+        at = send.now().timestamp()
+        review_hold.set_count("recipient", 2, at, self.fail, record_keys=send.record_released_acceptances)
+        args = ["--to", "session:recipient", "--from", "test", "--key", "review:words",
+                "--recipient-key", "stable-recipient", "--repeat-minutes", "52560000", "--text", "Start the work."]
+        self.assertEqual(send.send(local_options(args)).outcome, "kept")
+        self.assertEqual(send.send(local_options([*args, "--urgent"])).outcome, "sent")
+        self.assertEqual([message.text for message in self.relayed], ["Start the work."])
+        released: list[str] = []
+        review_hold.set_count("recipient", 0, at, released.append, record_keys=send.record_released_acceptances)
+        self.assertEqual(released, [])
+        self.assertEqual(send.send(local_options([*args, "--urgent"])).outcome, "skipped")
+        self.assertEqual(len(self.relayed), 1)
+
     def test_urgent_send_releases_the_remaining_messages_when_the_review_ends_in_transport(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "review_hold=on")
         self.session("recipient", "Recipient")
