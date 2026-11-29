@@ -3564,7 +3564,8 @@ def claimed_run(
         if isinstance(identity, claim_state.ClaimIdentity):
             command = fenced_start_command(identity, request.target, command, scope_key=controller.claim_scope_key)
         arguments = [*ssh_prefix(config), f"(\n{command}\n) 2>&1"]
-        if not linux and not mac_uses_custom_target(request.nextest_words):
+        if (target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(request.target or "mac").platform)
+                and not mac_uses_custom_target(request.nextest_words)):
             controller.mac_trim_folder = mirror_target(repository, request.target, request.slot)
         remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(config.leftover_timeout_s))
                          if routed_mac_command else controller.stream_mac_run(arguments))

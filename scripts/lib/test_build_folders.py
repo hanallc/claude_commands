@@ -3448,6 +3448,8 @@ class MacMirrorHoldScanTests(unittest.TestCase):
         ("scripts/lint/sweep.py", "form_folder_use"): "passes the root to the claim check",
         ("scripts/lint/sweep.py", "mac_floor_settings"): "lists the approved removal roots",
         ("scripts/lint/sweep.py", "assess"): "passes the root to the floor policy; each group holds it exclusive",
+        ("scripts/lint/sweep.py", "cull_idle_mac_repositories"):
+            "passes the root to the cull policy; each group holds it exclusive",
     }
 
     def modules(self) -> list[tuple[str, ast.Module]]:
