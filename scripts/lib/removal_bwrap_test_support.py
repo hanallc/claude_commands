@@ -38,12 +38,13 @@ def is_declared_root(key: str) -> bool:
     return key.startswith("roots.") or key.partition(".")[0] in CONFIG_ROOT_KEYS
 
 
-def mac_profile(fixture: Path) -> str:
+def mac_profile(fixture: Path, *, open_fixture_parent: bool = False) -> str:
     """Protect the test root and limit writes to the fixture and /dev/null."""
     def subpath(path: Path) -> str:
         return f"(subpath {json.dumps(str(path), ensure_ascii=False)})"
 
     fixture_path = subpath(fixture)
+    parent = f" (literal {json.dumps(str(fixture.parent), ensure_ascii=False)})" if open_fixture_parent else ""
     return (
         "(version 1)\n"
         "(allow default)\n"
@@ -51,7 +52,7 @@ def mac_profile(fixture: Path) -> str:
         "(deny file-write*)\n"
         f'(allow file-write* {fixture_path} (literal "/dev/null"))\n'
         f"(deny file-read-data {subpath(fixture.parent)})\n"
-        f"(allow file-read-data {fixture_path})\n"
+        f"(allow file-read-data {fixture_path}{parent})\n"
     )
 
 
@@ -66,6 +67,9 @@ class RemovalSandbox:
 
     fixture: Path
     mount: BuildMount = BuildMount.REGULAR
+    bind_target: Path | None = None
+    git_program: Path | None = None
+    open_fixture_parent: bool = False
 
     @property
     def checkout(self) -> Path:
@@ -166,7 +170,7 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
             path = fixture_bin / name
             _ = path.write_text(script)
             path.chmod(0o700)
-        _ = (self.fixture / "removal.sb").write_text(mac_profile(self.fixture))
+        _ = (self.fixture / "removal.sb").write_text(mac_profile(self.fixture, open_fixture_parent=self.open_fixture_parent))
 
     def private_root(self, word: str) -> Path:
         if word.startswith("~/"):
@@ -201,6 +205,8 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
             "SCRATCH_ROOT": str(self.home / "scratch"), "SCRATCH_COPIES_ROOT": str(self.home / "copies"),
             "NOTIFIER_SESSIONS_DIR": str(self.home / ".claude/sessions"),
         }
+        if self.git_program is not None:
+            env["PATH"] = f"{self.git_program.parent}:{env['PATH']}"
         if sys.platform == "darwin":
             if not os.access(MAC_BACKEND, os.X_OK):
                 raise AssertionError(f"removal proof requires {MAC_BACKEND}")
@@ -221,7 +227,14 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
             folder = self.host_path(location)
             folder.mkdir(parents=True, exist_ok=True)
             command.extend(("--bind", str(folder), str(location)))
-        if self.mount is BuildMount.BIND_UNIT:
+        if self.bind_target is not None:
+            if self.bind_target == self.build or not self.bind_target.is_relative_to(self.build):
+                raise AssertionError("the bind target must be below the private build root")
+            if self.bind_source.resolve() != self.bind_source or not self.bind_source.is_dir():
+                raise AssertionError("the bind source must be a folder inside the fixture")
+            self.host_path(self.bind_target).mkdir(parents=True, exist_ok=True)
+            command.extend(("--bind", str(self.bind_source), str(self.bind_target)))
+        elif self.mount is BuildMount.BIND_UNIT:
             command.extend(("--bind", str(self.bind_source), str(self.build / "proof/unit")))
         command.extend(("--ro-bind", str(self.checkout), str(LINUX_CHECKOUT), "--chdir", str(self.home)))
         for key, value in env.items():
