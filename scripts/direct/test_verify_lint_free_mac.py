@@ -9,7 +9,7 @@ from typing import override
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.direct.verify_hold_wait_test_support import VerifyHoldTools
-from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB, write_fixture_cargo_mend
+from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB, write_fixture_cargo, write_fixture_cargo_mend
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -19,7 +19,7 @@ class VerifyLintFreeMacTests(VerifyHoldTools):
     def setUp(self) -> None:
         super().setUp()
         caller_admission(self, self.root, self.environment).configure(waiting_pass_seconds=0.25)
-        self.write_executable(self.bin_directory / "cargo", CARGO_STUB)
+        write_fixture_cargo(self.bin_directory / "cargo")
         write_fixture_cargo_mend(self.bin_directory / "cargo-mend")
         self.write_executable(self.bin_directory / "taplo", TAPLO_STUB)
         config = self.root / "lint.conf"

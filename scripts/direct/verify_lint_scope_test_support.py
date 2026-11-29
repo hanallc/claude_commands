@@ -74,6 +74,56 @@ if sys.argv[-1] == "--build-info":
 ''')
 
 
+# The plain CARGO_STUB cases without a Python start. Each other case runs CARGO_STUB in <cargo>.py.
+CARGO_SHELL_FRONT = r'''#!/bin/sh
+full() { exec "$0.py" "$@"; }
+[ -n "${TEST_CARGO_EVENTS:-}" ] || full "$@"
+[ -z "${TEST_EDIT_DURING+x}${TEST_FIX_FILE+x}${TEST_FIX_SOURCE+x}${TEST_FIX_STEPS+x}${TEST_FIX_APPEND+x}${TEST_CLIPPY_EXPECT_SOURCE+x}${TEST_CLIPPY_STATUSES+x}${TEST_FMT_SOURCE+x}" ] || full "$@"
+case "$*" in
+    "clippy --version")
+        [ $# = 2 ] || full "$@"
+        [ -z "${TEST_VERSION_EVENTS+x}" ] || printf 'CLIPPY\n' >> "$TEST_VERSION_EVENTS" || exit 1
+        printf '%s\n' "${TEST_VERSION_CLIPPY-CLIPPY fixture}"
+        exit 0 ;;
+    "mend --version"|"mend --build-info") full "$@" ;;
+esac
+case ${1-} in
+    metadata) [ -n "${TEST_METADATA+x}" ] || full "$@" ;;
+    clippy) code=${TEST_CLIPPY_STATUS-0}; for word; do [ "$word" != --fix ] || code=${TEST_CLIPPY_FIX_STATUS-0}; done
+        case $code in ""|*[!0-9]*) full "$@" ;; esac ;;
+    mend|doc|+nightly) ;;
+    *) full "$@" ;;
+esac
+locale=${LC_ALL-}; locale_set=${LC_ALL+x}; LC_ALL=C
+line='{"args": ['; separator=
+for word; do
+    case $word in *[\\\"]*|*[!\ -~]*) if [ -n "$locale_set" ]; then LC_ALL=$locale; else unset LC_ALL; fi; full "$@" ;; esac
+    line="$line$separator\"$word\""; separator=', '
+done
+if [ -n "$locale_set" ]; then LC_ALL=$locale; else unset LC_ALL; fi
+printf '%s]}\n' "$line" >> "$TEST_CARGO_EVENTS" || exit 1
+case "$*" in
+    "+nightly fmt --version")
+        [ $# = 3 ] || full "$@"
+        [ -z "${TEST_VERSION_EVENTS+x}" ] || printf 'RUSTFMT\n' >> "$TEST_VERSION_EVENTS" || exit 1
+        printf '%s\n' "${TEST_VERSION_RUSTFMT-RUSTFMT fixture}"
+        exit 0 ;;
+esac
+case $1 in
+    metadata) printf '%s\n' "$TEST_METADATA" ;;
+    clippy) exit "$code" ;;
+esac
+exit 0
+'''
+
+
+def write_fixture_cargo(path: Path) -> None:
+    """Install CARGO_STUB at <path>.py behind a shell front for its plain cases."""
+    write_stdlib_tool(path.with_name(path.name + ".py"), CARGO_STUB)
+    _ = path.write_text(CARGO_SHELL_FRONT, encoding="utf-8")
+    path.chmod(0o755)
+
+
 CARGO_MEND_DISPATCH_SOURCE = '''
 def exec_fixture_cargo_mend(flag: str) -> None:
     mend = str(Path(__file__).with_name("cargo-mend"))
@@ -254,7 +304,7 @@ class VerifyLintScopeFixture(unittest.TestCase):
         self.taplo_events = self.root / "taplo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.write_config(clippy="on")
-        write_stdlib_tool(bin_directory / "cargo", CARGO_STUB)
+        write_fixture_cargo(bin_directory / "cargo")
         write_fixture_cargo_mend(bin_directory / "cargo-mend")
         write_stdlib_tool(bin_directory / "taplo", TAPLO_STUB)
         self.write_shell(bin_directory / "git", GIT_STUB)

@@ -14,6 +14,7 @@ from typing import cast, override
 
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct import verify_lint_scope_test_support as support
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -82,9 +83,9 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         self.run_git("-c", "user.name=Lint fixture", "-c", "user.email=lint@example.invalid",
                      "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "neighbors")
         self.write_executable(self.root / "bin" / "cargo-berth", BERTH_STUB)
-        cargo = self.root / "bin" / "cargo"
-        _ = cargo.write_text(cargo.read_text(encoding="utf-8").replace("arguments = sys.argv[1:]\n", COPY_HOOK, 1),
-                             encoding="utf-8")
+        # The copy hook needs every cargo call in Python, so no shell front here.
+        cargo = support.CARGO_STUB.replace("arguments = sys.argv[1:]\n", COPY_HOOK, 1)
+        write_stdlib_tool(self.root / "bin" / "cargo", cargo)
         metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))
         metadata["target_directory"] = str(self.root / "target")
         self.environment["TEST_METADATA"] = json.dumps(metadata)
