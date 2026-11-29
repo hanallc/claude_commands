@@ -990,6 +990,10 @@ function syncOpenItem(){
  drawDetailStatus();
 }
 function presentNewDetail(item,children,wasMissing){
+ if(options.requestDetail && !children.length){
+  if(wasMissing || options.itemRevision(item)!==shownRevision) options.requestDetail(item);
+  return;
+ }
  presentItemRevision(item,options.itemRevision(item),(row,detail)=>{
   const slot=options.retainedDetailSlot;
   const retained=slot && detail.querySelector(slot);

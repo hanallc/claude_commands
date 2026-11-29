@@ -1862,6 +1862,15 @@ Periodic and console visibility refreshes skip a pending List action.
 A refused List action restores the confirmed row and shows the reason.
 A refresh for a saved Review change or a new item waits until pending List actions end.
 An explicit item target joins the linked selection and opens its card.
+The Studio document and each refresh send the List rows with empty detail cells.
+The refresh request sends the rows, filters, and status. It omits the page scripts and shared styles.
+The server reuses decoded List records while their file and directory stamps stay the same.
+Startup prepares the first read after it recovers pending List actions.
+Opening an item reads its body from `GET /console/studio.html?body=<item key>`.
+Direct links use the same body read.
+A failed body read shows the item error and a Retry button.
+Refresh keeps unchanged row nodes.
+If the open item revision changes, the Studio reads its body again and keeps the draft, focus, and scroll position.
 The shared table names each linked key that the page cannot find.
 It keeps the found cards when another linked key is missing.
 Linked counts use only the selected cards, including selected parked cards.

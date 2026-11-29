@@ -221,7 +221,11 @@ def version_card_probe(actions: bytes) -> bytes:
     return version_probe(br"""
  const banner=number=>document.querySelector('.version-notice a[data-version-item$="/L'+number+'"]');
  const frame=()=>document.querySelector('iframe[data-version-card]');
- const item=number=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-number="'+number+'"]');
+ const item=number=>{
+  const card=frame();
+  const row=card?.contentDocument.querySelector('[data-version-list-dialog][open] [data-number="'+number+'"]');
+  return card?.contentWindow.recordDetails?.(row)?.querySelector('.list-panel') ? row : null;
+ };
   await publish();
   await until(()=>banner(504),'The notice did not load.');
   banner(504).click();
@@ -10020,10 +10024,13 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_inline_team_question_uses_the_review_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
-        self.assertIn(b'data-studio-question-card=', studio.body)
-        self.assertNotIn(b'>Answer question</a>', studio.body)
+        self.assertNotIn(b'data-studio-question-card=', studio.body)
+        detail = self.studio_item_body(row.key)
+        self.assertIn('data-studio-question-card=', detail)
+        self.assertNotIn('>Answer question</a>', detail)
         fragment = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
         response = self.request(fragment)
         self.assertEqual(response.status, 200, response.body)
@@ -12624,7 +12631,50 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(b"The Studio page is not available.", gzip.decompress(failed.body))
         self.assertIn("review-links studio: fixture read failed", log.getvalue())
 
+    def studio_item_body(self, key: str) -> str:
+        query = urlencode({"body": key})
+        response = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(response.status, 200, response.body)
+        return cast(list_page.ListBody, json.loads(response.body))["detail_html"]
+
+    def test_studio_reads_one_body_only_when_requested(self) -> None:
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        keeper, requested = self.list_keeper_item("Open this body")
+        _, other = self.list_keeper_item("Leave this body closed")
+        _ = the_list.update(keeper.id, requested.id, {"evidence": "The requested body evidence."}, source="morty")
+        _ = the_list.update(keeper.id, other.id, {"evidence": "The other body evidence."}, source="morty")
+        with (patch.object(list_page, "details", wraps=list_page.details) as render_body,
+              patch.object(list_page, "records", wraps=list_page.records) as read_records):
+            page = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(page.status, 200)
+            self.assertIn(requested.title.encode(), page.body)
+            self.assertIn(other.title.encode(), page.body)
+            self.assertNotIn(b"The requested body evidence.", page.body)
+            self.assertNotIn(b"The other body evidence.", page.body)
+            self.assertEqual(len(re.findall(rb'<tr data-detail [^>]*><td colspan="\d+"></td></tr>', page.body)), 2)
+            self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
+            read_records.assert_called_once()
+            _ = the_list.update(keeper.id, other.id, {"title": "The row changed on disk"}, source="morty")
+            refreshed = self.request(f"{studio_page.PAGE_PATH}?rows=1")
+            self.assertEqual(refreshed.status, 200)
+            self.assertTrue(refreshed.body.startswith(b"<div data-list "))
+            self.assertNotIn(b"<script", refreshed.body)
+            self.assertIn(b"The row changed on disk", refreshed.body)
+            self.assertEqual(read_records.call_count, 2)
+            render_body.assert_not_called()
+            query = urlencode({"body": f"{keeper.id}/{requested.id}"})
+            reply = self.request(f"{studio_page.PAGE_PATH}?{query}")
+            self.assertEqual(reply.status, 200)
+            render_body.assert_called_once()
+        body = cast(list_page.ListBody, json.loads(reply.body))
+        self.assertIn("The requested body evidence.", body["detail_html"])
+        self.assertNotIn("The other body evidence.", body["detail_html"])
+        self.assertIn(f'data-detail-revision="{body["detail_revision"]}"'.encode(), page.body)
+        missing = urlencode({"body": f"{keeper.id}/L9999"})
+        self.assertEqual(self.request(f"{studio_page.PAGE_PATH}?{missing}").status, 404)
+
     def test_studio_reads_only_the_requested_closed_log(self) -> None:
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         keeper, leaf = self.list_keeper_item("Check the last result")
         _, middle = self.list_keeper_item("Check the middle result")
         _, source = self.list_keeper_item("Check the first result")
@@ -12637,8 +12687,7 @@ addEventListener('DOMContentLoaded', async () => {
                 page = self.request(studio_page.PAGE_PATH)
                 self.assertEqual(page.status, 200)
                 rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
-                self.assertEqual(rendered, [source.id])
-                self.assertIn(b'data-list-closed-loading role="status"', page.body)
+                self.assertEqual(rendered, [])
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
@@ -12654,6 +12703,16 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn("The middle log is complete.", detail)
                 self.assertNotIn("The leaf log is complete.", detail)
                 self.assertNotIn("<form", detail)
+                render_log.reset_mock()
+                query = urlencode({"body": f"{keeper.id}/{middle.id}"})
+                response = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertEqual(response.status, 200)
+                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
+                self.assertEqual(rendered, [middle.id])
+                detail = cast(list_page.ListBody, json.loads(response.body))["detail_html"]
+                self.assertIn("The middle log is complete.", detail)
+                self.assertIn(leaf.title, detail)
+                self.assertNotIn("The leaf log is complete.", detail)
 
     def test_studio_closed_detail_shows_an_unread_answer_without_marking_it_read(self) -> None:
         keeper = self.configure_list_keeper()
@@ -12773,7 +12832,7 @@ addEventListener('DOMContentLoaded', async () => {
                         refreshed = self.request(refreshed.headers["location"])
                     self.assertEqual(refreshed.status, 200)
                     panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>',
-                                      refreshed.body.decode(), re.S)
+                                      self.studio_item_body(f"{morty.id}/{item.id}"), re.S)
                     assert panel is not None
                     self.assertIn(top, panel[1])
                     form = dict(re.findall(
@@ -14358,7 +14417,8 @@ addEventListener('DOMContentLoaded', async () => {
                         with patch.object(change_page, "_question_lock_state") as probe:
                             reply = self.request(studio_page.PAGE_PATH)
                             self.assertEqual(reply.status, 200)
-                            self.assertIn(words.encode(), reply.body)
+                            self.assertNotIn(words.encode(), reply.body)
+                            self.assertIn(words, self.studio_item_body(f"{morty.id}/{item.id}"))
                             probe.assert_not_called()
                     finally:
                         resume_claim.set()

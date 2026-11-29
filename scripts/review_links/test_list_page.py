@@ -10132,6 +10132,81 @@ window.fetch=async(_path,options={})=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_reads_the_linked_body_and_refreshes_only_changed_rows(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        opened = self.add("The linked item", number=1)
+        other = self.add("The next item", number=2)
+        _ = self.add("The unchanged item", number=3)
+        initial = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN).decode()
+        initial_rows = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN, rows_only=True).decode()
+        body = list_page.item_body(root, list_page.ListRecord(MORTY.id, opened), status, {})
+        opened = the_list.update(MORTY.id, opened.id, {"latest_status": "The updated body."}, source="morty")
+        _ = the_list.update(MORTY.id, other.id, {"title": "The changed row"}, source="morty")
+        fresh = list_page.render(root, include_counts=False, bodies=list_page.ItemBodies.ON_OPEN, rows_only=True).decode()
+        updated = list_page.item_body(root, list_page.ListRecord(MORTY.id, opened), status, {})
+        key = f"{MORTY.id}/{opened.id}"
+        fixture = json.dumps({"key": key, "initial": initial_rows, "fresh": fresh, "body": body, "updated": updated})
+        setup = '<script>const fixture=' + fixture.replace('</', '<\\/') + r''';
+history.replaceState(null,'','#'+new URLSearchParams({item:fixture.key}));
+let rows=fixture.initial,body=fixture.body;
+const reads=[];
+window.fetch=async url=>{
+ const query=new URL(url,location.href).searchParams,key=query.get('body');
+ if(key===null) return query.get('rows')==='1' ? new Response(rows) : new Response(null,{status:400});
+ reads.push(key);
+ return reads.length===1 ? new Response(null,{status:503}) : Response.json(body);
+};
+</script>'''
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const until=async test=>{
+  const deadline=performance.now()+2500;
+  while(!test()){
+   if(performance.now()>deadline) throw new Error('The item did not finish loading.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const detail=()=>recordDetails(row(1));
+ const refresh=async()=>{
+  const before=document.querySelector('[data-list]');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await until(()=>document.querySelector('[data-list]')!==before);
+ };
+ try{
+  const opened=row(1),changed=row(2),unchanged=row(3);
+  await until(()=>detail().textContent.includes('The item could not load.'));
+  check(recordIsOpen(opened) && reads.length===1,'The direct link requests one body.');
+  check(!detail().querySelector('form'),'The failed read leaves a Retry control.');
+  detail().querySelector('button').click();
+  await until(()=>detail().querySelector('[data-feedback-form]'));
+  const form=detail().querySelector('[data-feedback-form]'),words=form.elements.words;
+  words.value='Keep this draft';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  words.focus();words.setSelectionRange(2,7);
+  await refresh();
+  check(reads.length===2 && detail().querySelector('[data-feedback-form]')===form,
+   'An unchanged refresh keeps the body.');
+  check(row(2)===changed && row(3)===unchanged,'An unchanged refresh keeps the row nodes.');
+  rows=fixture.fresh;body=fixture.updated;
+  await refresh();
+  await until(()=>detail().textContent.includes('The updated body.'));
+  const draft=detail().querySelector('[name="words"]');
+  check(row(1)===opened && recordIsOpen(opened),'The updated item stays open.');
+  check(row(2)!==changed && row(3)===unchanged,'The refresh replaces only the changed row.');
+  check(reads.length===3 && reads.every(key=>key===fixture.key),'Only the open item requests its changed body.');
+  check(draft.value==='Keep this draft' && document.activeElement===draft &&
+   draft.selectionStart===2 && draft.selectionEnd===7,'The refresh keeps the draft, focus, and selection.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>'''
+        self.browser_actions(initial, setup, probe, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_preserves_unpark_focus_during_periodic_refresh(self) -> None:
         item = self.add("Parked item", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")

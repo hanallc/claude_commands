@@ -346,7 +346,8 @@ def icon_svg(name: str) -> str:
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, *, status_companion: str = "", frozen_controls: str = "") -> str:
+def title(text: str, page: str, *, status_companion: str = "", frozen_controls: str = "",
+          include_script: bool = True) -> str:
     """Build the title, refresh status and optional frozen controls."""
     settings = conf.read_or_repository("console")
     status_page = "list" if page == "studio" else page
@@ -368,7 +369,7 @@ def title(text: str, page: str, *, status_companion: str = "", frozen_controls: 
             + '<span data-status-render hidden></span><span data-status-reason hidden></span>'
             + '<span class="page-status-announcement" aria-live="polite" data-status-announcement></span></p>'
             + status_companion + controls + '</div>'
-            + PAGE_TOP_SCRIPT + HEADING_MEASURE)
+            + (PAGE_TOP_SCRIPT + HEADING_MEASURE if include_script else ''))
 
 
 def rendered(content: bytes, started: float, read_at: float) -> bytes:
