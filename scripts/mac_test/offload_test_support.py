@@ -932,7 +932,9 @@ raise SystemExit(offload.main())
     ) -> str:
         runner = self.claim_stub_runner()
         if after_takeover:
-            first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"})
+            # Each command places itself, so the first placement ends with its owner (List 519).
+            first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"},
+                                       direct_placement=True)
             try:
                 _ = first.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             finally:
@@ -944,7 +946,7 @@ raise SystemExit(offload.main())
             extra={"MAC_TEST_HELD_TAKEOVER": "1" if takeover else "0",
                    "MAC_TEST_TAKEOVER_FIRST": "0",
                    "MAC_TEST_TAKEOVER_REPLY": reply_host},
-            start_new_session=signal_group, runner_options=runner_options,
+            start_new_session=signal_group, runner_options=runner_options, direct_placement=after_takeover,
         )
         try:
             self.wait_for_path(self.stub_directory / "claim-started")
