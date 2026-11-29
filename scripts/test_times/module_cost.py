@@ -114,6 +114,8 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, co
         report = root / "times.json"
         environment["TEST_TIMES_OUT"] = str(report)
         _ = environment.pop("PYTHONPYCACHEPREFIX", None)
+        # As in a gate: a caller's PYTHONPATH can load a startup hook that selects another checkout.
+        _ = environment.pop("PYTHONPATH", None)
         lock_fd = build_folders.build_folder_lock_fd(root)
         with (root / "time.log").open("w+") as output:
             started = time.monotonic()
