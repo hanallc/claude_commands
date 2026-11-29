@@ -1007,6 +1007,46 @@ class MainRedTests(unittest.TestCase):
         with self.assertRaisesRegex(GateRefused, "expected a main red result table"):
             _ = gate.read_main_red(path)
 
+    def test_a_merge_gate_run_counts_only_after_a_push_puts_its_exact_commit_on_origin_main(self) -> None:
+        base = self.commit("fast-track(fixes): add the send test", main=True)
+        origin = self.root / "origin.git"
+        _ = subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        _ = self.git("remote", "add", "origin", str(origin))
+        _ = self.git("push", "-q", "origin", f"{base}:refs/heads/main")
+        _ = self.git("commit", "-q", "--allow-empty", "-m", "Merge fixes phase 1 into main")
+        candidate = self.git("rev-parse", "HEAD")
+        kept = self.root / f"state/main-red/pending/{candidate}.json"
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice, redirect_stdout(io.StringIO()):
+            self.run_end(1, time_limit_report="time limit: limit 900 s")
+            self.assertFalse(kept.exists())
+            self.run_end(1)
+            self.assertTrue(kept.is_file())
+            gate.record_pushed_main(self.repo, candidate)
+            notice.assert_not_called()
+            _ = self.git("push", "-q", "origin", f"{candidate}:refs/heads/main")
+            gate.record_pushed_main(self.repo, candidate)
+            notice.assert_called_once()
+            team, key, text = cast(tuple[str, str, str], notice.call_args.args)
+            tree = self.git("rev-parse", "HEAD^{tree}")
+            self.assertEqual((team, key), ("builds", f"main-red:{tree[:12]}:message/test_send.py"))
+            self.assertIn(f"red on main at commit {candidate[:10]}. The failing test comes from change {base[:10]}", text)
+            self.assertFalse(kept.exists())
+            self.assertEqual(gate.read_main_red(self.saved()).commit, candidate)
+
+            _ = self.git("update-ref", gate.MAIN_REF, candidate)
+            dropped = self.commit("Merge fixes phase 2 into main", main=False)
+            self.run_end(0)
+            _ = self.commit("team change", main=False)
+            self.run_end(1)
+            self.assertEqual([path.stem for path in kept.parent.glob("*.json")], [dropped])
+            _ = self.git("reset", "-q", "--hard", candidate)
+            _ = self.commit("later main", main=True)
+            third = self.commit("Merge fixes phase 3 into main", main=False)
+            self.run_end(0)
+            self.assertEqual([path.stem for path in kept.parent.glob("*.json")], [third])
+            notice.assert_called_once()
+            self.assertIsInstance(gate.read_main_red(self.saved()).closed, gate.MainRedOpen)
+
     def test_a_red_without_an_author_alerts_the_production_owner_until_assigned_and_never_pushes(self) -> None:
         first = self.commit("plain change", main=True)
         finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)

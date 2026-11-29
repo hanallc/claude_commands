@@ -3463,6 +3463,47 @@ def read_main_red(path: Path) -> MainRedResult:
         MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen())
 
 
+@dataclass(frozen=True)
+class MainRunRed:
+    """A red module of a finished run, with the team that gets its notice."""
+
+    module: str
+    team: str
+    change: str
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MainRun:
+    """The module results of one finished gate run on one commit."""
+
+    commit: str
+    parent: str
+    tree: str
+    passed: tuple[str, ...]
+    red: tuple[MainRunRed, ...]
+
+
+def main_run_path(directory: Path, commit: str) -> Path:
+    return directory / "pending" / f"{commit}.json"
+
+
+def read_main_run(path: Path) -> MainRun:
+    record = SavedRedRecord(path, "main candidate run")
+    saved = record.table(cast(object, json.loads(path.read_text())))
+    red = saved.get("red")
+    if not isinstance(red, list):
+        raise GateRefused(f"{path}: expected main candidate run red modules")
+    tables = [record.table(item) for item in cast(list[object], red)]
+    run = MainRun(record.text(saved, "commit"), record.text(saved, "parent"), record.text(saved, "tree"),
+                  record.lines(saved, "passed"),
+                  tuple(MainRunRed(record.text(table, "module"), record.text(table, "team"), record.text(table, "change"),
+                                   record.lines(table, "lines")) for table in tables))
+    if path.stem != run.commit:
+        raise GateRefused(f"{path}: main candidate run commit differs")
+    return run
+
+
 def _main_red_lines(output: str) -> tuple[str, ...]:
     lines = output.splitlines()
     start = next((index for index, line in enumerate(lines) if re.match(r"(?:FAIL|ERROR): ", line)), 0)
@@ -3492,12 +3533,82 @@ def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequen
     return (owner.name if owner is not None else owner_id), change
 
 
-def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> None:
-    """Tell the team of each test module that stays red on an origin/main first-parent commit.
+def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
+    jobs = [job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE]
+    red: list[MainRunRed] = []
+    if any(job.returncode for job in jobs):
+        members = staff.snapshot()
+        owner_id = nightly_owner(GateArguments(merge_branch="main"))
+        owner = members.by_id(staff.StaffId(owner_id))
+        receipts = _nightly_merge_receipts()
+        for job in jobs:
+            if job.returncode:
+                team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
+                red.append(MainRunRed(f"{job.suite}/{job.module}", team, change, _main_red_lines(job.output)))
+    return MainRun(commit, parent, checked_git(repo, "rev-parse", f"{commit}^{{tree}}"),
+                   tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
 
-    A run stopped at its time limit or by SIGTERM did not finish. A red on a newer main commit
-    joins the open result of its module, and a pass on a later main commit closes it.
-    With owner_told, the production owner already has the notice, so a red without a team gets no second one.
+
+def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:
+    """Join or close the open result of each module, then tell the team of each new red module."""
+    now = datetime.now(UTC).isoformat()
+    red = {item.module: item for item in run.red}
+    open_modules: set[str] = set()
+    for path in sorted(directory.glob("*.json")):
+        result = read_main_red(path)
+        if not isinstance(result.closed, MainRedOpen) or (result.module not in red and result.module not in run.passed):
+            continue
+        open_modules.add(result.module)
+        if run.commit == result.latest or git(repo, "merge-base", "--is-ancestor", result.latest, run.commit).returncode:
+            continue
+        if result.module in red:
+            save_main_red(directory, replace(result, latest=run.commit))
+            print(f"Main red {result.module} at {run.commit[:10]} joins result {result.id}.", flush=True)
+        else:
+            save_main_red(directory, replace(result, closed=MainRedClosed(now, run.tree)))
+            open_modules.discard(result.module)
+            print(f"Main red result {result.id} closed: {result.module} passed at {run.commit[:10]}.", flush=True)
+    new = [item for item in run.red if item.module not in open_modules]
+    owner = staff.snapshot().by_id(staff.StaffId(nightly_owner(GateArguments(merge_branch="main")))) if new and owner_told else None
+    for item in new:
+        if owner is not None and item.team == owner.name:
+            print(f"Main red {item.module}: the nightly notice to {item.team} covers it.", flush=True)
+            continue
+        identity = hashlib.sha256(f"{item.module}\n{run.tree}\n{now}".encode()).hexdigest()[:24]
+        save_main_red(directory, MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines))
+        outcome = showrunners.tell(item.team, f"main-red:{run.tree[:12]}:{item.module}",
+            f"Test module {item.module} is red on main at commit {run.commit[:10]}. {item.change}\n" + "\n".join(item.lines)
+            + f"\nAssign the fix, then run gate.py nightly-assigned --result {identity} --unit UNIT.", sender="gate")
+        print(f"Main red notice: {outcome}", flush=True)
+
+
+def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
+    """Keep a candidate run until its push; drop kept runs of candidates that main passed by."""
+    pending = directory / "pending"
+    pending.mkdir(exist_ok=True)
+    for path in sorted(pending.glob("*.json")):
+        if path.stem != run.commit and read_main_run(path).parent != main_tip:
+            path.unlink()
+    path = main_run_path(directory, run.commit)
+    if path.is_file():
+        # A later run of the same commit, such as a red module run again alone, replaces the result of each module it ran.
+        kept = read_main_run(path)
+        ran = set(run.passed) | {item.module for item in run.red}
+        run = replace(run, passed=tuple(sorted((set(kept.passed) - ran) | set(run.passed))),
+                      red=(*(item for item in kept.red if item.module not in ran), *run.red))
+    write_text_atomic(path, json.dumps(asdict(run)) + "\n")
+    print(f"Main candidate {run.commit[:10]}: its module results count after its push to main.", flush=True)
+
+
+def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> None:
+    """Tell the team of each test module that stays red on main.
+
+    A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
+    first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
+    it after the push. A team run on its own change does not count. A run stopped at its time limit
+    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
+    and a pass on a later main commit closes it. With owner_told, the production owner already has
+    the notice, so a red without a team gets no second one.
     """
     if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
         return
@@ -3505,49 +3616,38 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
         if listing.returncode:
             return
+        main = listing.stdout.split()
         commit = checked_git(repo, "rev-parse", "HEAD")
-        if commit not in listing.stdout.split():
+        parent = git(repo, "rev-parse", "--verify", "-q", "HEAD^1").stdout.strip()
+        if commit not in main and parent not in main:
             return
-        tree = checked_git(repo, "rev-parse", "HEAD^{tree}")
-        modules = {f"{job.suite}/{job.module}": job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE}
-        now = datetime.now(UTC).isoformat()
+        result = _main_run(repo, run, commit, parent)
         with main_red_lock(wait=True) as directory:
-            open_modules: set[str] = set()
-            for path in sorted(directory.glob("*.json")):
-                result = read_main_red(path)
-                job = modules.get(result.module)
-                if not isinstance(result.closed, MainRedOpen) or job is None:
-                    continue
-                open_modules.add(result.module)
-                if commit == result.latest or git(repo, "merge-base", "--is-ancestor", result.latest, commit).returncode:
-                    continue
-                if job.returncode:
-                    save_main_red(directory, replace(result, latest=commit))
-                    print(f"Main red {result.module} at {commit[:10]} joins result {result.id}.", flush=True)
-                else:
-                    save_main_red(directory, replace(result, closed=MainRedClosed(now, tree)))
-                    open_modules.discard(result.module)
-                    print(f"Main red result {result.id} closed: {result.module} passed at {commit[:10]}.", flush=True)
-            red = [job for module, job in modules.items() if job.returncode and module not in open_modules]
-            if not red:
-                return
-            members = staff.snapshot()
-            owner_id = nightly_owner(GateArguments(merge_branch="main"))
-            owner = members.by_id(staff.StaffId(owner_id))
-            receipts = _nightly_merge_receipts()
-            for job in red:
-                module = f"{job.suite}/{job.module}"
-                team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
-                if owner_told and owner is not None and team == owner.name:
-                    print(f"Main red {module}: the nightly notice to {team} covers it.", flush=True)
-                    continue
-                identity = hashlib.sha256(f"{module}\n{tree}\n{now}".encode()).hexdigest()[:24]
-                result = MainRedResult(identity, module, commit, tree, commit, now, team, _main_red_lines(job.output))
-                save_main_red(directory, result)
-                outcome = showrunners.tell(team, f"main-red:{tree[:12]}:{module}",
-                    f"Test module {module} is red on main at commit {commit[:10]}. {change}\n" + "\n".join(result.lines)
-                    + f"\nAssign the fix, then run gate.py nightly-assigned --result {identity} --unit UNIT.", sender="gate")
-                print(f"Main red notice: {outcome}", flush=True)
+            if commit in main:
+                _count_main_run(directory, repo, result, owner_told=owner_told)
+            else:
+                _keep_main_candidate(directory, result, main[0])
+    except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Main red notice could not be sent: {error}", flush=True)
+
+
+def record_pushed_main(repo: Path, tip: str) -> None:
+    """Count the kept run of a main candidate once a push put it on origin main.
+
+    The push can come from another checkout, so origin is asked for its main.
+    """
+    if not main_run_path(gate_state_dir() / "main-red", tip).is_file():
+        return
+    try:
+        main = checked_git(repo, "ls-remote", "origin", "refs/heads/main").split("\t", 1)[0]
+        if main != tip and tip not in git(repo, "rev-list", "--first-parent", main).stdout.split():
+            print(f"Main candidate {tip[:10]} is not on origin main; its run does not count.", flush=True)
+            return
+        with main_red_lock(wait=True) as directory:
+            path = main_run_path(directory, tip)
+            if path.is_file():
+                _count_main_run(directory, repo, read_main_run(path))
+                path.unlink()
     except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Main red notice could not be sent: {error}", flush=True)
 
