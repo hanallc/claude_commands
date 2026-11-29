@@ -4474,6 +4474,11 @@ sys.exit(shell_status(subprocess.call(command)))
 eval "$(declare -f buildlog_exec | sed '1s/buildlog_exec/buildlog_exec_unowned/')"
 eval "$(declare -f buildlog_write_step | sed '1s/buildlog_write_step/buildlog_write_worktree_step/')"
 
+# The step context and step records run in the per-run helper, so no Python process of their own starts.
+buildlog_python() {
+    verify_helper --stdin "$@"
+}
+
 buildlog_write_step() {
     if [[ -z "${VERIFY_COPY_SOURCE:-}" || ( "$CMD" != doc && "$VERIFY_COPY_TREE" == "$VERIFY_COPY_HEAD" ) ]] \
             || ! buildlog_step_compiles "${@:7}"; then

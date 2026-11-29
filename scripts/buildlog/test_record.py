@@ -602,7 +602,8 @@ class RecordTests(unittest.TestCase):
         verify = SCRIPT.parent.parent / "direct/verify.sh"
 
         shell = "\n".join(shell_function(invoke.read_text(), name) for name in
-                          ("buildlog_read_context", "buildlog_now", "buildlog_begin", "buildlog_write_step", "buildlog_end"))
+                          ("buildlog_python", "buildlog_read_context", "buildlog_now", "buildlog_begin",
+                           "buildlog_write_step", "buildlog_end"))
         shell += "\n" + shell_functions(verify, "set_verdict_keys", "refresh_test_build_inputs")
         shell += 'tree_key() { printf key; }\n'
         home = self.base / "shell-home"
