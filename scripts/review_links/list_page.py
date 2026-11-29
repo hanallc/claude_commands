@@ -2271,7 +2271,8 @@ async function pressTop(form,button){
   const response=await fetch(actionPath,{method:'POST',body:data});
   const result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
-  const bands=content.querySelector('.list-top-bands');
+  // Each band names its producer in data-top-band; their parent holds every band.
+  const bands=content.querySelector('[data-top-band]')?.parentElement;
   if(bands && typeof result.top_bands_html==='string') bands.outerHTML=result.top_bands_html;
   button.remove();
   refreshAfterListSave(true);
@@ -2281,7 +2282,7 @@ async function pressTop(form,button){
  }
 }
 function keepTopEnabled(card){
- for(const button of card.querySelectorAll('button[value="top"]')) button.disabled=Boolean(button.dataset.pressing);
+ for(const button of card.querySelectorAll('button[value=top]')) button.disabled=Boolean(button.dataset.pressing);
 }
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
@@ -3232,7 +3233,7 @@ function bindFeedbackForm(form){
     if(hold.restore()) tableView.applyAction();
     if(saved || refused) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
-     setCardSubmitting(form,false,stale ? form : recordDetails(item));keepTopEnabled(recordDetails(item));syncTell();
+     setCardSubmitting(form,false,stale ? form : recordDetails(item));syncTell();keepTopEnabled(recordDetails(item));
      if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm);
