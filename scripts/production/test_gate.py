@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -436,8 +437,11 @@ class MergeGateCheckpointTests(MergeGateFixture):
     def install_rollback_prepare_hook(self, body: str) -> Path:
         hook = self.checkout / ".git/hooks/reference-transaction"
         marker = self.checkout / ".git/rollback-prepare"
-        self.write(hook, f'''#!{sys.executable}
-import sys
+        # Git runs the hook for each phase of each ref update; sh skips the phases the check ignores.
+        program = hook.with_name("reference-transaction.py")
+        self.write(hook, f'#!/bin/sh\n[ "$1" = prepared ] || exit 0\nexec {shlex.quote(sys.executable)} '
+                   + f'{shlex.quote(str(program))} "$@"\n')
+        self.write(program, f'''import sys
 from pathlib import Path
 
 rows = [line.split() for line in sys.stdin]

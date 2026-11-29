@@ -16,7 +16,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -32,7 +32,7 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import change_review, delivery_state, investigation, record_store, repeat_rule, session_pane, staff, the_list, update_registration
-from scripts.production.test_investigation import OWNER, OTHER, RUNNER
+from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import change_page, list_page, new_item_dialog, question_record, review_items, review_submissions
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
@@ -63,6 +63,36 @@ def accept_scheduled_sends(record: Callable[[str, the_list.RunNotice], None]) ->
         record(identity, the_list.RunNotice[kind.upper()])
         output_size = stdout.write(b"SENT: delivered\n")
         _ = os.write(pass_fds[0], f"0 {output_size} 0\n".encode())
+        return MagicMock(returncode=0)
+
+    with patch.object(subprocess, "Popen", side_effect=launch):
+        yield
+
+
+# These scheduled cases check how the sender process and its children end, so their sender runs as a process.
+PROCESS_SENDER_CASES = frozenset({"slow notice", "accepted notice", "orphan sender", "exited sender"})
+
+
+@contextmanager
+def scheduled_sender_in_process(sender: Path) -> Generator[None]:
+    """Run the fixture sender in this process, and write the report that the sender group wrapper writes."""
+    code = compile(sender.read_text(), str(sender), "exec")
+
+    def launch(command: list[str], *, stdout: IO[bytes], stderr: IO[bytes], pass_fds: tuple[int, ...],
+               **_options: object) -> MagicMock:
+        assert str(sender) in command, command
+        output, errors = io.StringIO(), io.StringIO()
+        status = 0
+        with (patch.object(sys, "argv", command[command.index(str(sender)):]),
+              patch.dict(os.environ, {"SEND_REPEAT_NOTICE_JOB": "1"}), redirect_stdout(output), redirect_stderr(errors)):
+            try:
+                exec(code, {"__name__": "__main__", "__file__": str(sender)})
+            except SystemExit as exit_status:
+                status = exit_status.code if isinstance(exit_status.code, int) else 0 if exit_status.code is None else 1
+        output_bytes, error_bytes = output.getvalue().encode(), errors.getvalue().encode()
+        _ = stdout.write(output_bytes)
+        _ = stderr.write(error_bytes)
+        _ = os.write(pass_fds[0], f"{status} {len(output_bytes)} {len(error_bytes)}\n".encode())
         return MagicMock(returncode=0)
 
     with patch.object(subprocess, "Popen", side_effect=launch):
@@ -501,7 +531,8 @@ class TheListTests(unittest.TestCase):
         _ = attempted.write_text("")
         with (patch.dict(os.environ, {"HOME": str(root), "SHOWRUNNER_STATE_DIR": str(root / "state")}),
               patch.object(self, "list_config", list_config),
-              patch.object(session_send, "SEND_SCRIPT", sender)):
+              patch.object(session_send, "SEND_SCRIPT", sender),
+              nullcontext() if case in PROCESS_SENDER_CASES else scheduled_sender_in_process(sender)):
             yield sender, sent, attempted
 
     def test_scheduled_run_cycle(self) -> None:

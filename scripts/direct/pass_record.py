@@ -71,8 +71,27 @@ class WorktreeBranchAtHead(NamedTuple):
     name: str
 
 
+class NoRepositoryAt(NamedTuple):
+    """git found no repository from this folder; the answer holds while its discovery inputs stay the same."""
+
+    inputs: tuple[tuple[bool, ...], tuple[str | None, ...]]
+    name: str
+
+
 # Each state read resolves the branch; one git start for each HEAD keeps reads cheap.
 _KNOWN_BRANCHES: dict[Path, WorktreeBranchAtHead] = {}
+# A folder outside any repository has no HEAD to key on; fixture folders made about 16 git starts per test.
+_NO_REPOSITORY: dict[Path, NoRepositoryAt] = {}
+_DISCOVERY_ENVIRONMENT = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES",
+                          "GIT_DISCOVERY_ACROSS_FILESYSTEM")
+_NO_REPOSITORY_ERRORS = ("not a git repository", "cannot change to")
+
+
+def _discovery_inputs(worktree: Path) -> tuple[tuple[bool, ...], tuple[str | None, ...]]:
+    """What git discovery reads from a folder: the .git and HEAD of the folder and each parent, and its environment."""
+    folder = Path(os.path.abspath(worktree))
+    return (tuple(os.path.lexists(each / name) for each in (folder, *folder.parents) for name in (".git", "HEAD")),
+            tuple(os.environ.get(name) for name in _DISCOVERY_ENVIRONMENT))
 
 
 def _head_text(worktree: Path) -> str | None:
@@ -99,16 +118,25 @@ def _worktree_branch(worktree: Path) -> str:
     known = _KNOWN_BRANCHES.get(worktree)
     if head is not None and known is not None and known.head == head:
         return known.name
+    inputs = _discovery_inputs(worktree) if head is None else None
+    outside = _NO_REPOSITORY.get(worktree)
+    if outside is not None and outside.inputs == inputs:
+        return outside.name
     branch = subprocess.run(["git", "-C", str(worktree), "branch", "--show-current"],
                             capture_output=True, text=True, check=False)
     name = branch.stdout.strip()
     succeeded = branch.returncode == 0
+    # Keep the answer only when no .git or HEAD is on the path: a repository that git
+    # reads while another process makes it is not cached as outside.
+    if (inputs is not None and not any(inputs[0]) and not succeeded
+            and any(error in branch.stderr for error in _NO_REPOSITORY_ERRORS)):
+        _NO_REPOSITORY[worktree] = NoRepositoryAt(inputs, name)
     if succeeded and not name:
         commit = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--short", "HEAD"],
                                 capture_output=True, text=True, check=False)
         name = f"detached@{commit.stdout.strip() or 'unknown'}"
         succeeded = commit.returncode == 0
-    # A failed git run keeps nothing, so the next read runs git again.
+    # Any other failed git run keeps nothing, so the next read runs git again.
     if head is not None and succeeded:
         _KNOWN_BRANCHES[worktree] = WorktreeBranchAtHead(head, name)
     return name

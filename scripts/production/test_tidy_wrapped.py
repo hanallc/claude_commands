@@ -13,7 +13,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Generator, Mapping
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -21,15 +22,19 @@ from typing import Literal, cast, override
 from unittest import mock
 from urllib.parse import urlencode
 
-from scripts.lib import atomic_file, copy_record
+from scripts.lib import atomic_file, copy_record, models_registry, unit_runs
+from scripts.lib import conf as tunables
+from scripts.lib.showrunner_state import state_root
+from scripts.buildlog import record as buildlog_record
+from scripts.notify import review as notify_review
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, isolated_source_readers, isolated_staff_file, source_environment,
 )
-from scripts.production import investigation, staff, tidy_wrapped, update_registration
+from scripts.production import investigation, showrunners, staff, tidy_wrapped, update_registration
 from scripts.production.production_doc import production_backup_root
-from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
+from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli, process_boundary, process_boundary_for_case
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
@@ -39,6 +44,36 @@ from scripts.review_links import change_browser, change_page, new_item_dialog, r
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).with_name("tidy_wrapped.py")
+
+
+@contextmanager
+def process_paths(environment: Mapping[str, str]) -> Generator[None]:
+    """Bind the import-time paths that a new tidy_wrapped.py process reads from `environment`."""
+    home = Path(environment["HOME"])
+    with mock.patch.dict(os.environ, environment):
+        showrunners_config = Path(environment.get("SHOWRUNNERS_CONFIG") or tunables.path("showrunners"))
+        showrunner_state = state_root()
+    run_root = Path(environment.get("SCRATCH_ROOT") or "/tmp/claude/scratch").parent / "unit"
+    notifier = Path(environment.get("NOTIFIER_STATE_DIR") or home / ".local/state/notifier")
+    with ExitStack() as scope:
+        for module, name, value in (
+            (tidy_wrapped, "STATE_DIR", Path(environment.get("SHOWRUNNER_STATE_DIR") or home / ".local/state/showrunner")),
+            (tidy_wrapped, "NOTIFIER_STATE_DIR", notifier),
+            (showrunners, "CONFIG", showrunners_config),
+            (showrunners, "NOTIFIER_STATE_DIR", notifier),
+            (showrunners, "SHOWRUNNER_STATE_DIR", showrunner_state),
+            (unit_runs, "RUN_ROOT", run_root),
+            (unit_runs, "FORMER_RUN_ROOT", run_root.parent / "delegate"),
+            (unit_runs, "ASTRA_RUN_ROOT", Path(environment.get("ASTRA_REVIEW_DIR") or "/tmp/claude/astra")),
+            (buildlog_record, "LEDGER", home / ".local/state/verify/events.jsonl"),
+            (models_registry, "DEFAULT_PATH", home / ".claude/config/models.conf"),
+            (notify_review, "STATE_DIR", home / ".local/state/notify"),
+            (notify_review, "GUIDE", home / "rust/nate_style/message"),
+            (notify_review, "LOADER", home / ".claude/scripts/ux_style/load-ux-style.sh"),
+            (notify_review, "EXPIRY_KEYS_FILE", home / ".config/pushover/env"),
+        ):
+            _ = scope.enter_context(mock.patch.object(module, name, value))
+        yield
 
 
 def production(status: str) -> str:
@@ -93,9 +128,13 @@ class TidyWrappedTests(unittest.TestCase):
 
     def run_tidy(self, *docs: Path) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "SHOWRUNNER_STATE_DIR": str(self.state), "NOTIFIER_STATE_DIR": str(self.notifier)}
-        return subprocess.run([sys.executable, str(SCRIPT), *map(str, docs)], env=env,
-                              capture_output=True, text=True, check=False,
-                              timeout=TEST_HANG_GUARD_SECS)
+        arguments = [str(doc) for doc in docs]
+        if process_boundary_for_case(self):
+            return subprocess.run([sys.executable, str(SCRIPT), *arguments], env=env,
+                                  capture_output=True, text=True, check=False,
+                                  timeout=TEST_HANG_GUARD_SECS)
+        with process_paths(env):
+            return invoke_cli(tidy_wrapped, lambda: tidy_wrapped.main(arguments), arguments, env, Path.cwd())
 
     def review_wrap_fixture(self) -> tuple[Path, staff.StaffRow, staff.StaffRow]:
         environment = {**source_environment(self.root / "sources"), "SHOWRUNNER_STATE_DIR": str(self.state),
@@ -410,6 +449,7 @@ class TidyWrappedTests(unittest.TestCase):
 
 
 
+    @process_boundary
     def test_wrap_removes_production_and_unit_checkouts_before_state(self) -> None:
         source = ImmutableGitSeed.create(self.root, "main", "Cleanup Test",
                                           "cleanup@example.invalid", {"Cargo.toml": "[workspace]\n", "file.txt": "content"}).checkout
@@ -701,6 +741,7 @@ class TidyWrappedTests(unittest.TestCase):
                 self.assertTrue(all(path.parent.is_dir() for path in shared))
                 self.assertEqual([path.read_text() for path in shared], ["shared state\n"] * len(shared))
 
+    @process_boundary
     def test_a_refused_doc_does_not_stop_the_next(self) -> None:
         kept = self.state_files("live")
         removed = self.state_files("done")
