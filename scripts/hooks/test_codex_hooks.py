@@ -221,6 +221,32 @@ class CodexHookInstallerTests(unittest.TestCase):
             env={**self.environment, "PATH": os.environ["PATH"]}, text=True,
             capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
 
+    def run_bash_policies(self, commands: list[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
+        """Run the registered policy script for each command, one forked run per command, in one interpreter."""
+        hook = next(hook for hook in codex_hooks.HOOKS if hook.name == "scratch-guard")
+        script = shlex.split(hook.command)[-1].replace("$HOME/.claude", str(INSTALLER.resolve().parents[2]))
+        # Each command still runs the script in its own process. The interpreter start and the policy import
+        # happen once, not once for each command.
+        driver = (
+            "import json, sys\n"
+            + "from pathlib import Path\n"
+            + "from scripts.hooks import hook_dispatch\n"
+            + "from scripts.copies import copy_guard as _\n"
+            + "results = []\n"
+            + "for command in json.load(sys.stdin):\n"
+            + "    payload = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': '/'})\n"
+            + "    result = hook_dispatch.run_hook(Path(sys.argv[1]), payload)\n"
+            + "    results.append((result.exit_code, result.stdout, result.stderr))\n"
+            + "print(json.dumps(results))\n"
+        )
+        batch = subprocess.run([str(INSTALLER.parents[1] / "lib/py"), "-c", driver, script], input=json.dumps(commands),
+                               env={**self.environment, "PATH": os.environ["PATH"]}, text=True,
+                               capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(batch.returncode, 0, batch.stderr)
+        outcomes = cast(list[tuple[int, str, str]], json.loads(batch.stdout))
+        self.assertEqual(len(outcomes), len(commands))
+        return [subprocess.CompletedProcess([script], code, stdout, stderr) for code, stdout, stderr in outcomes]
+
     def test_registered_bash_policy_refuses_clones_and_allows_the_checkout_service(self) -> None:
         hook = next(hook for hook in codex_hooks.HOOKS if hook.name == "scratch-guard")
         self.assertEqual((hook.event, hook.matcher), ("PreToolUse", "Bash"))
@@ -233,9 +259,10 @@ class CodexHookInstallerTests(unittest.TestCase):
                     self.assertIn("copies.py run", result.stderr)
 
     def test_registered_policy_distinguishes_literal_and_executable_substitutions(self) -> None:
-        for case in shell_policy_cases():
+        cases = shell_policy_cases()
+        results = self.run_bash_policies([case.command for case in cases])
+        for case, result in zip(cases, results, strict=True):
             with self.subTest(command=case.command):
-                result = self.run_bash_policy(case.command)
                 self.assertEqual(result.returncode, 2 if case.operation else 0, result.stderr)
                 if case.operation:
                     self.assertTrue(result.stderr.startswith(case.operation + ":"), result.stderr)
@@ -255,9 +282,10 @@ class CodexHookInstallerTests(unittest.TestCase):
                 self.assertTrue(result.stderr.startswith("unresolved relevant operation: " + reason + ":"), result.stderr)
 
     def test_recorded_commands_and_interpreter_descriptor_context_matrix(self) -> None:
-        for case in repair_policy_cases():
+        cases = repair_policy_cases()
+        results = self.run_bash_policies([case.command for case in cases])
+        for case, result in zip(cases, results, strict=True):
             with self.subTest(case=case.name, provenance=case.provenance):
-                result = self.run_bash_policy(case.command)
                 self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)
                 if case.expected:
                     self.assertTrue(result.stderr.startswith(case.expected + ":"), result.stderr)
