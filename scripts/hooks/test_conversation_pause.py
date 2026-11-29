@@ -333,10 +333,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         expected[0][4] = owner.current_session
         self.assertEqual(self.activity_calls(1), expected)
 
-    def test_other_sessions_and_prompts_record_no_activity(self) -> None:
+    def test_other_sessions_record_only_typed_activity(self) -> None:
         self.record_activity()
+        for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>"):
+            other = self.run_prompt(prompt)
+            self.assertEqual((other.returncode, other.stderr), (0, ""))
         plain = self.run_prompt("hello")
         self.assertEqual((plain.returncode, plain.stderr), (0, ""))
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["UserTypedPrompt"])
         _ = self.create_instance(self.showrunner_timer("demo"))
         for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>",
                        "<system-reminder>hook output</system-reminder>"):
@@ -345,9 +349,10 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(self.run_prompt(cross_session("unit-scheduled", "update")).returncode, 0)
         # Record ignored sources without treating them as user activity.
         self.assertEqual(self.run_prompt("hello").returncode, 0)
-        calls = self.activity_calls(5)
+        calls = self.activity_calls(6)
         self.assertCountEqual([call[2] for call in calls],
-                              ["PeerPrompt", "HarnessNotice", "HarnessNotice", "ScriptPrompt", "UserTypedPrompt"])
+                              ["UserTypedPrompt", "PeerPrompt", "HarnessNotice", "HarnessNotice", "ScriptPrompt",
+                               "UserTypedPrompt"])
         self.assertTrue(all(call[4] == SESSION for call in calls))
 
     def test_only_the_users_own_prompt_ends_auto_silence(self) -> None:
