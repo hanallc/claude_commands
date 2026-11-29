@@ -1535,6 +1535,12 @@ except SystemExit as error:
 """
 
 
+def launches_copy_gate(command: Sequence[str]) -> bool:
+    """Check that a copy run starts the copy's own gate script, the one launch that takes the prepared handoff."""
+    program = parse_command_program(command, keep_path=True)
+    return not isinstance(program, OtherCommand) and Path(program[0]) in (Path(GATE_SCRIPT), Path("{tree}") / GATE_SCRIPT)
+
+
 def gate_command_source_check(command: Sequence[str], *,
                               numbered_copy: bool = False) -> Callable[[Path], None] | None:
     """Select the parser checkout for a gate script."""
@@ -2882,6 +2888,11 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         else:
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
             targets = first_step.gate_targets(source_arguments, source, args.targets)
+            if targets and not launches_copy_gate(command):
+                # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
+                targets = first_step.direct_gate_targets(targets)
+                if not targets:
+                    raise CopyError("A gate outside the copy requires natedev or mac-linux")
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source))
             tree = prepared.tree

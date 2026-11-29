@@ -2374,7 +2374,8 @@ def _restart(pane_evidence: ExitStack, *, stop_all: bool, dry_run: bool, only: t
         from scripts.worktree import worktree_records, worktrees
 
         try:
-            scope = worktrees.RestartedWorktrees(frozenset(path.resolve() for path in restarted))
+            scope = worktrees.RestartedWorktrees(frozenset(
+                worktrees.moved_launch_folder(path).resolve() for path in restarted))
             for link in worktrees.old_worktree_links(remove_unused=True, scope=scope):
                 if link.removed:
                     print(f"restart: removed old worktree link {link.old}")
