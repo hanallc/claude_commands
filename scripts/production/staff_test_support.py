@@ -19,8 +19,9 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase
@@ -28,6 +29,7 @@ from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
+from types import CodeType
 from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
@@ -37,7 +39,7 @@ from scripts.lib import process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.production import staff
+from scripts.production import fake_ssh, staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import pane_record, remote
@@ -600,6 +602,20 @@ def observe_operation_lock() -> None:
 
 
 @contextmanager
+def stop_at_staff_write(verb: Literal["rename", "move"], *, after: bool) -> Generator[None]:
+    """Stop one writer just before or just after its real staff transaction."""
+    original = cast(Callable[..., staff.StaffRow], getattr(staff, verb))
+
+    def stop(*args: object, **kwargs: object) -> staff.StaffRow:
+        if after:
+            _ = original(*args, **kwargs)
+        raise OSError("stopped at staff step")
+
+    with mock.patch.object(staff, verb, side_effect=stop):
+        yield
+
+
+@contextmanager
 def isolated_source_readers() -> Generator[None]:
     """Redirect import-bound source paths and prevent live session discovery."""
     from scripts.lib import unit_runs
@@ -633,48 +649,23 @@ def isolated_source_readers() -> Generator[None]:
 
 # Execute the real CLI against a different temp file: this is the owner, not a
 # canned response, so remote reads, writes, and error mapping must all agree.
-FAKE_SSH = """import json, os, runpy, shlex, sys
+FAKE_SSH = """import os, runpy, sys
 from pathlib import Path
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
 from scripts.lib import process_group
-from scripts.lib.atomic_file import write_text_atomic
-arguments = sys.argv[1:]
-log = Path(os.environ['STAFF_TEST_SSH_LOG'])
-previous = log.read_text() if log.exists() else ''
-write_text_atomic(log, previous + json.dumps(arguments) + '\\n')
-if os.environ.get('STAFF_TEST_SSH_FAIL'):
-    reason = os.environ.get('STAFF_TEST_SSH_REASON', 'ssh: connection refused')
-    if reason:
-        print(reason, file=sys.stderr)
-    raise SystemExit(int(os.environ.get('STAFF_TEST_SSH_EXIT', '255')))
-if len(arguments) < 4 or arguments[:3] != ['-o', 'BatchMode=yes', 'natedev']:
-    raise SystemExit('unexpected SSH target or options')
-command = arguments[3:]
-if len(command) == 1:
-    command = shlex.split(command[0])
-if command[:2] != ['~/.claude/scripts/lib/py', '~/.claude/scripts/production/staff.py']:
-    raise SystemExit('unexpected remote Python or staff script')
-if '--json' not in command[2:]:
-    raise SystemExit('remote staff call requires --json')
-if os.environ.get('STAFF_TEST_OWNER_PORT') and not os.environ.get('STAFF_TEST_LOCK_NOTICE'):
-    import socket
-    request = dict(arguments=[os.environ['STAFF_TEST_SCRIPT'], *command[2:]], environment=dict(os.environ),
-                   directory=os.getcwd(), stdin=sys.stdin.read())
-    with socket.create_connection(('127.0.0.1', int(os.environ['STAFF_TEST_OWNER_PORT']))) as connection:
-        with connection.makefile('rwb') as channel:
-            channel.write(json.dumps(request).encode() + b'\\n')
-            channel.flush()
-            result = json.loads(channel.readline())
-    sys.stdout.write(result['stdout'])
-    sys.stderr.write(result['stderr'])
-    raise SystemExit(result['status'])
+from scripts.production.fake_ssh import ColdOwnerCall, answer
+reply = answer(sys.argv[1:], os.environ, os.getcwd(), sys.stdin.read)
+if not isinstance(reply, ColdOwnerCall):
+    sys.stdout.write(reply.stdout)
+    sys.stderr.write(reply.stderr)
+    raise SystemExit(reply.status)
 from scripts.production.staff_test_support import source_environment
 os.environ['STAFF_FILE'] = os.environ['STAFF_TEST_OWNER_FILE']
 source = Path(os.environ['STAFF_TEST_OWNER_SOURCE'])
 os.environ.update(source_environment(source))
 sys.platform = 'linux'
-sys.argv = [os.environ['STAFF_TEST_SCRIPT'], *command[2:]]
+sys.argv = [os.environ['STAFF_TEST_SCRIPT'], *reply.arguments]
 from scripts.production.staff_test_support import isolated_source_readers, observe_operation_lock
 from scripts.production import staff_sources
 observe_operation_lock()
@@ -702,8 +693,49 @@ class StaffOwnerRequest(TypedDict):
     stdin: str
 
 
-def run_staff_owner_request(connection: socket.socket, request: StaffOwnerRequest) -> None:
-    """Run one CLI request in its own child of the warm owner."""
+@dataclass(frozen=True)
+class CompiledScript:
+    """A script that the warm owner compiles once, and the file state at that read."""
+
+    path: str
+    state: tuple[int, int, int, int]
+    code: CodeType
+
+
+def script_state(path: str) -> tuple[int, int, int, int]:
+    """Identify one version of a file. A write to the file sets a new change time."""
+    status = os.stat(path)
+    return (status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+
+def compile_script(path: str) -> CompiledScript:
+    """Compile a script as runpy.run_path does, so that each request child does not compile it again."""
+    absolute = os.path.abspath(path)
+    state = script_state(absolute)
+    with io.open_code(absolute) as source:
+        return CompiledScript(absolute, state, compile(source.read(), absolute, "exec"))
+
+
+def run_compiled_main(script: CompiledScript) -> None:
+    """Run a compiled script as __main__ with the module fields that runpy.run_path sets."""
+    module = types.ModuleType("__main__")
+    module.__dict__.update(__file__=script.path, __cached__=None, __loader__=None, __package__="", __spec__=None)
+    previous_main, previous_name = sys.modules.get("__main__"), sys.argv[0]
+    sys.modules["__main__"], sys.argv[0] = module, script.path
+    try:
+        exec(script.code, module.__dict__)
+    finally:
+        sys.argv[0] = previous_name
+        if previous_main is not None:
+            sys.modules["__main__"] = previous_main
+
+
+def run_staff_owner_request(connection: socket.socket, request: StaffOwnerRequest,
+                            compiled: CompiledScript | None = None) -> None:
+    """Run one CLI request in its own child of the warm owner.
+
+    A request for the compiled script runs that code while the file keeps the compiled state.
+    """
     environment = request["environment"]
     environment["STAFF_FILE"] = environment["STAFF_TEST_OWNER_FILE"]
     environment.update(source_environment(Path(environment["STAFF_TEST_OWNER_SOURCE"])))
@@ -719,7 +751,11 @@ def run_staff_owner_request(connection: socket.socket, request: StaffOwnerReques
     with redirect_stdout(output), redirect_stderr(errors), isolated_source_readers():
         observe_operation_lock()
         try:
-            _ = runpy.run_path(sys.argv[0], run_name="__main__")
+            if (compiled is not None and os.path.abspath(sys.argv[0]) == compiled.path
+                    and script_state(compiled.path) == compiled.state):
+                run_compiled_main(compiled)
+            else:
+                _ = runpy.run_path(sys.argv[0], run_name="__main__")
         except SystemExit as result:
             status = result.code if isinstance(result.code, int) else 0 if result.code is None else 1
             if isinstance(result.code, str):
@@ -748,8 +784,11 @@ if os.getppid() != parent_pid:
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.production.staff_test_support import STAFF_OWNER_PARENT_CHECK_SECONDS, run_staff_owner_request
+from scripts.production.staff_test_support import STAFF_OWNER_PARENT_CHECK_SECONDS, compile_script, run_staff_owner_request
 from scripts.production import staff_sources
+
+# Each request child runs this code and does not compile the staff script again.
+compiled = compile_script(os.environ['STAFF_TEST_SCRIPT']) if os.environ.get('STAFF_TEST_SCRIPT') else None
 
 # Report a matching close request through the request child's exit status.
 STOP_REQUEST_EXIT_STATUS = 75
@@ -773,7 +812,7 @@ def fork_request(listener, connection, notices, wake):
             if request == {'close': close_token}:
                 status = STOP_REQUEST_EXIT_STATUS
             elif isinstance(request, dict) and 'close' not in request:
-                run_staff_owner_request(connection, request)
+                run_staff_owner_request(connection, request, compiled)
     finally:
         connection.close()
         os._exit(status)
@@ -824,6 +863,31 @@ with notices, wake:
         for pid in children:
             os.waitpid(pid, 0)
 '''
+
+
+def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProcess[str]]) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Answer an owner call of the fake ssh in this process when the warm owner takes it; start each other command.
+
+    The answer is the one that the fake ssh program gives. The warm owner still runs the staff command in its own child.
+    """
+    def route(args: object, *positional: object, **options: object) -> subprocess.CompletedProcess[str]:
+        stdin = options.get("stdin")
+        text = options.get("input")
+        if (not positional and isinstance(args, list) and args[:1] == ["ssh"]
+                and options.get("capture_output") is True and options.get("text") is True and not options.get("check")
+                and options.get("env") is None and options.get("cwd") is None
+                and (isinstance(text, str) or (text is None and stdin == subprocess.DEVNULL))
+                and fake_ssh.owner_forwarded(os.environ) and shutil.which("ssh") == str(fake)):
+            command = [str(item) for item in cast(list[object], args)]
+            timeout = options.get("timeout")
+            reply = fake_ssh.answer(command[1:], os.environ, os.getcwd(), lambda: text if isinstance(text, str) else "",
+                                    float(timeout) if isinstance(timeout, (int, float)) else None)
+            if isinstance(reply, fake_ssh.ColdOwnerCall):
+                raise AssertionError("the warm owner takes every forwarded call")
+            return subprocess.CompletedProcess(command, reply.status, reply.stdout, reply.stderr)
+        return run(args, *positional, **options)
+
+    return route
 
 
 class SharedStaffOwner:
@@ -928,6 +992,7 @@ class StaffTestCase(unittest.TestCase):
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}))
         _ = self.enterContext(self.machine("natedev"))
+        _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
     @property
     def source_root(self) -> Path:
