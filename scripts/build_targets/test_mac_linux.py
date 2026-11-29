@@ -2466,6 +2466,29 @@ fi
         self.assertEqual((result.stdout, result.stderr), (b'reply\n', diagnostics))
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 3))
 
+    def test_guest_use_record_reaches_the_remote_use_file_and_not_the_reply(self) -> None:
+        from scripts.build_queue import remote_use
+
+        sidecar = self.root / 'placement.cgroup'
+        records: tuple[object, ...] = ({'use': {'vcpus': 8, 'used': 3 << 30, 'pid': 4242}},
+                                       'Runner: 2 modules, whole machine, 8 CPUs',
+                                       {'use': {'vcpus': 8, 'used': None, 'pid': 4242}})
+        stream = '\n'.join(mac_linux.GUEST_PROGRESS + json.dumps(record) for record in records)
+        start = mac_linux.run_start_line('stream-attempt')
+        program = f'import sys; print({start!r}, file=sys.stderr); print({stream!r}); print("reply")'
+        with patch.object(mac_linux, 'time', return_value=50.0):
+            result = self.run_guest_stream(program, sidecar)
+        self.assertEqual(result.stdout, b'reply\n')
+        self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 0, 2))
+        self.assertEqual(remote_use.read(sidecar), remote_use.RemoteUse(8, remote_use.UnknownUse(), 4242, 50.0))
+
+    def test_guest_use_is_total_minus_available_memory(self) -> None:
+        meminfo = 'MemTotal:       16000 kB\nMemFree:  1000 kB\nMemAvailable:    6000 kB\n'
+        with patch.object(Path, 'read_text', return_value=meminfo):
+            self.assertEqual(mac_linux.guest_used_bytes(), 10000 * 1024)
+        with patch.object(Path, 'read_text', return_value='MemTotal: 16000 kB\n'):
+            self.assertIsNone(mac_linux.guest_used_bytes())
+
     def test_guest_progress_parses_each_record_once(self) -> None:
         from scripts.aws_target import cloud_gate
 

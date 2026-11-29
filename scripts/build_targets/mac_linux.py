@@ -2087,6 +2087,39 @@ def read_mac_gate_load(at: float) -> MacLoadReading | MacLoadAbsent:
     return {'state': 'read', 'load': mac['load'], 'cpus': mac['cpus'], 'written': written}
 
 
+class GuestUseRecord(TypedDict):
+    vcpus: int
+    used: int | None
+    pid: int
+
+
+def guest_used_bytes() -> int | None:
+    """Return the memory in use on the guest: MemTotal minus MemAvailable."""
+    try:
+        fields = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines())
+        return (int(fields['MemTotal'].split()[0]) - int(fields['MemAvailable'].split()[0])) * 1024
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+
+
+def publish_guest_use(sidecar: Path, record: object) -> None:
+    """Publish a guest use record beside the placement sidecar for the Builds page row."""
+    from scripts.build_queue import remote_use
+
+    if not isinstance(record, dict):
+        return
+    fields = cast(dict[str, object], record)
+    vcpus, used, pid = (positive_count(fields.get(name)) for name in ('vcpus', 'used', 'pid'))
+    remote_use.publish(sidecar, remote_use.RemoteUse(
+        remote_use.UnknownVcpus() if vcpus is None else vcpus,
+        remote_use.UnknownUse() if used is None else used,
+        remote_use.PidNotReported() if pid is None else pid, time()))
+
+
+def positive_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def sample_guest_gate() -> GuestGateSample:
     at = time()
     return GuestGateSample(at, read_mac_gate_load(at))
@@ -2155,6 +2188,8 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                         if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
                             progress_profile.publish_counter(Path(sidecar), counter)
                             last_counter = counter
+                    elif isinstance(record, dict):
+                        publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
             reply_line.clear()
         reply_line.extend(tail)
 
@@ -3414,8 +3449,16 @@ def run_copy(request_path: Path, reply: int) -> None:
     try:
         with (build_folders.inherit_build_lock(RUN_LOCK_FD),
               os.fdopen(reply, 'w', encoding='utf-8') as output):
+            def send_use() -> None:
+                # A progress record that is an object carries the use; a controller that reads only strings skips it.
+                use: GuestUseRecord = {'vcpus': request['jobs'], 'used': guest_used_bytes(), 'pid': os.getpid()}
+                print(GUEST_PROGRESS + json.dumps({'use': use}), file=output, flush=True)
+
             def send_progress(line: str) -> None:
                 print(GUEST_PROGRESS + json.dumps(line), file=output, flush=True)
+                send_use()
+
+            send_use()
 
             # Older gate code can omit these fields.
             if hasattr(gate.WholeMachine, 'rerun_failed_modules'):
