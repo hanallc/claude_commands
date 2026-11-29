@@ -1303,16 +1303,28 @@ GATE_MODULE_OWNER = "gate module"
 _TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
 
 
-def compile_bytecode(repo: Path, folder: Path) -> None:
-    """Compile the modules of the checkout one time into the private bytecode folder of this gate.
+def compile_bytecode(repo: Path) -> None:
+    """Compile the modules of the checkout one time into the __pycache__ folders beside them.
 
-    Test processes write no bytecode. Without this folder, each process compiles each module that it imports.
+    Test processes write no bytecode. Without these files, each process compiles each module that it imports.
+    The files are in place, so isolated (-I) children and paths through '..' also read them.
+    No bytecode prefix is set, so children read the compiled standard library of the interpreter.
     The gate interpreter runs each module, so the files match its cache tag.
     Each file checks the hash of its source at import, so a changed source compiles again.
-    A file that does not compile stays out of the folder, and its import reports the error.
+    A file that does not compile stays out, and its import reports the error.
+    A Git checkout that does not ignore __pycache__ gets no files, so the gate sees no change to its tree.
+    Without a git command, the folder gets no files, because no check can prove that Git ignores them.
     """
+    probe = f"scripts/__pycache__/probe.{sys.implementation.cache_tag}.pyc"
+    try:
+        ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe],
+                                 stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    except FileNotFoundError:
+        return
+    if ignored.returncode == 1:
+        return
     previous = sys.pycache_prefix
-    sys.pycache_prefix = str(folder)
+    sys.pycache_prefix = None
     try:
         _ = compileall.compile_dir(repo / "scripts", quiet=2, rx=_TEST_MODULE_PATH,
                                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
@@ -2129,9 +2141,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         elif reservation is not None:
             environment = reservation.child_environment(environment)
         _ = environment.pop("PYTHONPATH", None)
-        bytecode = temporary / "bytecode"
-        compile_bytecode(repo, bytecode)
-        environment["PYTHONPYCACHEPREFIX"] = str(bytecode)
+        compile_bytecode(repo)
+        # A prefix hides the bytecode beside each source and the compiled standard library.
+        _ = environment.pop("PYTHONPYCACHEPREFIX", None)
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
