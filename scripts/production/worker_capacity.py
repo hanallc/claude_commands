@@ -103,10 +103,11 @@ class StopSweepAtUse(Enum):
 class StopSkipped(Enum):
     MODE_ENDED = "no-worker mode ended"
     NO_OPEN_WORK = "the worker is closed and has no open pass"
+    WORKER_MOVED = "the worker's account or session changed"
 
 
-def _observe(parent: staff.StaffRow, row: staff.StaffRow) -> worker_panes.WorkerPane:
-    states = worker_panes.observe(parent.id, staff.local_snapshot())
+def _observe(parent: staff.StaffRow, row: staff.StaffRow, record: staff.StaffSnapshot) -> worker_panes.WorkerPane:
+    states = worker_panes.observe(parent.id, record)
     return next((state for state in states if state.row.id == row.id),
                 worker_panes.UncertainWorker(row, "worker is absent from staff"))
 
@@ -118,7 +119,7 @@ def _stop_seconds() -> int:
 
 def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr, *,
                 sweep: StopSweep | StopSweepAtUse = StopSweepAtUse.UNCONDITIONAL,
-                ) -> WorkerStopped | WorkerNotStopped | Literal[StopSkipped.MODE_ENDED]:
+                ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
     """Stop one worker with proof, then end its open passes as canceled."""
     name = staff.WorkerName.parse(row.name)
     with worker_panes.worker_lock(parent.id, name, deadline=time.monotonic() + LOCK_WAIT_SECONDS) as hold:
@@ -126,7 +127,18 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             return StopSkipped.MODE_ENDED
         if isinstance(hold, worker_panes.Kept):
             return WorkerNotStopped(row.name, hold.blocker)
-        state = _observe(parent, row)
+        record = staff.local_snapshot()
+        if isinstance(sweep, StopSweep) and isinstance(sweep.scope, ExhaustedAccountCleanup):
+            current = record.by_id(row.id)
+            if (current is None or current.current_session != row.current_session
+                    or not current.reports_to(parent.id) or current.name != row.name):
+                return StopSkipped.WORKER_MOVED
+            backend = record.backends.get(row.id)
+            if backend is None:
+                return WorkerNotStopped(row.name, "the worker's current backend is unknown")
+            if not isinstance(backend, staff.CodexBackend) or backend.codex_home != sweep.scope.home:
+                return StopSkipped.WORKER_MOVED
+        state = _observe(parent, row, record)
         if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return WorkerNotStopped(row.name, state.reason)
         if (isinstance(state, worker_panes.OpenWorker) and isinstance(sweep, StopSweep)
@@ -146,7 +158,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 return StopSkipped.MODE_ENDED
             process = "stopped"
             _ = restart.stop_row(state.row, client, deadline=time.monotonic() + _stop_seconds())
-            state = _observe(parent, row)
+            state = _observe(parent, row, staff.local_snapshot())
         if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return WorkerNotStopped(row.name, state.reason)
         if isinstance(state, worker_panes.OpenWorker):
@@ -302,9 +314,14 @@ def main(arguments: list[str]) -> int:
         return 2
     try:
         if (home := os.environ.get(codex_hard_stop.CLEANUP_HOME_ENV)):
-            if not Path(home).is_absolute():
+            scope = ExhaustedAccountCleanup(Path(home))
+            if not scope.home.is_absolute():
                 raise ValueError("the account stop requires an absolute Codex home")
-            return stop(ExhaustedAccountCleanup(Path(home)))
+            if token := os.environ.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
+                from scripts.whoami.quota_alert import run_weekly_zero_cleanup
+
+                return run_weekly_zero_cleanup(scope.home, token, lambda: stop(scope))
+            return stop(scope)
         return stop()
     except (staff.StaffUnreadable, herdr_types.HerdrFailure, OSError, ValueError) as error:
         print(f"worker-capacity: {' '.join(str(error).split())}", file=sys.stderr, flush=True)

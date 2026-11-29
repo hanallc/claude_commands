@@ -39,7 +39,7 @@ from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import read_note
 from scripts.accounts import accounts, moves, next_moves, role_map
-from scripts.production import showrunners
+from scripts.production import codex_hard_stop, showrunners
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 
@@ -75,6 +75,12 @@ class WorkerModeRequests(list[list[str]]):
         super().__init__()
         self.stops: list[list[str]] = []
         self.fyi: list[tuple[str, str]] = []
+        self.account_cleanups: list[tuple[Path, str]] = []
+
+    def finish_account_cleanups(self, result: int = 0) -> None:
+        for home, token in self.account_cleanups:
+            _ = quota_alert.run_weekly_zero_cleanup(home, token, lambda: result)
+        self.account_cleanups.clear()
 
 
 @contextmanager
@@ -91,6 +97,10 @@ def worker_mode_broadcasts() -> Generator[WorkerModeRequests]:
                 sent.append(arguments[arguments.index("--from"):])
             else:
                 sent.stops.append([Path(arguments[script]).name, *arguments[script + 1:]])
+                environment = dict(argument.removeprefix("--setenv=").split("=", 1)
+                                   for argument in arguments[:script] if argument.startswith("--setenv="))
+                if token := environment.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
+                    sent.account_cleanups.append((Path(environment[codex_hard_stop.CLEANUP_HOME_ENV]), token))
             return subprocess.CompletedProcess(arguments, 0, "", "")
         run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         return run(arguments, **options)
@@ -485,6 +495,15 @@ always=director
         note = read_note(path)
         assert isinstance(note, note_file.Note)
         return note
+
+    def finish_workers_move(self, *, succeeded: bool) -> None:
+        request = next(entry for entry in reversed(moves.read_moves()) if entry["kind"] == "requested")
+        common = moves.MoveCommon(at=request["at"], tool=request["tool"], subject=request["subject"],
+                                  move_id=request["move_id"])
+        if succeeded:
+            moves.append_move(moves.ConfirmedMove(**common, kind="confirmed"))
+        else:
+            moves.append_move(moves.FailedMove(**common, kind="failed", reason="destination lost room"))
 
     def readings(self, now: datetime, *, selected: int = 1, left: int = 0,
                  balance: str | None = "6370", spare_left: int = 0,

@@ -45,8 +45,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         _ = self.note(1, "off")
         read_table = codex_hard_stop._stop_account  # pyright: ignore[reportPrivateUsage]
 
-        def read_private_table(home: bytes, root: Path,
-                               kill: Callable[[ProcessLifetime], None]) -> codex_hard_stop.HardStopReport:
+        def read_private_table(home: codex_hard_stop.AccountDirectory, root: Path,
+                               kill: Callable[[codex_hard_stop.CodexTreeProcess], None],
+                               ) -> codex_hard_stop.HardStopReport:
             self.assertNotEqual(root.resolve(), Path("/proc"))
             self.assertEqual(list(root.iterdir()), [])
             return read_table(home, root, kill)
@@ -91,24 +92,29 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         account_home = self.root / ".codex1"
         scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
         launch = cast(Callable[..., subprocess.CompletedProcess[str]], quota_alert.subprocess.run)
-        for left, credits, spare, queued, stops, moves_started, exit_delayed in (
-            (1, "off", 0, False, 0, 0, False),
-            (0, "on", 0, False, 0, 0, False),
-            (0, "off", 50, False, 0, 1, False),
-            (0, "off", 50, True, 1, 0, False),
-            (0, "off", 0, False, 1, 0, False),
-            (0, "off", 0, False, 1, 0, True),
+        for left, credits, spare, queued, stops, moves_started, exit_delayed, cleanup_failed in (
+            (1, "off", 0, False, 0, 0, False, ""),
+            (0, "on", 0, False, 0, 0, False, ""),
+            (0, "off", 50, False, 0, 1, False, ""),
+            (0, "off", 50, True, 1, 0, False, ""),
+            (0, "off", 0, False, 1, 0, False, ""),
+            (0, "off", 0, False, 1, 0, True, ""),
+            (0, "off", 0, False, 1, 0, False, "exhausted"),
+            (0, "off", 0, False, 1, 0, False, "recovered"),
         ):
-            with self.subTest(left=left, credits=credits, spare=spare, queued=queued, exit_delayed=exit_delayed):
+            with self.subTest(left=left, credits=credits, spare=spare, queued=queued,
+                              exit_delayed=exit_delayed, cleanup_failed=cleanup_failed):
                 quota_alert.STATE.unlink(missing_ok=True)
                 usage_store.store_file().unlink(missing_ok=True)
                 next_moves.next_moves_file().unlink(missing_ok=True)
                 self.swap.reset_mock()
                 self.broadcasts.stops.clear()
+                self.broadcasts.account_cleanups.clear()
                 _ = self.note(1, credits, left=left)
                 if queued:
                     _ = next_moves.add_next_move("workers", 1, "codex1")
                 attempts: list[Path] = []
+                launches: list[int] = []
                 process = ProcessLifetime(34001, "fixture start")
 
                 def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...]) -> codex_hard_stop.HardStopReport:
@@ -126,24 +132,29 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
                 def launch_cleanup(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                     if scope in arguments:
-                        self.assertEqual(attempts, [account_home] * (2 if exit_delayed else 1))
+                        launches.append(len(attempts))
                     return launch(arguments, **options)
 
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
                       mock.patch.object(quota_alert.subprocess, "run", side_effect=launch_cleanup) as launched):
-                    for minute in (0, 2):
-                        _ = self.alert(self.now + timedelta(minutes=minute), left=left, spare_left=spare)
+                    for minute in ((0, 2, 4) if cleanup_failed else (0, 2)):
+                        remaining = 100 if minute and cleanup_failed == "recovered" else left
+                        _ = self.alert(self.now + timedelta(minutes=minute), left=remaining, spare_left=spare)
+                        self.broadcasts.finish_account_cleanups(1 if minute == 0 and cleanup_failed else 0)
                     if stops:
                         _ = self.note(1, "on")
-                        _ = self.alert(self.now + timedelta(minutes=4))
+                        _ = self.alert(self.now + timedelta(minutes=6))
                         _ = self.note(1, "off", left=100)
-                        _ = self.alert(self.now + timedelta(minutes=6), left=100)
+                        _ = self.alert(self.now + timedelta(minutes=8), left=100)
                 account_options = [argument for call in launched.call_args_list for argument in cast(list[str], call.args[0])
                                    if argument.startswith(f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}=")]
-                self.assertEqual(attempts, [account_home] * (2 * stops))
-                self.assertEqual(account_options, [scope] * stops)
-                self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]] * stops)
+                expected_attempts = {"": 2 * stops, "exhausted": 3, "recovered": 1}
+                expected_launches = {"": [2 if exit_delayed else 1] * stops, "exhausted": [1, 2], "recovered": [1, 1]}
+                self.assertEqual(attempts, [account_home] * expected_attempts[cleanup_failed])
+                self.assertEqual(launches, expected_launches[cleanup_failed])
+                self.assertEqual(account_options, [scope] * len(launches))
+                self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]] * len(launches))
                 self.assertEqual(self.swap.call_count, moves_started)
                 if moves_started:
                     self.assertEqual(self.swap.call_args.kwargs["worker_moves"], "detach")

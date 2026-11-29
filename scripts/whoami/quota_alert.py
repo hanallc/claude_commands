@@ -449,6 +449,17 @@ class WeeklyZeroPendingExit(TypedDict):
     processes: list[PendingProcessExit]
 
 
+class WeeklyZeroCleanup(TypedDict):
+    request: WeeklyZeroCleanupRequest
+    token: str
+    completed: NotRequired[Literal[True]]
+
+
+class WeeklyZeroMove(TypedDict):
+    source: agent_accounts.StoredCodexAccount
+    weekly_reset: str
+
+
 class ClaudeExpiryAttempt(TypedDict):
     weekly_reset: str
     attempted_at: str
@@ -495,8 +506,9 @@ class State(TypedDict):
     pending_move_failures: NotRequired[list[moves.FailedMove]]
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
-    weekly_zero_cleanup: NotRequired[WeeklyZeroCleanupRequest]
-    weekly_zero_pending_exit: NotRequired[WeeklyZeroPendingExit]
+    weekly_zero_cleanups: NotRequired[dict[str, WeeklyZeroCleanup]]
+    weekly_zero_pending_exits: NotRequired[dict[str, WeeklyZeroPendingExit]]
+    weekly_zero_moves: NotRequired[dict[str, WeeklyZeroMove]]
 
 
 class StoredFallback(TypedDict):
@@ -525,8 +537,10 @@ class StoredState(TypedDict):
     pending_move_failures: NotRequired[list[moves.FailedMove]]
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
-    weekly_zero_cleanup: NotRequired[WeeklyZeroCleanupRequest]
     weekly_zero_pending_exit: NotRequired[WeeklyZeroPendingExit]
+    weekly_zero_cleanups: NotRequired[dict[str, WeeklyZeroCleanup]]
+    weekly_zero_pending_exits: NotRequired[dict[str, WeeklyZeroPendingExit]]
+    weekly_zero_moves: NotRequired[dict[str, WeeklyZeroMove]]
 
 
 class StoredPendingClaudeSwitch(TypedDict):
@@ -589,10 +603,12 @@ def _stored_state(state: State) -> StoredState:
         saved["claude_expiry"] = {label: attempt for label, attempt in expiry_attempts.items()}
     if "no_worker_mode" in state:
         saved["no_worker_mode"] = state["no_worker_mode"]
-    if "weekly_zero_cleanup" in state:
-        saved["weekly_zero_cleanup"] = state["weekly_zero_cleanup"]
-    if "weekly_zero_pending_exit" in state:
-        saved["weekly_zero_pending_exit"] = state["weekly_zero_pending_exit"]
+    if cleanups := state.get("weekly_zero_cleanups"):
+        saved["weekly_zero_cleanups"] = cleanups
+    if exits := state.get("weekly_zero_pending_exits"):
+        saved["weekly_zero_pending_exits"] = exits
+    if pending_moves := state.get("weekly_zero_moves"):
+        saved["weekly_zero_moves"] = pending_moves
     if "codex_zero" in state:
         saved["codex_zero"] = state["codex_zero"]
     if "refusal_notices" in state:
@@ -762,11 +778,12 @@ def _write_state(state: State) -> None:
 
 
 def _start_detached(what: str, script: str, arguments: Callable[[], list[str]], *,
-                    environment: tuple[str, ...] = ()) -> bool:
+                    environment: tuple[str, ...] = (), unit_options: tuple[str, ...] = ()) -> bool:
     """Start one transient unit for a script; a failed start prints one line."""
     try:
         scripts = Path(__file__).resolve().parents[1]
         command = [os.environ.get("SHUTDOWN_SYSTEMD_RUN", "systemd-run"), "--user", "--collect", "--quiet", "--no-block",
+                   *unit_options,
                    "--working-directory=" + str(scripts.parent), *(f"--setenv={item}" for item in environment),
                    "--", str(scripts / "lib/py"),
                    str(scripts / script), *arguments()]
@@ -882,10 +899,15 @@ def state_file(*, stop_on_mode_entry: bool = True) -> Generator[State]:
                 state["workers_move_notices"] = saved["workers_move_notices"]
             if "no_worker_mode" in saved:
                 state["no_worker_mode"] = saved["no_worker_mode"]
-            if "weekly_zero_cleanup" in saved:
-                state["weekly_zero_cleanup"] = saved["weekly_zero_cleanup"]
-            if "weekly_zero_pending_exit" in saved:
-                state["weekly_zero_pending_exit"] = saved["weekly_zero_pending_exit"]
+            if "weekly_zero_cleanups" in saved:
+                state["weekly_zero_cleanups"] = saved["weekly_zero_cleanups"]
+            if "weekly_zero_pending_exits" in saved:
+                state["weekly_zero_pending_exits"] = saved["weekly_zero_pending_exits"]
+            elif "weekly_zero_pending_exit" in saved:
+                pending_exit = saved["weekly_zero_pending_exit"]
+                state["weekly_zero_pending_exits"] = {pending_exit["request"]["home"]: pending_exit}
+            if "weekly_zero_moves" in saved:
+                state["weekly_zero_moves"] = saved["weekly_zero_moves"]
             if "pending_routing" in saved:
                 state["pending_routing"] = saved["pending_routing"]
             if "pending_move_failures" in saved:
@@ -1957,25 +1979,65 @@ class WorkersMovedWithoutNotice:
     """The workers moved to room before they used paid credits."""
 
 
+class WeeklyZeroStopSource(Enum):
+    CURRENT_ROLE = "the account still owns the workers role"
+    ENDED_MOVE = "the move from the account has ended"
+
+
+def run_weekly_zero_cleanup(home: Path, token: str, cleanup: Callable[[], int]) -> int:
+    """Record completion only after the cleanup succeeds for the current request."""
+    with state_file(stop_on_mode_entry=False) as state:
+        request = state.get("weekly_zero_cleanups", {}).get(str(home))
+        if request is None or request["token"] != token or request.get("completed"):
+            return 0
+    result = cleanup()
+    if result == 0:
+        with state_file(stop_on_mode_entry=False) as state:
+            request = state.get("weekly_zero_cleanups", {}).get(str(home))
+            if request is not None and request["token"] == token:
+                request["completed"] = True
+    return result
+
+
+@contextmanager
+def _weekly_zero_state() -> Generator[State]:
+    with state_file(stop_on_mode_entry=False) as state:
+        yield state
+        from scripts.production import codex_hard_stop
+
+        pending_exits = state.get("weekly_zero_pending_exits", {})
+        for home, request in state.get("weekly_zero_cleanups", {}).items():
+            if request.get("completed") or home in pending_exits:
+                continue
+            unit = f"quota-codex-cleanup-{hashlib.sha256(os.fsencode(home)).hexdigest()}"
+            _ = _start_detached("Codex account stop cleanup", "production/worker_capacity.py", lambda: ["stop"],
+                environment=(f"{codex_hard_stop.CLEANUP_HOME_ENV}={home}",
+                             f"{codex_hard_stop.CLEANUP_REQUEST_ENV}={request['token']}"),
+                unit_options=(f"--unit={unit}",))
+
+
 @dataclass
 class WeeklyZeroWorkerStop:
     owner: agent_accounts.KnownCodexAccount
     clock: Callable[[], datetime]
-    attempted: bool = False
+    handled: bool = False
 
-    def run(self, state: State, reset: datetime) -> None:
+    def run(self, state: State, reset: datetime, *,
+            source: WeeklyZeroStopSource = WeeklyZeroStopSource.CURRENT_ROLE) -> None:
         from scripts.production import codex_hard_stop
 
-        if self.attempted:
+        if self.handled:
             return
-        self.attempted = True
+        self.handled = True
         label, home = self.owner.label, self.owner.home
         cleanup = WeeklyZeroCleanupRequest(account=label, home=str(home), weekly_reset=reset.isoformat())
-        previous = state.get("weekly_zero_pending_exit")
+        pending_exits = state.setdefault("weekly_zero_pending_exits", {})
+        previous = pending_exits.get(str(home))
         pending = (tuple(ProcessLifetime(**process) for process in previous["processes"])
                    if previous is not None and previous["request"] == cleanup else ())
         try:
-            if (observe_workers_home() != home or agent_accounts.codex_account(home) != self.owner
+            if ((source is WeeklyZeroStopSource.CURRENT_ROLE and observe_workers_home() != home)
+                    or agent_accounts.codex_account(home) != self.owner
                     or isinstance(agent_accounts.codex_credits_setting(label), agent_accounts.CreditsOn)):
                 return
             reading = refusals.stored_reading("codex", self.owner.login, self.clock())
@@ -1995,14 +2057,50 @@ class WeeklyZeroWorkerStop:
             for failure in report.failures:
                 print(f"quota-alert: {label}: pid {failure.pid}: {failure.reason}", flush=True)
         if report.awaiting_exit:
-            state["weekly_zero_pending_exit"] = WeeklyZeroPendingExit(request=cleanup,
+            pending_exits[str(home)] = WeeklyZeroPendingExit(request=cleanup,
                 processes=[PendingProcessExit(pid=process.pid, start=process.start) for process in report.awaiting_exit])
             return
-        _ = state.pop("weekly_zero_pending_exit", None)
-        if state.get("weekly_zero_cleanup") != cleanup and _start_detached(
-                "Codex account stop cleanup", "production/worker_capacity.py", lambda: ["stop"],
-                environment=(f"{codex_hard_stop.CLEANUP_HOME_ENV}={home}",)):
-            state["weekly_zero_cleanup"] = cleanup
+        _ = pending_exits.pop(str(home), None)
+        cleanups = state.setdefault("weekly_zero_cleanups", {})
+        request = cleanups.get(str(home))
+        if request is None or request["request"] != cleanup:
+            cleanups[str(home)] = WeeklyZeroCleanup(request=cleanup, token=uuid.uuid4().hex)
+
+
+def _check_weekly_zero_move_sources(state: State, clock: Callable[[], datetime]) -> set[Path]:
+    """Check ended moves and defer stops for pending moves."""
+    tracked = state.get("weekly_zero_moves", {})
+    if not tracked:
+        return set()
+    now = clock()
+    for move_id, move in list(tracked.items()):
+        if datetime.fromisoformat(move["weekly_reset"]) <= now:
+            del tracked[move_id]
+    if not tracked:
+        return set()
+    evidence = moves.read_replay_evidence()
+    if isinstance(evidence, moves.UnreadableMoveJournal):
+        return {Path(move["source"]["home"]) for move in tracked.values()}
+    requested = {entry["move_id"] for entry in evidence.entries if entry["kind"] == "requested"
+                 and entry["tool"] == "codex" and entry["subject"] == "workers"}
+    ended = {entry["move_id"] for entry in evidence.entries
+             if entry["tool"] == "codex" and entry["subject"] == "workers"
+             and (entry["kind"] == "failed" or entry["kind"] == "confirmed" and "worker" not in entry)}
+    pending = requested - ended
+    handled = {Path(move["source"]["home"]) for move_id, move in tracked.items() if move_id in pending}
+    for move_id, move in list(tracked.items()):
+        if move_id in pending:
+            continue
+        del tracked[move_id]
+        saved = move["source"]
+        home = Path(saved["home"])
+        if home in handled:
+            continue
+        owner = agent_accounts.KnownCodexAccount(home, saved["login"], saved["label"])
+        reset = datetime.fromisoformat(move["weekly_reset"])
+        WeeklyZeroWorkerStop(owner, clock).run(state, reset, source=WeeklyZeroStopSource.ENDED_MOVE)
+        handled.add(home)
+    return handled
 
 
 def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexCreditsSetting,
@@ -2022,12 +2120,19 @@ def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexC
     stamp = now.isoformat(timespec="seconds")
     move_failed = False
     if (isinstance(chosen, accounts.PickedAccount) and not workers_queued
+            and (isinstance(credits, agent_accounts.CreditsOn) or not worker_stop.handled)
             and isinstance(state["fallback"], NoCodexQuotaFallback)):
         move_id = uuid.uuid4().hex
         request: moves.RequestedMove = {"kind": "requested", "scope": "group", "at": stamp, "tool": "codex",
             "subject": "workers", "move_id": move_id, "from": label, "to": chosen.label,
             "why": f"{label} weekly usage used; " + ("credits off" if isinstance(credits, agent_accounts.CreditsOff) else "move to room"), "window": "weekly", "reset": reset.isoformat()}
         request["cause"] = "credits off" if isinstance(credits, agent_accounts.CreditsOff) else "auto"
+        if isinstance(credits, agent_accounts.CreditsOff):
+            owner = worker_stop.owner
+            state.setdefault("weekly_zero_moves", {})[move_id] = WeeklyZeroMove(
+                source=agent_accounts.StoredCodexAccount(home=str(owner.home), login=owner.login, label=owner.label),
+                weekly_reset=reset.isoformat())
+            _write_state(state)
         moves.append_move(request)
         try:
             if isinstance(credits, agent_accounts.CreditsOn):
@@ -2037,9 +2142,15 @@ def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexC
                 _ = accounts.swap("workers", chosen.label, why=request["why"], cause=request.get("cause", "refusal"),
                                   worker_moves="detach")
         except (accounts.AccountsError, OSError) as error:
-            if not isinstance(error, accounts.WorkerMovesStartFailed):
+            if isinstance(error, accounts.WorkerMovesStartFailed):
+                # The saved move request can still run on the next pass.
+                worker_stop.handled = True
+            else:
                 moves.append_move(moves.FailedMove(kind="failed", at=stamp, tool="codex", subject="workers",
                     move_id=move_id, reason=str(error)))
+                if isinstance(credits, agent_accounts.CreditsOff):
+                    worker_stop.run(state, reset)
+                    _ = state.get("weekly_zero_moves", {}).pop(move_id, None)
             move_failed = True
             chosen = accounts.NoAccountWithRoom(accounts.NoResetKnown(), chosen.reasons)
         else:
@@ -2183,8 +2294,17 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
     identity = readings.selected_account
     pushes: list[tuple[QuotaNote, Literal["phone", "forecast_phone"], str]] = []
     log: list[str] = []
-    with state_file(stop_on_mode_entry=False) as state:
+    with _weekly_zero_state() as state:
         now = clock()
+        cleanups = state.get("weekly_zero_cleanups", {})
+        pending_exits = state.get("weekly_zero_pending_exits", {})
+        for home, cleanup in list(cleanups.items()):
+            if cleanup.get("completed") and datetime.fromisoformat(cleanup["request"]["weekly_reset"]) <= now:
+                del cleanups[home]
+        for home, pending_exit in list(pending_exits.items()):
+            if datetime.fromisoformat(pending_exit["request"]["weekly_reset"]) <= now:
+                del pending_exits[home]
+        handled_sources = _check_weekly_zero_move_sources(state, clock)
         report = selected_codex_report(readings, now)
         stamp = now.isoformat(timespec="seconds")
         reset = report.weekly_reset
@@ -2192,20 +2312,19 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
                    and reset is not None and reset.tzinfo is not None and reset > now)
         workers_queued = workers_entry_pending()
         if (isinstance(identity, agent_accounts.KnownCodexAccount)
-                and (cleanup := state.get("weekly_zero_cleanup")) is not None
-                and (cleanup["account"] != identity.label or cleanup["home"] != str(identity.home)
-                     or (not report.problem and not report.quota_problem
-                         and report.weekly_remaining is not None and report.weekly_remaining > 0))):
-            del state["weekly_zero_cleanup"]
+                and (cleanup := cleanups.get(str(identity.home))) is not None and cleanup.get("completed")
+                and not report.problem and not report.quota_problem
+                and report.weekly_remaining is not None and report.weekly_remaining > 0):
+            del cleanups[str(identity.home)]
         fallback = state["fallback"]
         if (isinstance(fallback, AccountCodexQuotaFallback) and isinstance(fallback.hold, ScheduledMoveHold)
                 and now < fallback.hold.until):
             if at_zero and isinstance(identity, agent_accounts.KnownCodexAccount):
                 assert reset is not None
                 if isinstance(agent_accounts.codex_credits_setting(identity.label), agent_accounts.CreditsOff):
-                    WeeklyZeroWorkerStop(identity, clock).run(state, reset)
-                else:
-                    _ = state.pop("weekly_zero_cleanup", None)
+                    WeeklyZeroWorkerStop(identity, clock, handled=identity.home in handled_sources).run(state, reset)
+                elif (cleanup := cleanups.get(str(identity.home))) is not None and cleanup.get("completed"):
+                    _ = cleanups.pop(str(identity.home), None)
             return log
         episodes = state.setdefault("codex_zero", {})
         for label, episode in list(episodes.items()):
@@ -2217,7 +2336,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         if not isinstance(identity, agent_accounts.KnownCodexAccount):
             return log
         label = identity.label
-        worker_stop = WeeklyZeroWorkerStop(identity, clock)
+        worker_stop = WeeklyZeroWorkerStop(identity, clock, handled=identity.home in handled_sources)
         if at_zero and label in state["episodes"]:
             state["episodes"][label]["reached_zero"] = True
         existing_episode = label in episodes
@@ -2225,8 +2344,9 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
             return log
         credit_accounts = agent_accounts.codex_credit_accounts()
         setting = agent_accounts.CreditsOn() if label in credit_accounts else agent_accounts.CreditsOff()
-        if isinstance(setting, agent_accounts.CreditsOn):
-            _ = state.pop("weekly_zero_cleanup", None)
+        if (isinstance(setting, agent_accounts.CreditsOn)
+                and (cleanup := cleanups.get(str(identity.home))) is not None and cleanup.get("completed")):
+            _ = cleanups.pop(str(identity.home), None)
         move_requested = False
         if not existing_episode:
             assert reset is not None
@@ -2280,7 +2400,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         elif at_zero and isinstance(setting, agent_accounts.CreditsOff):
             stayed = episode["notice"]["id"] != "quota.codex_workers_moved"
             action = episode.get("credits_off_action", "workers stayed" if stayed else "move requested")
-            if worker_stop.attempted or action == "workers stayed":
+            if worker_stop.handled or action == "workers stayed":
                 assert reset is not None
                 worker_stop.run(state, reset)
                 episode["credits_off_action"] = "workers stayed"

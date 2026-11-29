@@ -459,13 +459,18 @@ At weekly zero with credits off, the quota pass first checks if it can move the 
 When it cannot move them, it starts an account stop before it sends the mode notice.
 A queued move also starts the account stop at weekly zero because a queued entry can leave workers running.
 The quota pass checks the current time and saved weekly reading under the state lock.
-On Linux, the stop compares the resolved absolute `CODEX_HOME` paths.
-It pins and stops each match with SIGSTOP before it checks the process again and sends SIGKILL.
+On Linux, the stop compares directory identity in the process root.
+It selects Codex processes and their descendants with the matching `CODEX_HOME`.
+It checks each pinned process before SIGSTOP and again before SIGKILL.
 It sends SIGCONT when the final check fails. It skips Claude processes and other users.
 It reports every signal and each process read, signal, or exit check failure.
 It waits up to `kill_grace_seconds` for exit.
-It starts account cleanup once per episode after it confirms that all matched processes have exited.
-The cleanup uses pane proof and sends no signals.
+It starts account cleanup after it confirms that all matched processes have exited.
+The cleanup uses pane proof, checks the account and session under the worker lock, and sends no signals.
+The cleanup records completion after success. A later quota pass retries incomplete cleanup.
+The quota pass defers the source account stop while a detached move is pending.
+After confirmation or failure, it checks the source account once if weekly usage is zero and credits are off.
+A tracked move with no request in the journal counts as a failure.
 It ends each open pass of a stopped worker as `canceled`, also for a Codex worker whose pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
 Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.

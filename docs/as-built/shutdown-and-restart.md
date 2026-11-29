@@ -708,10 +708,12 @@ Closed idle workers stay closed until their next assignment.
 A missing or unreadable state reads as off.
 In no-worker mode, `worker.restore` prints `<worker>: not resumed: no-worker mode` for each Codex worker it would start or resume, and leaves it stopped.
 At weekly zero with credits off, the quota watcher starts an account stop if workers cannot move to an account with room.
-On Linux, the quota pass matches processes by their resolved absolute `CODEX_HOME`.
-It pins each match and sends SIGSTOP before it checks the process again and sends SIGKILL.
-It starts cleanup once per episode after it confirms that all matches have exited.
-The cleanup checks panes, cancels open passes, closes panes, and reports to directors.
+If a move starts, the watcher checks the source after the move ends, even when the journal records confirmation.
+On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
+It checks the pinned process before SIGSTOP and again before SIGKILL.
+It starts cleanup after it confirms that all matches have exited.
+The cleanup checks each worker's account and session under its lock before it changes records.
+The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;
 - `worker.py add` and `worker.py assign`;

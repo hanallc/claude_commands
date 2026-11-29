@@ -1,31 +1,35 @@
 """Stop the live processes of one Codex account on Linux."""
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import select
 import signal
+import stat
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import cast
 
-from scripts.herdr.herdr import is_claude_process, proc_root
+from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import conf, process_start
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
+CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
 
 
 class HardStopUnsupported(OSError):
     """This host cannot stop a process through a Linux pidfd."""
 
 
-class OutsideAccount(Enum):
-    NO_LIVE_MATCH = "no live process of this account"
+class ProcessNotEligible(Enum):
+    NO_LIVE_MATCH = "no live match for the account and Codex tree"
 
 
 @dataclass(frozen=True)
@@ -41,31 +45,112 @@ class HardStopReport:
     awaiting_exit: tuple[ProcessLifetime, ...] = ()
 
 
-def _account_process(root: Path, pid: int, home: bytes) -> ProcessLifetime | OutsideAccount:
+@dataclass(frozen=True)
+class AccountDirectory:
+    device: int
+    inode: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> AccountDirectory:
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError("the account home is not a directory")
+        return cls(info.st_dev, info.st_ino)
+
+
+def _process_home(root: Path, home: bytes) -> AccountDirectory:
+    # openat2 keeps absolute symlinks and parent traversal inside the process root.
+    if os.uname().machine not in {"x86_64", "aarch64"}:
+        raise OSError("account home checks require openat2 on a supported architecture")
+    syscall = cast(Callable[[int, int, bytes, object, int], int], ctypes.CDLL(None, use_errno=True).syscall)
+    openat2 = 437
+    resolve_in_root = 0x10
+    resolve_no_magiclinks = 0x02
+    options = (ctypes.c_uint64 * 3)(os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, 0,
+                                   resolve_in_root | resolve_no_magiclinks)
+    root_fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fd = syscall(openat2, root_fd, home, ctypes.byref(options), ctypes.sizeof(options))
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "cannot verify CODEX_HOME in the process root")
+        try:
+            return AccountDirectory.from_stat(os.fstat(fd))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+@dataclass(frozen=True)
+class AccountProcess:
+    lifetime: ProcessLifetime
+    executable: str
+    arguments: tuple[str, ...]
+
+    def runs_codex(self) -> bool:
+        name = Path(self.executable).name
+        return name in {"codex", "codex-real"} or (
+            name in {"node", "nodejs"} and len(self.arguments) > 1
+            and is_codex_process((name, self.arguments[1])))
+
+
+@dataclass(frozen=True)
+class CodexTreeProcess:
+    member: AccountProcess
+    leader: ProcessLifetime
+    depth: int
+
+
+def _account_process(root: Path, pid: int, home: AccountDirectory) -> AccountProcess | ProcessNotEligible:
     entry = root / str(pid)
     if entry.stat().st_uid != os.getuid():
-        return OutsideAccount.NO_LIVE_MATCH
+        return ProcessNotEligible.NO_LIVE_MATCH
     start = process_start.proc_table_start(pid, root)
     if isinstance(start, process_start.Unreadable):
         raise OSError(start.reason)
     if not isinstance(start, process_start.Started):
-        return OutsideAccount.NO_LIVE_MATCH
+        return ProcessNotEligible.NO_LIVE_MATCH
     homes = tuple(value.removeprefix(b"CODEX_HOME=")
                   for value in (entry / "environ").read_bytes().split(b"\0") if value.startswith(b"CODEX_HOME="))
     if any(not os.path.isabs(value) for value in homes):
         raise OSError("CODEX_HOME is relative")
-    if len(homes) != 1 or os.path.realpath(homes[0]) != home:
-        return OutsideAccount.NO_LIVE_MATCH
-    arguments = [os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value]
+    if len(homes) > 1:
+        raise OSError("the process has more than one CODEX_HOME")
+    if not homes or _process_home(entry / "root", homes[0]) != home:
+        return ProcessNotEligible.NO_LIVE_MATCH
+    arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
     if not arguments:
         raise OSError("the command line is unavailable")
-    if is_claude_process(arguments):
-        return OutsideAccount.NO_LIVE_MATCH
-    return ProcessLifetime(pid, start.start)
+    executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
+    if Path(executable).name == "claude" or is_claude_process(arguments):
+        return ProcessNotEligible.NO_LIVE_MATCH
+    if process_start.proc_table_start(pid, root) != start:
+        return ProcessNotEligible.NO_LIVE_MATCH
+    return AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
 
 
-def _stop_account(account: bytes, root: Path, kill: Callable[[ProcessLifetime], None]) -> HardStopReport:
-    processes: list[ProcessLifetime] = []
+def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTreeProcess | ProcessNotEligible:
+    member = _account_process(root, pid, home)
+    if isinstance(member, ProcessNotEligible):
+        return member
+    branch = member
+    visited = {pid}
+    while True:
+        if isinstance(branch, AccountProcess) and branch.runs_codex():
+            return CodexTreeProcess(member, branch.lifetime, len(visited) - 1)
+        for line in (root / str(pid) / "status").read_bytes().splitlines():
+            if line.startswith(b"PPid:") and (parent := line.removeprefix(b"PPid:").strip()).isdigit():
+                pid = int(parent)
+                break
+        else:
+            raise OSError("the process parent is unreadable")
+        if pid <= 1 or pid in visited:
+            return ProcessNotEligible.NO_LIVE_MATCH
+        visited.add(pid)
+        branch = _account_process(root, pid, home)
+
+
+def _stop_account(account: AccountDirectory, root: Path, kill: Callable[[CodexTreeProcess], None]) -> HardStopReport:
+    processes: list[CodexTreeProcess] = []
     failures: list[ProcessStopFailure] = []
     for entry in root.iterdir():
         if not entry.name.isascii() or not entry.name.isdecimal() or (pid := int(entry.name)) <= 1:
@@ -74,7 +159,7 @@ def _stop_account(account: bytes, root: Path, kill: Callable[[ProcessLifetime], 
             # The quota pass must finish the stop and start record cleanup.
             continue
         try:
-            if isinstance(process := _account_process(root, pid, account), ProcessLifetime):
+            if isinstance(process := _codex_tree_process(root, pid, account), CodexTreeProcess):
                 processes.append(process)
         except FileNotFoundError as error:
             if entry.is_dir():
@@ -83,25 +168,27 @@ def _stop_account(account: bytes, root: Path, kill: Callable[[ProcessLifetime], 
             failures.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
 
     killed: list[int] = []
-    for process in processes:
+    # Keep ancestors alive until their selected descendants have been checked.
+    for process in sorted(processes, key=lambda member: -member.depth):
+        pid = process.member.lifetime.pid
         try:
             kill(process)
         except OSError as error:
-            failures.append(ProcessStopFailure(process.pid, f"cannot kill process: {error}"))
+            failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
-            killed.append(process.pid)
+            killed.append(pid)
     return HardStopReport(tuple(killed), tuple(failures))
 
 
-def _canonical_home(home: Path) -> bytes:
+def _account_directory(home: Path) -> AccountDirectory:
     if not home.is_absolute():
         raise ValueError("the account home must be absolute")
-    return os.path.realpath(os.fsencode(home))
+    return AccountDirectory.from_stat(home.stat())
 
 
 def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None]) -> HardStopReport:
     """Signal each account match in a snapshot of the process table."""
-    return _stop_account(_canonical_home(home), root, kill)
+    return _stop_account(_account_directory(home), root, lambda member: kill(member.member.lifetime))
 
 
 def _wait_until_stopped(task: Path, grace: int) -> None:
@@ -141,22 +228,28 @@ def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...] = ()) ->
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
     root = proc_root()
-    account = _canonical_home(home)
+    account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     observer = select.poll()
     pending: dict[int, ProcessLifetime] = {}
     awaiting = set(awaiting_exit)
     with ExitStack() as pins:
-        def kill(process: ProcessLifetime) -> None:
+        def kill(member: CodexTreeProcess) -> None:
+            process = member.member.lifetime
             awaiting.add(process)
+
+            def require_match() -> None:
+                if _codex_tree_process(root, process.pid, account) != member:
+                    awaiting.discard(process)
+                    raise PermissionError("the process no longer matches the account and Codex tree")
+
             with ExitStack() as pin:
                 descriptor = pin.enter_context(pin_process(process))
+                require_match()
                 signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 try:
                     _wait_until_stopped(root / str(process.pid) / "task", grace)
-                    if _account_process(root, process.pid, account) != process:
-                        awaiting.discard(process)
-                        raise PermissionError("the process no longer matches the account")
+                    require_match()
                     signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                 except BaseException:
                     with suppress(ProcessLookupError):
