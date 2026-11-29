@@ -1507,8 +1507,10 @@ class DeliveryStatus:
             if message in sent["messages"]:
                 return
             key = review_delivery_key(page.review_list, row, message, purpose="closeout")
-            for identity in recipients:
-                _ = send_to_staff(identity, SENDER, message, key=key, purpose="alert")
+            results = [send_to_staff(identity, SENDER, message, key=key, purpose="alert") for identity in recipients]
+            if "pending" in results:
+                # A later call sends it again with the same key.
+                return
             sent["messages"].append(message)
             self.write_closeout(path, sent)
 
@@ -2685,10 +2687,6 @@ class DeliveryFailure:
     error: str
 
 
-class UnconfirmedDeliveryFailure(DeliveryFailure):
-    """The transport has no session delivery confirmation."""
-
-
 def review_delivery_key(source: Path, row: str, attempt: str, *, purpose: str = "message") -> str:
     """Identify one send across retries and server restarts."""
     identity = json.dumps((str(source.resolve()), row, attempt, purpose))
@@ -2699,7 +2697,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pause: float, *, key: str,
                       skipped: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS) -> list[DeliveryFailure]:
-    """Retry sends without confirmed delivery."""
+    """Retry sends without confirmed delivery. One still unconfirmed after the last try is a failure that alerts."""
     remaining = recipients
     failures: list[DeliveryFailure] = []
     for attempt in range(tries):
@@ -2710,7 +2708,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
             try:
                 result = send_to_staff(target, sender, message, key=key)
                 if result == "pending":
-                    failures.append(UnconfirmedDeliveryFailure(target, "The sender has not confirmed delivery."))
+                    failures.append(DeliveryFailure(target, "The sender has not confirmed delivery."))
                 if result == "skipped" and skipped is not None:
                     skipped.add(target)
             except errors as error:
@@ -3034,7 +3032,7 @@ def pending_delivery_alerts(delivery: MessageDelivery, failures: list[DeliveryFa
         PendingDeliveryAlert(recipient=recipient,
             key=review_delivery_key(source, row, delivery.attempt, purpose=f"alert:{failure.recipient}"),
             message=delivery_failure_alert(failure, tries, source, row, delivery.message))
-        for failure in failures if not isinstance(failure, UnconfirmedDeliveryFailure)
+        for failure in failures
         for recipient in recipients if recipient != failure.recipient)
 
 
@@ -3051,8 +3049,6 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
                             errors: tuple[type[Exception], ...] = SEND_ERRORS) -> bool:
     reached = False
     for failure in failures:
-        if isinstance(failure, UnconfirmedDeliveryFailure):
-            continue
         alert = delivery_failure_alert(failure, tries, source, row, message, title)
         targets = tuple(recipient for recipient in recipients if recipient != failure.recipient)
         if not targets:

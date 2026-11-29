@@ -1639,7 +1639,7 @@ class ChangePageTests(unittest.TestCase):
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(subprocess, "run", return_value=result) as run):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture")
-                    self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
+                    self.assertEqual(failures, [change_page.DeliveryFailure(
                         runner.id, "The sender has not confirmed delivery.")])
                     self.assertEqual(run.call_count, 3)
                     run.reset_mock()
@@ -1662,7 +1662,7 @@ class ChangePageTests(unittest.TestCase):
                       patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
                                                              key="review:fixture")
-                self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
+                self.assertEqual(failures, [change_page.DeliveryFailure(
                     runner.id, "The sender has not confirmed delivery.")])
                 self.assertEqual(transport.call_count, 2)
                 self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
@@ -1675,9 +1675,8 @@ class ChangePageTests(unittest.TestCase):
               patch.object(subprocess, "run", return_value=refused)):
             failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
         self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
-        self.assertNotIsInstance(failures[0], change_page.UnconfirmedDeliveryFailure)
 
-    def test_a_busy_key_or_a_missing_header_stays_unconfirmed_without_an_alert(self) -> None:
+    def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         busy = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "key has a delivery in progress", ""))
@@ -1685,13 +1684,23 @@ class ChangePageTests(unittest.TestCase):
             with (self.subTest(outcome=outcome), patch.object(change_page, "send_message", new=SEND_MESSAGE),
                   patch.object(unrouted_alert, "message_outcome", return_value=(outcome, ""))):
                 failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
-                self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
+                self.assertEqual(failures, [change_page.DeliveryFailure(
                     runner.id, "The sender has not confirmed delivery.")])
-                with patch.object(change_page, "send_to_staff") as alert:
-                    self.assertFalse(change_page.alert_delivery_failures(
+                with patch.object(change_page, "send_to_staff", return_value=None) as alert:
+                    self.assertTrue(change_page.alert_delivery_failures(
                         failures, 1, source=self.review_list, row="C1", message="Saved answer",
                         recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"))
-                alert.assert_not_called()
+                alert.assert_called_once()
+
+    def test_a_closeout_alert_that_stays_pending_is_sent_again(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        recipients = (staff.StaffId("another-showrunner"),)
+        with patch.object(change_page, "send_to_staff", side_effect=["pending", None]) as send:
+            status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+            status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+            status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
 
     def test_an_alert_that_stays_pending_has_not_reached_anyone(self) -> None:
         failure = change_page.DeliveryFailure(staff.StaffId("page-owner"), "recipient is offline")
