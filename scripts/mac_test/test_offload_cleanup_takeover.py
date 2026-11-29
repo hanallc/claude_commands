@@ -44,73 +44,78 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assertEqual(self.leftover_events(), [])
 
     def test_takeover_ends_leftovers_on_recorded_host_then_runs_on_settings_host(self) -> None:
-        for unacknowledged in (False, True):
-            with self.subTest(unacknowledged=unacknowledged):
-                self.reset_leftover_case()
-                pending_identity = None
-                alternate = self.root / "alternate-settings.conf"
-                values = {**self.config, "host": "next-mac", "connect_timeout_s": "2"}
-                _ = write_config_fixture(alternate, "".join(f"{key}={value}\n" for key, value in values.items()),
-                                         template="mac_test")
-                settings = self.config_path if unacknowledged else alternate
-                assigned_options = tuple(self.assignment_options(self.repository, "nextest", settings, ()))
-                if unacknowledged:
-                    self.fixture["run_status_reported"] = False
-                    self.sync_fixture()
-                    interrupted = self.process_command(runner_options=assigned_options)
-                    self.assertEqual(interrupted.returncode, 75, interrupted.stdout)
-                    self.assertTrue(self.claim_file.exists())
-                    pending_identity = self.remote_claim()
-                    cleanup, = self.leftover_events()
-                    exact = claim_state.ClaimIdentity(pending_identity["claim_id"], pending_identity["episode"],
-                                                     pending_identity["attempt"])
-                    self.assertIn(offload.pending_start_key(exact), cleanup["args"][-1])
-                    self.assertTrue(cleanup["claimed"])
-                    previous_host = self.remote_claim()["remote_host"]
-                    self.clear_events()
-                    self.fixture["run_status_reported"] = True
-                    self.sync_fixture()
-                else:
-                    _ = self.write_kept_claim()
-                    previous_host = "previous-mac"
-                cleanup_result = self.command("--no-fail-fast", settings=alternate, subprocess_cli=unacknowledged,
-                                              runner_options=assigned_options)
-                self.assertEqual(cleanup_result.returncode, 75, cleanup_result.stdout)
-                self.assert_wire("declined", "busy")
-                if unacknowledged:
-                    self.assertTrue(self.claim_file.exists(), cleanup_result.stdout + repr(self.events()))
-                    assert pending_identity is not None
-                    retained = self.remote_claim()
-                    self.assertEqual((retained["claim_id"], retained["episode"], retained["attempt"], retained["remote_host"]),
-                                     (pending_identity["claim_id"], pending_identity["episode"],
-                                      pending_identity["attempt"], pending_identity["remote_host"]))
-                    self.assertEqual(self.events_for("rsync"), [])
-                    self.clear_events()
-                    exact = claim_state.ClaimIdentity(pending_identity["claim_id"], pending_identity["episode"],
-                                                     pending_identity["attempt"])
-                    self.fixture["cleanup_lines"] = ["dispatch_start_settled=" + offload.pending_start_key(exact),
-                                                     "leftovers=0", "rc=0"]
-                    self.sync_fixture()
-                    cleanup_result = self.command("--no-fail-fast", settings=alternate, subprocess_cli=unacknowledged,
-                                                  runner_options=assigned_options)
-                    self.assertEqual(cleanup_result.returncode, 75, cleanup_result.stdout)
-                    self.assert_wire("declined", "busy")
-                self.assertFalse(self.claim_file.exists(), cleanup_result.stdout + repr(self.events()))
-                self.assertEqual(len(self.leftover_events()), 1)
-                result = self.command("--no-fail-fast", settings=alternate)
-                self.assertEqual(result.returncode, 0, result.stdout)
-                self.assert_wire("passed", "")
-                self.assertFalse(self.claim_file.exists())
-                events = self.events()
-                self.assertEqual([event["command"] for event in events], ["ssh", "ssh", "rsync", "ssh"])
-                cleanup = events[0]
-                self.assertEqual(cleanup["args"][-2], previous_host)
-                self.assertIn("ConnectTimeout=2", cleanup["args"])
-                self.assert_leftover_selectors(cleanup["args"][-1])
-                self.assertTrue(cleanup["claimed"])
-                for event in self.events_for("ssh")[1:]:
-                    self.assertEqual(event["args"][-2], "next-mac")
-                self.assert_claimed_commands()
+        self.assert_takeover_ends_leftovers_on_recorded_host(unacknowledged=False)
+
+    def test_unacknowledged_takeover_ends_leftovers_on_recorded_host_then_runs_on_settings_host(self) -> None:
+        # Each case is a separate test, so its fixture placement ends with its service (List 519).
+        self.assert_takeover_ends_leftovers_on_recorded_host(unacknowledged=True)
+
+    def assert_takeover_ends_leftovers_on_recorded_host(self, *, unacknowledged: bool) -> None:
+        self.reset_leftover_case()
+        pending_identity = None
+        alternate = self.root / "alternate-settings.conf"
+        values = {**self.config, "host": "next-mac", "connect_timeout_s": "2"}
+        _ = write_config_fixture(alternate, "".join(f"{key}={value}\n" for key, value in values.items()),
+                                 template="mac_test")
+        settings = self.config_path if unacknowledged else alternate
+        assigned_options = tuple(self.assignment_options(self.repository, "nextest", settings, ()))
+        if unacknowledged:
+            self.fixture["run_status_reported"] = False
+            self.sync_fixture()
+            interrupted = self.process_command(runner_options=assigned_options)
+            self.assertEqual(interrupted.returncode, 75, interrupted.stdout)
+            self.assertTrue(self.claim_file.exists())
+            pending_identity = self.remote_claim()
+            cleanup, = self.leftover_events()
+            exact = claim_state.ClaimIdentity(pending_identity["claim_id"], pending_identity["episode"],
+                                             pending_identity["attempt"])
+            self.assertIn(offload.pending_start_key(exact), cleanup["args"][-1])
+            self.assertTrue(cleanup["claimed"])
+            previous_host = self.remote_claim()["remote_host"]
+            self.clear_events()
+            self.fixture["run_status_reported"] = True
+            self.sync_fixture()
+        else:
+            _ = self.write_kept_claim()
+            previous_host = "previous-mac"
+        cleanup_result = self.command("--no-fail-fast", settings=alternate, subprocess_cli=unacknowledged,
+                                      runner_options=assigned_options)
+        self.assertEqual(cleanup_result.returncode, 75, cleanup_result.stdout)
+        self.assert_wire("declined", "busy")
+        if unacknowledged:
+            self.assertTrue(self.claim_file.exists(), cleanup_result.stdout + repr(self.events()))
+            assert pending_identity is not None
+            retained = self.remote_claim()
+            self.assertEqual((retained["claim_id"], retained["episode"], retained["attempt"], retained["remote_host"]),
+                             (pending_identity["claim_id"], pending_identity["episode"],
+                              pending_identity["attempt"], pending_identity["remote_host"]))
+            self.assertEqual(self.events_for("rsync"), [])
+            self.clear_events()
+            exact = claim_state.ClaimIdentity(pending_identity["claim_id"], pending_identity["episode"],
+                                             pending_identity["attempt"])
+            self.fixture["cleanup_lines"] = ["dispatch_start_settled=" + offload.pending_start_key(exact),
+                                             "leftovers=0", "rc=0"]
+            self.sync_fixture()
+            cleanup_result = self.command("--no-fail-fast", settings=alternate, subprocess_cli=unacknowledged,
+                                          runner_options=assigned_options)
+            self.assertEqual(cleanup_result.returncode, 75, cleanup_result.stdout)
+            self.assert_wire("declined", "busy")
+        self.assertFalse(self.claim_file.exists(), cleanup_result.stdout + repr(self.events()))
+        self.assertEqual(len(self.leftover_events()), 1)
+        result = self.command("--no-fail-fast", settings=alternate)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        self.assertFalse(self.claim_file.exists())
+        events = self.events()
+        self.assertEqual([event["command"] for event in events], ["ssh", "ssh", "rsync", "ssh"])
+        cleanup = events[0]
+        self.assertEqual(cleanup["args"][-2], previous_host)
+        self.assertIn("ConnectTimeout=2", cleanup["args"])
+        self.assert_leftover_selectors(cleanup["args"][-1])
+        self.assertTrue(cleanup["claimed"])
+        for event in self.events_for("ssh")[1:]:
+            self.assertEqual(event["args"][-2], "next-mac")
+        self.assert_claimed_commands()
 
     def test_takeover_with_remaining_leftovers_declines_busy_and_preserves_job(self) -> None:
         old = self.write_kept_claim()

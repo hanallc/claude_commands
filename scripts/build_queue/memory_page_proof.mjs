@@ -23,6 +23,7 @@
 
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
+// Use <output-folder> --running-tip to capture the running step tooltip and its row.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
@@ -85,6 +86,7 @@ const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
+const runningTipProof = previousPage === '--running-tip';
 const standingProof = previousPage === '--standing-orders';
 const killShot = previousPage === '--kill-shot';
 const killControlProof = previousPage === '--kill-control';
@@ -93,7 +95,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+  || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -264,7 +266,7 @@ try {
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
   const sharedFixture = liveAwsCostSource ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
-    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
@@ -783,6 +785,10 @@ try {
           })()`);
           assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
           console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
+          break browserProof;
+        }
+        if (runningTipProof) {
+          await checkRunningTip(navigate, evaluate, call, desktopWidth);
           break browserProof;
         }
         if (killProof) {
@@ -1873,6 +1879,7 @@ try {
         if (headcountComparison) console.log(JSON.stringify({pass:true,comparison:'headcount'}));
         else {
           servedReading = base;
+          if (!focusedProof) await checkRunningTip(navigate, evaluate, call, desktopWidth);
           await checkPage(navigate, evaluate, call);
         }
       } finally {
@@ -2261,6 +2268,112 @@ try {
         queueFixture = null;
         servedReading = base;
         await resize(restoreSize);
+      }
+
+      async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
+        const source = base.walk.find(row => row.queued && !row.ci);
+        assert.ok(source);
+        const key = 'row:running-tip';
+        const programMemory = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+        const run = {...source, key:'running-tip', name:'research nextest hana', unit:'research', showrunner:'hana',
+          title:{unit:'research',step:'nextest hana'}, caller:'research', runner:'', detail:'',
+          about:'Runs the selected tests', machine:'natedev', started_at:fixtureTime-600, used:2.1, reserved:9.6,
+          counted:11.7, targets:['natedev'],
+          verify:{verb:'test',step:'nextest',total:1,position:1,
+            call:'verify test hana --filter screen_population --manifest-path crates/render_pipeline/Cargo.toml'},
+          progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
+          run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
+            path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
+          program_memory:programMemory};
+        servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+        try {
+          for (const width of [1440, 390]) {
+            const capture = runningTipProof && width === 1440;
+            await call('Emulation.setDeviceMetricsOverride',{width,height:capture ? 1600 : 1400,deviceScaleFactor:1,mobile:false});
+            await navigate('memory_live.html');
+            const layout = await evaluate(`(() => {
+              const bounds = element => element.getBoundingClientRect();
+              const row = document.querySelector('tr[data-tip="${key}"]');
+              const chartRow = document.querySelector('.wrow[data-tip="${key}"]');
+              document.querySelector('.legend-box').open = false;
+              fitLabels();
+              scrollBy(0, bounds(row).top - 120);
+              const rowBox = bounds(row), chartBox = bounds(chartRow);
+              showTip('${key}', chartBox.left + 200, rowBox.bottom + 8);
+              const tooltip = document.querySelector('#tip'), tipBox = bounds(tooltip);
+              const card = tooltip.firstElementChild;
+              const labels = [...card.querySelectorAll(':scope > dt')];
+              const titleRange = document.createRange();
+              const wrapped = [...labels, card.querySelector(':scope > dd.title')].filter(cell => {
+                titleRange.selectNodeContents(cell);
+                return titleRange.getBoundingClientRect().height > parseFloat(getComputedStyle(cell).lineHeight);
+              }).map(cell => cell.textContent);
+              const split = labels.flatMap(label => {
+                const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                for (let node; (node = walker.nextNode());) {
+                  for (const word of node.data.matchAll(/\\S+/g)) {
+                    range.setStart(node, word.index);
+                    range.setEnd(node, word.index + word[0].length);
+                    if (range.getClientRects().length > 1) return [word[0]];
+                  }
+                }
+                return [];
+              });
+              const fitsValue = selector => {
+                const cell = card.querySelector(selector);
+                return cell.scrollWidth <= cell.clientWidth + 1 && bounds(cell).right <= tipBox.right + 1;
+              };
+              const left = Math.floor(Math.min(tipBox.left, rowBox.left, chartBox.left));
+              const top = Math.floor(Math.min(tipBox.top, rowBox.top, chartBox.top));
+              return {width:${width}, tooltip:[tipBox.width,tipBox.height], labelWidth:bounds(labels[0]).width, split, wrapped,
+                tracks:getComputedStyle(card).gridTemplateColumns,
+                belowRow:tipBox.top >= Math.max(rowBox.bottom,chartBox.bottom),
+                fits:tipBox.left >= 0 && tipBox.right <= document.documentElement.clientWidth &&
+                  tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
+                  fitsValue('dd.folder') && fitsValue('dd.call'),
+                charts:card.querySelectorAll('.program-memory svg').length,
+                chartEdges:(() => {
+                  const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
+                  return [...card.querySelectorAll(':scope > dd.program-memory, .program-phase svg')]
+                    .filter(part => Math.abs(bounds(part).right - right) > 1).map(part => part.className.baseVal ?? part.className);
+                })(),
+                chartScale:[...card.querySelectorAll('.program-phase svg')]
+                  .map(svg => Number((bounds(svg).width / svg.viewBox.baseVal.width).toFixed(3))),
+                clip:{x:left+scrollX,y:top+scrollY,
+                  width:Math.ceil(Math.max(tipBox.right,rowBox.right,chartBox.right))-left,
+                  height:Math.ceil(Math.max(tipBox.bottom,rowBox.bottom,chartBox.bottom))-top,scale:1}};
+            })()`);
+            if (runningTipProof) console.log(JSON.stringify(layout));
+            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
+              'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            if (width === 1440) {
+              assert.deepEqual(layout.wrapped, [], 'The desktop tooltip must use one line for each label and the title.');
+              assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
+            }
+            if (capture) {
+              assert.ok(layout.belowRow, 'The tooltip covers the running row in the screenshot.');
+              const shot = await call('Page.captureScreenshot',
+                {format:'png',captureBeyondViewport:true,clip:layout.clip});
+              await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
+            }
+          }
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:720,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const short = await evaluate(`(() => {
+            const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+            showTip('${key}', row.left + 200, row.bottom + 8);
+            const tooltip = document.querySelector('#tip'), card = tooltip.firstElementChild;
+            return {cardClipped:card.scrollHeight > card.clientHeight + 1,
+              tipScrolls:tooltip.scrollHeight > tooltip.clientHeight + 1,
+              fits:tooltip.getBoundingClientRect().bottom <= document.documentElement.clientHeight};
+          })()`);
+          assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
+            'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
+        } finally {
+          servedReading = base;
+          await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
+        }
       }
 
       async function checkHeadcounts(navigate, evaluate, call) {

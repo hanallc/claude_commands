@@ -1066,6 +1066,38 @@ class PlacementStatusTests(unittest.TestCase):
                             "--attempt", granted.assignment.attempt]), 1)
                     self.assertEqual(output.getvalue().split("\t")[0], "closed")
 
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, assignment_for, confirm_scaler_absent, consume_permission, publish_candidate,
+            scaler_gate_request, scaler_launch,
+        )
+        provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=mock.Mock())
+        with (self.subTest(ending="aws-cancelled"), PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(service, "scaler_provider", return_value=provider)):
+            request = scaler_gate_request(fixture)
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, folder = scaler_launch(fixture, request, assignment)
+            self.assertIsInstance(fixture.server.handle_request(consume_permission(
+                "aws-launch", assignment, binding.claim))[0], wire.FirstAuthorization)
+            cancel = wire.CancelPlacement("aws-cancel", request.episode, request.owner, "caller cancelled")
+            pending, = fixture.server.handle_request(cancel)
+            # The consumed AWS claim stays open until the provider settlement closes it.
+            assert isinstance(pending, wire.DispatchStatus), pending
+            self.assertEqual((pending.state, pending.reason), (placement.CurrentAssignment(), service.AWS_CANCEL_PENDING))
+            status = self.read_only_status(fixture, assignment)
+            assert isinstance(status, status_wire.KnownPlacementStatus)
+            self.assertEqual(status.state, placement.CurrentAssignment())
+            confirm_scaler_absent(binding, folder, fixture.clock.now())
+            worker = fixture.server.host_targets.get(("scaler", assignment.destination.target))
+            assert isinstance(worker, ManualEvidenceWorker), worker
+            _ = worker.probe_next()
+            _ = fixture.run_pass()
+            status = self.read_only_status(fixture, assignment)
+            assert isinstance(status, status_wire.KnownPlacementStatus)
+            self.assertIsInstance(status.state, placement.ClosedAssignment)
+            self.assertEqual(fixture.server.handle_request(cancel), [wire.Ok()])
+
     def test_released_mac_claim_answers_closed_from_cached_evidence(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
         from scripts.build_queue.placement_test_support import (
@@ -5373,6 +5405,7 @@ class PlacementRestartTests(unittest.TestCase):
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, placement_request, publish_candidate, assignment_for, adopt_assignment, consume_permission,
         )
+        from scripts.mac_test.claim_state import RepositoryScope
 
         for version in (1, 2):
             with self.subTest(version=version), PlacementFixture() as fixture:
@@ -5392,9 +5425,10 @@ class PlacementRestartTests(unittest.TestCase):
                     reply, = fixture.connect(message).replies()
                     self.assertIsInstance(reply, wire.Wait)
                 pending = placement_request(fixture, since=fixture.clock.now() - 25)
-                consumed = placement_request(fixture, since=fixture.clock.now() - 10)
+                consumed = placement_request(fixture, since=fixture.clock.now() - 10, scope=RepositoryScope("other"))
                 _ = publish_candidate(fixture, pending)
                 pending_assignment = assignment_for(fixture, pending)
+                _ = publish_candidate(fixture, consumed)
                 consumed_assignment = assignment_for(fixture, consumed)
                 claim = adopt_assignment(fixture, consumed, consumed_assignment)
                 consume = consume_permission("first-consumption", consumed_assignment, claim)

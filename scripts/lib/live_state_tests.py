@@ -144,7 +144,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/build_queue/test_queue_place.py", Access.PROCESS, Effect.READ,
                 "Read the cgroup of the wrapper that reports its PID at the fixture barrier.", (
-        (1687, "test_holder_death_before_scope_publication_prevents_program_execution",
+        (1697, "test_holder_death_before_scope_publication_prevents_program_execution",
          'cgroup = Path(f"/proc/{wrapper_pid}/cgroup").read_text()'),
     )),
     *kept_sites("scripts/build_targets/test_mac_linux.py", Access.CONFIG, Effect.READ,

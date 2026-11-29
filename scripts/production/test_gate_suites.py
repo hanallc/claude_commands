@@ -206,7 +206,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 mock.patch.object(os, "wait4", return_value=(process.pid, signal.SIGTERM, resource.getrusage(resource.RUSAGE_SELF))), \
                 contextlib.redirect_stdout(io.StringIO()):
             report = gate.stop_at_time_limit([job], [failed], 10, 12)
-        self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL)])
+        self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL), (process.pid, 0)])
         self.assertIn("limit 2 s; elapsed 3.000 s; running modules: hooks/test_busy.py", report)
         self.assertIn("message/test_red.py", report)
         self.assertIn("Traceback (most recent call last):\nAssertionError: fixture failure", report)
@@ -1135,10 +1135,9 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
     def test_modules_run_the_checkout_runner_and_import_from_the_checkout(self) -> None:
         runner = install_test_runner(self.checkout)
         marker = self.state / "checkout-runner"
-        self.write(runner, runner.read_text().replace(
-            'if __name__ == "__main__":',
-            f'Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n\n'
-            + 'if __name__ == "__main__":'))
+        # The runner's last main block runs after its imports, so the marker can use Path.
+        head, entry, tail = runner.read_text().rpartition('if __name__ == "__main__":')
+        self.write(runner, head + f'Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n\n' + entry + tail)
         self.write(self.checkout / "checkout_identity.py", 'VALUE = "tested checkout"\n')
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + '''
     def test_imports_use_the_checkout(self):

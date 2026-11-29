@@ -19,6 +19,7 @@ import os
 import py_compile
 from pathlib import Path
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -28,7 +29,7 @@ from textwrap import dedent
 import time
 from collections.abc import Generator, Sequence
 from typing import cast, final, override
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
@@ -43,7 +44,7 @@ from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
 )
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.process_start import Gone
+from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
@@ -1522,22 +1523,188 @@ class GateRecoveryTests(MergeGateFixture):
         ready = self.state / "module-held"
         with mock.patch.dict(os.environ, self.environment):
             records = gate.gate_run_directory(self.checkout)
-        command = [*self.gate_command(), "--tests-only", "--repo", str(self.checkout),
-                   "--module", "hooks/test_first.py"]
-        with subprocess.Popen(command, cwd=self.root, env=self.environment, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            try:
-                wait_until(lambda: ready.exists() or process.poll() is not None, self.state, processes=(process,))
-                self.assertTrue(ready.is_file())
-                self.assertEqual(len(list(records.glob(f"{process.pid}-*.json"))), 1)
-                process.send_signal(signal.SIGTERM)
-                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
-                self.assertEqual(list(records.glob("*.json")), [])
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        member_file = self.state / "child-pid"
+        member_pidfd_opened = self.state / "member-pidfd-opened"
+        member_leader_ended = self.state / "member-leader-ended"
+        confirming = self.state / "confirming-member"
+        confirmed = self.state / "member-ended"
+        cases = ("normal", "leader wait")
+        if sys.platform == "linux":
+            cases += ("live member", "live thread")
+        for case in cases:
+            with self.subTest(case=case):
+                ready.unlink(missing_ok=True)
+                member_pidfd_opened.unlink(missing_ok=True)
+                member_leader_ended.unlink(missing_ok=True)
+                confirming.unlink(missing_ok=True)
+                confirmed.unlink(missing_ok=True)
+                environment = self.environment
+                preamble = ""
+                if case == "leader wait":
+                    preamble = dedent('''\
+                        from dataclasses import replace
+                        import resource
+
+                        state = Path(os.environ["GATE_TEST_STATE"])
+                        wait4 = os.wait4
+                        send = gate.signal_gate_group
+                        reap = gate.reap_stopped_gate_jobs
+                        config = gate.admission_records.read_memory_config()
+                        leader = None
+
+                        def stop_group(group, number):
+                            global leader
+                            if number == signal.SIGTERM:
+                                leader = group
+                                (state / "stalled-leader").write_text(str(group))
+                            send(group, number)
+
+                        def wait_for_leader(pid, options):
+                            if pid != leader:
+                                return wait4(pid, options)
+                            assert options == os.WNOHANG
+                            return 0, 0, resource.getrusage(resource.RUSAGE_CHILDREN)
+
+                        def reap_with_stalled_leader(jobs):
+                            try:
+                                reap(jobs)
+                            except gate.GateRefused as error:
+                                (state / "stalled-leader-refusal").write_text(str(error))
+                                raise
+
+                        gate.os.wait4 = wait_for_leader
+                        gate.signal_gate_group = stop_group
+                        gate.reap_stopped_gate_jobs = reap_with_stalled_leader
+                        gate.admission_records.read_memory_config = lambda **options: replace(config, program_stop_seconds=0.1)
+                    ''')
+                elif case in ("live member", "live thread"):
+                    # The normal module supervisor reaps the child before the leader exits.
+                    runner = self.bin / "module-with-live-member"
+                    self.write(runner, f"#!{sys.executable}\n" + dedent(f'''\
+                        import ctypes
+                        import os
+                        from pathlib import Path
+                        import signal
+                        import sys
+                        import threading
+                        import time
+
+                        sys.path.insert(0, os.environ["GATE_TEST_REPO"])
+                        from scripts.direct.wait_for_test_state import wait_for_file
+
+                        state = Path(os.environ["GATE_TEST_STATE"])
+
+                        def announce_member():
+                            (state / "child-pid").write_text(str(os.getpid()))
+                            staging = state / "module-held.tmp"
+                            staging.write_text(str(os.getpgrp()))
+                            staging.replace(state / "module-held")
+
+                        if os.fork() == 0:
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                            signal.alarm({TEST_HANG_GUARD_SECS})
+                            announce_member()
+                            if {case == "live thread"}:
+                                wait_for_file(state / "member-pidfd-opened")
+
+                                def run_thread():
+                                    stat = Path("/proc/self/stat")
+                                    while stat.read_bytes().rsplit(b")", 1)[1].split()[0] != b"Z":
+                                        time.sleep(0.01)
+                                    (state / "member-leader-ended").touch()
+                                    signal.pause()
+
+                                threading.Thread(target=run_thread).start()
+                                ctypes.CDLL(None).pthread_exit(None)
+                        signal.alarm({TEST_HANG_GUARD_SECS})
+                        signal.pause()
+                    '''))
+                    runner.chmod(0o700)
+                    environment = {**environment, "GATE_PYTHON": str(runner)}
+                    preamble = dedent('''\
+                        from scripts.direct.wait_for_test_state import wait_until
+                        state = Path(os.environ["GATE_TEST_STATE"])
+                        send = gate.process_group.send_process_group
+                        open_pidfd = os.pidfd_open
+
+                        def send_group(group, number):
+                            if number != signal.SIGKILL or group != int((state / "module-held").read_text()):
+                                send(group, number)
+
+                        def open_member(pid):
+                            descriptor = open_pidfd(pid)
+                            if pid == int((state / "child-pid").read_text()):
+                                (state / "confirming-member").touch()
+                                wait_until(lambda: (state / "member-ended").exists(), state)
+                            return descriptor
+
+                        gate.process_group.send_process_group = send_group
+                        gate.os.pidfd_open = open_member
+                    ''')
+                command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
+                           "--module", "hooks/test_first.py"]
+                with subprocess.Popen(command, cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    try:
+                        wait_until(lambda: ready.exists() or process.poll() is not None, self.state, processes=(process,))
+                        startup_output = ""
+                        if not ready.is_file():
+                            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                            startup_output = output + errors
+                        self.assertTrue(ready.is_file(), startup_output)
+                        self.assertEqual(len(list(records.glob(f"{process.pid}-*.json"))), 1)
+                        if case in ("live member", "live thread"):
+                            member = int(member_file.read_text())
+                            leader = int(ready.read_text())
+                            member_pidfd = process_group.open_descendant_pidfd(member)
+                            try:
+                                self.assertEqual(os.getpgid(member), leader)
+                                if case == "live thread":
+                                    member_pidfd_opened.touch()
+                                    wait_until(lambda: member_leader_ended.exists() or process.poll() is not None,
+                                               self.state, processes=(process,))
+                                    self.assertTrue(member_leader_ended.is_file())
+                                process.send_signal(signal.SIGTERM)
+                                wait_until(lambda: confirming.exists() or process.poll() is not None,
+                                           self.state, processes=(process,))
+                                if not confirming.is_file():
+                                    output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                                    self.fail(f"The gate exited before checking the member.\n{output}{errors}")
+                                self.assertIsInstance(process_start(leader), Gone)
+                                if case == "live thread":
+                                    self.assertIsInstance(process_start(member), Zombie)
+                                    self.assertEqual(select.select([member_pidfd], [], [], 0)[0], [])
+                                else:
+                                    self.assertIsInstance(process_start(member), Started)
+                                path, = records.glob(f"{process.pid}-*.json")
+                                saved = cast(dict[str, object], json.loads(path.read_text()))
+                                self.assertIn(str(leader), cast(dict[str, str], saved["groups"]))
+                                signal.pidfd_send_signal(member_pidfd, signal.SIGKILL)
+                                self.assertTrue(select.select([member_pidfd], [], [], TEST_HANG_GUARD_SECS)[0])
+                                confirmed.touch()
+                            finally:
+                                try:
+                                    with suppress(ProcessLookupError):
+                                        signal.pidfd_send_signal(member_pidfd, signal.SIGKILL)
+                                finally:
+                                    os.close(member_pidfd)
+                        else:
+                            process.send_signal(signal.SIGTERM)
+                        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
+                        if case == "leader wait":
+                            leader = (self.state / "stalled-leader").read_text()
+                            self.assertIn("module leaders did not stop", (self.state / "stalled-leader-refusal").read_text())
+                            path, = records.glob(f"{process.pid}-*.json")
+                            saved = cast(dict[str, object], json.loads(path.read_text()))
+                            self.assertIn(leader, cast(dict[str, str], saved["groups"]))
+                            path.unlink()
+                        else:
+                            self.assertEqual(list(records.glob("*.json")), [])
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_recovery_reports_every_refusal_in_its_own_directory(self) -> None:
         directory = self.root / "recovery"
