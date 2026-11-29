@@ -1629,7 +1629,7 @@ class ChangePageTests(unittest.TestCase):
                       change_page.FailedDelivery(old, self.page.review_list, 'C1', 'old error'))
         self.assertEqual(status.failed_delivery(self.page, 'C1'), failed)
 
-    def test_queued_and_unconfirmed_sends_finish_without_an_alert(self) -> None:
+    def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
@@ -1639,16 +1639,33 @@ class ChangePageTests(unittest.TestCase):
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(subprocess, "run", return_value=result) as run):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture")
-                    self.assertEqual(failures, [])
-                    run.assert_called_once()
+                    self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
+                        runner.id, "The sender has not confirmed delivery.")])
+                    self.assertEqual(run.call_count, 3)
                     run.reset_mock()
                     attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
                     delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt,
                                                           (runner.id,))
                     change_page.deliver(delivery, status)
-                    run.assert_called_once()
+                    self.assertEqual(run.call_count, 3)
                 self.assert_record_cleared()
-                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
+                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
+
+    def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
+                       send_result.OutcomeHeader("skipped", "key 'review:fixture' is already held for page-owner", "")):
+            with self.subTest(outcome=header.outcome):
+                kept = send_result.ConfirmedSendOutcome(header)
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
+                    failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
+                                                             key="review:fixture")
+                self.assertEqual(failures, [change_page.UnconfirmedDeliveryFailure(
+                    runner.id, "The review hold kept the message.")])
+                self.assertEqual(transport.call_count, 2)
+                self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
 
     def test_server_start_delivers_a_legacy_pending_verdict_without_page_context(self) -> None:
         self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
@@ -2555,8 +2572,9 @@ class ChangePageTests(unittest.TestCase):
             "recipient": showrunner.id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}]
         status.write_closeout(path, fields)
 
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, purpose: str) -> None:
             self.assertEqual(key, "review:fixture-alert")
+            self.assertEqual(purpose, "alert")
             with (self.root / ".review-link-delivery.lock").open("a", encoding="utf-8") as contender:
                 fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 current = status.closeout_fields(self.page, "C1")
@@ -3868,12 +3886,14 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
-        skipped = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", "Already received.", ""))
+        skipped = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+            "skipped", "postmaster confirmed delivery of entry fixture", ""))
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(unrouted_alert, "message_outcome", return_value=(pending, pending.header.detail)) as transport):
             change_page.deliver(delivery, status)
             self.assertEqual(transport.call_count, 3 * len(delivery.recipients))
             sends = transport.call_args_list.copy()
+            self.assertTrue(all("--urgent" in call.args for call in sends))
             question = status.slots(delivery.page, delivery.row).question
             assert isinstance(question, change_page.OpenQuestion)
             self.assertIsInstance(question.delivery, change_page.DeliveryIntent)

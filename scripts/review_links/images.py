@@ -560,7 +560,7 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
         settings = conf.read("review_links")
         failures = change_page.send_with_retries(
             SENDER, remaining, attempt["message"], settings.whole("delivery_tries"),
-            settings.number("delivery_pause_seconds"), key=key, confirm=True)
+            settings.number("delivery_pause_seconds"), key=key)
     failed = {failure.recipient for failure in failures}
     with file_lock.exclusive(lock):
         current = image_store.read_answers(directory, identity)
