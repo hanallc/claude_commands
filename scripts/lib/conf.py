@@ -601,7 +601,25 @@ def _git(folder: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(["git", *arguments], 1, "", str(error))
 
 
+def _may_be_in_checkout(folder: Path) -> bool:
+    """Git finds a checkout only from a `.git` folder or file at the folder or above it.
+
+    A folder with no `.git` above it gets the same answer as git without a git start.
+    GIT_DIR and GIT_WORK_TREE name a checkout from anywhere, so git answers for them.
+    """
+    if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
+        return True
+    try:
+        # Git reads the physical path after it changes into the folder, so both forms are checked.
+        paths = {folder.absolute(), folder.resolve()}
+    except (OSError, RuntimeError):
+        return True
+    return any(os.path.lexists(parent / ".git") for path in paths for parent in (path, *path.parents))
+
+
 def _committed_files(source: Path) -> Iterator[str]:
+    if not _may_be_in_checkout(source.parent):
+        return
     root = _git(source.parent, "rev-parse", "--show-toplevel")
     if root.returncode:
         return
