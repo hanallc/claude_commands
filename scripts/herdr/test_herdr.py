@@ -8305,6 +8305,7 @@ class LayoutHerdr(herdr.Herdr):
         self.commands: list[tuple[str, ...]] = []
         self.focused_pane: str = ""
         self.focused_workspace: str = ""
+        self.processes: set[tuple[Path, int]] = set()
 
     @override
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
@@ -8368,7 +8369,11 @@ class LayoutHerdr(herdr.Herdr):
                 pane = next(tab for tab in self.tabs if tab["pane_id"] == arguments[-1])
                 if "session_id" in pane and "HERDR_PROC" in os.environ:
                     pid = 992000 + self.tabs.index(pane)
-                    fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                    # The facts of this pid never change, and each write rescans every fixture process.
+                    proc = Path(os.environ["HERDR_PROC"])
+                    if (proc, pid) not in self.processes or not (proc / str(pid) / "stat").exists():
+                        fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                        self.processes.add((proc, pid))
                     registry = sessions.sessions_dir() / f"{pid}.json"
                     registry.parent.mkdir(parents=True, exist_ok=True)
                     _ = registry.write_text(json.dumps({"pid": pid, "procStart": "1", "name": pane["label"],
