@@ -6250,10 +6250,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
-            queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
             enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                             else transport_message.key), result.detail, started,
-                    recipient=attempt_recipient, order=order, membership=membership, mailbox=queue_mailbox)
+                    recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
         elif isinstance(route, PaneWorkerRecipient):
             worker_message = transport_message if batch_only else message
             review_text = agent_text(transport_message) if transport_message.review_batch and not batch_only else ""
@@ -6284,8 +6283,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return Result("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
-                if transport_message.review_batch:
-                    queue_recipient = conversation_recipient(queue_recipient)
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
                                          key=(None if transport_message.review_batch and not transport_message.once_per_key
                                               else delivery_message.key))
@@ -6307,11 +6304,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
-                queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
                 enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                                 else transport_message.key), result.detail, started,
                         recipient=attempt_recipient, order=order,
-                        membership=membership, mailbox=queue_mailbox, generation=plan.generation)
+                        membership=membership, mailbox=plan.recipient, generation=plan.generation)
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)
             else:
