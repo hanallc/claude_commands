@@ -3218,7 +3218,7 @@ def staff_named(name: str, membership: staff.StaffSnapshot) -> staff.StaffRow | 
 
 def _conversation_staff_owner(conversation: str, membership: staff.StaffSnapshot) -> staff.StaffRow | None:
     return membership.by_current_session(conversation) or next(
-        (row for row in membership.rows if row.awaits_legacy_removal and row.current_session == conversation), None)
+        (row for row in membership.retired_producers if row.current_session == conversation), None)
 
 
 def _checked_staff_recipient(target: str, member: staff.StaffRow | None
@@ -3329,7 +3329,7 @@ def _staff_recipient_match(
         if retired_id is not None:
             return _checked_staff_recipient(target, retired_id)
         if include_retired_names:
-            match_names(tuple(row for row in membership.rows if row.awaits_legacy_removal))
+            match_names(membership.retired_producers)
     foreign_workers_only = False
     if "/" not in normalized and matches and all(row.kind == "worker" for row in matches.values()):
         sender = _sender_staff_row(membership)

@@ -432,12 +432,9 @@ def _split_card(title: str, name: str, default: str, columns: tuple[tuple[str, s
             f'<tbody>{"".join(rows)}</tbody></table></div>{after}</section>')
 
 
-def _cell(content: str, css: str = "left") -> str:
-    return f'<td class="{css}">{content}</td>'
-
-
-def _timestamp(value: datetime | accounts.StatusUnavailable | None) -> float | None:
-    return value.timestamp() if isinstance(value, datetime) else None
+def _cell(content: str, css: str = "left", *, title: str = "") -> str:
+    tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
+    return f'<td class="{css}"{tooltip}>{content}</td>'
 
 
 def _forecast_dash(reason: str) -> str:
@@ -493,10 +490,67 @@ def _pair_tint(colors: Mapping[str, str]) -> str:
     return f' style="background:color-mix(in srgb,{color.css} {PAIR_TINT_PERCENT}%,transparent)"'
 
 
+
+
+def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zone: tzinfo) -> str:
+    def stamp(at: datetime) -> str:
+        return at.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
+
+    if isinstance(rate, run_out.WholeWindowRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"Whole last hour: readings from {start} to {end}."
+    if isinstance(rate, run_out.CreditUsageRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"Credit readings from {start} to {end}."
+    if isinstance(rate, run_out.PartialWindowRate):
+        minutes = rate.usage.duration.total_seconds() / 60
+        detail = f"Partial data: {round(minutes)} min of readings since {stamp(rate.since)}"
+        if isinstance(rate.prior, run_out.LastKnownRate):
+            sources = [f"{source.points_per_hour:.1f}%/hour from {source.role} on {source.account.label}"
+                       for source in rate.prior.sources]
+            detail += f", mixed with last known good {_joined(sources)}"
+        return detail + "."
+    if isinstance(rate, run_out.LastKnownRate):
+        sources = [f"{source.role} used {source.points_per_hour:.1f}%/hour on {source.account.label} until {stamp(source.until)}"
+                   for source in rate.sources]
+        return f"Last known good: {'. '.join(sources)}."
+    return ""
+
+
+def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, *, title: str = "") -> str:
+    if isinstance(run_out_time, run_out.RunOutAt):
+        empty = run_out_time.at
+        label = empty.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
+        tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
+        return f'<time datetime="{empty.isoformat()}"{tooltip}>{label}</time>'
+    reasons = {
+        run_out.RunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
+        run_out.RunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
+        run_out.RunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
+        run_out.RunOutWithoutTime.NO_CREDIT_BALANCE: "No current credit balance is available.",
+        run_out.RunOutWithoutTime.UNLIMITED_CREDITS: "Credits have no limit.",
+        run_out.RunOutWithoutTime.CREDITS_EMPTY: "The paid credits are used up.",
+        run_out.RunOutWithoutTime.BEYOND_CALENDAR: "The forecast is beyond the supported calendar range.",
+    }
+    return _forecast_dash(reasons[run_out_time])
+
+
+def _current_credits(row: accounts.StatusRow) -> run_out.CurrentCreditBalance:
+    if row.credits == "unlimited":
+        return run_out.UnlimitedCreditBalance()
+    if isinstance(row.credits, (int, float)) and isinstance(row.credit_read_at, datetime):
+        return run_out.CreditReading(row.credit_read_at, row.credits)
+    return run_out.CreditBalanceUnavailable()
+
+
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
-                    colors: Mapping[str, str]) -> str:
-    histories = run_out.read_readings(run_out.READINGS_LOG)
+                    colors: Mapping[str, str],
+                    role_arrivals: Sequence[run_out.RoleArrival]) -> str:
+    settings = conf.read("accounts")
+    now = reading.checked_at
+    rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
+                                                         role_arrivals=role_arrivals)
     rows: list[str] = []
     values: list[SortValues] = []
     labels_in_row_order: list[str] = []
@@ -513,27 +567,36 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         left = _spans(cells["left"])
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
-        reset = row.resets_at if isinstance(row.resets_at, datetime) else None
-        forecast = (quota_alert.weekly_forecast(histories.get(label, []), reading.checked_at, reset,
-                    current=run_out.Reading(row.read_at, 100 - row.weekly_left_percent))
-                    if isinstance(row.read_at, datetime) and isinstance(row.weekly_left_percent, (int, float)) else None)
-        rate = forecast.used_per_hour if forecast else None
-        empty = forecast.empty_at if forecast else None
-        no_rate = _forecast_dash("No usage rate is available.")
-        if empty is not None:
-            empty_text = f'<time datetime="{empty.isoformat()}">{empty.astimezone(reading.zone):{quota_alert.WEEKLY_EMPTY_FORMAT}}</time>'
-        elif forecast is None:
-            empty_text = no_rate
-        elif forecast.lasts_to_deadline:
-            empty_text = _forecast_dash("Quota lasts until the weekly reset.")
-        elif reset is None:
-            empty_text = _forecast_dash("The weekly reset time is unavailable.")
+        current, reset = accounts.weekly_rate_reading(row)
+        empty_title = ""
+        if (row.use_credits and row.weekly_left_percent == 0
+                and run_out.is_current_weekly_reading(current, now, reset)):
+            credit = run_out.credit_forecast(rate_inputs.history.credits.get(label, []), _current_credits(row),
+                                           now, lookback=rate_inputs.lookback)
+            forecast, empty = credit.rate, credit.empty
+            rate = forecast.credits_per_hour if isinstance(forecast, run_out.CreditUsageRate) else None
+            rate_unit = " credits"
+            until_reset = "paid credits last"
         else:
-            empty_text = _forecast_dash("The estimated run-out time has passed.")
+            forecast = accounts.account_usage_rate(label, now, account_config=settings, inputs=rate_inputs)
+            empty = run_out.weekly_run_out(forecast, reset, current, now)
+            rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
+            rate_unit = "%"
+            until_reset = "quota lasts"
+        if isinstance(empty, run_out.RunOutAt):
+            if not isinstance(reset, datetime):
+                empty_title = "The weekly reset time is unavailable."
+            elif empty.at >= reset:
+                empty_title = f"At this rate, {until_reset} until the weekly reset."
+        empty_text = _empty_cell(empty, reading.zone, title=empty_title)
+        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
+        rate_title = _usage_rate_title(forecast, reading.zone)
         account_values: SortValues = {
             "account": label.casefold(),
             "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
-            "used / hour": rate, "empty at": _timestamp(empty), "resets": _timestamp(reset),
+            "used / hour": rate,
+            "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
+            "resets": reset.timestamp() if isinstance(reset, datetime) else None,
             "credits": float("inf") if row.credits == "unlimited" else
             row.credits if isinstance(row.credits, (int, float)) else None,
             "enabled": 1 if row.use_credits else None,
@@ -546,7 +609,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{_spans(cells["label"])}</td>'
             + _cell(_swatch(cells["label"])) + _cell(left, "right")
-            + _cell(f"{rate:.1f}%" if rate is not None else no_rate, "right") + _cell(empty_text)
+            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
         )
         account_end = (_cell(_spans(cells["resets"]), "right") + _cell(_spans(cells["credits"]), "right")
                        + _cell(_spans(cells["enabled"])))
@@ -752,7 +815,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                        descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING,))
 
 
-def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None) -> str:
+def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None, *,
+          role_arrivals: Sequence[run_out.RoleArrival] = ()) -> str:
     """Render the account facts, roles, and problems from the same reading."""
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
@@ -771,7 +835,7 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
     selected = {row.label: row.selected_roles for row in reading.rows}
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
-    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors)
+    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples))
 
 
@@ -866,14 +930,16 @@ def tokens_board(reading: accounts.StatusReading) -> str:
 
 def page() -> bytes:
     """Read the stored accounts status, then render the page."""
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True)
+    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
         reading = replace(reading, notes=(*reading.notes, str(error)))
         alerts = {}
-    body = board(reading, alerts) + models_board(reading) + tokens_board(reading)
+    history = accounts.read_role_move_history()
+    arrivals = accounts.read_role_arrivals(history, reading.checked_at)
+    body = board(reading, alerts, role_arrivals=arrivals) + models_board(reading) + tokens_board(reading)
     refresh_seconds = conf.read("review_links").number("page_refresh_seconds")
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'

@@ -714,6 +714,7 @@ _resume_names: ContextVar[LaunchNames | LaunchNamesNotRead] = ContextVar("resume
 _NO_SOURCE_ACCOUNTS: Mapping[str, str] = MappingProxyType({})
 _detached_moves: ContextVar[bool] = ContextVar("detached_moves", default=False)
 _move_resume: ContextVar[bool] = ContextVar("move_resume", default=False)
+_report_move_failure: ContextVar[bool] = ContextVar("report_move_failure", default=True)
 # A user command checks a held row again after this time. A poll is necessary: flock has no timeout, and the
 # wait also watches the restart activity lock.
 _ROW_POLL_SECONDS = 0.2
@@ -832,6 +833,7 @@ class MoveBatch:
     user_command: bool = False
     claimed: set[str] = field(default_factory=set)
     started: float = 0.0
+    recovering: set[str] = field(default_factory=set)
 
 
 _NEW_MOVE_REQUEST = NewMoveRequest()
@@ -1705,7 +1707,7 @@ def _resume(session: str, *, why: str = "resumed by name", to: str | None = None
 def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | None, requester: str,
                        keep_workers: bool, client: herdr.Herdr | herdr.LaunchClientSource) -> ResumeResult:
     record = names.tab_record
-    retired = next((row for row in record.rows if row.awaits_legacy_removal and session in (row.name, row.id, row.current_session)), None)
+    retired = next((row for row in record.retired_producers if session in (row.name, row.id, row.current_session)), None)
     if retired is not None:
         return ResumeFailed(session, f"{retired.name}: old retirement record. Use agents retire {retired.id} to remove the record.")
     member = record.by_member_reference(session)
@@ -2309,6 +2311,9 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
                 why: str = "", failure: str = "", generation: str = "") -> str:
     """Build one actionable outcome for the showrunner, user push and stay log."""
     from scripts.production import showrunners, staff_sources
+    if not _report_move_failure.get():
+        # A move reports a unit's failed start once, after its row lock closes.
+        return failure or f"{identity} stopped {elapsed:.1f} s after its move to {account}"
     from scripts.accounts import unit_watchdog
 
     try:
@@ -2328,7 +2333,7 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
     notice = None
     if not _move_resume.get() and environment.get(PROBE_ENV) != "1":
         unique = bool(session_name) and len(pane_launch.named_references(session_name, record, entries)) == 1
-        reserved = any(row.awaits_legacy_removal and session_name == row.name for row in record.rows)
+        reserved = any(session_name == row.name for row in record.retired_producers)
         reference = session_name if unique and not reserved else identity
         notice = unit_watchdog.RestartFailureNotice(account=account, generation=generation,
                                                     session=session_name, reference=reference)
@@ -2450,6 +2455,37 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
         return result
     finally:
         _move_resume.reset(token)
+
+
+_NO_RESTART_PROOF = "the move cannot prove that it can start the unit again"
+
+
+def _unit_restart_refusals(plans: Mapping[str, MoveStopTarget], record: StaffSnapshot) -> dict[str, StopFailed]:
+    """Refuse to stop a live unit when the current evidence cannot prove its later absence."""
+    from scripts.production import unit_lookup
+
+    units = {session: (plan, row) for session, plan in plans.items()
+             if isinstance(plan.source, LiveMoveSource)
+             and (row := plan.member.staff_row(record)) is not None and row.kind == "unit"}
+    if not units:
+        return {}
+    try:
+        with herdr.process_action():
+            found = unit_lookup.every_labeled_session()
+    except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+        return {session: StopFailed(plan.identity, f"{_NO_RESTART_PROOF}: {error}")
+                for session, (plan, _row) in units.items()}
+    refusals: dict[str, StopFailed] = {}
+    for session, (plan, row) in units.items():
+        parent = record.parent_of(row)
+        owner = (found.checked_unit(parent.name, row.name) if parent is not None
+                 else unit_lookup.UnknownUnit("the unit has no staff parent"))
+        reason = (found.failures[0] if found.failures else owner.reason
+                  if isinstance(owner, unit_lookup.UnknownUnit) and not isinstance(owner, unit_lookup.NonAgentPaneHolders)
+                  else "")
+        if reason:
+            refusals[session] = StopFailed(plan.identity, f"{_NO_RESTART_PROOF}: {reason}")
+    return refusals
 
 
 def _owns_detached_request(identity: str, request_id: str) -> bool:
@@ -2679,6 +2715,8 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
     names: list[str] = []
     for session, result in batch.results.items():
         if isinstance(result, (ClaudeUp, MoveHandedOff, moves.MoveSuperseded, moves.MoveWaitingForRow)):
+            continue
+        if session in batch.recovering:
             continue
         member = batch.members[session]
         identity = batch.native_sessions.get(session)
@@ -3064,6 +3102,9 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                         role_failures[session] = StopFailed(plan.identity, f"{policy.reason.value}: {policy.detail}")
                     else:
                         worker_policies[row.current_session] = policy
+        role_failures.update(_unit_restart_refusals(
+            {session: plan for session, plan in plans.items() if session not in failures and session not in role_failures},
+            admitted_record))
         for session, failure in role_failures.items():
             attempt = attempts[session]
             if isinstance(attempt.request, MoveRequestNotRecorded):
@@ -3092,12 +3133,21 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
         client = herdr.Herdr(herdr.shared_session())
 
-        def resume_stopped(identity: str) -> ResumeResult:
-            with worker_panes.use_checked_resume_policies(worker_policies):
-                return _resume_move(identity, target, requester, why, began, client)
+        units = {session for session, plan in plans.items()
+                 if (row := plan.member.staff_row(admitted_record)) is not None and row.kind == "unit"}
 
-        resumes = {pool.submit(resume_stopped, result.session_id): (index, result.session_id)
+        def resume_stopped(identity: str, unit: bool) -> ResumeResult:
+            # A unit's failed start is reported after its row lock closes, so the watchdog can restart it.
+            token = _report_move_failure.set(not unit)
+            try:
+                with worker_panes.use_checked_resume_policies(worker_policies):
+                    return _resume_move(identity, target, requester, why, began, client)
+            finally:
+                _report_move_failure.reset(token)
+
+        resumes = {pool.submit(resume_stopped, result.session_id, selected[index] in units): (index, result.session_id)
                    for index, result in enumerate(stopped) if isinstance(result, (Stopped, NotRunning))}
+        down: list[ResumePending] = []
         outcomes: dict[int, ClaudeUp | StopFailed | SessionNotFound | ResumePending] = {}
         for index, result in enumerate(stopped):
             if isinstance(result, (StopFailed, SessionNotFound)):
@@ -3126,6 +3176,12 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             if isinstance(outcome, ClaudeUp):
                 _remove_latest_move(locks[session].identity, batch.request_id)
             locks[session].lock.close()
+            if session in units and isinstance(outcome, ResumePending):
+                batch.recovering.add(session)
+                down.append(outcome)
+    for outcome in down:
+        # The watchdog restarts the unit at once on the group account; a unit that stays down sends one alert.
+        _ = _early_exit(outcome.session_id, "", target, 0.0, requester=requester, why=why, failure=outcome.reason)
     return [outcomes[index] for index in range(len(selected))]
 
 

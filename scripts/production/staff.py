@@ -25,7 +25,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import cached_property
 from importlib import import_module
 from pathlib import Path
@@ -505,10 +505,36 @@ class NoRun:
 
 
 @dataclass(frozen=True)
+class RetiredProducer:
+    """Read the saved profile of a legacy retired producer."""
+
+    profile: str
+
+
+PriorityRevision = NewType("PriorityRevision", str)
+
+
+class LegacyTopPriority(StrEnum):
+    UNVERSIONED = "legacy"
+
+
+def read_priority_revision(value: object) -> PriorityRevision | LegacyTopPriority:
+    if value == LegacyTopPriority.UNVERSIONED:
+        return LegacyTopPriority.UNVERSIONED
+    if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value):
+        return PriorityRevision(value)
+    raise StaffRefused("invalid top priority revision")
+
+
+@dataclass(frozen=True)
 class TopItem:
     """The List item number that a producer names as its top priority."""
 
     number: int
+    revision: PriorityRevision | LegacyTopPriority = LegacyTopPriority.UNVERSIONED
+
+    def next_assignment(self) -> TopItem:
+        return TopItem(self.number, PriorityRevision(uuid4().hex))
 
 
 @dataclass(frozen=True)
@@ -530,6 +556,34 @@ class NotAClone:
 
 
 @dataclass(frozen=True)
+class PriorityRequestKey:
+    """Identify one priority request with the key of its words delivery."""
+
+    value: str = field(repr=False)
+
+    @classmethod
+    def read(cls, value: object) -> PriorityRequestKey:
+        if not isinstance(value, str) or re.fullmatch(r"review:[0-9a-f]{64}", value) is None:
+            raise StaffRefused("invalid priority request key")
+        return cls(value)
+
+
+class PriorityRequestOutcome(StrEnum):
+    SAVED = "saved"
+    NOT_SAVED = "not_saved"
+
+
+@dataclass(frozen=True)
+class ApplyPriorityRequest:
+    producer: StaffId
+    item: TopItem
+
+
+class RefuseUnappliedPriority(Enum):
+    REQUEST = "refuse an unapplied priority request"
+
+
+@dataclass(frozen=True)
 class StaffRow:
     id: StaffId
     kind: Kind
@@ -547,6 +601,7 @@ class StaffRow:
     launch_folder: SessionLaunchFolder | NoSessionLaunchFolder = field(default_factory=NoSessionLaunchFolder, kw_only=True)
     run: OpenRun | NoRun = field(default_factory=NoRun, kw_only=True)
     unit_type: UnitDetails | NotUnit = field(default_factory=NotUnit, kw_only=True)
+    retirement: RetiredProducer | Active = field(default_factory=Active, kw_only=True)
     top_item: TopItem | NoTopItem = field(default_factory=NoTopItem, kw_only=True)
     resume_pending: ResumePending | NoPendingResume = field(default_factory=NoPendingResume, kw_only=True)
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
@@ -555,7 +610,8 @@ class StaffRow:
     @property
     def awaits_legacy_removal(self) -> bool:
         """Keep an old producer record available for removal."""
-        return self.kind == "producer" and LEGACY_PRODUCER_MARK in self.unknown_fields
+        return self.kind == "producer" and (
+            isinstance(self.retirement, RetiredProducer) or LEGACY_PRODUCER_MARK in self.unknown_fields)
 
     def reports_to(self, identity: StaffId) -> bool:
         return self.parent == ReportsTo(identity)
@@ -590,8 +646,12 @@ class StaffRow:
             value["exited"] = self.exited.to_json()
         if isinstance(self.resume_pending, ResumePending):
             value["resume_pending"] = self.resume_pending.to_json()
+        if isinstance(self.retirement, RetiredProducer):
+            value[LEGACY_PRODUCER_MARK] = self.retirement.profile
         if isinstance(self.top_item, TopItem):
             value["top_item"] = self.top_item.number
+            if self.top_item.revision is not LegacyTopPriority.UNVERSIONED:
+                value["top_item_revision"] = self.top_item.revision
         if isinstance(self.clone_of, ProducerClone):
             value["clone_of"] = self.clone_of.source
         return value
@@ -629,13 +689,22 @@ class StaffRow:
                        if isinstance(role, str) and role in WORKER_ROLES else WorkerRoleUnknown())
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
-        known_fields.update(("top_item", "resume_pending"))
+        known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending"))
+        retirement: RetiredProducer | Active = Active()
+        profile = fields.get(LEGACY_PRODUCER_MARK)
+        if kind == "producer" and isinstance(profile, str) and profile:
+            retirement = RetiredProducer(profile)
+            known_fields.add(LEGACY_PRODUCER_MARK)
         top_item: TopItem | NoTopItem = NoTopItem()
         if "top_item" in fields:
             number = fields["top_item"]
             if kind != "producer" or not isinstance(number, int) or isinstance(number, bool) or number < 1:
                 raise StaffUnreadable("invalid producer top item")
-            top_item = TopItem(number)
+            try:
+                revision = read_priority_revision(fields.get("top_item_revision", LegacyTopPriority.UNVERSIONED))
+            except StaffRefused as error:
+                raise StaffUnreadable(str(error)) from error
+            top_item = TopItem(number, revision)
         clone_of: ProducerClone | NotAClone = NotAClone()
         if "clone_of" in fields:
             source = fields["clone_of"]
@@ -660,7 +729,7 @@ class StaffRow:
         return cls(StaffId(staff_id), kind, name,
                    ReportsTo(StaffId(parent)) if isinstance(parent, str) else StaffRoot(), worktree, doc, current_session=StaffId(current),
                    role=parsed_role, home=parsed_home, launch_folder=launch_folder, unit_type=unit_type,
-                   run=OpenRun(Path(run)) if isinstance(run, str) else NoRun(), top_item=top_item,
+                   run=OpenRun(Path(run)) if isinstance(run, str) else NoRun(), top_item=top_item, retirement=retirement,
                    paused=Paused.from_json(fields["paused"]) if "paused" in fields else Active(),
                    exited=Exited.from_json(fields["exited"]) if "exited" in fields else Active(),
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
@@ -773,8 +842,20 @@ class StaffSnapshot:
     retirement_cleanup: Mapping[StaffId, RetirementCleanupReceipt] = field(
         default_factory=lambda: dict[StaffId, RetirementCleanupReceipt](), kw_only=True)
 
+    retired_producers: tuple[StaffRow, ...] = field(default=(), kw_only=True)
+    priority_request_proofs: Mapping[PriorityRequestKey, PriorityRequestOutcome] = field(
+        default_factory=dict[PriorityRequestKey, PriorityRequestOutcome], kw_only=True, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        retired = tuple(row for row in self.rows if row.awaits_legacy_removal)
+        if retired:
+            object.__setattr__(self, "rows", tuple(row for row in self.rows if not row.awaits_legacy_removal))
+            object.__setattr__(self, "retired_producers", (*self.retired_producers, *retired))
+
     @property
     def all_rows(self) -> tuple[StaffRow, ...]:
+        if self.retired_producers:
+            return tuple(sorted((*self.rows, *self.retired_producers), key=lambda row: row.id))
         return self.rows
 
     def encode(self) -> str:
@@ -800,7 +881,7 @@ class StaffSnapshot:
         return {row.id: row for row in self.rows if not row.awaits_legacy_removal}
 
     def by_id(self, staff_id: StaffId) -> StaffRow | None:
-        return self.rows_by_id.get(staff_id) or next((row for row in self.rows if row.id == staff_id), None)
+        return self.rows_by_id.get(staff_id) or next((row for row in self.retired_producers if row.id == staff_id), None)
 
     def parent_of(self, row: StaffRow) -> StaffRow | None:
         return self.by_id(row.parent.id) if isinstance(row.parent, ReportsTo) else None
@@ -1758,10 +1839,19 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
         if isinstance(decoded, RetiredUnitCopyCleanup) and StaffId(identity) not in decoded.members:
             raise StaffUnreadable("invalid retired unit copy cleanup owner")
         cleanup[StaffId(identity)] = decoded
+    proofs = fields.get("priority_request_proofs", {})
+    if not isinstance(proofs, dict):
+        raise StaffUnreadable("invalid priority request proofs")
+    try:
+        priority_request_proofs = {PriorityRequestKey.read(key): PriorityRequestOutcome(outcome)
+                                   for key, outcome in cast(dict[object, str], proofs).items()}
+    except (StaffRefused, ValueError) as error:
+        raise StaffUnreadable("invalid priority request proofs") from error
     return StaffSnapshot(tuple(rows),
                          tuple(sorted({StaffId(item) for item in cast(list[str], pending)})),
                          tuple(cast(list[str], inputs)), cast(int, fields.get("schema", 2)),
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
+                         priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup)
 
 
@@ -2149,6 +2239,7 @@ def _location_paths(row: StaffRow) -> tuple[Path, ...]:
 
 
 def _store(rows: list[StaffRow], pending: set[StaffId], cleanup: dict[StaffId, RetirementCleanupReceipt],
+           priority_request_proofs: Mapping[PriorityRequestKey, PriorityRequestOutcome],
            *, before_replace: Callable[[], None] | None = None) -> None:
     from scripts.lib import atomic_file
 
@@ -2160,6 +2251,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], cleanup: dict[StaffId, R
         document["pending_retire"] = sorted(pending)
     if cleanup:
         document["retirement_cleanup"] = _retirement_receipts_json(cleanup)
+    if priority_request_proofs:
+        document["priority_request_proofs"] = {key.value: outcome for key, outcome in priority_request_proofs.items()}
     atomic_file.write_text_atomic(_file(), json.dumps(document, indent=2, sort_keys=True) + "\n",
                                   before_replace=before_replace)
     _copy_to_mac()
@@ -2255,8 +2348,9 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
                 raise StaffRefused(f"{identity}: copy cleanup is pending. Run agents retire {reserved[identity]} again.")
 
 
-def _record_transaction(
-        edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt]], _Result],
+def _staff_transaction(
+        edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
+                        dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
         *, before_replace: Callable[[], None] | None = None, report_unchanged: bool = True) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
@@ -2272,7 +2366,8 @@ def _record_transaction(
             proposed = list(original.all_rows)
             pending = set(original.pending_retire)
             cleanup = dict(original.retirement_cleanup)
-            result = edit(proposed, pending, cleanup)
+            proofs = dict(original.priority_request_proofs)
+            result = edit(proposed, pending, cleanup, proofs)
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             if path.resolve() == _default_file().resolve():
@@ -2287,13 +2382,14 @@ def _record_transaction(
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
-                    and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup):
+                    and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
+                    and proofs == original.priority_request_proofs):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:
-                _store(proposed, pending, cleanup, before_replace=before_replace)
+                _store(proposed, pending, cleanup, proofs, before_replace=before_replace)
             return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise
@@ -2301,6 +2397,13 @@ def _record_transaction(
         if isinstance(error, StaffUnreadable):
             raise
         raise StaffUnreadable(f"cannot write staff record: {error}") from error
+
+
+def _record_transaction(
+        edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt]], _Result],
+        *, before_replace: Callable[[], None] | None = None, report_unchanged: bool = True) -> _Result:
+    return _staff_transaction(lambda rows, pending, cleanup, _proofs: edit(rows, pending, cleanup),
+                              before_replace=before_replace, report_unchanged=report_unchanged)
 
 
 def _transaction(edit: Callable[[list[StaffRow]], _Result]) -> _Result:
@@ -2948,20 +3051,70 @@ def _require_stopped(record: StaffSnapshot, identity: StaffId) -> None:
 
 def set_producer_top_item(identity: StaffId, top_item: TopItem) -> StaffRow:
     """Name a producer's top priority List item. The caller checks the item."""
+    return _write_producer_top_item(identity, top_item, clear=False)
+
+
+def clear_producer_top_item(identity: StaffId, top_item: TopItem) -> StaffRow:
+    """Clear the observed priority assignment."""
+    return _write_producer_top_item(identity, top_item, clear=True)
+
+
+def _write_producer_top_item(identity: StaffId, top_item: TopItem, *, clear: bool) -> StaffRow:
     if top_item.number < 1:
         raise StaffRefused("a top item is a List item number from 1")
     if not is_owner():
-        return _remote_row(["set-producer-top-item", identity, f"--number={top_item.number}"])
+        arguments = ["set-producer-top-item", identity, f"--number={top_item.number}"]
+        if clear:
+            arguments.append(f"--clear={top_item.revision}")
+        return _remote_row(arguments)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         if row.kind != "producer" or row.awaits_legacy_removal:
             raise StaffRefused(f"{row.name}: a top item requires an active producer")
-        changed = replace(row, top_item=top_item)
+        if clear:
+            if isinstance(row.top_item, NoTopItem):
+                return row
+            if row.top_item.number != top_item.number:
+                raise StaffRefused(f"{row.name} has a different top priority item")
+            if row.top_item.revision != top_item.revision:
+                raise StaffRefused(f"{row.name}'s top priority changed. Open the item again.")
+        if not clear and isinstance(row.top_item, TopItem) and row.top_item.number == top_item.number:
+            return row
+        changed = replace(row, top_item=NoTopItem() if clear else top_item.next_assignment())
         rows[rows.index(row)] = changed
         return changed
 
     return _transaction(edit)
+
+
+def settle_priority_request(key: PriorityRequestKey,
+                            command: ApplyPriorityRequest | RefuseUnappliedPriority) -> PriorityRequestOutcome:
+    """Read the final proof or write it with the priority change."""
+    if not is_owner():
+        arguments = ["settle-priority-request"]
+        if isinstance(command, ApplyPriorityRequest):
+            arguments += [f"--producer={command.producer}", f"--number={command.item.number}"]
+        result = _remote(arguments, input_text=key.value)
+        if isinstance(result, str) and result in (PriorityRequestOutcome.SAVED, PriorityRequestOutcome.NOT_SAVED):
+            return PriorityRequestOutcome(result)
+        raise StaffUnreadable("invalid priority request outcome")
+
+    def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt],
+             proofs: dict[PriorityRequestKey, PriorityRequestOutcome]) -> PriorityRequestOutcome:
+        existing = proofs.get(key)
+        if existing is not None:
+            return existing
+        outcome = PriorityRequestOutcome.NOT_SAVED
+        if isinstance(command, ApplyPriorityRequest) and command.item.number > 0:
+            row = _row_by_id(rows, command.producer)
+            if row is not None and row.kind == "producer" and not row.awaits_legacy_removal:
+                rows[rows.index(row)] = replace(row, top_item=command.item.next_assignment())
+                outcome = PriorityRequestOutcome.SAVED
+        proofs[key] = outcome
+        return outcome
+
+    return _staff_transaction(edit)
 
 
 def retire(staff_id: StaffId) -> StaffRow | None:
@@ -3670,6 +3823,8 @@ class _Arguments:
     marker: str = ""
     profile: str = ""
     number: str = ""
+    clear: str | None = None
+    producer: str = ""
     hold_record: str = ""
     resume_key: str = ""
     restore_pause: bool = False
@@ -3785,7 +3940,12 @@ def _parser() -> argparse.ArgumentParser:
     producer_top_item = verbs.add_parser("set-producer-top-item", help=argparse.SUPPRESS)
     _ = producer_top_item.add_argument("target")
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
+    _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
+    priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
+    _ = priority_request.add_argument("--producer", default="")
+    _ = priority_request.add_argument("--number", default="")
+    _ = priority_request.add_argument("--json", action="store_true")
     creation = verbs.add_parser("producer-creation", help=argparse.SUPPRESS)
     _ = creation.add_argument("creation_action", choices=("read", "claim", "finish", "read-named"))
     _ = creation.add_argument("--name", required=True)
@@ -3916,7 +4076,11 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")
-        return set_producer_top_item(StaffId(arguments.target), TopItem(int(arguments.number)))
+        identity = StaffId(arguments.target)
+        number = int(arguments.number)
+        if arguments.clear is not None:
+            return clear_producer_top_item(identity, TopItem(number, read_priority_revision(arguments.clear)))
+        return set_producer_top_item(identity, TopItem(number))
     if arguments.verb == "transfer-producer":
         return transfer_producer(StaffId(arguments.target), native_id(arguments.new_id),
                                  SessionHome(Path(arguments.home).absolute()),
@@ -4030,6 +4194,15 @@ def _main(arguments: _Arguments) -> int:
             finish_unit_retirement(StaffId(arguments.target), arguments.cleanup_token,
                                    restart_members=[StaffId(member) for member in arguments.restart_member or ()])
         print("null")
+        return 0
+    if arguments.verb == "settle-priority-request":
+        key = PriorityRequestKey.read(sys.stdin.read())
+        command: ApplyPriorityRequest | RefuseUnappliedPriority = RefuseUnappliedPriority.REQUEST
+        if arguments.producer or arguments.number:
+            if not (_valid_id(arguments.producer) and arguments.number.isascii() and arguments.number.isdecimal()):
+                raise StaffRefused("enter a producer and a List item number")
+            command = ApplyPriorityRequest(StaffId(arguments.producer), TopItem(int(arguments.number)))
+        print(json.dumps(settle_priority_request(key, command)))
         return 0
     if arguments.verb == "worktree-write-lock-status":
         if not is_owner():
