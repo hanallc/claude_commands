@@ -19,10 +19,11 @@ import sys
 import tempfile
 import threading
 import time
-from typing import cast
+from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.lib import build_folders
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.test_times import module_cost, task_cpu
@@ -30,6 +31,40 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 class ModuleCostTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # A test's TMPDIR stands in for the gate root, so each module folder stays in that TMPDIR.
+        _ = self.enterContext(mock.patch.object(build_folders, "configured_gate_root",
+                                                side_effect=build_folders.inherited_temporary_parent))
+
+    def test_a_module_folder_under_a_session_caller_is_a_test_runs_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            session, gate, tree = base / "session", base / "gate", base / "tree"
+            caller = session / "caller"
+            for folder in (caller, gate, tree):
+                folder.mkdir(parents=True)
+            result = base / "test-runs-parent"
+            script = base / "test_runs_parent.py"
+            # The module pops its own session root, so the caller's session root is protected again.
+            _ = script.write_text(
+                "import os, sys\n"
+                + f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+                + "from pathlib import Path\n"
+                + "from scripts.lib import build_folders\n"
+                + f"os.environ['SESSION_TEMP_ROOT'] = {str(session)!r}\n"
+                + f"parent = build_folders.test_runs_parent(Path({str(tree)!r}))\n"
+                + f"_ = Path({str(result)!r}).write_text(str(parent))\n", encoding="utf-8")
+            with (mock.patch.dict(os.environ, {"TMPDIR": str(caller)}),
+                  mock.patch.object(build_folders, "configured_gate_root", return_value=gate),
+                  mock.patch.object(module_cost, "runner_command", return_value=[sys.executable, str(script)]),
+                  redirect_stderr(io.StringIO()) as stderr,
+                  redirect_stdout(io.StringIO()) as stdout):
+                status = module_cost.main(["--tree", str(tree), "fixture/test_parent.py"])
+            self.assertEqual(status, 0, stdout.getvalue() + stderr.getvalue())
+            self.assertTrue(Path(result.read_text()).is_relative_to(gate), result.read_text())
+            self.assertEqual(list(caller.iterdir()), [])
+
     def test_reads_task_ids_without_decoding_the_task_name(self) -> None:
         samples = [
             (b"Name:\tworker\nTgid:\t401\nPid:\t402\nPPid:\t202\n", (401, 202)),
