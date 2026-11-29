@@ -29,6 +29,7 @@ from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
@@ -935,6 +936,8 @@ class BuildFolderTests(unittest.TestCase):
             scratch.HOLDS_ENV: str(self.root / "holds.json"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
+            # The startup hook gives the CLI and probe starts the dataclass code cache, as scripts/lib/py does.
+            "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", "")),
         }, clear=True)))
         _ = write_config_fixture(config / "build_folders.conf",
             "patterns.temporary={repository}/{owner}-{purpose}-{suffix}\npatterns.gate={purpose}-{suffix}\n"
