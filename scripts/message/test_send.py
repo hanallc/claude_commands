@@ -219,7 +219,7 @@ class RelayAccountTests(unittest.TestCase):
             approved = {"to": RELAY_FIXTURE_TARGET, "message": "body\nSender native id: unavailable",
                         "summary": "Preview"}
             _ = expected.write_text(json.dumps(approved))
-            command = [sys.executable, "-I", "-c", send.RELAY_TOOL_GUARD, str(expected), str(approval)]
+            command = [sys.executable, "-I", "-S", "-c", send.RELAY_TOOL_GUARD, str(expected), str(approval)]
             inputs = {"to": "session:other", "message": "body", "summary": "Different", "extra": "keep"}
             for tool, tool_id in (("ListAgents", "t0"), ("SendMessage", "")):
                 with self.subTest(tool=tool, tool_id=tool_id):

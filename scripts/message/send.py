@@ -4050,7 +4050,7 @@ def _relay_settings(directory: Path, message: Message, payload: str, approved: P
     expected = directory / "expected.json"
     write_atomic(expected, json.dumps({"to": message.to, "message": payload,
                                        "summary": quote_sender_lines(message.summary)}))
-    guard = shlex.join([sys.executable, "-I", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
+    guard = shlex.join([sys.executable, "-I", "-S", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
     return json.dumps({
         "env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"},
         "hooks": {"PreToolUse": [{"matcher": "SendMessage",
@@ -4510,7 +4510,7 @@ with TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
     print(directory, flush=True)
     sys.stdin.buffer.read()
 """
-    with subprocess.Popen([sys.executable, "-I", "-c", program], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", program], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as cleanup:
         assert cleanup.stdout is not None
         directory = cast(TextIO, cleanup.stdout).readline().strip()
