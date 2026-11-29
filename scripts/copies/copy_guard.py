@@ -794,6 +794,11 @@ def _union(values: list[PythonValue]) -> PythonValue:
 
 def _join_bindings(target: dict[str, PythonValue], branches: list[dict[str, PythonValue]]) -> None:
     for key in {key for branch in branches for key in branch}:
+        # Most names keep the one inherited value in every branch, and the union of one value is that value.
+        first = branches[0].get(key)
+        if first is not None and all(branch.get(key) is first for branch in branches):
+            target[key] = first
+            continue
         target[key] = _union([branch[key] if key in branch else ScalarValue(UnknownArgument(key)) for branch in branches])
 
 
@@ -869,13 +874,19 @@ class GitForwarder:
 
 
 def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
-    """Nodes in one lexical scope, including nested definitions but not their bodies."""
-    yield node
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            yield child
-        else:
-            yield from _scope_nodes(child)
+    """Nodes in one lexical scope, including nested definitions but not their bodies.
+
+    The walk keeps the order of a recursive walk, with one stack instead of one generator for each level.
+    """
+    pending: list[ast.AST] = [node]
+    while pending:
+        current = pending.pop()
+        yield current
+        if current is not node and isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        children = list(ast.iter_child_nodes(current))
+        children.reverse()
+        pending.extend(children)
 
 
 def _git_forwarder(node: ast.FunctionDef | ast.AsyncFunctionDef) -> GitForwarder | None:
