@@ -17,6 +17,8 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.console_text.test_support import accepting_console_text
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib import conf
 from scripts.production import investigation, record_store, staff
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
@@ -2403,6 +2405,9 @@ class DialogFixture:
 
 
 def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, bytes] | None = None) -> None:
+    for fixture in fixtures.values():
+        for name in ("review_links.conf", "user_zone.conf"):
+            _ = write_config_fixture(fixture.root / "config" / name)
     if pages is None:
         pages = {width: fixture_page(width, photo=False) for width in fixtures}
     documents = pages
@@ -2523,7 +2528,8 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 if "defer_capture" in fields:
                     key = new_item_dialog.read_capture_key(fields["capture_key"])
                     value = fields["defer_capture"]
-                    capture = (new_item_dialog.read_live_page_capture(cast(object, value)).request
+                    capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000)
+                    capture = (new_item_dialog.read_live_page_capture(cast(object, value), limits=capture_limits).request
                                if isinstance(value, dict) and "document_gzip" in value
                                else new_item_dialog.read_page_capture(cast(object, value)))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
@@ -2576,6 +2582,46 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
 
 
 class NewItemDialogTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(configuration / "review_links.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+
+    def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
+        _ = write_config_fixture(
+            conf.path("review_links"),
+            "# whole: 1..2\nnew_item.max_images=2\n"
+            + "# whole: 1..\nnew_item.max_images.testhost=3\n"
+            + "# whole: 1..101\nnew_item.max_image_bytes=101\n"
+            + "# whole: 1..202\nnew_item.max_image_bytes.testhost=199\n"
+            + "# whole: 1..2\nnew_item.max_page_rows=2\n"
+            + "# whole: 1..\nnew_item.max_page_rows.testhost=3\n")
+        evidence = new_item_dialog.PageDataEvidence("Fixture page", (("One",), ("Two",), ("Three",)))
+        fields = new_item_dialog.evidence_fields(evidence)
+        with patch.object(conf, "local_host_key_name", return_value="testhost"):
+            live = new_item_dialog.read_new_item_limits()
+            self.assertEqual((live.images, live.image_bytes), (3, 199))
+            saved = new_item_dialog.read_saved_item_limits()
+            self.assertEqual((saved.images, saved.image_bytes), (3, 202))
+            self.assertEqual(new_item_dialog.read_stored_image_byte_limit(), 202)
+            self.assertEqual(new_item_dialog.read_evidence(fields), evidence)
+        with patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 2)
+            self.assertEqual(new_item_dialog.read_stored_image_byte_limit(), 101)
+            with self.assertRaises(record_store.SubmissionError):
+                _ = new_item_dialog.read_evidence(fields)
+
+    def test_new_item_uses_a_machine_value_without_a_limit_line(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "# whole: 1..20\nnew_item.max_images=10\nnew_item.max_images.natedev=50\n")
+        with patch.object(conf, "local_host_key_name", return_value="natedev"):
+            self.assertEqual(new_item_dialog.read_new_item_limits().images, 50)
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 50)
+        with patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(new_item_dialog.read_new_item_limits().images, 10)
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 20)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_none_assignee_is_first_and_sends_null(self) -> None:
         self.check_assignee_choice("none")
@@ -3251,7 +3297,8 @@ async function checkOtherPage() {
    send.click();
    const undo = () => window.top.document.querySelector('[data-send-undo] button');
    await until(undo, 'The Undo action did not appear.');
-   check(!sends[0].signal && !upload.signal?.aborted, 'The held Send uses a separate request lifetime.');
+   check(sends[0].signal && sends[0].signal !== upload.signal && !upload.signal?.aborted,
+         'The held Send uses a separate request lifetime.');
    undo().click();
    await until(() => dialog.open && notice.textContent.startsWith('Undone.') && !send.disabled,
                'Undo did not restore the draft.');
@@ -3274,7 +3321,8 @@ async function checkOtherPage() {
   await sendWords();
   const first = sends[0].payload;
   if (outcome !== 'list-row') {
-   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip && !sends[0].signal,
+   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
+         sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
   }
   if (['lost','retained','error-close'].includes(outcome)) {
@@ -3556,6 +3604,7 @@ window.fetch = (path, options = {}) => {
     def test_build_step_retry_uses_a_receipt_from_before_display_text(self) -> None:
         fixture = DialogFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
         (fixture.root / "config").mkdir()
+        _ = write_config_fixture(fixture.root / "config/review_links.conf")
         recipient = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         members = staff.StaffSnapshot((recipient,))
         memory = replace(EVIDENCE.memory, queue_cap_gib=None)

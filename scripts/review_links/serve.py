@@ -37,6 +37,7 @@ from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
 
+from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
@@ -52,19 +53,33 @@ from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
-# Allow page state and rows in addition to the existing words and image budget.
-MAX_NEW_ITEM_BODY = (4 * ((new_item_dialog.MAX_TOTAL_IMAGE_BYTES + 2) // 3) + 256 * 1024
-                     + new_item_dialog.MAX_PAGE_DATA_BYTES + new_item_dialog.MAX_BUG_PAGE_STATE_BYTES
-                     + new_item_dialog.MAX_LIVE_CAPTURE_BASE64_LENGTH)
 QUEUE_MOVE_PATH = "/console/builds/queue-move"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                             images.PAGE_PATH, review_page.NEW_ITEM_PATH))
-HELD_SEND_LIMIT = MAX_NEW_ITEM_BODY
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
 GZIP_FILE_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".json", ".svg", ".txt"})
+
+
+def _retry_failure_text(reason: str) -> str:
+    print(f"review-links: could not start the move retry: {moves.move_failure_reason(reason)}", file=sys.stderr)
+    return accounts_page.move_failure_text(moves.MoveFailureKind.OTHER)
+
+
+def retry_account_move(batch_id: str, member: str) -> accounts_page.Saved | accounts_page.Refused | accounts_page.SaveFailed:
+    from scripts.agents import stop_resume
+
+    try:
+        result = stop_resume.start_console_retry(batch_id, member)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        diagnostic = cast(object, error.stderr) if isinstance(error, subprocess.CalledProcessError) else None
+        detail = diagnostic.strip() if isinstance(diagnostic, str) and diagnostic.strip() else str(error)
+        return accounts_page.SaveFailed(_retry_failure_text(f"{type(error).__name__}: {detail}"))
+    if isinstance(result, stop_resume.ConsoleRetryRefused):
+        return accounts_page.Refused(_retry_failure_text(result.reason))
+    return accounts_page.Saved()
 
 
 class ListedKillRows(NamedTuple):
@@ -262,6 +277,7 @@ def _capture_markup(base: str, snapshot: str, dark: bool) -> str:
 def page_screenshot(firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> bytes:
     """Render the live snapshot at its original viewport size."""
     request = capture.request
+    limit = new_item_dialog.read_stored_image_byte_limit()
     with tempfile.TemporaryDirectory(prefix="console-capture-") as folder:
         profile = Path(folder)
         output = profile / "page.png"
@@ -277,8 +293,8 @@ def page_screenshot(firefox: str, base: str, capture: new_item_dialog.LivePageCa
                            "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), document.as_uri()],
                           timeout=15).check_returncode()
         with output.open("rb") as stream:
-            image = stream.read(new_item_dialog.MAX_IMAGE_BYTES + 1)
-    if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > new_item_dialog.MAX_IMAGE_BYTES:
+            image = stream.read(limit + 1)
+    if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > limit:
         raise OSError("Firefox did not return a PNG within the attachment limit.")
     return image
 
@@ -287,7 +303,6 @@ PAGE_CAPTURE_TTL_SECONDS = 600
 PAGE_CAPTURE_PREVIEW_SECONDS = 20
 PAGE_CAPTURE_FOLDER = ".review-link-page-captures"
 REVIEW_SAVE_ATTEMPTS_FOLDER = ".review-link-save-attempts"
-MAX_PAGE_CAPTURES = 8
 PAGE_ATTACHMENT_RETRY_SECONDS = 5
 
 
@@ -373,15 +388,17 @@ class PageCaptures:
                     match values.get("kind"):
                         case "pending":
                             request = new_item_dialog.read_page_capture(values.get("request"))
-                            document = stream.read(new_item_dialog.MAX_LIVE_CAPTURE_DOCUMENT_BYTES + 1)
-                            if len(document) > new_item_dialog.MAX_LIVE_CAPTURE_DOCUMENT_BYTES or not document.strip():
+                            limit = new_item_dialog.read_stored_capture_document_limit()
+                            document = stream.read(limit + 1)
+                            if len(document) > limit or not document.strip():
                                 raise ValueError("Invalid saved live page.")
                             capture = new_item_dialog.LivePageCapture(request, document.decode("utf-8"))
                             state = PageCaptureToResume(capture)
                         case "ready":
                             viewport = new_item_dialog.read_capture_viewport(values.get("viewport"))
-                            png = stream.read(new_item_dialog.MAX_IMAGE_BYTES + 1)
-                            if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) > new_item_dialog.MAX_IMAGE_BYTES:
+                            limit = new_item_dialog.read_stored_image_byte_limit()
+                            png = stream.read(limit + 1)
+                            if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) > limit:
                                 raise ValueError("Invalid saved screenshot.")
                             state = new_item_dialog.PageScreenshot(png, viewport)
                         case "filed" | "attached":
@@ -399,6 +416,8 @@ class PageCaptures:
                 if not isinstance(state, PageCaptureToResume):
                     capture.completed.set()
                 self._sessions[path.name] = capture
+            except conf.Unusable as error:
+                print(f"review-links page captures: {error}", file=sys.stderr)
             except (OSError, ValueError, RecursionError):
                 self._forget(path.name)
 
@@ -458,12 +477,13 @@ class PageCaptures:
         with self._lock:
             self._expire()
 
-    def start(self, capture: new_item_dialog.LivePageCapture) -> str:
+    def start(self, capture: new_item_dialog.LivePageCapture, *, limit: int) -> str:
         """Reserve space for a dialog capture."""
         key = secrets.token_hex(16)
-        return key if self.reserve(key, PageCapturePending(capture)) is CaptureReservation.STARTED else ""
+        return key if self.reserve(key, PageCapturePending(capture), limit=limit) is CaptureReservation.STARTED else ""
 
-    def reserve(self, key: str, pending: PageCapturePending | PageCaptureToResume) -> CaptureReservation:
+    def reserve(self, key: str, pending: PageCapturePending | PageCaptureToResume, *,
+                limit: int) -> CaptureReservation:
         """Reserve one worker for the key from the dialog."""
         with self._lock:
             self._expire()
@@ -471,7 +491,7 @@ class PageCaptures:
                 return CaptureReservation.PRESENT
             active = sum(1 for capture in self._sessions.values() if not isinstance(
                 capture.state, (new_item_dialog.FiledPageScreenshot, UnavailableBoundCapture)))
-            if active >= MAX_PAGE_CAPTURES:
+            if active >= limit:
                 return CaptureReservation.FULL
             capture = self._sessions[key] = PageCapture(time.time() + PAGE_CAPTURE_TTL_SECONDS, pending)
             self._save(key, capture)
@@ -1575,6 +1595,8 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
+    close_connection: bool
+
     @override
     def send_head(self) -> BinaryIO | None:
         server = cast(ReviewLinksServer, self.server)
@@ -1721,7 +1743,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.review_response(content, 'text/html; charset=utf-8', version=snapshot.version)
                     return None
                 elif 'version' in fields and 'index' not in fields:
-                    payload = {'version': snapshot.version, 'facts': snapshot.facts(), 'delivery_pending': delivery}
+                    payload = {'version': snapshot.version, 'script': review_page.SCRIPT_VERSION,
+                               'facts': snapshot.facts(), 'delivery_pending': delivery}
                     self.review_response(json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8")
                     return None
                 elif 'index' in fields:
@@ -2028,6 +2051,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == settings_page.PAGE_PATH:
             self.settings_post(route.query)
             return
+        if route.path == accounts_page.PAGE_PATH:
+            self.accounts_post(route.query)
+            return
         if not self.same_origin():
             self.send_error(403)
             return
@@ -2036,9 +2062,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == review_page.PAGE_PATH:
             self._write_post(self.review_post)
-            return
-        if route.path == accounts_page.PAGE_PATH:
-            self.accounts_post()
             return
         if route.path == images.PAGE_PATH:
             self._write_post(self.image_post)
@@ -2454,11 +2477,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"error": "Use the New item dialog on Review."})
             return
         try:
+            limits = new_item_dialog.read_new_item_limits()
+        except conf.Unusable as error:
+            print(f"review-links New item limits: {error}", file=sys.stderr)
+            self.close_connection = True
+            self.json_response(503, {"error": "New item limits are unavailable. Try Send again."})
+            return
+        try:
             lengths = self.headers.get_all("Content-Length", [])
             if len(lengths) != 1 or self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
                 raise record_store.SubmissionError("Invalid New item request size.")
             size = int(lengths[0])
-            if not 0 < size <= MAX_NEW_ITEM_BODY:
+            if not 0 < size <= limits.body_read_bytes + limits.capture_read_chars:
                 raise record_store.SubmissionError("Invalid New item request size.")
             body = self.rfile.read(size)
             if len(body) != size:
@@ -2473,8 +2503,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if not valid_token:
                     self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
                     return
+                if size > limits.body_bytes:
+                    raise record_store.SubmissionError("Invalid New item request size.")
                 scheduled = new_item_dialog.read_scheduled_request(fields)
-                self.scheduled_item_post(server, scheduled)
+                self.scheduled_item_post(server, scheduled, live_words_limit=limits.words_chars)
                 return
         except new_item_dialog.ScheduledDraftRequired as error:
             self.json_response(409, {"code": "wrong_draft_kind", "error": str(error)})
@@ -2487,10 +2519,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"error": "Could not read the New item request."})
             return
         with ExitStack() as claims:
-            self.review_item_post(server, fields, token, valid_token, claims)
+            self.review_item_post(server, fields, token, valid_token, claims, limits=limits, size=size)
 
     def review_item_post(self, server: ReviewLinksServer, fields: dict[str, object], token: object,
-                         valid_token: bool, claims: ExitStack) -> None:
+                         valid_token: bool, claims: ExitStack, *, limits: new_item_dialog.NewItemLimits,
+                         size: int) -> None:
         try:
             draft = fields.get("request_id")
             list_page_request = new_item_dialog.is_list_submission_page(fields.get("page"))
@@ -2505,9 +2538,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     or not browser_draft):
                 self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
                 return
+
+            def check_live_body_size() -> None:
+                capture = fields.get("page_capture", fields.get("defer_capture"))
+                encoded = cast(dict[str, object], capture).get("document_gzip") if isinstance(capture, dict) else None
+                capture_chars = min(len(encoded), limits.capture.base64_chars) if isinstance(encoded, str) else 0
+                if size > limits.body_bytes + capture_chars:
+                    raise record_store.SubmissionError("Invalid New item request size.")
+
+            if "page_capture" in fields or "discard_capture" in fields:
+                check_live_body_size()
             if "page_capture" in fields:
                 key = new_item_dialog.read_capture_key(fields["capture_key"]) if "capture_key" in fields else ""
-                self.new_item_capture(new_item_dialog.read_live_page_capture(fields["page_capture"]), key)
+                self.new_item_capture(new_item_dialog.read_live_page_capture(fields["page_capture"], limits=limits.capture), key,
+                                      limit=limits.active_captures)
                 return
             if "discard_capture" in fields:
                 server.page_captures.discard(new_item_dialog.read_capture_key(fields["discard_capture"]))
@@ -2518,10 +2562,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             request: new_item_dialog.NewItemRequest | new_item_dialog.UnverifiedDraftRetry | None = None
             refusal: record_store.SubmissionError | None = None
 
-            def read_submission() -> new_item_dialog.NewItemRequest:
+            def read_submission(submission_limits: new_item_dialog.NewItemLimits) -> new_item_dialog.NewItemRequest:
                 try:
                     item = new_item_dialog.read_request(
-                        fields, has_capture="capture_key" in fields and not has_capture_metadata)
+                        fields, has_capture="capture_key" in fields and not has_capture_metadata, limits=submission_limits)
                 except record_store.SubmissionError:
                     raise
                 except (ValueError, RecursionError) as error:
@@ -2535,7 +2579,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 try:
                     if not valid_token:
                         raise new_item_dialog.SubmissionScreenshotExpired()
-                    request = read_submission()
+                    check_live_body_size()
+                    request = read_submission(limits)
                     if ("capture_key" not in fields and request.page_state is not None
                             and request.page_state.include_screenshot):
                         if browser_draft:
@@ -2557,7 +2602,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         raise record_store.SubmissionError("The screenshot belongs to another draft.")
                     if has_capture_metadata and isinstance(page, str) and page in page_frame.OWNER_PAGES:
                         deferred = new_item_dialog.DeferredCaptureIntent(
-                            key, draft, server.stage_page_capture(key, page, fields["defer_capture"]))
+                            key, draft, server.stage_page_capture(key, page, fields["defer_capture"], limits=limits))
             except record_store.SubmissionError as error:
                 if not list_draft_id:
                     raise
@@ -2602,11 +2647,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
                 pending = False
                 if list_draft_id:
-                    def prepare_list_draft() -> review_submissions.ListDraftFiling:
+                    def prepare_list_draft(submission_limits: new_item_dialog.NewItemLimits) -> review_submissions.ListDraftFiling:
                         nonlocal request, screenshot
                         if refusal is not None:
                             raise refusal
-                        item = read_submission()
+                        item = read_submission(submission_limits)
                         request = item
                         if not key and item.page_state is not None and item.page_state.include_screenshot:
                             raise new_item_dialog.SubmissionScreenshotExpired()
@@ -2617,9 +2662,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
                     preview = (review_submissions.RequestedListPreview(preview_key) if preview_key
                                else review_submissions.NoRequestedListPreview.ABSENT)
-                    submission = review_submissions.ListDraftSend(list_draft_id, prepare_list_draft, preview)
+                    submission = review_submissions.ListDraftSend(
+                        list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview)
                     created = server.review_cache.create_submission(
-                        submission, capture_intent=deferred, capture_target=capture_target,
+                        submission, limits=limits, capture_intent=deferred, capture_target=capture_target,
                         initial_delivery=initial_delivery)
                 else:
                     assert request is not None
@@ -2633,7 +2679,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     with (review_submissions.browser_draft_token(authorization)
                           if authorization is not None else nullcontext()):
                         created = server.review_cache.create_submission(
-                            request, screenshot=screenshot, capture_requested=capture_requested, refusal=refusal,
+                            request, limits=limits, screenshot=screenshot, capture_requested=capture_requested, refusal=refusal,
                             capture_intent=deferred, capture_target=capture_target, initial_delivery=initial_delivery)
                 saved = created.saved
                 details = saved.details
@@ -2659,7 +2705,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.page_captures.mark_filed(key, screenshot)
                 main_request = request if isinstance(request, new_item_dialog.NewItemRequest) and (
                     list_page_request or review_submissions.DRAFT_ID.fullmatch(request.request_id) is not None) else None
-                has_saved_evidence = ((legacy_page_draft and key) or details.images or details.page_state is not None
+                has_saved_evidence = ((legacy_page_draft and key) or details.images
+                                      or isinstance(details.page_state, new_item_dialog.BugPageState)
                                       or (main_request is not None and main_request.page_state is not None)
                                       or isinstance(details.evidence, new_item_dialog.PageDataEvidence)
                                       or isinstance(details.capture_intent, new_item_dialog.DeferredCaptureIntent))
@@ -2736,7 +2783,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             and review_submissions.PAGE_SCREENSHOT not in details.images):
                         server.attach_page_screenshot(saved, screenshot.png)
                 if saved.kind == new_item_dialog.SubmissionKind.BUG and (
-                        details.page_state is not None or (main_request is not None and main_request.page_state is not None)):
+                        isinstance(details.page_state, new_item_dialog.BugPageState)
+                        or (main_request is not None and main_request.page_state is not None)):
                     server.finish_bug_evidence(created, main_request, screenshot)
             if not respond_first:
                 self.new_item_saved(response, saved.id, edited, deliver=send, claim=claim)
@@ -2749,11 +2797,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.process_committed_capture(new_item_dialog.read_submission_key(saved.key), details.capture_intent,
                                                      attached=review_submissions.PAGE_SCREENSHOT in details.images)
 
-    def scheduled_item_post(self, server: ReviewLinksServer, request: new_item_dialog.ScheduledSubmission) -> None:
+    def scheduled_item_post(self, server: ReviewLinksServer, request: new_item_dialog.ScheduledSubmission, *,
+                            live_words_limit: int) -> None:
         """File or recover a Scheduled item under the shared draft lock."""
         try:
             with server.list_store_access(), server.staff_read_scope():
-                saved = new_item.submit_scheduled(request)
+                saved = new_item.submit_scheduled(request, live_words_limit=live_words_limit)
         except review_submissions.DraftAlreadyFiled as error:
             self.new_item_saved({"id": error.id}, error.id, True)
             return
@@ -2807,7 +2856,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server = cast(ReviewLinksServer, self.server)
                 _ = server.start_new_item_delivery(deliver, claim=claim)
 
-    def new_item_capture(self, capture: new_item_dialog.LivePageCapture, key: str) -> None:
+    def new_item_capture(self, capture: new_item_dialog.LivePageCapture, key: str, *, limit: int) -> None:
         """Start a screenshot only for a known page on this server."""
         server = cast(ReviewLinksServer, self.server)
         if not capture_page_key(server.root, capture.request.place):
@@ -2816,7 +2865,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if key:
             if len(key) <= 32:
                 raise record_store.SubmissionError("Use a key for this draft.")
-            if server.ensure_page_capture(key, capture):
+            if server.ensure_page_capture(key, capture, limit=limit):
                 self.json_response(202, {"capture_key": key})
             else:
                 self.json_response(503, {"error": "The page screenshot is unavailable."})
@@ -2825,7 +2874,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not firefox or not server.capture_slot.acquire(blocking=False):
             self.json_response(503, {"error": "The page screenshot is unavailable."})
             return
-        key = server.page_captures.start(capture)
+        key = server.page_captures.start(capture, limit=limit)
         if not key:
             server.capture_slot.release()
             self.json_response(503, {"error": "The page screenshot is unavailable."})
@@ -2857,9 +2906,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             media = ATTACHMENT_MEDIA[image.file]
             if path.resolve() != path:
                 raise FileNotFoundError()
+            limit = new_item_dialog.read_stored_image_byte_limit()
             with path.open("rb") as stream:
-                content = stream.read(new_item_dialog.MAX_IMAGE_BYTES + 1)
-            if not 0 < len(content) <= new_item_dialog.MAX_IMAGE_BYTES:
+                content = stream.read(limit + 1)
+            if not 0 < len(content) <= limit:
                 raise FileNotFoundError()
         except (KeyError, OSError, ValueError):
             self.html_response(404, change_page.document("<p>This attachment is not available.</p>", "Review attachment"))
@@ -3552,39 +3602,78 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
 
-    def accounts_post(self) -> None:
+    def accounts_post_failure(self, status: int, reason: str, response: dict[str, str]) -> None:
+        print(f"review-links accounts POST: {reason}", file=sys.stderr)
+        self.json_response(status, response)
+
+    def accounts_post(self, query: str) -> None:
         """Apply one Accounts page action."""
+        color_fields = {"key", "value"}
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
+        retry_fields = {"retry_move", "member"}
+        save_fields = {"group", "to", "percent", "measure"}
+        clear_fields = {"group", "clear"}
+        move_fields = {"group", "move_now"}
         credit_fields = {"credit_account", "credit_use"}
         try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use the Accounts form without a query.")
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 4096:
                 raise ValueError("Invalid accounts request size.")
             fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-            if (set(fields) not in ({"key", "value"}, {"group", "to"}, {"group", "clear"}, quota_fields, credit_fields)
-                    or any(len(values) != 1 for values in fields.values())
-                    or ("clear" in fields and fields["clear"] != ["first"])):
-                raise ValueError("Send one Accounts action with its required fields.")
-        except (ValueError, UnicodeError) as error:
-            self.json_response(400, {"reason": str(error)})
+        except ValueError as error:
+            self.accounts_post_failure(400, str(error), {"reason": str(error)})
+            return
+        action = set(fields)
+        if (action not in (color_fields, quota_fields, retry_fields, save_fields, clear_fields, move_fields, credit_fields)
+                or any(len(values) != 1 for values in fields.values())
+                or (action == clear_fields and fields["clear"] != ["first"])):
+            reason = "Send one Accounts action with its required fields."
+            if retry_fields & action:
+                self.json_response(400, {"reason": _retry_failure_text(reason)})
+            else:
+                self.accounts_post_failure(400, reason, {"reason": reason})
+            return
+        if not self.same_origin(required=action in (retry_fields, move_fields)):
+            if action == retry_fields:
+                self.json_response(403, {"reason": _retry_failure_text("Open the retry button on this console.")})
+            else:
+                self.accounts_post_failure(403, "Invalid Accounts form origin.", {})
             return
         server = cast(ReviewLinksServer, self.server)
-        result = (accounts_page.clear_quota(server.root, fields["quota_account"][0], fields["quota_level"][0],
-                                            fields["quota_reset"][0]) if set(fields) == quota_fields
-                  else accounts_page.save_credit_use(fields["credit_account"][0], fields["credit_use"][0]) if set(fields) == credit_fields
-                  else accounts_page.save_color(fields["key"][0], fields["value"][0]) if "key" in fields
-                  else accounts_page.clear_next_move(fields["group"][0]) if "clear" in fields
-                  else accounts_page.save_next_move(fields["group"][0], fields["to"][0]))
-        if isinstance(result, accounts_page.Refused):
-            self.json_response(400, {"reason": result.reason})
+        if action == retry_fields:
+            result = retry_account_move(fields["retry_move"][0], fields["member"][0])
+        elif action == quota_fields:
+            result = accounts_page.clear_quota(server.root, fields["quota_account"][0], fields["quota_level"][0],
+                                               fields["quota_reset"][0])
+        elif action == color_fields:
+            result = accounts_page.save_color(fields["key"][0], fields["value"][0])
+        elif action == credit_fields:
+            result = accounts_page.save_credit_use(fields["credit_account"][0], fields["credit_use"][0])
+        elif action == move_fields:
+            result = accounts_page.move_group_now(fields["group"][0], fields["move_now"][0])
+        elif action == clear_fields:
+            result = accounts_page.clear_next_move(fields["group"][0])
+        else:
+            result = accounts_page.save_next_move_settings(fields["group"][0], fields["to"][0],
+                                                           fields["percent"][0], fields["measure"][0])
+        if isinstance(result, accounts_page.MoveInProgress):
+            self.accounts_post_failure(409, "An account move is in progress.", {"state": "move-in-progress"})
         elif isinstance(result, accounts_page.CreditUseSaveFailed):
             reply: dict[str, object] = {"reason": result.reason}
             if not isinstance(result.live, conf.UnavailableValue):
                 reply["credit_use"] = isinstance(result.live, agent_accounts.CreditsOn)
                 server.accounts_cache = AccountsPageCache()
             self.json_response(503, reply)
-        elif isinstance(result, accounts_page.SaveFailed):
-            self.json_response(503, {"reason": result.reason})
+        elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
+            status = 400 if isinstance(result, accounts_page.Refused) else 503
+            if action == move_fields:
+                self.accounts_post_failure(status, result.reason, {})
+            elif action in (save_fields, clear_fields):
+                self.accounts_post_failure(status, result.reason, {"reason": result.reason})
+            else:
+                self.json_response(status, {"reason": result.reason})
         else:
             server.accounts_cache = AccountsPageCache()
             self.json_response(200, {"state": "saved"})
@@ -4120,7 +4209,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.hold_admission_refusal(route.path, 400, "The send has no valid size.")
             return
         size = int(lengths[0])
-        if not 0 < size <= HELD_SEND_LIMIT:
+        try:
+            limits = new_item_dialog.read_new_item_limits()
+        except conf.Unusable as error:
+            print(f"review-links send hold limits: {error}", file=sys.stderr)
+            self.close_connection = True
+            self.json_response(503, {"reason": "Send limits are unavailable. Send again."})
+            return
+        capture_budget = limits.capture_read_chars if route.path == review_page.NEW_ITEM_PATH else 0
+        if not 0 < size <= limits.body_read_bytes + capture_budget:
             self.hold_admission_refusal(route.path, 400, "The send is empty or too large.")
             return
         body = self.rfile.read(size)
@@ -4459,12 +4556,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
             return cache.linked_records()
         return list_page.LinkedReviewRead.FROM_DISK
 
-    def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture) -> bool:
+    def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture, *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""
         firefox = shutil.which("firefox")
         if not firefox:
             return False
-        match self.page_captures.reserve(key, PageCapturePending(capture)):
+        match self.page_captures.reserve(key, PageCapturePending(capture), limit=limit):
             case CaptureReservation.STARTED:
                 return self.launch_page_capture(key, firefox, capture, queued=not self.capture_slot.acquire(blocking=False))
             case CaptureReservation.PRESENT:
@@ -4473,7 +4570,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 return False
         return True
 
-    def stage_page_capture(self, key: str, page: str, value: object
+    def stage_page_capture(self, key: str, page: str, value: object, *, limits: new_item_dialog.NewItemLimits
                            ) -> new_item_dialog.PageCaptureRequest | new_item_dialog.UnavailableCapture:
         """Keep a pending document outside the native item before Send files it."""
         try:
@@ -4482,9 +4579,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 if capture_matches_page(self.root, legacy.place, page):
                     return legacy
             else:
-                capture = new_item_dialog.read_live_page_capture(cast(object, value))
+                capture = new_item_dialog.read_live_page_capture(cast(object, value), limits=limits.capture)
                 if capture_matches_page(self.root, capture.request.place, page):
-                    _ = self.page_captures.reserve(key, PageCaptureToResume(capture))
+                    _ = self.page_captures.reserve(key, PageCaptureToResume(capture), limit=limits.active_captures)
                     return capture.request
         except ValueError:
             pass
@@ -4558,6 +4655,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
         except (OSError, subprocess.SubprocessError):
             pass
+        except conf.Unusable as error:
+            print(f"review-links page capture: {error}", file=sys.stderr)
         finally:
             self.capture_slot.release()
             saved = self.page_captures.complete(key, image)

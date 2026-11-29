@@ -77,23 +77,22 @@ For `Loaded`, exec sets `NIX_ENV_ENVRC` to the resolved `.envrc` path; for
 `NoEnvrc`, it removes an inherited `NIX_ENV_ENVRC`. The `ensure` API and its
 JSON output keep their existing environment-diff behavior; only `exec` adds
 or clears this provenance marker.
-Launchers resolve Claude with `command -v` or the existing absolute-binary
-resolver before calling `exec`.
+Launchers use `resolve_program` to find the absolute path before calling `exec`.
 
 ## Launch paths
 
 | Path | Integration |
 | --- | --- |
-| `herdr/herdr.py` | `launch_agent` checks `ensure(cwd, base_env)` before `open_tab`. It returns `AgentLaunched(pane, outcome)` or a typed `Refused`; refusal creates no pane and starts no agent. |
+| `herdr/herdr.py` | `launch_agent` calls `ensure(cwd, base_env)` before `open_tab`. If the shell check fails, Herdr reports the failure and starts with the base environment. |
 | `production/add_unit.py` | Unit launches use `launch_agent`. Account moves and watchdog recovery use the shared stop and resume path. |
 | `production/add_showrunner.py` | Child showrunners use `launch_agent`. |
 | `agents/restart.py` | Record-driven restarts prepare the saved cwd and account environment before `restore_server`, then use `launch_prepared_agent`. Refusal retains the record. |
 | `agents/stop_resume.py` | Shared resume runs the account exec command in the session's pane. The exec path prepares the launch shell. |
 | `herdr/herdr_sessions.py` | Standalone starts and resumes use `launch_agent`. |
 | `direct/claude_worker.py` | Calls `nix_env.ensure` once in the assign process. The settings and the Claude start use the same loaded environment. |
-| `agents/agent_exec.sh` | Claude print runs use `exec` after changing to their requested directory. |
-| `accounts/accounts.py` | Normal `exec` launches call `launch_shell_environment(cwd)`. It calls `ensure`, restores the caller's HOME, and refuses an unusable shell. `codex update` bypasses account launch. |
-| `cli_agent/cli_agent.sh` | Interactive and command Claude launches use `exec` in the caller's directory. |
+| `agents/agent_exec.sh` | Claude and Codex runs use `exec` in the requested directory. Codex gets the selected account after the shell loads. |
+| `accounts/accounts.py` | `exec` calls `launch_shell_environment(cwd)`. The helper restores the caller's `HOME`. On a shell refusal, it prints `accounts: anomaly: <reason>` and starts with the caller's environment. |
+| `cli_agent/cli_agent.sh` | Claude and Codex launches use `exec` in the caller's directory. Codex gets the selected account after the shell loads. |
 | `notify/review.py` | Loads the current directory's env before the Claude reviewer starts; refusal returns an unreviewed result. |
 | `make_a_worktree/direnv_allow.sh` | Thin, silent-on-success `ensure` call; failure retains the helper's stderr and exit status. `commands/make_a_worktree.md` requires stopping on failure. |
 
@@ -107,8 +106,6 @@ marks are then applied. Herdr retains ownership of its pane shell and identity.
 Account moves also pass their explicit variable removals through the choke
 point; inherited values and direnv exports cannot put those variables back.
 The existing `start_agent` APIs retain their signatures and prompt proof.
-`PreparedAgentEnvironment` binds a proved environment to its exact directory;
-`launch_prepared_agent` opens that directory without another direnv load.
 
 Before tool setup or record access, `verify.sh` repairs a missing nix shell.
 When `IN_NIX_SHELL` is empty or unset, it sets `VERIFY_NIX_ENV_REEXEC` and re-execs
@@ -136,8 +133,8 @@ A top-level function is a guard when its own body calls `nix_env.ensure` or
 `import_module("...nix_env")`, including casts; calling another guard propagates
 that status until no more guards are found. Nested functions and classes are
 excluded from each body's scan, and methods and other-module attribute calls
-do not establish module guards. Shell scripts must reference the helper.
-No file is exempt.
+do not establish module guards. Shell starts use `nix_env.py` or `accounts.py exec --bare`.
+Only `agent_program.py` can use `command -v`, `which`, or `shutil.which` to look up an agent.
 
 ## Agent operation environment
 
@@ -145,122 +142,19 @@ No file is exempt.
 The [model registry boundary](agent-registry.md#agent-environment-boundary) defines which operation values the filter removes.
 Helpers retain these values until the agent starts.
 
-## Existing sessions
+## Bare starts
 
-`scripts/nix_env/heal.py` uses the shared reader for the configured registry and each discovered `~/.claude*/sessions` registry.
-An incomplete read returns `Unavailable` if the exact lookup finds no live match.
-The healer reports discovery errors and keeps a pending restart when its replacement lookup is incomplete.
-The health check reports unreadable paths and exits with status 1.
-The healer skips headless print runs and records without a confirmed process start.
-`HealSession` carries the session id, pid,
-process start, name, cwd, status and config directory. `inspect` distinguishes
-`Healthy`, `Broken`, `Unavailable(reason)` and `Gone`; `broken(session)` is true
-only for `Broken`. No `.envrc` means no restart is needed. With `.envrc`, Linux
-reads `/proc/<pid>/environ`; macOS uses the existing stdlib `ctypes` readers
-`whoami/account.py:kern_procargs2` and `procargs2_parts`. They separate arguments
-from environment, so a quoted argument cannot supply false nix proof. Identity is checked before
-and after the environment read so a reused pid never becomes a restart target.
-
-Run `heal.py sweep`, or restrict it with `--only <session id>`. For each broken
-session it checks this machine's build-target hold state, then requires `idle`
-or `shell`. Unreadable hold state also prevents restart. It calls `ensure(cwd)`
-before calling `stop_resume.stop` for that session. Its existing journal keeps a
-pending recovery across a hold. Process liveness proves the original generation
-has ended; shutdown records do not decide stop completion. It rechecks the hold
-and the environment before `stop_resume.resume`. Account exec loads the shell
-through the normal account launch path. Pending recoveries run before new broken
-sessions, including sessions that have left the live registry.
-
-from server starts, pane overlays and agent-start CLI processes, including explicit
-environment overrides. Later panes cannot inherit another session's proof from
-the server. Unit restores through `add_unit` consume the same handoff
-at `launch_agent`, matched against the resumed session id in the arguments.
-A heal restores only its target, so restoring unrelated
-saved panes cannot introduce another direnv load after the final hold check.
-Failed stops never authorize relaunch. One bad session does
-not abort the rest of a sweep. Nothing is loaded when all sessions are healthy
-and no restart is pending.
-
-`~/.local/state/nix-heal/state.lock` excludes overlapping sweeps.
-`state.json` reserves a restart before shutdown starts, preserving the pid and
-start time. The `restart_interval_seconds` setting starts at 60 minutes.
-A session id gets at most one restart in that interval, including failed attempts. A pending stop retains this reservation across holds. Immediately
-before relaunch it becomes a durable `launching` reservation; the saved login,
-cwd, config directory and original process identity remain in the journal.
-The relaunch budget equals twice `command_timeout_seconds`, plus `relaunch_launch_seconds` and `relaunch_confirmation_seconds`.
-The initial budget is 1320 seconds. It includes two 600-second commands, 90 seconds for launch, and 30 seconds for confirmation.
-A timeout, an error exit, or a failure to start keeps the reservation and sends an alert.
-The timer never repeats an unconfirmed launch, even after an interrupted sweep.
-Exit 0 also keeps the reservation until the healer confirms a live replacement.
-The replacement must have the same session ID, cwd and account directory, a different process identity, and a healthy nix shell.
-The healer sends an alert if the replacement is still broken or the launch budget expires without confirmation.
-A late healthy replacement clears the pending record without starting another copy.
-An unchanged session that is still broken after the guard interval also requires repair.
-After the healer observes a healthy session, it can recover the session again after the hour guard.
-An unreadable journal prevents automatic restarts.
-
-Every restart, refusal, and change in a skip reason appends one object to
-`~/.local/state/nix-heal/log.jsonl`, with keys `time`, `machine`, `session_id`,
-`name`, `cwd`, `action`, and `reason`. Times are UTC ISO timestamps. Repeated
-unchanged skip reasons do not add lines.
-
-A refused environment or failed recovery alerts the nearest showrunner above the session's staff row.
-The message gives the cause, the raw reason, and the recovery commands.
-The healer creates a new showrunner key for each alert episode. The sweep saves it with the session state after the send.
-Later attempts in that episode use the saved key.
-The healer accepts `SKIPPED` as confirmation when the sender already holds or accepted the alert.
-The healer clears the key after it confirms recovery or after a successful `retry` command.
-The journal records `showrunner_alerted` with the name of the showrunner after a confirmed send.
-If the staff record is unreadable, no showrunner owns the session, or the send lacks confirmation, the healer sends Nate the push.
-The healer writes the fallback reason to stderr. The timer saves it in its run log.
-
-1. Repair the nix setup on the affected machine. Get Nate's approval before you change `/etc/nixos`.
-2. Run `heal.py retry --only <id>` after the repair if there is no pending restart. It clears the restart guard and notification flag.
-3. If a restart is pending, run `heal.py escalate --only <id>` after the repair or if you cannot repair the setup.
-
-Run `heal.py escalate --only <id>` if you cannot repair the setup and there is no pending restart.
-The healer uses the saved failure reason to send Nate a push. If a restart is pending, the push asks Nate to restart the session.
-
-Both commands take the same state lock as the sweep. If the lock is busy, run the command again after the sweep ends.
-Retry refuses while a restart is pending. The refusal and the showrunner alert give the escalation command.
-Escalation requires a saved failure reason and a live session or a pending restart.
-If the session is gone, escalation uses the name and worktree from the pending restart.
-
-The push catalog owns the title, action and text of `nix_heal.failed`.
-The push keeps the key `nix-heal-<id>` and the clear command `heal.py sweep --only <id> --check`.
-Check mode exits 0 only when the session is live and healthy. It performs no restart.
-
-## Timer registration
-
-There is no SessionStart hook. Phase 6 built one and phase 7 removed it before
-it was registered (showrunner ruling, 2026-10-28): the five-minute sweep and the
-PATH wrappers cover a session that starts outside its shell. Revisit only if a
-failed build from such a session is seen.
-
-The local five-minute sweep is a notifier timer, registered on main on natedev:
-
-```sh
-~/.claude/scripts/message/notifier.sh new nix-heal --every 5 --run "$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/nix_env/heal.py sweep"
-```
-
-The showrunner still owns the bare `claude` and `codex` PATH wrappers in
-`/etc/nixos`; each must call this helper with the real absolute executable.
-Accounts owns `accounts.py exec`, which calls `launch_shell_environment`;
-the scan recognizes that function as a guard.
-
+`scripts/accounts/bin/claude` and `scripts/accounts/bin/codex` call `accounts.py exec --bare`.
+The system puts `scripts/accounts/bin` before `~/.local/bin` on `PATH`.
+`--bare` keeps the caller's account and passes the original arguments to the executable.
+It also keeps the caller's `CLAUDE_CODE_REMOTE_MEMORY_DIR`.
+Each bare start checks the shell in its current directory.
+A bare start in a Herdr pane checks the shell again after Herdr's check.
+`resolve_program` skips launchers and returns the full path to the executable.
+An explicit override must resolve to an executable before the shell loads.
 
 ## Configuration
 
-The helper and the healer read `config/nix_env.conf` through `scripts/lib/conf.py` when each operation needs a setting.
+The helper reads `config/nix_env.conf` through `scripts/lib/conf.py` when an operation needs a setting.
 `command_timeout_seconds` limits direnv commands and Git proof commands.
 `trusted_home_folders` and `trusted_home_prefix` select folders that permit automatic approval.
-`heal_state_directory` selects the healer journal folder.
-Each sweep keeps its lock, state, and log in the folder selected for that operation.
-The next sweep reads the folder setting again.
-`session_directory_glob` selects session folders below the home folder.
-`restart_interval_seconds` controls repeated restarts.
-`relaunch_launch_seconds` allows herdr to launch the replacement.
-`relaunch_confirmation_seconds` allows command start and record confirmation.
-Twice `command_timeout_seconds` plus these two settings sets the relaunch budget.
-`alert_timeout_seconds` limits alert commands.
-All configured values match the previous code values.

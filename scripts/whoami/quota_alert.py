@@ -228,17 +228,18 @@ def _refusal_blocks_return(readings: CodexAlertPassReadings, selected: agent_acc
             and not _credits_pay_after(refusal, readings, selected))
 
 
-def _refusal_window(window: refusals.KnownWindow | refusals.UnknownWindow,
+def _refusal_window(window: refusals.RefusalWindow,
                     reading: refusals.FreshReading | refusals.StaleReading | refusals.NoReading,
-                    at: datetime) -> refusals.KnownWindow | refusals.UnknownWindow:
-    if isinstance(window, refusals.KnownWindow):
+                    at: datetime) -> refusals.RefusalWindow:
+    if not isinstance(window, refusals.UnknownWindow):
         return window
     if isinstance(reading, refusals.FreshReading):
-        exhausted = [name for name, value in (("weekly", reading.weekly), ("five_hour", reading.five_hour))
+        exhausted = [known for known, value in ((refusals.KnownWindow("weekly"), reading.weekly),
+                                               (refusals.KnownWindow("five_hour"), reading.five_hour))
                      if isinstance(value, refusals.ReadingWindow) and value.at > at and value.left == 0]
         if len(exhausted) == 1:
-            return refusals.KnownWindow(cast(Literal["weekly", "five_hour"], exhausted[0]))
-    return refusals.UnknownWindow()
+            return exhausted[0]
+    return window
 
 
 def _finish_workers_transitions(
@@ -292,7 +293,6 @@ def _selection(value: ClaudeAccountsInUse | ReadCurrentClaudeSelection) -> Claud
 
 
 from scripts.production.showrunners import (
-    CONFIG as CONFIG,
     Showrunner as Showrunner,
     ShowrunnerSettings as ShowrunnerSettings,
     load_settings_from as load_settings_from,
@@ -308,7 +308,6 @@ SESSIONS = Path.home() / ".claude" / "sessions"
 PROTOCOL = Path.home() / ".claude" / "docs" / "quota_alerts.md"
 AGENTS = Path(__file__).resolve().parent.parent / "agents" / "models_config.sh"
 # The same override models_config.sh reads; edit_registry() passes it on explicitly.
-REGISTRY = models_registry.registry_path()
 # The session whose user is shown a switch on their next prompt.
 OWNER = "natedev"
 NO_WORKER_MODE_SENDER = "quota-alert"
@@ -731,7 +730,7 @@ QuotaNotice = UserPush | QuotaStatusNote
 
 
 def load_config() -> Config:
-    return load_settings_from(CONFIG)
+    return load_settings_from(conf.path("showrunners"))
 
 
 def showrunners_now() -> list[Showrunner]:
@@ -1037,7 +1036,7 @@ def local_time(stamp: str) -> str:
 
 def registry_assignments() -> dict[str, str]:
     """[assignments] in the registry: function, or exact-task override, -> family."""
-    rows = models_registry.parse_registry(models_registry.registry_text(REGISTRY))
+    rows = models_registry.parse_registry(models_registry.registry_text())
     return rows.get("assignments", {})
 
 
@@ -1052,8 +1051,7 @@ def edit_registry(editor: str, *args: str) -> str | None:
     publish = "0" if os.environ.get("MODELS_CONFIG_PUBLISH") == "0" else "later"
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   env={**os.environ, "MODELS_CONFIG_FILE": str(REGISTRY),
-                                        "MODELS_CONFIG_PUBLISH": publish}, start_new_session=True)
+                                   env={**os.environ, "MODELS_CONFIG_PUBLISH": publish}, start_new_session=True)
     except OSError as error:
         return str(error)
     with process:
@@ -2532,7 +2530,7 @@ class NoClaudeExpirySchedule(Enum):
 
 
 def _claude_expiry_schedule() -> ClaudeExpirySchedule | NoClaudeExpirySchedule:
-    settings = conf.read(CONFIG)
+    settings = conf.read("showrunners")
     keys = ("claude_expiry.alert_hours", "claude_expiry.repeat_hours")
     if isinstance(settings.settings, dict) and not any(settings.effective_key(key) in settings.settings for key in keys):
         return NoClaudeExpirySchedule.CONFIGURED
@@ -2714,7 +2712,7 @@ def token_alerts(now: datetime) -> list[str]:
 
     if not _claude_quota_sender() or silence.active():
         return []
-    settings = conf.read(CONFIG)
+    settings = conf.read("showrunners")
     keys = settings.settings if isinstance(settings.settings, dict) else ()
     configured = token_expiry.configured_tokens(keys, settings.values)
     tokens = [(token, token.ends.day.isoformat()) for token in configured
@@ -2923,7 +2921,7 @@ def blocked(notes: list[AgentNote], refusing_account: agent_accounts.RefusingCod
             now: datetime | None = None, *,
             selection: ClaudeAccountsInUse | ReadCurrentClaudeSelection = READ_CURRENT_CLAUDE_SELECTION,
             codex_readings: CodexAlertPassReadings | ReadCurrentCodexReadings = READ_CURRENT_CODEX_READINGS,
-            window: refusals.KnownWindow | refusals.UnknownWindow = UNKNOWN_REFUSAL_WINDOW,
+            window: refusals.RefusalWindow = UNKNOWN_REFUSAL_WINDOW,
             refused_at: RefusedAt | RefusalTimeUnknown = REFUSAL_TIME_UNKNOWN,
             stopped: StoppedWorker | StoppedWorkerUnknown = STOPPED_WORKER_UNKNOWN) -> list[str]:
     routed = _route_refusal(notes, refusing_account, now, selection=selection,
@@ -2939,7 +2937,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
             now: datetime | None = None, *,
             selection: ClaudeAccountsInUse | ReadCurrentClaudeSelection = READ_CURRENT_CLAUDE_SELECTION,
             codex_readings: CodexAlertPassReadings | ReadCurrentCodexReadings = READ_CURRENT_CODEX_READINGS,
-            window: refusals.KnownWindow | refusals.UnknownWindow = UNKNOWN_REFUSAL_WINDOW,
+            window: refusals.RefusalWindow = UNKNOWN_REFUSAL_WINDOW,
             refused_at: RefusedAt | RefusalTimeUnknown = REFUSAL_TIME_UNKNOWN) -> RoutedRefusal:
     """A provider refusal waits briefly, moves workers, or opens the Claude fallback."""
     from scripts.accounts import accounts
@@ -2965,9 +2963,19 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
     name = refusing_account.label
     reading = refusals.stored_reading("codex", refusing_account.login, now)
     window = _refusal_window(window, _reading_for_account(readings, refusing_account, now), refusal_time)
+    window_name = refusals.window_name(window)
+    journal_window = refusals.move_window(window)
     reset: refusals.KnownReset | refusals.NoResetKnown = refusals.NoResetKnown()
-    if isinstance(window, refusals.KnownWindow) and isinstance(reading, (refusals.FreshReading, refusals.StaleReading)):
-        held_window = reading.weekly if window.name == "weekly" else reading.five_hour
+    if isinstance(reading, (refusals.FreshReading, refusals.StaleReading)):
+        match window_name:
+            case "weekly":
+                held_window = reading.weekly
+            case "five_hour":
+                held_window = reading.five_hour
+            case "weekly_fable" if isinstance(reading, refusals.FreshReading):
+                held_window = reading.weekly_fable
+            case _:
+                held_window = refusals.NoWindow()
         if isinstance(held_window, refusals.ReadingWindow):
             reset = held_window.reset
     refusals.write_refusal(refusals.AccountRefusal("codex", refusing_account.login, window, reset, refusal_time))
@@ -2995,9 +3003,8 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                                        agent_accounts.codex_credits_setting(readings.workers.label))
             entries = moves.read_moves()
             if (isinstance(reset, refusals.KnownReset) and (pending_head
-                    or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
+                    or window_name == "five_hour"
                     and timedelta(0) < reset.at - now < timedelta(minutes=20))):
-                window_name = window.name if isinstance(window, refusals.KnownWindow) else "unknown"
                 window_text = "5-hour" if window_name == "five_hour" else window_name
                 if any(entry["tool"] == "codex" and entry["subject"] == "workers" and entry["kind"] == "waited"
                        and entry["reset"] == reset.at.isoformat() for entry in entries):
@@ -3005,7 +3012,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                                          WorkersWaitForReset(reset_display(reset)))
                 move_id = uuid.uuid4().hex
                 moves.append_move(moves.WaitedMove(kind="waited", at=stamp, tool="codex", subject="workers",
-                    move_id=move_id, window=window_name, reset=reset.at.isoformat()))
+                    move_id=move_id, window=journal_window, reset=reset.at.isoformat()))
                 transition_line = f"workers wait for {name}'s {window_text} reset at {reset_display(reset)}"
                 outcome = WorkersWaitForReset(reset_display(reset))
             elif pending_head:
@@ -3016,11 +3023,10 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                 chosen = accounts.pick("codex", now, exclude=frozenset({readings.workers.label}), keep=accounts.NoKeep())
                 if isinstance(chosen, accounts.PickedAccount):
                     move_id = uuid.uuid4().hex
-                    window_name: Literal["weekly", "five_hour", "unknown"] = window.name if isinstance(window, refusals.KnownWindow) else "unknown"
                     reason = f"{name} refused ({window_name} limit until {reset_display(reset)})"
                     request: moves.RequestedMove = {"kind": "requested", "scope": "group", "at": stamp, "tool": "codex",
                         "subject": "workers", "move_id": move_id, "from": readings.workers.label, "to": chosen.label,
-                        "why": reason, "window": window_name}
+                        "why": reason, "window": journal_window}
                     if isinstance(reset, refusals.KnownReset):
                         request["reset"] = reset.at.isoformat()
                     moves.append_move(request)

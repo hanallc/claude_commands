@@ -69,6 +69,11 @@ class UnchangedSave:
     """The requested value is already live under the journal lock."""
 
 
+def check_value_line(stem: str, key: str, value: str) -> None:
+    if value and value.splitlines() != [value]:
+        raise conf.Unusable(f"{stem}: {key}: value must fit on one line")
+
+
 @dataclass(frozen=True)
 class StagedCreditUse:
     """The live credit account list and its Save order."""
@@ -83,6 +88,7 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
     current_stem, _ = migrated_setting_name(stem, key)
     if current_stem != stem:
         raise conf.Unusable(f"Use {current_stem} for this Save.")
+    check_value_line(stem, key, value)
     if stem == NAMED_ROWS:
         current = conf.settings(conf.path(stem).read_text(encoding="utf-8")).get(key)
         trusted = comment if comment is not None and platform.system() == "Darwin" else None
