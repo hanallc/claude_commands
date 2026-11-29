@@ -28,9 +28,6 @@ from scripts.lib.atomic_file import write_text_atomic
 if TYPE_CHECKING:
     from scripts.lib import waiting_rows
 
-# Each agent launch starts this module for its shell rows. Only a registry write imports
-# the publication modules (build_folders, land_main, main_publish, main_push_lock, waiting_rows).
-
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
 
@@ -295,7 +292,6 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
 def _git(repo: Path, *arguments: str, input_text: str | None = None,
          environment: dict[str, str] | None = None) -> str:
     from scripts.lib import build_folders
-
     try:
         done = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, text=True,
                               capture_output=True, env=environment, timeout=60, check=False,
@@ -310,7 +306,6 @@ def _git(repo: Path, *arguments: str, input_text: str | None = None,
 
 def _publish_repository(path: Path) -> SharedRegistry | UnpublishedRegistry:
     from scripts.lib import main_publish
-
     if path.match(REGISTRY_PATH):
         found = main_publish.git(path.parent, "rev-parse", "--show-toplevel", "--absolute-git-dir")
         if not found.returncode:
@@ -331,7 +326,6 @@ def _fetch(repo: Path, branch: str) -> str:
 def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_shared: bool = False,
                   expected_head: str = "", replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending) -> None:
     from scripts.lib import waiting_rows
-
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         try:
             move = waiting_rows.move_target(repo, target, pending, fast_forward=True, allow_contained=True,
@@ -359,7 +353,6 @@ def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -
 def _registry_commit(repo: Path, parent: str, contents: str, description: str) -> str:
     """Commit just the registry through an isolated index; never touch the user's index."""
     from scripts.lib import build_folders, main_publish
-
     with build_folders.tool_folder("models-index") as directory:
         environment = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
         _ = _git(repo, "read-tree", parent, environment=environment)
@@ -390,7 +383,6 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
 def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
              edit_after_fetch: Callable[[str], str] | None = None) -> bool:
     from scripts.lib import land_main, waiting_rows
-
     head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
@@ -463,7 +455,6 @@ def _on_main(target: SharedRegistry) -> bool:
 def publish_pending(registry: Path) -> bool:
     """Publish rows that main does not have yet; return False at once when main is busy."""
     from scripts.lib import main_push_lock, waiting_rows
-
     path = registry.resolve()
     target = _publish_repository(path)
     if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
@@ -511,7 +502,6 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, preserve_producer_rows: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     from scripts.lib import main_push_lock, waiting_rows
-
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
@@ -619,7 +609,6 @@ def remove_producer(name: str, profile: ProducerProfile) -> None:
 def remove_failed_clone_profile(name: str, profile: ProducerProfile) -> None:
     """Remove a failed clone's profile from the registry that owns it."""
     from scripts.lib import main_push_lock
-
     path = registry_path().resolve()
     target = _publish_repository(path)
     if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
