@@ -336,8 +336,8 @@ class BuildBudgetTests(unittest.TestCase):
 
 
 class CloudFinalizationTests(unittest.TestCase):
-    def test_release_removes_cloud_progress_and_module_counter_files(self) -> None:
-        from scripts.build_queue import cloud_progress
+    def test_release_removes_cloud_progress_module_counter_and_remote_use_files(self) -> None:
+        from scripts.build_queue import cloud_progress, remote_use
 
         with AdmissionFixture() as fixture:
             sidecar = fixture.root / "cloud.cgroup"
@@ -347,10 +347,11 @@ class CloudFinalizationTests(unittest.TestCase):
             grant = only_admitted(fixture.server.handle_request(request))
             cloud_progress.publish(sidecar, cloud_progress.CloudProgress("running", 16, 0, fixture.clock.now()))
             progress.publish_counter(sidecar, progress.ProgressCounter("modules", 4, 10))
+            remote_use.publish(sidecar, remote_use.RemoteUse(16, remote_use.UnknownUse(), remote_use.PidNotReported(), 1.0))
             cloud_file = Path(str(sidecar) + ".cloud.json")
             self.assertTrue(cloud_file.exists())
             fixture.release(grant)
-            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json")):
+            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json"), remote_use.use_path(sidecar)):
                 with self.subTest(path=path.name):
                     self.assertFalse(path.exists())
             self.assertFalse(fixture.server.reservations)

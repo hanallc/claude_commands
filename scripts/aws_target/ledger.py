@@ -1515,7 +1515,9 @@ def costs_from_evidence(state: LedgerEvidence, settings: SpendingSettings, now: 
 
 def period_cost(intervals: Sequence[ChargedInterval] | Iterator[ChargedInterval], start: int, end: int) -> Decimal:
     """Return the sum of charges inside the requested period."""
-    return sum((_overlap(charge, start, end) for charge in intervals), Decimal(0))
+    # A charge outside the period adds zero, so the integer test skips its Decimal arithmetic.
+    return sum((_overlap(charge, start, end) for charge in intervals
+                if charge.start < end and (charge.end > start or charge.start == charge.end >= start)), Decimal(0))
 
 
 def _complete_day_adjustments(complete_days: Sequence[CompleteDayAmount], intervals: Sequence[ChargedInterval],
@@ -1862,14 +1864,6 @@ class _AllowanceRatesUnavailable:
 
 
 @dataclass(frozen=True)
-class _GateCountsNotRead:
-    """This lookup requests compute rates without S3 allocation."""
-
-
-_GATE_COUNTS_NOT_READ = _GateCountsNotRead()
-
-
-@dataclass(frozen=True)
 class _AllowanceRate:
     usd_per_hour: Decimal
     usd_per_gate: Decimal | _GateCountUnavailable
@@ -1909,16 +1903,17 @@ def usage_region(usage_type: str, usage: str) -> str | None:
     return next((region for region, codes in REGION_USAGE_PREFIXES.items() if code in codes), None)
 
 
-def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, region: str = '', *,
-                root_gib: int = 0,
-                gate_counts: Mapping[str, int] | _GateCountsNotRead = _GATE_COUNTS_NOT_READ) -> _BillRates:
+def _billed_readings(readings: Sequence[ChargeRead], now: int) -> list[ChargeRead]:
+    """Completed bills in read order, so a later read of a day replaces an earlier one."""
+    return [reading for reading in sorted(readings, key=lambda row: row.at)
+            if is_billed_day(reading) and reading.period_end <= now]
+
+
+def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, region: str = '') -> _BillRates:
     """Index completed bills once for one type and region."""
     prefixes = REGION_USAGE_PREFIXES
     rates: dict[str, BoxRate] = {}
-    allowances: dict[str, _AllowanceRate | _AllowanceRatesUnavailable] = {}
-    for reading in sorted(readings, key=lambda row: row.at):
-        if not is_billed_day(reading) or reading.period_end > now:
-            continue
+    for reading in _billed_readings(readings, now):
         rows_for_type = [row for row in reading.usage_types
                          if row.usage_type.partition('SpotUsage:')[2] == instance_type and instance_type
                          and (not region or row.usage_type.partition('SpotUsage:')[0].removesuffix('-')
@@ -1927,8 +1922,16 @@ def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, re
         usd = sum((row.usd for row in rows_for_type), Decimal(0))
         if hours > 0 and usd > 0:
             rates[reading.day] = BoxRate(usd / hours, 'AWS bill ' + reading.day)
-        if isinstance(gate_counts, _GateCountsNotRead):
-            continue
+    days = tuple(sorted(rates))
+    return _BillRates(days, tuple(rates[day] for day in days))
+
+
+def _bill_allowances(readings: Sequence[ChargeRead], now: int, region: str, *, root_gib: int,
+                     gate_counts: Mapping[str, int]) -> _BillRates:
+    """Index the non-compute bill rates once for one region; they do not depend on the box type."""
+    prefixes = REGION_USAGE_PREFIXES
+    allowances: dict[str, _AllowanceRate | _AllowanceRatesUnavailable] = {}
+    for reading in _billed_readings(readings, now):
         def matches(row: UsageTypeCost, usage: str, *, regional: bool = True) -> bool:
             return row.usage_type.endswith(usage) and (not regional or not region
                 or row.usage_type.removesuffix(usage).removesuffix('-') in prefixes.get(region, ()))
@@ -1951,10 +1954,8 @@ def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, re
             share = s3_usd / count if count else Decimal(0) if not s3_usd else _GateCountUnavailable()
             allowances[reading.day] = _AllowanceRate(hourly, share,
                                                     'AWS bill ' + reading.day)
-    days = tuple(sorted(rates))
     allowance_days = tuple(sorted(allowances))
-    return _BillRates(days, tuple(rates[day] for day in days), allowance_days,
-                      tuple(allowances[day] for day in allowance_days))
+    return _BillRates((), (), allowance_days, tuple(allowances[day] for day in allowance_days))
 
 
 def gate_allowance(reservation: GateReservation) -> GateAllowance:
@@ -2554,6 +2555,7 @@ class CostLedger:
             day = datetime.fromtimestamp(float(str(row['time'])), ZoneInfo('UTC')).date().isoformat()
             gate_counts[day] = gate_counts.get(day, 0) + 1
         indexes: dict[tuple[str, str, int], _BillRates] = {}
+        allowance_indexes: dict[tuple[str, int], _BillRates] = {}
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
                               for reading in readings for row in reading.usage_types))
@@ -2573,7 +2575,12 @@ class CostLedger:
             for region in regions:
                 key = (size, region, reservation.root_gib or root_gib)
                 if key not in indexes:
-                    indexes[key] = _bill_rates(readings, size, now, region, root_gib=key[2], gate_counts=gate_counts)
+                    if (region, key[2]) not in allowance_indexes:
+                        allowance_indexes[(region, key[2])] = _bill_allowances(
+                            readings, now, region, root_gib=key[2], gate_counts=gate_counts)
+                    allowance = allowance_indexes[(region, key[2])]
+                    indexes[key] = replace(_bill_rates(readings, size, now, region),
+                                           allowance_days=allowance.allowance_days, allowances=allowance.allowances)
             rates = tuple((day, max((indexes[(size, region, reservation.root_gib or root_gib)].for_day(day, reservation.usd_per_hour) for region in regions),
                                    key=lambda rate: rate.usd_per_hour,
                                    default=BoxRate(reservation.usd_per_hour, 'spot_max_usd_per_hour'))) for day in days)

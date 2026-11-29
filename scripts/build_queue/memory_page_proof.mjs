@@ -172,6 +172,16 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           memoryBox:chart.querySelector('.track')?.childElementCount > 0,
           smallLines:[...chart.querySelectorAll('.row-label :is(.owner, .wait-note)')].filter(line => line.textContent.trim())
             .map(line => [line.className, Math.round(line.getBoundingClientRect().height / parseFloat(getComputedStyle(line).lineHeight))]),
+          // A cut waiting note and the free row space to its right, up to the first memory mark or the step table.
+          cutNotes:[...chart.matches('.wait:not(.cloud-work)') ? chart.querySelectorAll('.wait-note') : []].filter(note => note.scrollWidth > note.clientWidth)
+            .map(note => {
+              const line = note.getBoundingClientRect();
+              const marks = [...chart.querySelectorAll('.row-memory .track > *, .row-memory .amounts > *')]
+                .map(mark => mark.getBoundingClientRect())
+                .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
+              const end = Math.min(walk.querySelector('.walk-table').getBoundingClientRect().left, ...marks.map(mark => mark.left));
+              return {text:note.textContent, missing:note.scrollWidth - note.clientWidth, free:Math.floor(end - line.right)};
+            }),
           movable:kind === 'wait' && data?.move?.movable !== false, title:name.textContent, titleCut:name.scrollWidth > name.clientWidth,
           grip:!!grip, gripOverlap:grip ? grip.getBoundingClientRect().right > name.getBoundingClientRect().left : false,
           owner:chart.querySelector('.owner')?.textContent || '',
@@ -220,6 +230,9 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       if (row.why === 'target') assert.equal(row.memoryBox, false, `Form: ${where}, a Mac-only step, has a memory box.`);
       assert.equal(row.nameLines, 1, `Order 7: the title of ${where} wraps.`);
       assert.deepEqual(row.smallLines.filter(([, lines]) => lines !== 1), [], `Order 13: a small line of ${where} wraps.`);
+      // A waiting note shows in full when its row has the space: a cut note has no free space left for its missing text.
+      if (path !== 'before.html') assert.deepEqual(row.cutNotes.filter(note => note.free >= note.missing), [],
+        `The waiting note of ${where} is cut, but its row has the space.`);
       if (width === 1440) assert.equal(row.titleCut, false, `Order 7: the title of ${where} is cut.`);
       assert.equal(row.grip, row.movable, `Order 9: ${where} has the wrong reorder handle state.`);
       assert.equal(row.gripOverlap, false, `Order 9: the reorder handle of ${where} covers its title.`);

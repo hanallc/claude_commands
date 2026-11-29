@@ -31,7 +31,6 @@ import re
 import signal
 import socket
 import shlex
-import shutil
 import stat
 import subprocess
 import math
@@ -54,7 +53,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
-from scripts.lib import conf, models_registry, operation_deadline, script_prompts, session_folder
+from scripts.lib import conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
 from scripts.lib import legacy_identity
 from scripts.lib.atomic_file import write_text_atomic
@@ -1359,10 +1358,12 @@ def require_success(result: subprocess.CompletedProcess[str], context: str) -> N
 
 
 def herdr_binary() -> str:
-    binary = os.environ.get("HERDR_BIN") or shutil.which("herdr")
-    if not binary:
+    if configured := os.environ.get("HERDR_BIN"):
+        return configured
+    # A system unit, such as the build admission alert, has no profile folder in its PATH.
+    if (found := installed_tools.installed_tool("herdr")) is None:
         raise HerdrMissing("herdr is not installed")
-    return binary
+    return str(found)
 
 
 def own_pane_columns(timeout: float) -> int | None:
