@@ -49,7 +49,6 @@ from scripts.lib.copy_record import (
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.lib.build_copies import CopyGitFailure, source_checkout
-from scripts.build_queue import first_step
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyError as CopyError, checked_owner, recorded_owner as recorded_owner,
@@ -65,6 +64,7 @@ from scripts.message import process_table, sessions
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 if TYPE_CHECKING:
+    from scripts.build_queue import first_step
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -1549,6 +1549,8 @@ def gate_command_source_check(command: Sequence[str], *,
         return None
 
     def check(source: Path) -> None:
+        from scripts.build_queue import first_step
+
         parser_root = launcher_checkout if launcher_checkout is not None else source.resolve()
         path = parser_root / GATE_SCRIPT
         if path.resolve() != path:
@@ -1591,6 +1593,7 @@ def _command_copy(
     check_source: Callable[[Path], None] | None = None,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
+    from scripts.build_queue import first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
     job = command_job(command)
@@ -2830,6 +2833,8 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
 
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
+    from scripts.build_queue import first_step
+
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -2908,6 +2913,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     """Place and run a gate in the caller's prepared checkout."""
     source = Path(args.repo or "").resolve()
+    from scripts.build_queue import first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
     if command_program(command) not in GATE_SCRIPTS:
@@ -3417,11 +3423,20 @@ def main(argv: list[str] | None = None) -> int:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
             remove_trees(caller_owner(), scope)
-    except (CopyError, first_step.FirstStepRefused, OSError, scratch.ScratchError, build_folders.InvalidFolderForm,
-            CopyGitFailure, conf.Unusable, subprocess.SubprocessError) as error:
+    except _reported_errors() as error:
+        from scripts.build_queue import first_step
+
         print(f"copies: {error}", file=sys.stderr)
         return error.exit_code if isinstance(error, (CopyError, first_step.FirstStepRefused)) else COPY_ERROR_STATUS
     return 0
+
+
+def _reported_errors() -> tuple[type[Exception], ...]:
+    """Errors that main reports; first_step loads only when an error needs this check."""
+    from scripts.build_queue import first_step
+
+    return (CopyError, first_step.FirstStepRefused, OSError, scratch.ScratchError, build_folders.InvalidFolderForm,
+            CopyGitFailure, conf.Unusable, subprocess.SubprocessError)
 
 
 if __name__ == "__main__":
