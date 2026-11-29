@@ -250,6 +250,40 @@ os.waitpid(pid, 0)
                 self.assertIn(f"{sys.executable} {script}", failures[0])
                 self.assertEqual(list(tree.iterdir()), [script])
 
+    def test_a_stage_past_its_limit_keeps_the_rows_of_the_other_modules(self) -> None:
+        conditions = {
+            "time": "True",
+            "trace": "'TEST_TIMES_OUT' not in os.environ",
+        }
+        for stage, condition in conditions.items():
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
+                tree = Path(temporary)
+                paused, passing = tree / "paused_stage.py", tree / "passing.py"
+                _ = paused.write_text("import os, signal\n" + f"if {condition}:\n    signal.pause()\n", encoding="utf-8")
+                _ = passing.write_text("", encoding="utf-8")
+
+                def command(_tree: Path, module: str) -> list[str]:
+                    return [sys.executable, str(paused if module.endswith("test_pause.py") else passing)]
+
+                errors, output = io.StringIO(), io.StringIO()
+                with (mock.patch.dict(os.environ, {"TMPDIR": temporary}),
+                      mock.patch.object(module_cost, "runner_command", side_effect=command),
+                      mock.patch.object(task_cpu, "measurement_timeout_s", return_value=0.5),
+                      redirect_stderr(errors),
+                      redirect_stdout(output)):
+                    status = module_cost.main(["--tree", temporary, "fixture/test_pause.py", "fixture/test_pass.py"])
+                timeout = f"TIMEOUT ({stage} stage passed the 0.5 s limit)"
+                self.assertEqual(status, 1, errors.getvalue())
+                rows = {line.split()[0]: line for line in output.getvalue().splitlines() if line.startswith("fixture/")}
+                self.assertIn(timeout, rows["fixture/test_pause.py"], output.getvalue())
+                self.assertIn("PASS", rows["fixture/test_pass.py"], output.getvalue())
+                self.assertIn("The total leaves out the modules that passed the stage limit: 1.", output.getvalue())
+                # The row of the paused module is written before the next module starts.
+                progress = errors.getvalue()
+                self.assertLess(progress.index(f"fixture/test_pause.py: ended: -, -, -, -, {timeout}"),
+                                progress.index("fixture/test_pass.py: starting time run"), progress)
+                self.assertIn("fixture/test_pass.py: ended: ", progress)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_time_deadline_includes_a_stall_before_exec(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

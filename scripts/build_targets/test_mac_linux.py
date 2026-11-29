@@ -56,13 +56,9 @@ CHECKOUT = Path(__file__).resolve().parents[2]
 
 SSH_FIXTURE = '''import os
 from pathlib import Path
-import re
 import shlex
-import signal
-import socket
 import subprocess
 import sys
-import time
 
 host, command = sys.argv[-2:]
 connect_timeout = next(arg for arg in sys.argv if arg.startswith('ConnectTimeout='))
@@ -102,6 +98,7 @@ if fault in ('reset', 'refused', 'denied'):
         print(errors[fault], file=sys.stderr)
     sys.exit(255)
 if fault == 'slow-connect':
+    import time
     timing = trace_path.with_name('connect-timing')
     timing.write_text(f"{os.environ['FIXTURE_MAC_CONNECT_TIMEOUT']} {connect_timeout} {time.monotonic()}\\n")
     time.sleep(7)
@@ -156,6 +153,7 @@ assert 'O_NOFOLLOW' in shell
 assert 'EPOCHREALTIME' not in shell
 outer_seconds = int(os.environ['FIXTURE_RUN_SECONDS']) + int(os.environ['FIXTURE_TRANSFER_SECONDS'])
 assert f'timeout --signal=KILL {outer_seconds} python3' in shell
+import re
 offset = re.search(r'^head -c ([0-9]+) [|] tar', shell, re.M)
 assert offset
 bootstrap_bytes = int(offset[1])
@@ -213,6 +211,7 @@ if before_copy:
     assert guest.stderr.readline() == b'fixture pause before take_copy\\n'
     record_bundle()
     if scenario == 'interrupted-before-copy':
+        import signal
         print('fixture local SSH is still active', file=sys.stderr, flush=True)
         signal.pause()
     os._exit(255)
@@ -234,7 +233,7 @@ SSH_MAC_HOP = '''#!/usr/bin/env bash
 host=${@: -2:1}
 command=${@: -1}
 if [[ $host != fixture-mac ]]; then
-    exec __PYTHON__ -B __GUEST_HOP__ "$@"
+    exec __PYTHON__ -I -S -B __GUEST_HOP__ "$@"
 fi
 connect_timeout=
 for argument; do
