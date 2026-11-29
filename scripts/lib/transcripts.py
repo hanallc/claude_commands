@@ -15,9 +15,14 @@ def uncompressed_path(path: Path) -> Path:
     return path.with_suffix("") if path.suffix == ".zst" else path
 
 
+def account_config_dirs() -> set[Path]:
+    """List Claude account folders in the home directory."""
+    return {path for path in Path.home().glob(".claude*") if path.is_dir()}
+
+
 def config_dirs() -> list[Path]:
     """List Claude config folders, including the configured override."""
-    directories = {path for path in Path.home().glob(".claude*") if path.is_dir()}
+    directories = account_config_dirs()
     override = os.environ.get("CLAUDE_CONFIG_DIR")
     if override:
         directories.add(Path(override).expanduser())
