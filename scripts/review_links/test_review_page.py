@@ -4024,6 +4024,39 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertEqual(self.status.slots(self.fixture.page, 'C1').validation,
                          change_page.ValidationRequested('a1b2', 'Check the queued step.'))
 
+    def test_a_change_that_waits_for_an_answer_keeps_its_actions_and_a_verdict_replaces_the_question(self) -> None:
+        key = 'page-owner/C1'
+        words = 'Does this work with the skill /agents?'
+        before = review_page.build_snapshot(self.root)
+        asked, answer = review_page.submit(self.root, self.card_body(before, key, 'question', words), self.status,
+                                           snapshot=before)
+        self.assertEqual(answer, 'question saved')
+        assert isinstance(asked, change_page.MessageDelivery)
+        change_page.deliver(asked, self.status)
+        question = self.status.slots(self.fixture.page, 'C1').question
+        assert isinstance(question, change_page.OpenQuestion)
+
+        waiting = review_page.build_snapshot(self.root)
+        item = waiting.records[key]
+        self.assertEqual(item.state, review_items.ReviewState.WAITING)
+        self.assertEqual(item.actions, ('works', 'not works', 'validate', 'feedback', 'question'))
+        card = waiting.body(key).decode()
+        for control in ('name="feedback"', 'value="works"', 'value="question"', 'data-later-toggle'):
+            self.assertIn(control, card)
+        self.assertIn('data-saved-words="'+html.escape(words, quote=True)+'"', card)
+
+        with self.assertRaisesRegex(question_record.AnswerRefused, 'enter a question'):
+            _ = review_page.submit(self.root, self.card_body(waiting, key, 'question'), self.status, snapshot=waiting)
+        self.assertEqual(self.status.slots(self.fixture.page, 'C1').question, question)
+
+        verdict, _ = review_page.submit(self.root, self.card_body(waiting, key, 'works'), self.status, snapshot=waiting)
+        if isinstance(verdict, change_page.MessageDelivery):
+            change_page.deliver(verdict, self.status)
+        done = next(item for item in review_items.read(self.root) if item.key == key)
+        self.assertEqual(done.state, review_items.ReviewState.DONE)
+        self.assertTrue(any(f'superseded the question {question.question_id}' in entry.words for entry in done.log),
+                        done.log)
+
     def test_change_feedback_returns_after_a_showrunner_note(self) -> None:
         key = 'page-owner/C1'
         delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', 'Adjust the spacing.\n'), self.status)
@@ -5439,8 +5472,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 pending = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(pending.state, review_items.ReviewState.WAITING)
                 if item.type == review_items.ReviewType.CHANGE:
-                    self.assertEqual(pending.actions, ())
-                    self.assertNotIn('value="question"', review_page.build_snapshot(self.root).body(key).decode())
+                    # A change that waits for an answer keeps its words box and buttons.
+                    self.assertEqual(pending.actions, ('works', 'not works', 'validate', 'feedback', 'question'))
+                    card = review_page.build_snapshot(self.root).body(key).decode()
+                    self.assertIn('value="question"', card)
+                    self.assertIn('name="feedback"', card)
                 args = ['answer-question','--item',key,'--text','The second case passes.']
                 request = self.status.slots(delivery.page,delivery.row).question
                 assert isinstance(request,change_page.OpenQuestion)
@@ -7510,6 +7546,39 @@ window.fetch=async(url,options)=>{
 })();
 </script>"""
         markup = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_saved_question_words_never_show_as_unsaved_words(self) -> None:
+        key = 'page-owner/C1'
+        words = 'Does this work with the skill /agents?'
+        before = review_page.build_snapshot(self.root)
+        asked, _ = review_page.submit(self.root, self.card_body(before, key, 'question', words), self.status,
+                                      snapshot=before)
+        assert isinstance(asked, change_page.MessageDelivery)
+        change_page.deliver(asked, self.status)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],key=KEY;
+ try{
+  // The page kept the words as a draft, as it does when the reply of a held send is lost.
+  reviewDrafts.set(key,{draft:{feedback:WORDS,later:'',assignee:'',choice:''},stamp:1});
+  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  if(form.elements.feedback.value!=='') failures.push('The words box is empty after a saved send.');
+  if(!form.querySelector('[value="works"]') || !form.querySelector('[value="question"]'))
+   failures.push('The waiting change keeps its buttons.');
+  if(reviewDrafts.has(key)) failures.push('The saved words leave the drafts.');
+  const unsaved=[...document.querySelectorAll('label')].some(label=>
+   label.textContent==='Your unsaved words' && label.getClientRects().length);
+  if(unsaved) failures.push('The saved words never show as Your unsaved words.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('KEY', json.dumps(key)).replace('WORDS', json.dumps(words))
+        markup = browser_markup(self.root, show='all').replace('</body>', probe+'</body>')
         self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')

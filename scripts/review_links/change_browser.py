@@ -778,7 +778,9 @@ def submit_review_change(item: review_items.ReviewItem, browser: ReviewBrowser, 
     page = change_page.AssignedReviewPage(source.path, production, (row,), token, assignment.owner)
     prepared = change_review.ChangeQueue(item.queue, [urgency.Entry(item.queue_key, source.row)])
     superseded = ''
-    if outcome == 'validate' and item.state == review_items.ReviewState.WAITING:
+    if item.state == review_items.ReviewState.WAITING:
+        # An action on a change that waits for an answer replaces the open question.
+        change_page.require_request_words(outcome, words)
         # The exact row is already in the prepared queue after its wait ends.
         _ = change_page.row_production(page, source.row)
         superseded = status.supersede_wait(page, source.row, outcome)
