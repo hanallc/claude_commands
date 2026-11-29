@@ -2882,6 +2882,32 @@ window.fetch = (path, options) => {
         self.assertEqual(fixture.results, [])
         self.assertEqual(len(fixture.posts), 1)
 
+    def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
+        fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
+                                     "evidence": {"kind": "none"}, "images": []}
+        details = new_item_dialog.read_submission(fields)
+        self.assertIs(details.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
+        self.assertEqual((details.reply_token_sha256, details.reply_token), ("", ""))
+        for token in ("a" * 43, ""):
+            with self.subTest(token=token), self.assertRaises(record_store.SubmissionError):
+                new_item_dialog.require_reply_token(details, token)
+
+    def test_a_present_but_bad_reply_token_hash_still_refuses(self) -> None:
+        # The join moves submission proofs into the reply proof store; the move refuses a bad hash.
+        for digest in ("", "B" * 64, "b" * 63, 7):
+            fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
+                                         "evidence": {"kind": "none"}, "images": [], "reply_token_sha256": digest}
+            with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "Invalid saved reply hash"):
+                _ = reply_proofs.extract_submission(fields)
+
+    def test_a_lost_proof_is_written_back_without_a_hash(self) -> None:
+        details = new_item_dialog.read_submission({"request_id": "fixture", "request_digest": "b" * 64,
+                                                   "evidence": {"kind": "none"}, "images": []})
+        fields = new_item_dialog.stored_submission(details)
+        self.assertNotIn("reply_token_sha256", fields)
+        self.assertNotIn("reply_token", fields)
+        self.assertEqual(new_item_dialog.read_submission(fields), details)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_token_refresh_clears_a_retired_recipient(self) -> None:
         fixture = self.check_recipient_draft("refresh")
