@@ -746,15 +746,31 @@ umask 022
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
+# Link each pinned tool into the profile, so tools and sys.executable have the natedev paths.
+tool_folders=
+old_ifs=$IFS
+IFS=:
+for tool_folder in $PATH; do
+    case "$tool_folder" in /nix/store/*) tool_folders="$tool_folder $tool_folders" ;; esac
+done
+IFS=$old_ifs
+for tool_folder in $tool_folders; do
+    for tool in "$tool_folder"/*; do
+        if [ -x "$tool" ] && [ ! -d "$tool" ]; then ln -sf "$tool" "$box_dir/tool-profile/"; fi
+    done
+done
 ln -sf "$(command -v python3)" "$box_dir/tool-profile/python3"
 ln -sf "$(command -v chromium)" "$box_dir/tool-profile/google-chrome"
 mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin
 chown -R gate-trial:users "$box_dir"
+# The test fixtures expect the natedev folder layout: /build and /session exist.
+install -d -m 1775 -o root -g users /build
+install -d -m 755 -o gate-trial -g users /session
 runuser -u gate-trial -- env HOME=/home/gate-trial XDG_RUNTIME_DIR=/run/user/$(id -u gate-trial) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u gate-trial)/bus bash -c '
 tool_path=$PATH
 unset __NIXOS_SET_ENVIRONMENT_DONE __ETC_PROFILE_SOURCED
 . /etc/profile
-export PATH="$tool_path:$PATH"
+export PATH="/run/current-system/sw/bin:$tool_path:$PATH"
 if ! bwrap --ro-bind / / true; then
     printf "%s stage={BWRAP_UNAVAILABLE_STAGE}\\n" "$(date -u +%FT%TZ)" >&2
     exit 1
