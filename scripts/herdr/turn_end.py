@@ -584,7 +584,9 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                 evidence = worker.completion_close_evidence(row, delivery, run=run, reply_file=completion.reply_file)
                 if isinstance(evidence, worker_panes.Kept):
                     raise ValueError(evidence.blocker)
-            completion = replace(completion, pane_closed=True)
+            # With no held role, the release has no step, so one save records both flags.
+            completion = replace(completion, pane_closed=True,
+                                 role_released=completion.role_released or not delivery.actions.held_role)
             progress_history.save_hook_completion(run, instance, completion)
         if isinstance(pane, worker.CloseCompletedPane) and not (
                 completion.pane_closed and isinstance(state, worker_panes.ClosedWorker)):
@@ -598,7 +600,9 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                 else:
                     closed = worker_panes.close(parent.id, name, lock=hold)
             if isinstance(closed, worker_panes.Closed):
-                completion = replace(completion, pane_closed=True)
+                # With no held role, the release has no step, so one save records both flags.
+                completion = replace(completion, pane_closed=True,
+                                     role_released=completion.role_released or not delivery.actions.held_role)
                 progress_history.save_hook_completion(run, instance, completion)
             else:
                 reason = closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason
