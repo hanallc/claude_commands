@@ -771,7 +771,8 @@ class MergeGateFixture(unittest.TestCase):
 
     def run_gate(self, *extra: str, checkpoint: str = "", previous: str = "",
                  ignored_signals: bool = False, callers_production: bool = False,
-                 own_process: bool = False, preamble: str = "") -> subprocess.CompletedProcess[str]:
+                 own_process: bool = False, forked: bool = False,
+                 preamble: str = "") -> subprocess.CompletedProcess[str]:
         arguments = ["--repo", str(self.checkout),
              "--merge-branch", "integration", "--unit-branch", "unit-phase",
              "--checkpoint", checkpoint or self.checkpoint,
@@ -784,6 +785,8 @@ class MergeGateFixture(unittest.TestCase):
              *extra]
         if self.suite_mode is gate.SuiteMode.TARGETED:
             arguments = ["--affected", "--repo", str(self.checkout), *extra]
+        if forked:
+            return self.run_gate_fork(*arguments, ignored_signals=ignored_signals, preamble=preamble)
         if own_process or ignored_signals:
             return subprocess.run(
                 [*self.gate_command(ignored_signals=ignored_signals, preamble=preamble), *arguments], cwd=self.root,
@@ -822,6 +825,27 @@ class MergeGateFixture(unittest.TestCase):
                    + preamble + "\n"
                    + "raise SystemExit(entry.main(sys.argv[1:]))")
         return [str(SCRIPT.parents[1] / "lib/py"), "-c", source]
+
+    def run_gate_fork(self, *arguments: str, ignored_signals: bool = False,
+                      preamble: str = "") -> subprocess.CompletedProcess[str]:
+        """Run the gate_command source in a forked child, without a new interpreter's imports."""
+        from scripts.lib.command_locks import COMMAND_LOCKS
+        from scripts.lib.fork_test_support import forked_main
+
+        source = self.gate_command(ignored_signals=ignored_signals, preamble=preamble)[-1]
+
+        def forget_parent_descriptors() -> None:
+            # forked_main closes the parent's descriptors, as a new interpreter has none of them.
+            _ = COMMAND_LOCKS.set(())
+            gate._gate_program_source.cache_clear()  # pyright: ignore[reportPrivateUsage]
+
+        def main() -> int:
+            exec(compile(source, "<gate child>", "exec"), {"__name__": "__main__"})
+            return 0
+
+        return forked_main(main, ["-c", *arguments], self.environment, self.root,
+                           timeout=TEST_HANG_GUARD_SECS, fork_guard=self.admission.loop_turn(),
+                           prepare=forget_parent_descriptors)
 
     def run_promote_only(self, *extra: str, explicit_checkout: bool = True,
                          own_process: bool = False) -> subprocess.CompletedProcess[str]:

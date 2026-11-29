@@ -509,7 +509,7 @@ gate.run_suites(Path.cwd(), full=True)
                                  f"roots.gate.{host}={parent}\n")
         self.write(self.state / "red-hooks", "red")
 
-        result = self.run_gate(own_process=True)
+        result = self.run_gate(forked=True)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(list(parent.iterdir()), [], result.stdout + result.stderr)
@@ -532,11 +532,11 @@ def stop_after_start(*arguments, **options):
     return job
 gate.start_gate_job = stop_after_start
 """
-        result = self.run_gate("--tests-only", own_process=True, preamble=preamble)
+        result = self.run_gate("--tests-only", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         self.assertEqual(len(launched.read_text().splitlines()), 1)
         (self.state / "hold-module").unlink()
-        recovered = self.run_gate("--tests-only", "--full", own_process=True)
+        recovered = self.run_gate("--tests-only", "--full", forked=True)
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         self.assert_process_stopped(int(launched.read_text()))
         self.assertEqual(self.jobserver_tokens(), b"Q")
@@ -559,8 +559,7 @@ def terminate_after_allocation(*args):
 gate.gate_temporary = terminate_after_allocation
 gate.run_suites(Path({str(self.checkout)!r}), machine=gate.WholeMachine())
 """
-        result = subprocess.run(self.gate_command(preamble=preamble), cwd=self.root, env=self.environment,
-                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        result = self.run_gate_fork(preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         folder = Path(saved_folder.read_text())
         self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
@@ -585,8 +584,7 @@ with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!
     with gate.gate_temporary(recovery, "merge-gate", Path({str(parent)!r})):
         raise AssertionError("the gate entered the suite after SIGTERM")
 """
-        result = subprocess.run(self.gate_command(preamble=preamble), cwd=self.root, env=self.environment,
-                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        result = self.run_gate_fork(preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         record_path, folder = map(Path, marker.read_text().splitlines())
         record = cast(dict[str, object], json.loads(record_path.read_text()))
@@ -614,8 +612,7 @@ with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!
 
         build_folders._release_build_folder = release_then_signal
 """
-        result = subprocess.run(self.gate_command(preamble=preamble), cwd=self.root, env=self.environment,
-                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        result = self.run_gate_fork(preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         record_path, folder = map(Path, marker.read_text().splitlines())
         record = cast(dict[str, object], json.loads(record_path.read_text()))
@@ -635,7 +632,7 @@ gate.scratch.copy_lock = lambda checkout: nullcontext()
 gate.nightly = terminate_nightly
 gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
 """
-        result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+        result = self.run_gate("--nightly", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         self.assertFalse(sweep_started.exists())
 
@@ -658,7 +655,7 @@ gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
             (self.state / "hold-module").unlink()
-            recovered = self.run_gate("--tests-only", "--full", own_process=True)
+            recovered = self.run_gate("--tests-only", "--full", forked=True)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             self.assertEqual(self.jobserver_tokens(), b"S")
             self.assert_gate_released()
@@ -765,13 +762,13 @@ gate.run_gate_suites = whole_gate
                         merged = self.git(self.checkout, "rev-parse", "HEAD")
                         self.write(self.checkout / "later.txt", "an unrelated later commit")
                         later = self.commit(self.checkout, "Add an unrelated later commit")
-                        refused = self.run_gate("--tests-only", "--full", own_process=True)
+                        refused = self.run_gate("--tests-only", "--full", forked=True)
                         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
                         self.assertIn(f"rollback kept HEAD {later}: it differs from the gate merge", refused.stderr)
                         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), later)
                         self.assertTrue(record_path.is_file())
                         _ = self.git(self.checkout, "reset", "--hard", merged)
-                    recovered = self.run_gate("--tests-only", "--full", own_process=True)
+                    recovered = self.run_gate("--tests-only", "--full", forked=True)
                     self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
                     self.assertIn("merge undone", recovered.stdout)
                     self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
@@ -823,7 +820,7 @@ gate.run_gate_suites = whole_gate
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
             hook.unlink()
-            recovered = self.run_gate("--tests-only", "--full", own_process=True)
+            recovered = self.run_gate("--tests-only", "--full", forked=True)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             self.assertIn("merge undone", recovered.stdout)
             self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
