@@ -72,6 +72,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.environment["STAFF_FILE"] = str(self.write(self.root / "staff.json", self.identities.record.encode()))
         self.folder = self.root / "review-run"
         self.folder.mkdir()
+        # These tests prove the review path, so the switch stays on for them.
+        _ = self.enterContext(mock.patch.object(behavior_check, "enabled", return_value=True))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         _ = self.enterContext(mock.patch.object(astra_review, "review_attempt_folder", return_value=self.folder))
