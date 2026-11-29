@@ -12,17 +12,18 @@ For `/change_review` with no action:
 
 The command prints the Hana console link.
 Review combines questions, changes, investigations, proposals and efficiencies.
-The Show row offers Open, Validating, Done and All.
-Cards with actions have Your words, closing actions, Ask question and Later.
+The State row offers All, Needs me, Waiting for answer, Done, and Validating.
+Cards with actions show a words box and the available controls.
+Ask question, Send feedback, and Later come before the closing controls.
 Send feedback closes questions, investigations, proposals and efficiencies.
 Ask showrunner to check, Ask question and Send feedback transfer a change to its showrunner.
-The change moves from Open to Validating.
+Ask showrunner to check moves the change from Needs me to Validating.
 Validating and All show **With <showrunner> since <time>** in the user zone.
 The row has no buttons.
 Only the Validating chip counts the change.
 The Validating chip is dim at zero.
 The server refuses a second request while the change is Validating.
-A showrunner answer, feedback action or fault returns the change to Open.
+A showrunner answer, feedback action or fault returns the change to Needs me.
 A works result moves the change to Done without a notice.
 Ask question sends the words to the owner and returns the item after the owner answers.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
@@ -263,9 +264,9 @@ Choices show as radio items; a choice fills the **Your answer** box.
 An **Owner unavailable** card shows `No showrunner owns this question.` without an answer form; the server refuses an answer.
 Answer records the words and finishes the question.
 Send feedback sends the words to the owner and finishes the question.
-Ask question moves it to Waiting until the owner uses the shared answer command.
+Ask question moves it to Waiting for answer until the owner uses the shared answer command.
 Later replaces Skip on the Review card.
-Older selected-row forms retain Followup and Skip for compatibility.
+Older selected-row forms show Ask question and Skip. They keep the `followup` and `skip` request values.
 Review does not open another card after a save.
 A stale question refuses an answer if another session already answered it.
 Saved question answers use the same delivery attempts, startup recovery, and failure alert as changes.
@@ -288,7 +289,7 @@ It combines these needs with cached system comparisons without duplicate machine
 The Changes tab contains every waiting change.
 Each card starts with its 20px title; section labels use 17px text.
 How to check or Proof follows the title.
-Works, Does not work, Ask showrunner to check, Ask a question, Send feedback, and Skip for now share one wrapping row.
+Works, Does not work, Ask showrunner to check, Ask question, Send feedback, and Skip for now share one wrapping row.
 Aligned lines under the buttons always show `change`, `date`, `time`, `commit`, and `kind`; an unknown value has no line.
 The Does not work button submits `not works` and saves `not works: <text>` when the user supplies text.
 An open Production cell holds the unit's fixed staff id or the showrunner's fixed staff id.
@@ -325,11 +326,12 @@ Manual navigation clears this notice.
 A direct link to a saved verdict shows **Saved: <answer>**.
 Ask showrunner to check removes the row from every waiting count and Skip for now order when the request saves.
 A direct link shows **The showrunner will validate this** without answer buttons.
-Ask a question uses the **Comment, question or feedback** field.
+**Ask question** uses the **Comment, question or feedback** field on the Changes tab.
+On Review, **Ask question** uses the shared words box.
 It removes the row from every waiting count until the showrunner answers.
 A direct link shows **The showrunner will answer this** without answer buttons.
 Send feedback asks the showrunner to act on the text.
-Open feedback removes the row from every waiting count until the showrunner records its action.
+Pending feedback removes the row from every waiting count until the showrunner records its action.
 A direct link shows **The showrunner will act on this** without answer buttons.
 The recorded note shows **Showrunner: <note>**, and the row returns to the count.
 Feedback uses the existing question delivery record, retry budget, and startup recovery.
@@ -450,7 +452,7 @@ The validation message asks the row's showrunner to check the change for the use
 4. Save a verdict that names the fault if the check fails.
 
 Use the verdict command from the validation message for either result. It includes `--validation <id>`.
-A fault returns the row to Open with the evidence in its log.
+A fault returns the row to Needs me with the evidence in its log.
 A successful check moves the row to Done without a notice.
 The command refuses a missing or old validation ID.
 
@@ -465,7 +467,7 @@ The command refuses a missing or old validation ID.
 ```
 
 Use the question ID from the request message for all five Review types.
-The item returns to Open with the answer in its log.
+The item returns to Needs me with the answer in its log.
 The answer and cells can hold several lines; lines that start with `- ` or `1. ` show as lists.
 The user can give a verdict or ask another question.
 The same question ID and answer text change nothing and exit 0 on a rerun.
@@ -484,7 +486,7 @@ Use the command in the feedback message to record the action.
 "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" answer-question --item <Review-key> --question <id> --text "<what you did>"
 ```
 
-The note returns the change to Open and its counts.
+The note returns the change to Needs me and its counts.
 A verdict closes the row under the existing verdict rules.
 
 ## Never a question

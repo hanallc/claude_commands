@@ -493,7 +493,7 @@ Each local Promote checkout must exist before the command pushes.
   `verdict` moves a row to Reviewed; `works` or `fine` accepts it.
   Other verdicts return the change to its unit.
   A showrunner check requires `verdict --validation <id>` with the validation ID from its request message.
-  The single verdict command returns a check problem to For you.
+  The single verdict command returns a check problem to Needs me.
   A batch verdict uses the same ID in its `validation` field.
   `list-path` and `showrunner` resolve the list and its root owner.
   `backfill-production [--list L] [--write]` retains its older owner-cell repair.
@@ -740,12 +740,12 @@ Frontmatter stores the id, fixed owner id, title, state, and filed, answered, an
 The body contains the question and an `## Answer` section.
 A question length field preserves text that contains an Answer heading.
 The states are `open`, `answer ready` and `read`.
-Review maps them to Waiting, For you and Done.
-Ask question returns an answered investigation to Waiting and preserves its previous answer in the log.
+Review maps them to Waiting for answer, Needs me and Done.
+Ask question returns an answered investigation to Waiting for answer and keeps its previous answer in the log.
 Send feedback finishes it with the result **feedback sent**.
 The owner answers a Review question with `change_page.py answer-question --item investigation/<staff id>/I<n> --question <id> --text "<answer>"`.
 The request message supplies the question ID.
-The answer returns the record to For you.
+The answer returns the record to Needs me.
 An exact repeat of an answer-ready or read operation changes nothing.
 Other state changes receive one refusal line.
 
@@ -810,7 +810,7 @@ A missing folder uses its nearest existing parent until the folder appears.
   Its status count, `/next question`, and Review page filter read those records.
   Answers, Send feedback and Ask question use the existing retry, alert and recovery paths.
   Send feedback closes the question; Ask question waits for the owner's answer.
-  The owner runs `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` to return it to For you.
+  The owner runs `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` to return it to Needs me.
   The request message supplies the question ID.
   The canonical question log keeps the user's words after the 48-hour replay archive expires.
   A missing showrunner owner gives `QuestionOwnerUnavailable`.
@@ -823,11 +823,12 @@ A missing folder uses its nearest existing parent until the folder appears.
   More or fewer than one match exits 2.
   It prints `relay: to <unit>`, `relay: to the showrunner of <showrunner name>, for <unit>`, or `relay: none; …`.
   It then prints `answer: ok — <showrunner name>: <text>`.
-- `reply --item <text> --text <reply>` answers a native followup without a tracked Review exchange.
+- `reply --item <text> --text <reply>` answers a question sent from the native Questions page.
   An open Review exchange requires the shared answer command and its question ID from the request message.
-  A question with a follow-up that waits for its reply is not due: `open` lists it as `waiting for the asker's reply since <time>`, and `/next` and the page leave it out.
-  `reply` finds the one question with exactly that text and a waiting follow-up, in this production or a production below it.
-  It keeps the follow-up and the reply in `followups`, and the question is due again with both shown.
+  `open` lists the item as `waiting for the asker's reply since <time>`.
+  `/next` and the Questions page omit it until the recipient answers.
+  `reply` finds the waiting item by its exact text in this production or a production below it.
+  The item becomes due again and shows the question and answer from `followups`.
   The Python `followup` API requires `waiting_why`; the Review action uses the user's question text automatically.
   It prints `reply: ok — <showrunner name>: <text>: back on the open-questions list with the reply`.
 - `withdraw --item <text>` removes one open item with exactly that text from this production or a production below it.

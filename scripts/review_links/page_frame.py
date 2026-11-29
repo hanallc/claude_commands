@@ -574,6 +574,17 @@ top:calc(var(--page-actions-space,0px) + var(--page-actions-height,0px))}
 @keyframes page-status-turn{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){[data-status-icon=Reading] svg{animation:none}}
 .review-actions{display:flex;align-items:flex-end;gap:26px;flex-wrap:wrap}
+[data-words-actions]>.review-actions{gap:8px;margin-top:12px}
+:is([data-words-actions],.list-actions) .later-menu{margin-inline-start:auto}
+:is([data-words-actions]>.review-actions,.list-item-actions)>button,.later-menu>[data-later-toggle]{
+ margin:0;padding:6px var(--words-button-padding-inline,14px);min-height:40px;font:inherit;border:1px solid var(--ink-3);
+ border-radius:8px;background:var(--card);color:var(--ink)
+}
+[data-words-actions]>.review-actions>button.primary{
+ background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600
+}
+:is([data-words-actions]>.review-actions,.list-item-actions)>button:disabled{opacity:.45;cursor:default}
+@media(max-width:560px){[data-words-actions]>.review-actions{flex-direction:row;flex-wrap:wrap}}
 .review-action-group>span{display:block;font-size:11px;color:var(--ink-3);text-transform:uppercase;margin-bottom:5px}
 .review-action-group>div{display:flex;gap:8px;flex-wrap:wrap}
 .review-actions label.action-select{display:inline-flex;align-items:center;gap:8px;margin:0;font:inherit;max-width:100%}
@@ -662,6 +673,25 @@ function bindConsoleDialog(dialog,close){
 
 
 CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_DIALOG_SCRIPT}</script>'
+
+
+WORDS_INSTRUCTION = "Type your words. They go with the button that you press."
+ASK_QUESTION = "Ask question"
+SEND_FEEDBACK = "Send feedback"
+MARK_READ = "Mark read"
+ACTION_STATUS = '<span role="status" data-send-status></span>'
+
+
+def words_actions(identity: str, field: str, rows: int, *,
+                  question: str, feedback: str, item_actions: str,
+                  max_length: int = 0) -> str:
+    """Render the shared words box and its actions in tab order."""
+    key = html.escape(identity, quote=True)
+    limit = f' maxlength="{max_length}"' if max_length else ''
+    return (f'<div data-words-actions><textarea id="{key}" name="{html.escape(field, quote=True)}"'
+            + f' rows="{rows}"{limit} placeholder="{WORDS_INSTRUCTION}" aria-label="{WORDS_INSTRUCTION}"></textarea>'
+            + '<div class="review-actions">' + question + feedback + item_actions + '</div>'
+            + ACTION_STATUS + '</div>')
 
 
 def review_action_groups(closing_buttons: str, returning_buttons: str, later_controls: str = "", *,

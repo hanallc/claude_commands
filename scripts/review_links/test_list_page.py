@@ -587,7 +587,7 @@ const checkLine=number=>row(number).querySelector('[data-list-check]');
 check(checkLine(3).textContent==='Check Nov 16 14:00 EST','The next check uses the ETA date form.');
 check(checkLine(2).textContent==='Check overdue Nov 16 12:00 EST' && checkLine(2).getClientRects().length>0,
  'An unparked item shows the overdue check in the same date form.');
-check(row(8).querySelector('[data-parked-note]').textContent==='Parked until Nov 20 09:00 EST',
+check(row(8).querySelector('[data-parked-note]').textContent==='Later · until Nov 20 09:00 EST',
  'The parked time uses the ETA date form.');
 check(!checkLine(8),'A date park omits the overdue check.');
 check(etaLine(9).textContent==='Paused','The cell shows the status as stored.');
@@ -646,7 +646,7 @@ document.body.append(result);
         _ = the_list.park(MORTY.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
         markup = list_page.render(self.root / "reviews", include_counts=False).decode()
         row = markup.split('data-number="123"', 1)[1].split("</tbody>", 1)[0]
-        self.assertIn("Parked until delivered", row)
+        self.assertIn("Later · until delivered", row)
         self.assertNotIn("<small data-list-check>", row)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["check_html"], "")
         _ = the_list.unpark(MORTY.id, item.id, source="nate")
@@ -2263,7 +2263,7 @@ frame.addEventListener('load',async()=>{
         body = list_page.render(self.root / "reviews").decode()
         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
         self.assertIn("Recorded &lt;old words&gt;", log)
-        self.assertIn("Unparked because change sdlc/C1 is ready.", log)
+        self.assertIn("Brought back because change sdlc/C1 is ready.", log)
         self.assertIn("ETA</dt><dd>16:00 EST</dd>", log)
         self.assertIn("Linked reviews: review&lt;key&gt;", log)
         self.assertIn("Unlinked reviews: review&lt;key&gt;", log)
@@ -2323,8 +2323,9 @@ frame.addEventListener('load',async()=>{
         log = self.legacy_log(
             "- 2026-11-16 18:10:00+00:00 Parked until 2026-11-17T05:00:00+00:00 — nate",
             "- 2026-11-16 18:20:00+00:00 Parked until not parked — nate")
-        self.assertIn("Parked until</dt><dd>Nov 17 00:00 EST</dd>", log)
-        self.assertIn("Parked until</dt><dd>Not parked</dd>", log)
+        self.assertIn("Later</dt><dd>Nov 17 00:00 EST</dd>", log)
+        self.assertIn("Later</dt><dd>No Later time</dd>", log)
+        self.assertIn("<strong>Later", log)
         self.assertNotIn("2026-11-17T05:00:00+00:00", log)
 
     def test_park_date_matches_the_response_and_table(self) -> None:
@@ -2333,8 +2334,8 @@ frame.addEventListener('load',async()=>{
         _ = the_list.park(MORTY.id, item.id, the_list.time_value("2026-11-18T02:00:00+00:00"), source="nate")
         with self.subTest(view="table"):
             body = list_page.render(root).decode()
-            self.assertIn("Parked until Nov 17 21:00 EST</small>", body)
-            self.assertIn("Parked until</dt><dd>Nov 17 21:00 EST</dd>", body)
+            self.assertIn("Later · until Nov 17 21:00 EST</small>", body)
+            self.assertIn("Later</dt><dd>Nov 17 21:00 EST</dd>", body)
         with self.subTest(view="response"):
             self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["parked_until"], "Nov 17 21:00 EST")
 
@@ -2546,8 +2547,8 @@ document.body.append(result);
                          ['owner', 'producer', 'show'])
         shows = controls.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+)<b>', shows),
-                         [("all", "All"), ("needs-me", "Needs me"), ("producer-answering", "Producer answering"),
-                          ("working", "Working"), ("blocked", "Blocked"), ("parked", "Parked")])
+                         [("all", "All"), ("needs-me", "Needs me"), ("producer-answering", "Waiting for answer"),
+                          ("working", "Working"), ("blocked", "Blocked"), ("parked", "Later")])
         self.assertIn('role="switch" id="list-unread" value="1">Unread only</label>', controls)
         owners = controls.split('data-filter-row="owner"', 1)[1].split('</div>', 1)[0]
         producers = controls.split('data-filter-row="producer"', 1)[1].split('</div>', 1)[0]
@@ -2634,7 +2635,7 @@ document.body.append(result);
             ((waiting.key, done.key, "missing/C9"), "1 review waiting on others"),
             ((waiting.key, later.key), "2 reviews waiting on others"),
             ((answer.key,), "1 review for you"),
-            ((done.key,), "Reviews done — decide: close, keep or park"),
+            ((done.key,), "Reviews done. Choose Remove, keep the item, or use Later."),
             (("missing/C9",), list_page.REVIEW_UNAVAILABLE),
             ((), ""),
             ((later.key,), "1 review waiting on others"),
@@ -2685,7 +2686,7 @@ document.body.append(result);
             refreshed = list_page.render(root).decode()
         read.assert_called_once()
         first = refreshed.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
-        self.assertIn("Reviews done — decide: close, keep or park", first)
+        self.assertIn("Reviews done. Choose Remove, keep the item, or use Later.", first)
         self.assertNotIn("2 changes for you", first)
         with (patch.object(list_page, "read_linked_reviews", return_value=reviews) as read,
               patch.object(list_page, "counts_strip", return_value="")):
@@ -2709,7 +2710,7 @@ document.body.append(result);
         with (patch.object(review_items, "read", return_value=[ready]) as read,
               patch.object(the_list, "_save", side_effect=OSError("The store is read-only.")) as save):
             before = list_page.render(root, include_counts=False).decode()
-            self.assertIn("Parked until delivered", before)
+            self.assertIn("Later · until delivered", before)
             self.assertFalse(root.exists())
             self.assertEqual(list_page.waiting_updates(console.NewsRequest(root)), frozenset())
             read.assert_called_once()
@@ -2736,9 +2737,9 @@ document.body.append(result);
         with patch.object(review_items, "read", return_value=[review]):
             before = list_page.render(root, include_counts=False, status=status).decode()
             pending = list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", "")
-            self.assertIn("Parked until delivered", pending)
+            self.assertIn("Later · until delivered", pending)
             self.assertIn('value="unpark"', pending)
-            self.assertNotIn(' hidden>Unpark', pending)
+            self.assertNotIn(' hidden>Bring back', pending)
             self.assertIn('data-list-review-card="" aria-haspopup="dialog">C1</a>', pending)
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
             after = list_page.render(root, include_counts=False, status=status).decode()
@@ -2749,8 +2750,19 @@ const failures=[];
 const row=document.querySelector('[data-number="1"]');
 document.getElementById('filter-show-parked').click();
 row.querySelector('.list-toggle').click();
+recordDetails(row).querySelector('[data-later-toggle]').click();
 const unpark=recordDetails(row).querySelector('[value="unpark"]');
-if(row.hidden || !unpark?.getClientRects().length) failures.push('The waiting row shows Unpark in Parked');
+if(row.hidden || !unpark?.getClientRects().length) failures.push('The waiting row shows Bring back in Later.');
+const menu=unpark?.closest('[data-later-menu]');
+if(menu?.querySelectorAll('[role=menuitem]').length!==1 || menu?.querySelector('[data-later-custom]'))
+ failures.push('Bring back is the only Later action while the item waits.');
+const toggle=recordDetails(row).querySelector('[data-later-toggle]');
+if(unpark!==document.activeElement) failures.push('The menu focuses Bring back.');
+unpark?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+if(document.activeElement!==toggle || !menu?.hidden) failures.push('Escape closes Later and focuses its button.');
+if(!row.querySelector('[data-open-question-note] [data-color-text="role.producer"]') ||
+   row.querySelector('[data-open-question-note]').textContent!=='Waiting for answer · morty')
+ failures.push('The waiting row names morty in the producer color.');
 if(!recordDetails(row).querySelector('[data-list-review-card]')) failures.push('The waiting row shows its change link');
 const result=document.createElement('p');result.id='probe-results';
 result.textContent=JSON.stringify(failures);document.body.append(result);
@@ -2763,6 +2775,8 @@ if(row.hidden || !row.querySelector('.list-dot')) failures.push('Needs me shows 
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
+if(recordDetails(row).querySelector('[data-later-toggle]'))
+ failures.push('An unread waiting item without an active time has no Later menu.');
 document.getElementById('filter-show-producer-answering').click();
 if(!row.hidden) failures.push('Producer answering excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
@@ -2775,7 +2789,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             body = list_page.render(self.root / "reviews").decode()
         read.assert_not_called()
         self.assertIn('<strong>Work without reviews</strong>', body)
-        self.assertNotIn("Reviews done — decide", body)
+        self.assertNotIn("Reviews done.", body)
 
     def test_review_keys_keep_duplicate_ids_distinct_and_link_only_supported_cards(self) -> None:
         source = review_items.ChangeSource(self.root / "changes.md", {"#": "C1"},
@@ -2788,7 +2802,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                            source=review_items.ProposalLedgerSource(self.root / "proposals.md"))
         efficiency = replace(proposal, key="efficiency/sdlc/E1", id="sdlc/E1", type=review_items.ReviewType.EFFICIENCY,
                              source=review_items.EfficiencySource(self.root / "efficiencies.md", "Result"))
-        for review, expected in ((ready, "1 change for you"), (done, "Reviews done — decide: close, keep or park"),
+        for review, expected in ((ready, "1 change for you"), (done, "Reviews done. Choose Remove, keep the item, or use Later."),
                                  (proposal, "1 review for you"), (efficiency, "1 review for you")):
             with self.subTest(key=review.key):
                 item = self.add("Review " + review.key)
@@ -2821,18 +2835,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_feedback_button_belongs_to_the_words_box_and_starts_disabled(self) -> None:
         item = self.add("Explain this item")
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), "fixture-secret", members=staff.snapshot())
-        actions, words = form.split('</div>', 1)
-        self.assertNotIn('value="tell"', actions)
-        self.assertNotIn('<label for="words-', words)
-        self.assertIn('placeholder="Your words for morty about this item"', words)
-        self.assertIn('aria-label="Your words for morty about this item"', words)
-        self.assertIn('</textarea><div class="list-tell"><span role="status" data-send-status></span>'
-                      + '<button name="action" value="question" disabled>Ask question</button>'
-                      + '<button name="action" value="tell" disabled>Tell morty</button></div>', words)
+        words = form.split('data-words-actions', 1)[1]
+        self.assertIn('placeholder="Type your words. They go with the button that you press."', words)
+        self.assertIn('aria-label="Type your words. They go with the button that you press."', words)
+        self.assertIn('value="question" class="primary" disabled>Ask question</button>', words)
+        self.assertIn('value="tell" disabled>Send feedback</button>', words)
+        order = [words.index(value) for value in ('value="question"', 'value="tell"', 'data-later-toggle', 'value="remove"')]
+        self.assertEqual(order, sorted(order))
         self.assertIn("!words.value.trim()", list_page.SCRIPT)
         self.assertIn("const edit=()=>{draftStamp++;retain();};", list_page.SCRIPT)
         self.assertIn("words.addEventListener('input',edit)", list_page.SCRIPT)
-        self.assertIn("setCardSubmitting(form,false,stale ? form : recordDetails(item));syncTell()", list_page.SCRIPT)
+        self.assertIn("setCardSubmitting(form,false,stale ? form : recordDetails(item));syncWordsButtons()", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
 
     def test_record_fields_share_the_markdown_formatter(self) -> None:
@@ -3026,7 +3039,7 @@ chips[5].click();expand(18);
 const waitingPanel=detail(18);
 check(!row(18).hidden && waitingPanel?.querySelector('[data-waiting-note]') &&
  waitingPanel.querySelector('[data-parked-detail]').getClientRects().length &&
- waitingPanel.querySelector('[value="unpark"]').getClientRects().length &&
+ !waitingPanel.querySelector('[value="unpark"]').hidden &&
  !row(18).querySelector('[data-parked-note]').getClientRects().length,
  'The parked item shows one parking note, the waiting note, and Unpark in its panel.');
 chips[1].click();
@@ -3636,6 +3649,30 @@ window.fetch=(url,options)=>{
         _ = list_page.submit(root, urlencode(fields))
         self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
 
+    def test_saved_later_notices_use_current_log_words(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the Later log", number=106)
+        park = self.fields(item, "park", until="delivered")
+        with patch.object(change_page, "send_to_staff") as send:
+            list_page.deliver(list_page.submit(root, urlencode(park)))
+            parked = the_list.load(MORTY.id, item.id)
+            waiting = list_page.render(root, include_counts=False).decode()
+            self.assertIn('<small data-parked-note>Later · until delivered</small>', waiting)
+            bring_back = self.fields(parked, "unpark")
+            list_page.deliver(list_page.submit(root, urlencode(bring_back)))
+            saved = the_list.load(MORTY.id, item.id)
+            list_page.deliver(list_page.submit(root, urlencode(bring_back)))
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+        notices = the_list.feedback_requests(saved)
+        self.assertEqual(notices[park["request"]].words, "List page: nate parked item 106 until delivered.")
+        self.assertEqual(notices[bring_back["request"]].words, "List page: nate unparked item 106.")
+        body = list_page.render(root, include_counts=False).decode()
+        self.assertIn("Item 106 · Later · until delivered.", body)
+        self.assertIn("Item 106 · Brought back.", body)
+        self.assertNotIn("nate parked item", body)
+        self.assertNotIn("nate unparked item", body)
+
     def test_refused_remove_and_notice_write_failure_keep_the_item(self) -> None:
         item = self.add("Keep this item when Remove fails")
         root = self.root / "reviews"
@@ -3690,8 +3727,8 @@ window.fetch=(url,options)=>{
         self.assertEqual(saved.parked_until, datetime(2026, 12, 4, 0, 30, tzinfo=UTC))
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["parked_until"], "Dec 3 19:30 EST")
         body = list_page.render(root).decode()
-        self.assertIn("Parked until Dec 3 19:30 EST</small>", body)
-        self.assertIn("Parked until</dt><dd>Dec 3 19:30 EST</dd>", body)
+        self.assertIn("Later · until Dec 3 19:30 EST</small>", body)
+        self.assertIn("Later</dt><dd>Dec 3 19:30 EST</dd>", body)
 
     def test_park_retry_compares_the_saved_instant_to_the_second(self) -> None:
         item = self.add("Retry the exact parking time")
@@ -3700,7 +3737,7 @@ window.fetch=(url,options)=>{
         with patch.object(change_page, "send_to_staff") as send:
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             saved = the_list.load(MORTY.id, item.id)
-            with self.assertRaisesRegex(the_list.ListError, "different parking time"):
+            with self.assertRaisesRegex(the_list.ListError, "different Later time"):
                 _ = list_page.submit(root, urlencode({**fields, "until": "2026-12-04T00:30:55Z"}))
             same_time = {**fields, "until": "2026-12-03T19:30:05-05:00"}
             list_page.deliver(list_page.submit(root, urlencode(same_time)))
@@ -3746,7 +3783,7 @@ window.fetch=(url,options)=>{
         del lines[-2]
         _ = path.write_text(body + marker + "\n".join(lines) + "\n")
         saved = the_list.load(MORTY.id, item.id)
-        with self.assertRaisesRegex(the_list.ListError, "different parking time"):
+        with self.assertRaisesRegex(the_list.ListError, "different Later time"):
             _ = list_page.submit(root, urlencode({**original, "until": earlier["until"]}))
         self.assertEqual(the_list.load(MORTY.id, item.id), saved)
 
@@ -3763,7 +3800,7 @@ window.fetch=(url,options)=>{
                 return park(keeper, identity, until, source=source, notice=notice)
 
         with patch.object(the_list, "park", side_effect=at_midnight):
-            with self.assertRaisesRegex(ValueError, "Choose a future parking date"):
+            with self.assertRaisesRegex(ValueError, "Choose a future Later date"):
                 _ = list_page.submit(root, urlencode(fields))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
@@ -3795,7 +3832,7 @@ window.fetch=async(_path,options={})=>{
  const submit=(number,action)=>{const form=recordDetails(row(number)).querySelector('form');form.requestSubmit(form.querySelector('[value="'+action+'"]'));return form;};
  try{
   for(const [query,expected] of [['105','105'],['L105','105'],['#105','105'],['BUILDS','105'],
-    ['Straße','106'],['WORKING','105,106'],['Waiting','58'],['Parked','41'],['Closed','']]){
+    ['Straße','106'],['WORKING','105,106'],['Waiting','58'],['Later','41'],['Parked','41'],['Closed','']]){
    await choose('all',query);check(visible()===expected,'words filter: '+query);
   }
   await choose('working','106');row('106').querySelector('.list-toggle').click();
@@ -3851,12 +3888,68 @@ window.fetch=async(_path,options={})=>{
         self.browser_actions(markup, setup, probe)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_tab_closes_later_and_allows_a_refresh(self) -> None:
+        item = self.add("Check the Later tab order", number=1)
+        root = self.root / "reviews"
+        markup = list_page.render(root, include_counts=False).decode()
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The refreshed status."}, source="morty")
+        fresh = list_page.render(root, include_counts=False).decode()
+        markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
+        setup = r'''<script>
+let refreshReads=0;
+const refreshList=()=>dispatchEvent(new MessageEvent('message',{
+ source:parent,origin:location.origin,data:'console-shown'
+}));
+window.fetch=async()=>{refreshReads++;return new Response(FRESH);};
+</script>'''.replace('FRESH', json.dumps(fresh).replace('</', '<\\/'))
+        page = self.root / "later-tab.html"
+        _ = page.write_text(markup.replace('<head>', '<head>'+setup, 1))
+        browser = self.chrome()
+        browser.navigate(page.as_uri())
+
+        def evaluate(script: str) -> object:
+            reply = browser.command("Runtime.evaluate", {"expression": script, "returnByValue": True,
+                                                       "awaitPromise": True}, browser.session)
+            self.assertNotIn("exceptionDetails", reply)
+            return cast(dict[str, object], reply["result"]).get("value")
+
+        self.assertEqual(evaluate(r'''
+const listBefore=document.querySelector('[data-list]');
+listBefore.querySelector('.list-toggle').click();
+const later=document.querySelector('[data-record-inline-detail] [data-later-toggle]');
+const menu=later.parentElement.querySelector('[data-later-menu]');
+later.click();
+refreshList();
+[menu.contains(document.activeElement), !menu.hidden, refreshReads];
+'''), [True, True, 0])
+        for kind in ("keyDown", "keyUp"):
+            _ = browser.command("Input.dispatchKeyEvent",
+                                {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9},
+                                browser.session)
+        self.assertEqual(evaluate(r'''
+[document.activeElement.value, menu.hidden, later.getAttribute('aria-expanded')];
+'''), ["remove", True, "false"])
+        self.assertEqual(evaluate(r'''
+new Promise(resolve=>{
+ const observer=new MutationObserver(()=>{
+  if(listBefore.isConnected) return;
+  observer.disconnect();
+  resolve([refreshReads, document.querySelector('[data-record-inline-detail]').textContent
+   .includes('The refreshed status.'), document.activeElement.value]);
+ });
+ observer.observe(listBefore.parentElement,{childList:true});
+ refreshList();
+});
+'''), [1, True, "remove"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_opens_the_shared_picker_and_submits_the_chosen_time(self) -> None:
         self.browser_action_sequence(r"""
  Date.now=()=>Date.parse('2026-12-02T13:00:00Z');
  const toggle=form.querySelector('[data-later-toggle]');
  check(!form.querySelector('input[type=date]'),'Park has no native date input');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  const sheet=form.querySelector('[data-later-custom]');
  check(!sheet.hidden && !sheet.closest('[data-later-menu]').hidden,'Park opens the shared sheet');
  check(document.activeElement.dataset.date==='2026-12-03','Focus starts on the selected date');
@@ -3864,7 +3957,7 @@ window.fetch=async(_path,options={})=>{
  const field=sheet.querySelector('[data-later-time]');
  field.value='1930';field.dispatchEvent(new Event('input',{bubbles:true}));
  const summary=sheet.querySelector('[data-later-summary]').textContent;
- check(summary==='Parks until Dec 3 19:30 EST','The Park picker shows the short time in the user zone');
+ check(summary==='Hides until Dec 3 19:30 EST','The Later picker shows the short time in the user zone.');
  check(!requests.length,'Changing the selection does not submit the form');
  sheet.querySelector('[value="park"]').click();
  check(sheet.hidden && requests.length===1,'Save closes the shared sheet and submits once');
@@ -3872,9 +3965,9 @@ window.fetch=async(_path,options={})=>{
   'Save sends the selected instant');
  finishPost({item_state:'Working',parked:'true',parked_until:'Dec 3 19:30 EST'});
  await flush();
- check(row.querySelector('[data-parked-note]').textContent===summary.replace('Parks until','Parked until'),
+ check(row.querySelector('[data-parked-note]').textContent===summary.replace('Hides until','Later · until'),
   'The row shows the same time as the picker');
- check(form.querySelector('[data-parked-detail]').textContent==='Parked until Dec 3 19:30 EST',
+ check(form.querySelector('[data-parked-detail]').textContent==='Later · until Dec 3 19:30 EST',
   'The expanded form uses the same saved time.');
 """)
 
@@ -3885,10 +3978,13 @@ window.fetch=async(_path,options={})=>{
         self.browser_action_sequence(r"""
  const toggle=form.querySelector('[data-later-toggle]');
  const menu=form.querySelector('[data-later-menu]');
- const preset=menu.querySelector('[data-later-preset]');
+ const preset=menu.querySelector('[value="park-until-delivered"]');
  toggle.click();
- check(menu.firstElementChild===preset && preset.textContent==='Until delivered','The preset comes first');
- check(!menu.querySelector('[data-later-custom]').hidden,'The date controls stay open below the preset');
+ check([...menu.querySelectorAll('[data-later-preset][type="button"]')].map(button=>
+   button.querySelector('span').textContent).join('|')==='In 1 hour|This evening|Tomorrow morning|Next week',
+  'List Later has the Review presets.');
+ check(preset.textContent==='Until delivered','List Later has Until delivered.');
+ check(menu.querySelector('[data-later-custom]').hidden,'The menu defers the calendar.');
  preset.click();
  check(menu.hidden && requests.length===1,'One click closes the menu and posts once');
  check(requests[0]?.get('action')==='park' && requests[0].get('until')==='delivered','The POST uses the delivery value');
@@ -3904,10 +4000,13 @@ window.fetch=async(_path,options={})=>{
  check(row.hidden,'Working hides the item until delivery');
  show('parked');
  check(!row.hidden && !form.querySelector('[value="unpark"]').hidden,'Parked shows the item and Unpark');
- check(form.querySelector('[data-parked-detail]').textContent==='Parked until delivered','The panel shows the condition');
- check(row.querySelector('[data-parked-note]').textContent==='Parked until delivered','The state cell has the condition');
+ check(form.querySelector('[data-parked-detail]').textContent==='Later · until delivered','The panel shows the condition');
+ check(row.querySelector('[data-parked-note]').textContent==='Later · until delivered','The state cell has the condition');
  row.querySelector('.list-toggle').click();
- submit('unpark');
+ toggle.click();
+ const clear=menu.querySelector('[value="unpark"]');
+ check(clear.textContent==='Bring back' && clear.getClientRects().length,'List Later shows Bring back after a save.');
+ clear.click();
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'});
  await flush();
  check(row.hidden,'Unpark removes the item from Parked');
@@ -3919,21 +4018,23 @@ window.fetch=async(_path,options={})=>{
         self.browser_waiting_parking_refresh(unpark=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_park_preset_skips_menu_navigation(self) -> None:
+    def test_browser_later_menu_navigates_and_sends_a_preset(self) -> None:
         self.browser_action_sequence(r"""
- const errors=[];
- addEventListener('error',event=>errors.push(event.message));
+ Date.now=()=>Date.parse('2026-12-02T13:00:00Z');
  const toggle=form.querySelector('[data-later-toggle]');
  toggle.click();
- const preset=form.querySelector('[data-later-preset]');
- preset.focus();
- for(const key of ['ArrowUp','ArrowDown','Home','End']){
-  const event=new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true});
-  preset.dispatchEvent(event);
-  check(!event.defaultPrevented && document.activeElement===preset,'The dialog skips menu navigation for '+key);
- }
- check(errors.length===0,'The keys cause no JavaScript errors');
- check(requests.length===0,'Navigation sends no POST');
+ const first=form.querySelector('[data-later-preset="soon"]');
+ check(document.activeElement===first,'Later focuses its first choice.');
+ first.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true,cancelable:true}));
+ check(document.activeElement.value==='park-until-delivered','End focuses Until delivered.');
+ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}));
+ check(document.activeElement===first,'Home returns to In 1 hour.');
+ check(requests.length===0,'Navigation sends no POST.');
+ first.click();
+ check(requests.length===1 && requests[0].get('action')==='park' &&
+  requests[0].get('until')==='2026-12-02T14:00:00.000Z','The preset sends one absolute time.');
+ finishPost({item_state:'Working',parked:'true',parked_until:'Dec 2 09:00 EST'});
+ await flush();
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -3941,6 +4042,7 @@ window.fetch=async(_path,options={})=>{
         self.browser_action_sequence(r"""
  Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  form.querySelector('[data-later-toggle]').click();
+ form.querySelector('[data-later-choose]').click();
  const previous=form.querySelector('[data-later-month-step="-1"]');
  const grid=form.querySelector('[data-later-grid]');
  previous.focus();
@@ -3959,6 +4061,7 @@ window.fetch=async(_path,options={})=>{
  show('all');
  const toggle=form.querySelector('[data-later-toggle]');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  const time=form.querySelector('[data-later-time]'),save=form.querySelector('[value="park"]');
  time.value='1930';time.dispatchEvent(new Event('input',{bubbles:true}));
  save.click();
@@ -3968,6 +4071,7 @@ window.fetch=async(_path,options={})=>{
  await finishRowMotion();
  now=Date.parse('2026-12-05T13:00:00Z');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  check(time.value==='19:30' && !save.disabled,'The picker retains and enables the expired retry');
  save.click();
  check(requests.length===2 && requests[1].get('request')===first.get('request') &&
@@ -3981,6 +4085,7 @@ window.fetch=async(_path,options={})=>{
  Date.now=()=>Date.parse('2026-12-02T13:00:00Z');
  const toggle=form.querySelector('[data-later-toggle]');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  const time=form.querySelector('[data-later-time]');
  show('working');
  time.focus();
@@ -4003,6 +4108,7 @@ window.fetch=async(_path,options={})=>{
  const toggle=form.querySelector('[data-later-toggle]'),grid=form.querySelector('[data-later-grid]');
  const save=form.querySelector('[value="park"]');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  save.click();
  const first=requests[0];
  losePost();await flush();
@@ -4010,12 +4116,14 @@ window.fetch=async(_path,options={})=>{
  await flush();
  now=Date.parse('2026-12-15T13:00:00Z');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  const entry=grid.querySelector('button:not(:disabled)[tabindex="0"]');
  check(entry?.dataset.date==='2026-12-15','The calendar has an enabled day in the Tab order');
  check(entry===document.activeElement && !save.disabled,'The calendar has focus and Save can retry');
  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  now=Date.parse('2027-01-02T13:00:00Z');
  toggle.click();
+ form.querySelector('[data-later-choose]').click();
  const nextMonth=grid.querySelector('button:not(:disabled)[tabindex="0"]');
  check(nextMonth?.dataset.date==='2027-01-02','The calendar opens on an enabled month');
  if(nextMonth){
@@ -4033,6 +4141,7 @@ window.fetch=async(_path,options={})=>{
         self.browser_action_sequence(r"""
  Date.now=()=>Date.parse('2026-12-02T13:00:00Z');
  form.querySelector('[data-later-toggle]').click();
+ form.querySelector('[data-later-choose]').click();
  const time=form.querySelector('[data-later-time]');
  show('working');
  time.focus();
@@ -4079,7 +4188,7 @@ window.fetch=async(_path,options={})=>{
  const labels=()=>[...row.querySelectorAll('[data-label="State"] small')].map(note=>note.textContent);
  try{
   row.querySelector('.list-toggle').click();
-  check(labels().join() === 'Parked until Nov 18 13:00 EST','The row starts with one saved time label');
+  check(labels().join() === 'Later · until Nov 18 13:00 EST','The row starts with one saved time label');
   form.elements.until.value='2026-12-03';
   const park=submit('park');losePost();await flush();
   check(submit('park')===park,'an exact Park retry keeps its request ID');
@@ -4093,7 +4202,7 @@ window.fetch=async(_path,options={})=>{
   check(submit('park')!==park,'a different Park date gets a different ID');
   finishPost({item_state:'Working',parked:'true',parked_until:'Dec 5 00:00 EST'});await flush();
   check(labels().length===1,'a successful Park keeps one date label');
-  check(labels().join()==='Parked until Dec 5 00:00 EST','the label uses the saved date from the response');
+  check(labels().join()==='Later · until Dec 5 00:00 EST','the label uses the saved date from the response');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 })();
@@ -4120,16 +4229,15 @@ window.fetch=async(_path,options={})=>{
   const pick=selector=>recordDetails(item).querySelector(selector);
   const box=rectangle(pick('textarea'));
   const remove=rectangle(pick('[value=remove]')),park=rectangle(pick('[data-later-toggle]'));
-  check(pick('textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
-  check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
+  check(pick('textarea').rows===4 && remove.top>box.bottom,'The actions follow the four-line words box.');
+  check(near(remove.right,box.right) && near(remove.top,park.top),'Later and Remove align on the right.');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
   if(item===row){
-   check(near(park.left-rectangle(pick('[value=unpark]')).right,8),'parking controls are adjacent');
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();
-   check(near(rectangle(pick('[data-later-menu]')).right,box.right),'picker aligns with the text box');
+   check(near(rectangle(pick('[data-later-menu]')).right,park.right),'The menu aligns with Later.');
    pick('[data-later-toggle]').click();
   }
  }
@@ -4137,6 +4245,7 @@ window.fetch=async(_path,options={})=>{
  show('parked');
  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
  check(!row.querySelector('[data-list-check]'),'The parked row omits the future check.');
+ if(unpark.closest('[data-later-menu]').hidden) unpark.closest('form').querySelector('[data-later-toggle]').click();
  unpark.focus();
  const first=submit('unpark');
  losePost();await flush();
@@ -4146,7 +4255,7 @@ window.fetch=async(_path,options={})=>{
  finishPost(SAVED_UNPARK);await flush();
  check(row.hidden && document.activeElement===document.querySelector('#filter-show-parked'),'focus moves to Parked');
  const status=document.querySelector('[data-hidden-action-status][role="status"]');
- check(!status.hidden && status.getClientRects().length>0 && status.textContent==='Item #1 unparked.',
+ check(!status.hidden && status.getClientRects().length>0 && status.textContent==='Item #1: Brought back.',
        'Parked announces which item left');
  show('all');
  row.querySelector('.list-toggle').click();
@@ -4165,6 +4274,7 @@ window.fetch=async(_path,options={})=>{
   'The Park response collapses the row and removes the check before a refresh.');
  document.querySelector('[data-sort="3"]').click();
  row.querySelector('.list-toggle').click();
+ if(unpark.closest('[data-later-menu]').hidden) unpark.closest('form').querySelector('[data-later-toggle]').click();
  unpark.focus();
  submit('unpark');
  show('all');
@@ -4319,10 +4429,10 @@ window.fetch=async(_path,options={})=>{
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'expired'});
  await flush();
  const status=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && !status.hidden && status.textContent==='Item #1: Parking time already expired.',
+ check(row.hidden && !status.hidden && status.textContent==='Item #1: The Later time expired.',
        'Parked reports that the parking time already expired.');
  show('all');
- check(form.querySelector('[data-send-status]').textContent==='Parking time already expired',
+ check(form.querySelector('[data-send-status]').textContent==='The Later time expired',
        'All reports that the parking time already expired.');
  check(form.elements.until.value==='2026-12-03','An expired time leaves the parking draft intact.');
 ''', reduced_motion=True, add_item=False)
@@ -4335,6 +4445,7 @@ window.fetch=async(_path,options={})=>{
  show('parked');
  const unpark=form.querySelector('[value=unpark]');
  form.elements.until.value='2026-12-03';
+ if(unpark.closest('[data-later-menu]').hidden) unpark.closest('form').querySelector('[data-later-toggle]').click();
  unpark.focus();
  const first=submit('unpark');
  losePost();await flush();
@@ -4343,11 +4454,11 @@ window.fetch=async(_path,options={})=>{
   unpark_outcome:'cleared_newer_parking_active'});
  await flush();
  const message=form.querySelector('[data-send-status]').textContent;
- check(message==='The original Unpark cleared parking. A newer parking time is active',
+ check(message==='Bring back cleared the original time. A newer Later time is active',
        'The replay reports the original result and the newer parking time.');
  check(!row.hidden && !unpark.hidden && document.activeElement===unpark,
        'The reparked row stays in view and Unpark keeps focus.');
- check(form.querySelector('[data-parked-detail]').textContent==='Parked until Dec 4 00:00 EST',
+ check(form.querySelector('[data-parked-detail]').textContent==='Later · until Dec 4 00:00 EST',
        'The row shows the newer parking time.');
  check(form.elements.until.value==='2026-12-03','The replay preserves the parking draft.');
 ''', reduced_motion=True, add_item=False)
@@ -4363,7 +4474,7 @@ window.fetch=async(_path,options={})=>{
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'no_active_parking'});
  await flush();
  const status=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && !status.hidden && status.textContent==='Item #1: No active parking time to clear.',
+ check(row.hidden && !status.hidden && status.textContent==='Item #1: This item has no active Later time.',
        'The result shows that there was no active parking time.');
  check(form.elements.until.value==='2026-12-03','The request preserves the parking draft.');
 ''', reduced_motion=True, add_item=False)
@@ -4383,19 +4494,19 @@ window.fetch=async(_path,options={})=>{
  const result={item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'};
  const status=document.querySelector('[data-hidden-action-status]');
  finishFirst(result);await flush();
- check(row.hidden && !second.hidden && !status.hidden && status.textContent==='Item #1 unparked.',
+ check(row.hidden && !second.hidden && !status.hidden && status.textContent==='Item #1: Brought back.',
        'The first request shows its result while the second request runs.');
  finishPost(result);await flush();
- check(second.hidden && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
+ check(second.hidden && !status.hidden && status.textContent==='Item #1: Brought back. Item #2: Brought back.',
        'Both results stay visible after both rows leave Parked.');
  show('all');
  second.querySelector('.list-toggle').click();
- check(!status.hidden && status.textContent==='Item #1 unparked.' &&
+ check(!status.hidden && status.textContent==='Item #1: Brought back.' &&
        !second.hidden && recordIsOpen(second) &&
-       recordDetails(second).querySelector('[data-send-status]').textContent==='Unparked',
+       recordDetails(second).querySelector('[data-send-status]').textContent==='Brought back',
        'All shows the first result above the table and the second result in the visible details.');
  show('parked');
- check(!status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
+ check(!status.hidden && status.textContent==='Item #1: Brought back. Item #2: Brought back.',
        'Parked shows both results again.');
 ''', reduced_motion=True, add_item=False)
 
@@ -4418,8 +4529,10 @@ window.fetch=async(_path,options={})=>{
  const unpark=form.querySelector('[value=unpark]');
  row.querySelector('.list-toggle').scrollIntoView({block:'center',behavior:'instant'});
  row.querySelector('.list-toggle').click();
+ form.querySelector('[data-later-toggle]').click();
  unpark.focus({preventScroll:true});
- check(filter.getBoundingClientRect().bottom<0,'The focused row is below the viewport with the filters.');
+ check(document.activeElement===unpark && filter.getBoundingClientRect().bottom<0,
+       'Bring back has focus below the viewport that contains the filters.');
  submit('unpark');
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'});
  await flush();
@@ -4434,9 +4547,9 @@ window.fetch=async(_path,options={})=>{
   focus:document.activeElement.id,top:bounds.top,statusBottom:status.getBoundingClientRect().bottom,
   hit:hit?.outerHTML.slice(0,150),pageStatus:document.querySelector('[data-page-status]').getBoundingClientRect().height});
  check(row.hidden && document.activeElement===filter && withinViewport(filter) && filter.contains(hit),
-       'Unpark moves focus and brings the Parked filter into view. '+screen);
- check(withinViewport(status) && status.textContent==='Item #1 unparked.',
-       'Unpark brings the confirmation into the same viewport. '+screen);
+       'Bring back focuses the Later filter and shows it. '+screen);
+ check(withinViewport(status) && status.textContent==='Item #1: Brought back.',
+       'Bring back shows the confirmation in the same viewport. '+screen);
 '''
         for window_size in ((1440, 900), (500, 260)):
             with self.subTest(window_size=window_size):
@@ -4913,7 +5026,7 @@ window.fetch=async(_path,options={})=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_preserves_unpark_focus_during_periodic_refresh(self) -> None:
+    def test_browser_preserves_later_focus_during_periodic_refresh(self) -> None:
         item = self.add("Parked item", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
@@ -4928,18 +5041,22 @@ window.fetch=async()=>new Response(FRESH);
 const original=document.querySelector('[data-list]');
 original.querySelector('#filter-show-parked').click();
 original.querySelector('.list-toggle').click();
-const button=document.querySelector('[data-record-inline-detail] [value=unpark]');
-button.focus();
-const focusedBefore=document.activeElement===button;
+const button=document.querySelector('[data-record-inline-detail] [data-later-toggle]');
+button.click();
+const clear=document.querySelector('[data-record-inline-detail] [value=unpark]');
+clear.focus();
+const focusedClear=document.activeElement===clear;
+clear.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+const focusedBefore=focusedClear && document.activeElement===button;
 const observer=new MutationObserver(()=>{
  if(original.isConnected) return;
  observer.disconnect();
- const unpark=document.querySelector('[data-record-inline-detail] [value=unpark]');
+ const later=document.querySelector('[data-record-inline-detail] [data-later-toggle]');
  const failures=[];
- if(!unpark?.closest('[data-record-inline-detail]').textContent.includes('The refreshed status.'))
+ if(!later?.closest('[data-record-inline-detail]').textContent.includes('The refreshed status.'))
   failures.push('The expanded row shows the new status.');
- if(!focusedBefore || document.activeElement!==unpark || !button.id || unpark.id!==button.id)
-  failures.push('The refresh restores focus to Unpark with the same ID.');
+ if(!focusedBefore || document.activeElement!==later || !button.id || later.id!==button.id)
+  failures.push('The refresh restores focus to Later with the same ID.');
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
  document.body.append(result);
 });
@@ -5731,7 +5848,7 @@ observer.observe(original.parentElement,{childList:true});
  finishPost({unread:'false',waiting_for_answer:'true',open_question:'true'});await flush();
  check(!row.hidden,'The saved row stays in All.');
  const note=row.querySelector('[data-open-question-note]');
- check(note?.getClientRects().length && note.textContent==='Producer answering' &&
+ check(note?.getClientRects().length && note.textContent==='Waiting for answer' &&
   row.querySelector('.list-state').textContent==='Waiting for nate','The note appears below the saved state.');
  check(changes.join()==='POST','The chip changes without a refresh.');
  check(count.textContent==='2 of 2 items shown · 0 need you · 1 unread','All counts the saved row.');
@@ -5775,7 +5892,7 @@ observer.observe(original.parentElement,{childList:true});
  check(!row.hidden && chip.dataset.filterCount==='1','The newer parking keeps the waiting item in Parked.');
  check(recordDetails(row).querySelector('[data-waiting-note]') && row.dataset.waitingForAnswer==='true',
   'The parked row shows that the producer will answer.');
- check(row.querySelector('[data-parked-note]').textContent==='Parked until Nov 26 00:00 EST',
+ check(row.querySelector('[data-parked-note]').textContent==='Later · until Nov 26 00:00 EST',
   'The parked row shows the newer time.');
  show('all');
  check(!row.hidden,'All shows the waiting item with the newer park.');
@@ -5786,13 +5903,14 @@ observer.observe(original.parentElement,{childList:true});
  const status=document.querySelector('[data-hidden-action-status]');
  const unpark=form.querySelector('[value="unpark"]');
  check(!row.hidden && chip.dataset.filterCount==='1','Parked includes the item before the question.');
+ if(unpark.closest('[data-later-menu]').hidden) unpark.closest('form').querySelector('[data-later-toggle]').click();
  unpark.focus();
  submit('unpark');
  finishPost({parked:'false',parked_until:'',waiting_for_answer:'true',open_question:'true',unpark_outcome:'cleared'});
  await flush();
  check(row.hidden && chip.dataset.filterCount==='0','The waiting item leaves Parked and its count.');
  check(document.activeElement===chip,'The Parked filter receives focus.');
- check(!status.hidden && status.textContent==='Item #1 unparked.',
+ check(!status.hidden && status.textContent==='Item #1: Brought back.',
   'Show keeps the Unpark confirmation for the waiting item.');
  location.hash=new URLSearchParams({show:'parked',item:row.dataset.key}).toString();
  await flush();
@@ -5848,7 +5966,7 @@ observer.observe(original.parentElement,{childList:true});
  await flush();
  check(row.hidden,'The saved Park stays out of Working.');
  show('parked');
- check(!row.hidden && row.querySelector('[data-parked-note]').textContent==='Parked until Dec 3 00:00 EST',
+ check(!row.hidden && row.querySelector('[data-parked-note]').textContent==='Later · until Dec 3 00:00 EST',
   'Parked shows the saved parking time.');
  row.querySelector('.list-toggle').click();
  check(submit('park').id===park.id,'The exact Park retry uses the original request ID.');
@@ -5920,7 +6038,7 @@ observer.observe(original.parentElement,{childList:true});
  losePost();await flush();
  check(isLinked()===!saved,'Only a missing receipt restores the link.');
  if(!saved){
-  check(row.querySelector('[data-parked-note]').textContent==='Parked until '+previous,
+  check(row.querySelector('[data-parked-note]').textContent==='Later · until '+previous,
    'The restored row shows the previous saved parking time.');
   check(submit(action).id===park.id,'The restored row keeps the exact Park request ID.');
   finishPost({reason:'Fixture refuses Park'});await flush();
@@ -6210,7 +6328,7 @@ observer.observe(original.parentElement,{childList:true});
   show('parked');
   const note=!recordIsOpen(row) ?
    row.querySelector('[data-parked-note]') : form.querySelector('[data-parked-detail]');
-  check(!row.hidden && note.textContent==='Parked until Dec 3 00:00 EST' && note.getClientRects().length>0,
+  check(!row.hidden && note.textContent==='Later · until Dec 3 00:00 EST' && note.getClientRects().length>0,
    'Parked shows the row and its parking note.');
  }
 """, add_item=False)
@@ -7437,6 +7555,57 @@ window.fetch=async(path,options={})=>{
         failures = cast(list[str], json.loads(html.unescape(result.stdout.split(marker, 1)[1].split('</p>', 1)[0])))
         self.assertEqual(failures, [])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_words_and_item_actions_stay_in_order(self) -> None:
+        _ = self.add("Check the unread update", number=1)
+        read_item = self.add("Check the read update", number=2)
+        _ = the_list.mark_read(MORTY.id, read_item.id, source="nate")
+        steps = r"""
+ check(innerWidth===FIXTURE_WIDTH,'The browser uses the requested width.');
+ const inspect=(item,unread)=>{
+  const box=recordDetails(item).querySelector('[data-words-actions]');
+  const buttons=[...box.querySelectorAll('button')].filter(button=>button.getClientRects().length);
+  const words=box.querySelector('textarea').getBoundingClientRect();
+  const bounds=buttons.map(button=>button.getBoundingClientRect());
+  const itemBounds=bounds.slice(2);
+  const labels=buttons.map(button=>button.textContent.trim());
+  const expected=['Ask question','Send feedback',...(unread ? ['Mark read'] : []),'Later ▾','Remove'];
+  const sameRow=(first,second)=>Math.abs(first.bottom-second.bottom)<1;
+  check(labels.join('|')===expected.join('|'),'The buttons follow the required tab order.');
+  check(bounds.every(rect=>rect.left>=words.left-1 && rect.right<=words.right+1 && rect.top>=words.bottom),
+   'All buttons fit below the words box.');
+  check(Math.abs(bounds[0].left-words.left)<1 && sameRow(bounds[0],bounds[1]),
+   'Ask question and Send feedback stay together on the left.');
+  check(Math.abs(bounds.at(-1).right-words.right)<1 && itemBounds.every(rect=>sameRow(rect,itemBounds[0])),
+   'The item actions stay together on the right.');
+  check(itemBounds.every((rect,index)=>!index || rect.left>=itemBounds[index-1].right),
+   'The item actions follow their tab order from left to right.');
+  const singleRow=sameRow(bounds[1],itemBounds[0]);
+  check(singleRow ? itemBounds[0].left-bounds[1].right>=15 : itemBounds[0].top>=bounds[1].bottom,
+   'The item actions sit after the words buttons or below them.');
+  if(innerWidth===1440){
+   check(singleRow,'All buttons fit on one desktop row.');
+  }
+ };
+ inspect(row,true);
+ submit('read');
+ finishPost({unread:'true'});
+ await flush();
+ inspect(row,true);
+ const readItem=document.querySelector('[data-number="2"]');
+ readItem.querySelector('.list-toggle').click();
+ inspect(readItem,false);
+ check(document.documentElement.scrollWidth<=innerWidth,'The action groups fit the page.');
+ const detail=recordDetails(readItem);
+ detail.querySelector('[data-later-toggle]').click();
+ const menu=detail.querySelector('[data-later-menu]').getBoundingClientRect();
+ check(menu.width>0 && menu.left>=0 && menu.right<=innerWidth,'The Later menu fits the page.');
+"""
+        for width in (1440, 961, 320):
+            with self.subTest(width=width):
+                self.browser_action_sequence(steps.replace('FIXTURE_WIDTH', str(width)), add_item=False,
+                                             reduced_motion=True, window_size=(width, 960))
+
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
@@ -7634,7 +7803,8 @@ window.fetch=async(path,options={})=>{
                 self.assertIn(f'data-key="{keeper}/{item.id}"', markup)
                 member = staff.local_snapshot().by_id(keeper)
                 keeper_name = member.name if member is not None else keeper
-                self.assertIn(f'Tell {keeper_name}</button>', markup)
+                self.assertIn('Send feedback</button>', markup)
+                self.assertIn(f'data-recipient-name="{keeper_name}"', markup)
 
                 def submit(action: str, *, words: str = "", until: str = "") -> list_page.ListActionSubmission:
                     current = the_list.load(keeper, item.id)
@@ -7796,8 +7966,9 @@ window.fetch=async(path,options={})=>{
         item = self.add("The assigned item")
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         body = list_page.render(root, include_counts=False).decode()
-        self.assertIn('>Tell dwight</button>', body)
-        self.assertIn('placeholder="Your words for dwight about this item"', body)
+        self.assertIn('>Send feedback</button>', body)
+        self.assertIn('data-recipient-name="dwight"', body)
+        self.assertIn('placeholder="Type your words. They go with the button that you press."', body)
         fields = self.fields(item, "tell", words="Keep these words.")
         _ = the_list.update(MORTY.id, item.id, {"producer": MORTY.id}, source="morty")
         changed_request = fields["request"].replace(DWIGHT.id, MORTY.id)
@@ -7817,7 +7988,8 @@ window.fetch=async(path,options={})=>{
         saved = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[fields["request"]]
         self.assertEqual((saved.state, saved.words, saved.recipient), ("sent", "Keep these words.", DWIGHT.id))
         body = without_role_colors(list_page.render(root, include_counts=False).decode())
-        self.assertIn('>Tell morty</button>', body)
+        self.assertIn('>Send feedback</button>', body)
+        self.assertIn('data-recipient-name="morty"', body)
         self.assertIn('Feedback sent to dwight', body)
         self.assertIn('sent to dwight, 13:00 EST', body)
 
@@ -7830,7 +8002,8 @@ window.fetch=async(path,options={})=>{
             list_page.deliver(list_page.submit(root, urlencode(fields)))
         _ = the_list.update(MORTY.id, item.id, {"producer": MORTY.id}, source="morty")
         body = without_role_colors(list_page.render(root, include_counts=False).decode())
-        self.assertIn('>Tell morty</button>', body)
+        self.assertIn('>Send feedback</button>', body)
+        self.assertIn('data-recipient-name="morty"', body)
         self.assertIn('Feedback sent to dwight', body)
         self.assertNotIn('Feedback sent to morty', body)
 
@@ -8112,16 +8285,16 @@ window.fetch=async(_path,options={})=>{
  const template=document.createElement('template');
  template.innerHTML=saved.detail_html;
  const signed=template.content.querySelector('[data-feedback-form]').elements;
- check(form.querySelector('[value="tell"]').textContent==='Tell morty',
-  'The original form names morty.');
+ check(form.querySelector('[value="tell"]').textContent==='Send feedback',
+  'The original form shows Send feedback.');
  submit('read');finishPost(saved);await flush();
  const current=recordDetails(row).querySelector('[data-feedback-form]');
  check(current!==form,'Mark read installs the saved form.');
- check(current.querySelector('[value="tell"]').textContent==='Tell dwight',
-  'The Tell button names dwight.');
- const words=current.elements.words,label='Your words for dwight about this item';
+ check(current.querySelector('[value="tell"]').textContent==='Send feedback',
+  'The refreshed form keeps the Send feedback label.');
+ const words=current.elements.words,label='Type your words. They go with the button that you press.';
  check(words.placeholder===label && words.getAttribute('aria-label')===label,
-  'The text box names dwight.');
+  'The refreshed form keeps the shared words instruction.');
  words.value='Check this result.';words.dispatchEvent(new Event('input'));
  const tell=submit('tell',current);
  check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
@@ -8539,7 +8712,7 @@ try{
  }
  check(shownNumbers()==='58,105,106,63,41','Parked rows come last in the initial default order.');
  await refreshOrder('Parked rows stay last in the default order after a refresh.');
- check(visible().at(-1).querySelector('[data-parked-note]')?.textContent==='Parked until Nov 18 13:00 EST',
+ check(visible().at(-1).querySelector('[data-parked-note]')?.textContent==='Later · until Nov 18 13:00 EST',
        'The parked row shows its park end time.');
  check(['owner','producer','show'].every(name=>staffCount(name,'all')===5),
        'All three All chips count the parked row with no filters.');
@@ -8658,12 +8831,17 @@ try{
  const selected=visible().find(row=>row.dataset.number==='106');selected.querySelector('.list-toggle').click();
  check(recordIsOpen(selected),'a row opens');
  const words=recordDetails(selected).querySelector('textarea'),tell=recordDetails(selected).querySelector('[value="tell"]');
- check(tell.textContent==='Tell morty','the button names its recipient');
- check(words.placeholder==='Your words for morty about this item' && words.getAttribute('aria-label')===words.placeholder,'the words box has its accessible name');
+ check(tell.textContent==='Send feedback','The button shows Send feedback.');
+ check(words.placeholder==='Type your words. They go with the button that you press.' && words.getAttribute('aria-label')===words.placeholder,'the words box has its accessible name');
  check(!selected.querySelector('label[for="'+words.id+'"]'),'the words box has no repeated visible label');
- check(!tell.closest('.list-actions') && tell.parentElement.querySelector('[data-send-status]'),'the status stays beside the separate primary button');
+ const actions=tell.closest('[data-words-actions]');
+ check(actions.contains(words) && actions.querySelector('[data-send-status]'),'The status stays with the words and actions.');
  const wordsRect=words.getBoundingClientRect(),tellRect=tell.getBoundingClientRect();
- check(tellRect.top>=wordsRect.bottom && Math.abs(tellRect.right-wordsRect.right)<1,'the button sits below the box at its right edge');
+ const ask=actions.querySelector('[value="question"]'),later=actions.querySelector('[data-later-toggle]');
+ check(tellRect.top>=wordsRect.bottom &&
+   Boolean(ask.compareDocumentPosition(tell)&Node.DOCUMENT_POSITION_FOLLOWING) &&
+   Boolean(tell.compareDocumentPosition(later)&Node.DOCUMENT_POSITION_FOLLOWING),
+  'Ask question and Send feedback follow the words box and come before Later.');
  check(tell.disabled,'empty words disable Tell morty');
  words.value=' \t\n ';words.dispatchEvent(new Event('input'));
  check(tell.disabled,'spaces disable Tell morty');

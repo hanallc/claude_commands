@@ -250,6 +250,41 @@ class ReviewPageTests(unittest.TestCase):
         assert isinstance(delivery, change_page.MessageDelivery)
         self.assertEqual(delivery.recipients, (asker.id,))
 
+    def test_legacy_wait_without_a_recipient_or_log_has_no_answerer(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+        record, = update_registration.selected_question_records([path], (), None)
+        record.item['followup'] = update_registration.PendingFollowup(
+            text='Does the header fit?', sent='2026-11-12T12:10')
+        self.assertNotIn('review_log', record.item)
+        update_registration.write_question_record(record)
+        before = path.read_bytes()
+        snapshot = review_page.build_snapshot(self.root)
+        entry = next(row for row in snapshot.entries if row['key'] == key)
+        self.assertEqual(entry['state'], review_items.ReviewState.WAITING)
+        self.assertEqual(entry['ownerName'], 'page-owner')
+        self.assertEqual(entry.get('answererHtml'), '')
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_review_saves_the_recipient_of_a_question_about_a_legacy_question(self) -> None:
+        key = self.question()
+        snapshot = review_page.build_snapshot(self.root)
+        body = self.card_body(snapshot, key, 'question', 'Does the header fit?')
+        delivery, result = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(result, 'question sent')
+        change_page.deliver(delivery, self.status)
+        self.assertEqual([name for name, _, _ in self.fixture.messages], ['page-owner'])
+        record, = update_registration.selected_question_records([self.question_path(key)], (), None)
+        self.assertEqual(delivery.recipients, (record.owner,))
+        pending = record.item.get('followup')
+        assert pending is not None
+        self.assertEqual(pending.get('recipient'), delivery.recipients[0])
+        waiting = review_page.build_snapshot(self.root)
+        entry = next(row for row in waiting.entries if row['key'] == key)
+        self.assertEqual(entry['state'], review_items.ReviewState.WAITING)
+        self.assertRegex(entry.get('answererHtml', ''), r'>page-owner</span>')
+
     def ready_submission_recipient(self) -> staff.StaffRow:
         doc = self.fixture.production
         issues = doc.parent / 'native-proposals'
@@ -395,11 +430,11 @@ window.fetch=(url,options)=>{
   'The Response shows the question, answer, owner and answer time.');
  check(card.querySelector('.list-log').textContent.includes('Answered — page-owner') && !card.querySelector('.review-source'),
   'The Response log names the owner.');
- check([...form.querySelectorAll('.review-action-group')].map(group=>group.textContent.trim()).join('|')===
-  'Closes the itemGot it|Sends to page-ownerAsk a follow-up' && form.elements.feedback.labels[0].textContent==='Your words',
-  'The Response shows both labeled actions and Your words.');
- check(form.elements.feedback.placeholder==='Type your words for Ask a follow-up.',
-  'The placeholder says which action sends the words.');
+ check([...form.querySelectorAll('[name="outcome"]')].map(button=>button.textContent).join('|')===
+  'Ask question|Mark read','The Response shows Ask question and Mark read in order.');
+ check(form.elements.feedback.placeholder==='Type your words. They go with the button that you press.' &&
+  form.elements.feedback.getAttribute('aria-label')===form.elements.feedback.placeholder,
+  'The Response uses the shared words box.');
  const id=recordFromDetail(form).dataset.key;
  if(action==='question') form.elements.feedback.value='Can I use it on a phone?';
  form.requestSubmit(form.querySelector('[value="'+action+'"]'));
@@ -2556,7 +2591,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
                    for record in records]
         (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
         steps = r"""
-  frameElement.style.width='1100px';frameElement.style.height='700px';
+  frameElement.style.width='961px';frameElement.style.height='700px';
   await frame();
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
@@ -2581,9 +2616,20 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   // A refresh waits for the save to end, so ask again until the new snapshot shows.
   await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
   await frame();
-  const state=()=>summary(15)?.querySelector('.list-state')?.textContent;
+  const stateCell=()=>summary(15)?.querySelector('[data-label="State"]');
+  const state=()=>stateCell()?.querySelector('.list-state')?.textContent;
+  const waiting=()=>stateCell()?.querySelector('[data-open-question-note]')?.textContent;
   check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the refresh.');
-  check(state()==='Waiting','The open row shows its saved state after the refresh. Found '+state()+'.');
+  check(state()==='Waiting' && waiting()==='Waiting for answer · page-owner',
+   'The State cell has a Waiting pill and a separate note.');
+  const pill=stateCell().querySelector('.list-state'),note=pill.nextElementSibling;
+  const range=document.createRange();range.selectNodeContents(pill);
+  check(innerWidth===961 && range.getClientRects().length===1 &&
+   getComputedStyle(pill).whiteSpace==='nowrap' && pill.getBoundingClientRect().right<=stateCell().getBoundingClientRect().right,
+   'The pill fits on one line at the narrowest desktop width.');
+  check(note?.matches('small[data-open-question-note]') && note.getBoundingClientRect().top>=pill.getBoundingClientRect().bottom &&
+   note.querySelector('[data-color-text="role.showrunner"]')?.textContent==='page-owner',
+   'The note below the pill shows the answerer in the staff color.');
   // Scroll to the page end farther from the open row; the saved row can sort to either end.
   const pageEnd=document.documentElement.scrollHeight;
   const far=row(15).getBoundingClientRect().top+scrollY>pageEnd/2 ? 0 : pageEnd;
@@ -2601,7 +2647,8 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   row(15).scrollIntoView({block:'center',behavior:'instant'});
   for(let count=0;count<3;count++) await frame();
   check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the page scrolls away and back.');
-  check(state()==='Waiting','The open row keeps its saved state after the page scrolls away and back. Found '+state()+'.');
+  check(state()==='Waiting' && waiting()==='Waiting for answer · page-owner',
+   'The open row keeps the pill and note after scrolling.');
 """
         markup = snapshot_probe_page(page, {'initial': initial, 'fresh': fresh}, steps)
         self.assertEqual(firefox_probe_results(markup), [[]])
@@ -3260,8 +3307,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertEqual(entry['ownerName'], 'page-owner')
         self.assertEqual(entry.get('handoff', ('', ''))[1], 'Nov 17 03:00 EST')
         card = snapshot.body(key).decode()
-        for text in ('How to check', 'Proof', 'Log · newest first', 'Your words', 'Sends to page-owner',
-                     'Ask a question', 'data-validating-age datetime="2026-11-17T03:00:00-05:00"'):
+        for text in ('How to check', 'Proof', 'Log · newest first', 'Type your words. They go with the button that you press.', 'Sends to page-owner',
+                     'Ask question', 'data-validating-age datetime="2026-11-17T03:00:00-05:00"'):
             self.assertIn(text, card)
         self.assertNotIn('data-later-toggle', card)
         path = self.status.path(self.fixture.page, 'C1')
@@ -3421,6 +3468,66 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertEqual(self.status.slots(self.fixture.page, 'C1').validation,
                          change_page.ValidationRequested('a1b2', 'Check the queued step.'))
 
+    def test_waiting_change_names_the_showrunner_after_delivery(self) -> None:
+        key = 'page-owner/C1'
+        delivery, _ = review_page.submit(self.root, self.body(key, 'question', 'Which check passed?'), self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.recipients, (self.fixture.showrunner_id,))
+        before = review_page.build_snapshot(self.root)
+        pending = replace(before.records[key], owner=self.fixture.unit.id)
+        entry, = review_page.filter_index([pending], before.members)
+        self.assertEqual(entry['state'], review_items.ReviewState.WAITING)
+        self.assertEqual(entry['ownerName'], 'builder-unit')
+        self.assertRegex(entry.get('answererHtml', ''),
+                         r'data-color-text="role.showrunner"[^>]*>page-owner</span>')
+
+        change_page.deliver(delivery, self.status)
+        destination = self.fixture.temporary/'destination.md'
+        _ = destination.write_text(self.fixture.production.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
+        after = review_page.build_snapshot(self.root)
+        item = after.records[key]
+        self.assertEqual(item.owner, runner.id)
+        entry, = review_page.filter_index([item], after.members)
+        self.assertEqual(entry['state'], review_items.ReviewState.WAITING)
+        self.assertRegex(entry.get('answererHtml', ''),
+                         r'data-color-text="role.showrunner"[^>]*>page-owner</span>')
+        self.assertEqual([recipient for recipient, _, _ in self.fixture.messages], ['page-owner'])
+        request = self.status.slots(delivery.page, delivery.row).question
+        assert isinstance(request, change_page.OpenQuestion)
+        self.assertIsInstance(request.delivery, change_page.NoDelivery)
+        self.assertEqual(request.delivered_to, delivery.recipients)
+
+    def test_waiting_feedback_keeps_its_recipient_after_a_unit_transfer(self) -> None:
+        key = 'page-owner/C1'
+        delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', 'Adjust the spacing.'), self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.recipients, (self.fixture.showrunner_id,))
+        with (patch.object(self.status, 'write_slots', side_effect=OSError('The slot write failed.')),
+              self.assertRaisesRegex(OSError, 'The slot write failed.')):
+            change_page.deliver(delivery, self.status)
+        self.assertEqual([recipient for recipient, _, _ in self.fixture.messages], ['page-owner'])
+
+        destination = self.fixture.temporary/'destination.md'
+        _ = destination.write_text(self.fixture.production.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        _ = staff.move(self.fixture.unit.id, staff.ReportsTo(runner.id))
+        restarted = change_page.DeliveryStatus(self.root)
+        change_page.recover_pending(restarted)
+        request = restarted.slots(delivery.page, delivery.row).question
+        assert isinstance(request, change_page.OpenFeedback)
+        self.assertIsInstance(request.delivery, change_page.NoDelivery)
+        self.assertEqual(request.delivered_to, (self.fixture.showrunner_id,))
+        self.assertEqual([recipient for recipient, _, _ in self.fixture.messages], ['page-owner'])
+
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[key].owner, runner.id)
+        entry = next(entry for entry in snapshot.entries if entry['key'] == key)
+        self.assertEqual(entry['state'], review_items.ReviewState.WAITING)
+        self.assertRegex(entry.get('answererHtml', ''),
+                         r'data-color-text="role.showrunner"[^>]*>page-owner</span>')
+
     def test_change_feedback_returns_after_a_showrunner_note(self) -> None:
         key = 'page-owner/C1'
         delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', 'Adjust the spacing.\n'), self.status)
@@ -3432,7 +3539,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
             snapshot = review_page.build_snapshot(self.root)
             card = snapshot.body(key).decode()
             self.assertIn('Adjust the spacing.', card)
-            self.assertNotIn('Ask a question', card)
+            self.assertNotIn('Ask question', card)
             self.assertNotIn('value="question"', card)
         request = self.status.slots(delivery.page, delivery.row).question
         assert isinstance(request, change_page.OpenFeedback)
@@ -3715,7 +3822,10 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
     def test_show_chips_replace_the_review_select(self) -> None:
         _ = self.question()
         _ = self.investigation(False)
-        for show, _ in review_page.SHOWS:
+        shows = (('all', 'All'), ('open', 'Needs me'), ('Waiting', 'Waiting for answer'),
+                 ('Done', 'Done'), ('Validating', 'Validating'))
+        self.assertEqual(review_page.SHOWS, shows)
+        for show, _ in shows:
             with self.subTest(show=show):
                 source = review_page.render(self.root, show=show).decode()
                 for label, container in (
@@ -3737,7 +3847,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
                 self.assertNotIn('<label for="list-show">', source)
                 self.assertEqual(group.count('aria-pressed="true"'), 1)
                 self.assertIn(f'data-show-chip="{show}" aria-pressed="true"', group)
-                for value, label in review_page.SHOWS:
+                for value, label in shows:
                     self.assertIn(f'type="button" data-show-chip="{value}"', group)
                     self.assertIn('>'+label+' <b', group)
 
@@ -3869,7 +3979,7 @@ window.fetch=async(url,options)=>{
    toggle?.click();
    const form=await readyReviewCard(row);
    check(recordIsOpen(row) && form.textContent.includes('Sends to page-owner') &&
-    form.querySelector('[value="question"]')?.textContent==='Ask a question' &&
+    form.querySelector('[value="question"]')?.textContent==='Ask question' &&
     recordDetails(row).querySelector('.review-handoff')?.textContent===handoff?.textContent,
     'Open the card with the same elapsed time and send label.');
    reviewClock+=60000;updateAges();
@@ -3890,7 +4000,7 @@ window.fetch=async(url,options)=>{
   const decisions=()=>[...document.querySelectorAll('[data-list-item]')].filter(row=>
    ['proposal','efficiency'].includes(row.dataset.type));
   check(decisions().length===2 && decisions().every(row=>row.dataset.state==='Open' && !row.hidden &&
-   row.querySelector('.list-state').textContent==='Open'),'decision rows use Open in their badge and data-state');
+   row.querySelector('.list-state').textContent==='Needs me'),'decision rows show Needs me and retain the Open state');
   check(!document.querySelector('[data-list-count]'),
    'The Show chips replace the right count text.');
   const beforeRequests=window.refreshRequests.length,beforeAddress=location.href;
@@ -4580,12 +4690,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         all_items = review_page.render(self.root, show='all').decode()
         self.assertNotIn(done_key,{entry['key'] for entry in unpack_index(all_items.split('data-review-index>',1)[1].split('</script>',1)[0])})
         self.assertIn(waiting_key,{entry['key'] for entry in unpack_index(all_items.split('data-review-index>',1)[1].split('</script>',1)[0])})
-        for requested, show in (('open', 'open'), ('Waiting', 'Waiting'), ('Validating', 'Validating'),
+        for requested, show in (('open', 'open'), ('waiting', 'Waiting'), ('Waiting', 'Waiting'), ('Validating', 'Validating'),
                                 ('validating', 'Validating'), ('all', 'all')):
             with self.subTest(show=requested):
                 source = review_page.render(self.root, show=requested).decode()
                 self.assertIn(f'data-show="{show}"', source)
                 self.assertIn(f'data-show-chip="{show}" aria-pressed="true"', source)
+                if show in ('open', 'Waiting'):
+                    label = 'Needs me' if show == 'open' else 'Waiting for answer'
+                    self.assertRegex(source, rf'data-show-chip="{show}" aria-pressed="true"[^>]*>{label} <b>')
                 owner_menu = source.partition('id="list-owner"')[2].partition('</div>')[0]
                 self.assertIn(f'data-owner-chip="{waiting.owner}"', owner_menu,
                               'F002: the unit Owner option remains when its Show view has no rows')
@@ -4806,7 +4919,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertTrue(any(key.startswith('question/') for key in waiting))
         self.assertEqual(review_page.legacy_url('/console/changes.html','type=questions'),'/console/review.html?type=question')
 
-    def test_each_type_has_the_approved_action_groups_and_later(self) -> None:
+    def test_each_type_has_the_shared_words_actions_and_later(self) -> None:
         proposal, efficiency = self.decisions()
         question = self.question()
         ready = self.investigation()
@@ -4822,9 +4935,13 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             with self.subTest(kind=item.type):
                 self.assertEqual(item.actions,expected[item.key])
                 form = review_page.form(item,change_page.ReviewBrowser(token,initial),4,'fixture-revision')
-                self.assertIn('Closes the item',form)
-                heading = 'Sends to showrunner' if item.type == review_items.ReviewType.CHANGE else 'The item returns to you'
-                self.assertIn(heading,form)
+                self.assertIn('data-words-actions', form)
+                self.assertIn('placeholder="Type your words. They go with the button that you press."', form)
+                self.assertIn('>Ask question</button>', form)
+                self.assertIn('>Send feedback</button>', form)
+                order = [form.index('value="question"'), form.index('value="feedback"'), form.index('data-later-toggle'),
+                         form.index('value="' + item.actions[0] + '"')]
+                self.assertEqual(order, sorted(order))
                 self.assertIn('aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later',form)
                 for label in ('In 1 hour','This evening','Tomorrow morning','Next week','Choose a time…'):
                     self.assertIn('<span>'+label+'</span>',form)
@@ -4847,20 +4964,20 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_later_presets_read_their_settings(self) -> None:
         for minutes, label in ((1,'In 1 minute'),(90,'In 90 minutes'),(60,'In 1 hour'),(120,'In 2 hours')):
             with self.subTest(minutes=minutes):
-                self.assertEqual(review_page.soon_label(minutes),label)
+                self.assertEqual(record_table.soon_label(minutes),label)
         lines = ('# whole: 1..1440','later_soon_minutes=60','later_evening=18:00','later_evening_until=17:00','later_morning=09:00',
                  'later_week_day=Monday','later_week_time=09:30')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'review_links.conf'
             _ = path.write_text('\n'.join(lines)+'\n',encoding='utf-8')
-            self.assertEqual(review_page.later_settings(conf.read(path)),
+            self.assertEqual(record_table.later_settings(conf.read(path)),
                              {'soon':60,'evening':1080,'eveningUntil':1020,'morning':540,'weekDay':1,'weekTime':570})
             for bad in ('later_week_day=Mon','later_morning=9:00'):
                 with self.subTest(bad=bad):
                     key = bad.split('=')[0]
                     _ = path.write_text('\n'.join(line for line in lines if not line.startswith(key+'='))+'\n'+bad+'\n',encoding='utf-8')
                     with self.assertRaisesRegex(ValueError,key):
-                        _ = review_page.later_settings(conf.read(path))
+                        _ = record_table.later_settings(conf.read(path))
 
     def test_ask_question_and_one_owner_answer_command_for_each_type(self) -> None:
         decisions = self.decisions()
@@ -5029,6 +5146,44 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_waiting_question_accepts_each_action(self) -> None:
         self.waiting_actions(review_items.ReviewType.QUESTION, ('answer', 'feedback', 'question'))
 
+    def test_review_labels_the_superseded_question_in_the_log(self) -> None:
+        key = self.question()
+        words = 'Does <layout> fit?'
+        delivery, _ = review_page.submit(self.root, self.body(key, 'question', words), self.status)
+        change_page.deliver(delivery, self.status)
+        delivery, _ = review_page.submit(self.root, self.body(key, 'answer', 'Use the wide layout.'), self.status)
+        change_page.deliver(delivery, self.status)
+        path = self.question_path(key)
+        old_prompt = 'followup: Does the header fit?'
+        old_action = 'User chose followup before the answer; superseded the previous wait.'
+        update_registration.record_review_log(path, old_prompt)
+        update_registration.record_review_log(path, old_action)
+        saved = path.read_bytes()
+        self.assertIn(('Superseded followup: '+words).encode(), saved)
+        card = review_page.build_snapshot(self.root).linked_card(self.root, key)
+        self.assertIn(b'Superseded question: Does &lt;layout&gt; fit?', card)
+        self.assertIn(b'question: Does the header fit?', card)
+        self.assertIn(b'The user sent a new question before the answer.', card)
+        for old_label in ('Superseded followup:', old_prompt, old_action):
+            self.assertNotIn(old_label.encode(), card)
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_review_keeps_question_words_that_start_with_the_legacy_label(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+        record, = update_registration.selected_question_records([path], (), None)
+        scope = update_registration.question_scope(record.owner, staff.snapshot())
+        words = 'followup: Does the <header> fit?'
+        _ = update_registration.followup(scope, record.item['text'], words)
+        waiting = review_page.build_snapshot(self.root)
+        self.assertIn(b'followup: Does the &lt;header&gt; fit?', waiting.body(key))
+        update_registration.reply(scope, record.item['text'], 'The header fits.')
+        saved = path.read_bytes()
+        answered = review_page.build_snapshot(self.root).body(key)
+        self.assertIn(b'followup: Does the &lt;header&gt; fit?', answered)
+        self.assertNotIn(b'question: Does the &lt;header&gt; fit?', answered)
+        self.assertEqual(path.read_bytes(), saved)
+
     def test_waiting_investigation_question_accepts_each_action(self) -> None:
         self.waiting_actions(review_items.ReviewType.INVESTIGATION, ('read', 'feedback', 'question'))
 
@@ -5098,6 +5253,19 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         saved = review_submissions.submit(request)
         self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         return f'question/{owner}/{saved.path.name}'
+
+    def test_response_save_uses_mark_read_and_question_result_text(self) -> None:
+        owner = self.ready_submission_recipient()
+        for action, words, message in (
+            ('read', '', 'marked read'),
+            ('question', 'Can I use it on a phone?', 'question sent'),
+        ):
+            with self.subTest(action=action):
+                key = self.file_response(owner.id)
+                snapshot = review_page.build_snapshot(self.root)
+                body = self.card_body(snapshot, key, action, words)
+                _, answer = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                self.assertEqual(answer, message)
 
     def test_sent_question_feedback_recovers_when_the_saved_mark_write_fails(self) -> None:
         key = self.file_sent_question()
@@ -5337,7 +5505,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     self.assertEqual(len(self.fixture.messages), 1)
                     self.assertIn(words, self.fixture.messages[0][2])
                     self.assertEqual(self.status.slots(check.page, row).question,
-                                     replace(pending, delivery=change_page.NoDelivery()))
+                                     replace(pending, delivery=change_page.NoDelivery(), delivered_to=check.recipients))
                     continue
                 delivery, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
                 assert isinstance(delivery, change_page.MessageDelivery)
@@ -5363,7 +5531,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 self.assertEqual(len(self.fixture.messages), 1)
                 recovered = self.status.slots(delivery.page, row).question
-                self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery()))
+                self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery(),
+                                                    delivered_to=delivery.recipients))
 
     def test_review_projects_legacy_and_positioned_answers(self) -> None:
         now = datetime.now(user_zone())

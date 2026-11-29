@@ -1094,7 +1094,8 @@ def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], 
         case "Closed":
             valid = fields.keys() == {"closing_words"}
     if not valid:
-        raise ListError(f"invalid fields in a {action} log entry")
+        raise ListError("The Later log entry has invalid fields." if action == "Parked"
+                        else f"invalid fields in a {action} log entry")
     return FieldChange(action, fields)
 
 
@@ -1753,7 +1754,7 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if isinstance(notice, PageItemNotice) and not parking_active(until, moment):
-            raise ListError("Choose a future parking date.")
+            raise ListError("Choose a future Later date.")
         _open(item)
         if until is ParkUntilDelivered.DELIVERED and item.state in (ItemState.DELIVERED, ItemState.DONE):
             raise ListError("This item is already delivered.")
@@ -2051,10 +2052,10 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         raise ListError("invalid List request log")
     parking_time = fields.get("parked_until", "")
     if not isinstance(parking_time, str) or (parking_time and action != "park"):
-        raise ListError("invalid List request parking time")
+        raise ListError("The List request has an invalid Later time.")
     parked_until = _request_parking(parking_value(parking_time))
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
-        raise ListError("invalid Unpark receipt")
+        raise ListError("The receipt for Bring back is invalid.")
     if receipt:
         if action not in ("read", "remove", "park", "unpark", "question") or (action != "read" and not words.strip()):
             raise ListError("invalid List request receipt")
@@ -2064,7 +2065,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if "unpark_no_change" in fields:
             reason = fields["unpark_no_change"]
             if reason not in (UnparkNoChangeReason.EXPIRED, UnparkNoChangeReason.NO_ACTIVE_PARKING):
-                raise ListError("invalid Unpark outcome")
+                raise ListError("The result for Bring back is invalid.")
             return UnparkNoChangeReceipt(received, UnparkNoChangeReason(reason))
         return received
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
@@ -2108,7 +2109,7 @@ def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReaso
     if isinstance(saved, PageRequest) and saved.action == "unpark":
         # Older receipts do not record why the request made no change.
         return UnparkNoChangeReason.NO_ACTIVE_PARKING
-    raise ListError("the List item has no Unpark receipt for this request")
+    raise ListError("This List item has no receipt for the Bring back request.")
 
 
 def _previous_page_request(
@@ -2132,7 +2133,7 @@ def _previous_page_request(
                 if len(recorded) == 1:
                     target = _request_parking(recorded[0])
             if target != request.parked_until:
-                raise ListError("this request already has a different parking time")
+                raise ListError("This request already has a different Later time.")
             if key.form_words != request.form_words:
                 raise ListError("this request already has a different action or words")
         elif key != request:
@@ -2388,9 +2389,9 @@ def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, inc
         if item.state != ItemState.CLOSED and isinstance(item.next_check, CheckCondition):
             state += "; check: " + item.next_check.text
         if item.parked_until is ParkUntilDelivered.DELIVERED:
-            state += "; parked until delivered"
+            state += "; " + question_path.later_until_label(item.parked_until.value)
         elif isinstance(item.parked_until, datetime) and item.parked_until > moment:
-            state += "; parked until " + parking_date(item.parked_until, user_zone())
+            state += "; " + question_path.later_until_label(parking_date(item.parked_until, user_zone()))
         producer = record.by_id(item.producer)
         cells = (str(item.number), owner.name if owner is not None else item.owner,
                  producer.name if producer is not None else item.producer, item.title, state,

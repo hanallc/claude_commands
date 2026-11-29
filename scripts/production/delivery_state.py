@@ -262,6 +262,7 @@ class OpenQuestion:
     question_id: str
     text: str
     delivery: DeliveryIntent | NoDelivery
+    delivered_to: tuple[staff.StaffId, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -335,7 +336,8 @@ def decode_question(value: object) -> NoQuestion | OpenQuestion | AnsweredQuesti
     answer = fields.get("answer")
     if isinstance(answer, str):
         return AnsweredQuestion(question_id, text, answer)
-    return OpenQuestion(question_id, text, decode_slot(fields.get("delivery"), "question"))
+    return OpenQuestion(question_id, text, decode_slot(fields.get("delivery"), "question"),
+                        decode_recipients(fields.get("delivered_to")))
 
 def decode_slot(value: object, kind: Literal["verdict", "validation", "question"], *,
                 require_attempt: bool = False) -> DeliveryIntent | NoDelivery:

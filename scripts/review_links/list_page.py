@@ -34,11 +34,12 @@ COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 _BOOTSTRAP_FORM_SECRET = secrets.token_bytes(32)
+BROUGHT_BACK = "Brought back"
 FIELD_LABELS = {
     "title": "Title", "owner": "Owner", "producer": "Producer", "unit": "Unit", "state": "State",
     "next_check": "Next check", "eta": "ETA", "blocked_by": "Blocked by", "related_to": "Related to",
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
-    "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
+    "evidence": "Evidence", "done_when": "Done when", "parked_until": record_table.LATER_LABEL,
     "closing_words": "Closing words",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
@@ -55,6 +56,12 @@ class ListChip(StrEnum):
 
     @property
     def label(self) -> str:
+        if self is ListChip.PRODUCER_ANSWERING:
+            return question_path.Queue.WAITING_FOR_ANSWER.label
+        if self is ListChip.NEEDS_ME:
+            return question_path.Queue.NEEDS_ME.label
+        if self is ListChip.PARKED:
+            return record_table.LATER_LABEL
         return self.value.replace("-", " ").capitalize()
 
 
@@ -192,7 +199,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return html.escape(eta_text(cast(the_list.Eta, value), today))
     if field == "parked_until":
         if not isinstance(value, (datetime, the_list.ParkUntilDelivered)):
-            return "Not parked"
+            return "No Later time"
         zone = today.tzinfo
         assert zone is not None
         return parked_label(value, zone)
@@ -239,13 +246,26 @@ def log_field_html(field: str, value: object, today: datetime, names: staff_name
     return field_html(field, value, today, names)
 
 
+def feedback_log_words(notice: the_list.PageFeedback) -> str:
+    """Use the current action labels for saved List notices."""
+    if notice.action == "park":
+        match = re.fullmatch(r"List page: nate parked item (\d+) until (.+)\.", notice.words)
+        if match:
+            return f"Item {match[1]} · {question_path.later_until_label(match[2])}."
+    if notice.action == "unpark":
+        match = re.fullmatch(r"List page: nate unparked item (\d+)\.", notice.words)
+        if match:
+            return f"Item {match[1]} · {BROUGHT_BACK}."
+    return notice.words
+
+
 def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, keeper: staff.StaffId) -> str:
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
     if isinstance(content, the_list.FieldChange):
-        heading = content.action + by
+        heading = (record_table.LATER_LABEL if content.action == "Parked" else content.action) + by
         body = f'<strong>{heading}</strong>'
         if fields:
             body += '<dl>' + ''.join(
@@ -255,7 +275,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         label = {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state]
         recipient = content.recipient_id(keeper)
         body = label + " " + names.html(recipient, owner_name(names.members, recipient)) + by
-        body += change_browser.question_paragraphs(content.words)
+        body += change_browser.question_paragraphs(feedback_log_words(content))
     elif isinstance(content, the_list.QuestionAnswered):
         question = "Answer"
         body = " to question " + html.escape(content.question_id) + by
@@ -269,12 +289,12 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body = "Reopened" + by
     elif isinstance(content, the_list.UnparkedForDelivery):
         reason = content.reason
-        body = ("Unparked because change " + html.escape(reason.key) + " is ready."
+        body = (BROUGHT_BACK + " because change " + html.escape(reason.key) + " is ready."
                 if isinstance(reason, the_list.LinkedChangeDelivered)
-                else "Unparked because the item was delivered.")
+                else BROUGHT_BACK + " because the item was delivered.")
         body += by
     elif isinstance(content, the_list.Unparked):
-        body = "Unparked" + by
+        body = BROUGHT_BACK + by
     elif isinstance(content, the_list.ReviewLinksChanged):
         body = content.action + ": " + html.escape(", ".join(content.keys)) + by
     elif isinstance(content, the_list.EvidenceCopyRemoved):
@@ -410,29 +430,38 @@ def signed_form_fields(entry: ListRecord, secret: str) -> str:
                    for name, value in fields.items())
 
 
-def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str = "") -> str:
+def bring_back_button(key: str, *, available: bool) -> str:
+    hidden = '' if available else ' hidden'
+    return (f'<button name="action" value="unpark" role="menuitem" tabindex="-1" id="unpark-{html.escape(key, quote=True)}"'
+            + hidden + '>Bring back</button>')
+
+
+def list_later_menu(key: str, *, can_clear: bool, soon: str) -> str:
+    delivery = question_path.later_label(the_list.ParkUntilDelivered.DELIVERED, datetime.isoformat)
+    return record_table.later_menu(field='until', action='action', value='park',
+        soon=soon, toggle_id='park-'+key,
+        extra_choices='<button name="action" value="park-until-delivered" role="menuitem" tabindex="-1" data-later-preset>'
+        + delivery + '</button>' + bring_back_button(key, available=can_clear))
+
+
+def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str = "",
+                  soon: str = record_table.DEFAULT_SOON_LABEL) -> str:
     hidden = signed_form_fields(entry, secret)
-    read = '<button name="action" value="read">Mark read</button>' if isinstance(entry.item.unread_since, datetime) else ''
-    key = html.escape(entry.key.replace('/', '-'), quote=True)
+    read = (f'<button name="action" value="read">{page_frame.MARK_READ}</button>'
+            if isinstance(entry.item.unread_since, datetime) else '')
+    key = entry.key.replace('/', '-')
     parked = '' if parking_label else ' hidden'
-    note = 'Parked until ' + parking_label if parking_label else ''
-    producer_name = owner_name(members, entry.item.producer)
-    producer_label = html.escape(producer_name, quote=True)
-    words_label = html.escape(f"Your words for {producer_name} about this item", quote=True)
+    note = question_path.later_until_label(parking_label)
+    producer_label = html.escape(owner_name(members, entry.item.producer), quote=True)
+    item_actions = ('<div class="list-item-actions">' + read
+                    + list_later_menu(key, can_clear=bool(parking_label), soon=soon)
+                    + '<button name="action" value="remove">Remove</button></div>')
+    controls = page_frame.words_actions('words-'+key, 'words', 4,
+        question=f'<button name="action" value="question" class="primary" disabled>{page_frame.ASK_QUESTION}</button>',
+        feedback=f'<button name="action" value="tell" disabled>{page_frame.SEND_FEEDBACK}</button>',
+        item_actions=item_actions, max_length=10000)
     return (f'<form method="post" data-feedback-form data-recipient-name="{producer_label}">' + hidden
-            + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions"><button name="action" value="remove">Remove</button>' + read
-            + f'<div class="list-parking-actions"><button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
-            + f'<div class="list-park"><button type="button" id="park-{key}" aria-haspopup="dialog" aria-expanded="false" data-later-toggle>Park until</button>'
-            + '<div role="dialog" aria-label="Park until" data-later-menu hidden>'
-            + '<button type="submit" name="action" value="park-until-delivered" data-later-preset>'
-            + question_path.later_label(the_list.ParkUntilDelivered.DELIVERED, datetime.isoformat) + '</button>'
-            + record_table.date_time_picker(field="until", action="action", value="park") + '</div></div></div></div>'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" '
-            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-tell"><span role="status" data-send-status></span>'
-            + '<button name="action" value="question" disabled>Ask question</button>'
-            + f'<button name="action" value="tell" disabled>Tell {producer_label}</button></div></form>')
+            + f'<p data-parked-detail{parked}>{note}</p>' + controls + '</form>')
 
 
 def review_card_link(key: str, label: str) -> str:
@@ -455,7 +484,7 @@ def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.R
     elif not has_all_linked_reviews(item, reviews):
         text = REVIEW_UNAVAILABLE
     else:
-        text = "Reviews done — decide: close, keep or park"
+        text = "Reviews done. Choose Remove, keep the item, or use Later."
     destinations = tuple(review.key for review in linked if review.type in review_page.TYPES)
     return review_card_link(destinations[0], text) if len(destinations) == 1 else text
 
@@ -471,6 +500,13 @@ def review_card(identity: str, reviews: Mapping[str, review_items.ReviewItem]) -
 
 
 NO_FAILED_QUESTIONS: frozenset[str] = frozenset()
+
+
+def waiting_row_note(entry: ListRecord, names: staff_names.StaffNames) -> str:
+    recipients = dict.fromkeys(question.recipient_id(entry.keeper) for question in entry.item.questions
+                               if question.answer is None)
+    answerers = ", ".join(names.html(recipient, owner_name(names.members, recipient)) for recipient in recipients)
+    return question_path.waiting_row_note(answerers)
 
 
 def waiting_note(entry: ListRecord, names: staff_names.StaffNames, *, hidden: bool = False) -> str:
@@ -625,20 +661,18 @@ def review_version(item: the_list.ListItem) -> str:
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, *, unread: bool) -> str:
-    if not parking_label and not unread:
+    can_clear = bool(parking_label) and entry.item.state != the_list.ItemState.CLOSED
+    if not can_clear and not unread:
         return ""
     parked = '' if parking_label else ' hidden'
-    unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
-    key = html.escape(entry.key.replace('/', '-'), quote=True)
-    note = 'Parked until ' + parking_label if parking_label else ''
-    read = '<button name="action" value="read">Mark read</button>' if unread else ''
+    key = entry.key.replace('/', '-')
+    note = question_path.later_until_label(parking_label)
+    read = f'<button name="action" value="read">{page_frame.MARK_READ}</button>' if unread else ''
+    later = record_table.later_menu_control(bring_back_button(key, available=True), toggle_id='park-'+key) if can_clear else ''
     return ('<form method="post" data-feedback-form data-waiting-actions>' + signed_form_fields(entry, secret)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + read
-            + '<div class="list-parking-actions">'
-            + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
-            + '<span role="status" data-send-status></span></form>')
+            + '<div class="list-actions">' + read + later + '</div>' + page_frame.ACTION_STATUS + '</form>')
 
 
 def waiting_details(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
@@ -653,7 +687,7 @@ def waiting_details(entry: ListRecord, today: datetime, names: staff_names.Staff
 
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
             names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
-            unread_answers: frozenset[str], *, parking_label: str) -> str:
+            unread_answers: frozenset[str], *, parking_label: str, soon: str) -> str:
     item = entry.item
     if isinstance(visibility, the_list.WaitingForAnswer):
         return waiting_details(entry, today, names, unread_answers, secret, reviews, parking_label)
@@ -664,13 +698,13 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     sections = '<section><h3>Links</h3><ul>' + ''.join(links) + '</ul></section>' if links else ''
     sections += review_links(item, reviews, today)
     questions = panel_questions(item, today, unread_answers, visibility.failed)
-    form = feedback_form(entry, secret, members=names.members, parking_label=parking_label)
+    form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, soon=soon)
     return waiting_note(entry, names, hidden=True) + detail_panel(
         entry, sections + questions + form, today, names, unread_answers, ask_boxes(entry, secret, names))
 
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
-              reviews: ReviewDisplay, *, parked: bool, open_question: bool,
+              reviews: ReviewDisplay, *, parked: bool, open_question: bool, soon: str,
               visibility: the_list.WaitingForAnswer | the_list.QuestionAttention, unread_answers: frozenset[str]) -> str:
     item = entry.item
     owner = owner_name(names.members, item.owner)
@@ -709,11 +743,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             the_list.ItemState.DONE: "room"}.get(item.state, "muted")
     state = f'<span class="list-state {tone}">' + field_html("state", item.state, today, names) + '</span>'
     if open_question:
-        state += f'<small data-open-question-note>{ListChip.PRODUCER_ANSWERING.label}</small>'
+        state += waiting_row_note(entry, names)
     state += check_row_html(item.next_check, today, parked=parked)
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
-        state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
+        state += '<small data-parked-note>' + question_path.later_until_label(parking_label) + '</small>'
     if item.reviews:
         if reviews is LinkedReviewRead.AFTER_RENDER:
             attrs += f' data-list-review-version="{review_version(item)}"'
@@ -746,7 +780,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
              title, state, field_html("next_step", item.next_step, today, names), eta_cell, update)
     row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
-    body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label)
+    body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label, soon=soon)
     revision = detail_revision(item, body)
     return (f'<tbody data-list-item{attrs} data-detail-revision="{revision}"><tr class="list-row">' + row
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}">'
@@ -774,7 +808,7 @@ class ListQuestionDelivery:
 
 
 class UnparkOutcome(Enum):
-    """The Unpark result to report on the List page."""
+    """The result of Bring back on the List page."""
 
     CLEARED = "cleared"
     CLEARED_NEWER_PARKING_ACTIVE = "cleared_newer_parking_active"
@@ -809,6 +843,7 @@ class SavedActionState(TypedDict):
     unread_delivery: NotRequired[str]
     unread_answer: NotRequired[str]
     waiting_details_html: NotRequired[str]
+    waiting_row_html: NotRequired[str]
     review_summary_html: NotRequired[str]
     park_request_saved: NotRequired[bool]
     detail_html: NotRequired[str]
@@ -842,7 +877,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
     visibility = the_list.question_visibility(owner, item, reading)
     waiting = open_question and isinstance(visibility, the_list.WaitingForAnswer)
-    open_ask = bool(the_list.answerable_asks(item, staff.snapshot()))
+    members = staff.snapshot()
+    open_ask = bool(the_list.answerable_asks(item, members))
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -862,9 +898,12 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         else:
             park_request = prefix.format() + retry
         saved["park_request_saved"] = the_list.has_park_receipt(item, park_request)
+    if not (open_question or include_detail):
+        return saved
+    names = staff_names.StaffNames(members)
+    if open_question:
+        saved["waiting_row_html"] = waiting_row_note(ListRecord(owner, item), names)
     if waiting or include_detail and item.state != the_list.ItemState.CLOSED:
-        members = staff.snapshot()
-        names = staff_names.StaffNames(members)
         reviews: ReviewRecords = {}
         if item.reviews:
             try:
@@ -876,7 +915,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             saved["review_summary_html"] = review_summary(item, reviews, today)
         secret = form_secret(reading.root)
         body = details(ListRecord(owner, item), local_today, secret, reviews, names,
-                       visibility, unread_answers, parking_label=parked_until)
+                       visibility, unread_answers, parking_label=parked_until,
+                       soon=record_table.soon_label(conf.read("review_links").whole("later_soon_minutes")))
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
@@ -955,7 +995,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         changed = the_list.close(keeper, identity, "Removed by nate on the List page.", source=the_list.PAGE_SOURCE, notice=notice)
     elif action == "park":
         if until != the_list.ParkUntilDelivered.DELIVERED and the_list.ISO_TIME.fullmatch(until) is None:
-            raise question_record.AnswerRefused("choose Until delivered, a parking date, or a time with a UTC offset")
+            raise question_record.AnswerRefused("Choose Until delivered, a date, or a time with a UTC offset.")
         parked_until = the_list.read_parking_time(until)
         label = parking_notice_label(parked_until, user_zone())
         notice = the_list.PageItemNotice(request, f"List page: nate parked item {item.number} {label}.", "park", words)
@@ -1283,6 +1323,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                        defer_missing=include_counts and defer_counts))
     zone = user_zone()
     today = datetime.fromtimestamp(read_at, zone)
+    settings = conf.read("review_links")
+    later_settings = record_table.later_settings(settings)
+    soon = record_table.soon_label(later_settings["soon"])
     ordered_items = [(entry, the_list.parking_active(entry.item.parked_until, today)) for entry in items]
     ordered_items.sort(key=lambda pair: pair[1])
     secret = form_secret(root)
@@ -1311,7 +1354,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             deferred_links = True
         rows.append(
             item_rows(entry, names, today, index, secret, row_reviews, parked=parked,
-                      open_question=open_question, visibility=visibility, unread_answers=unread_answers))
+                      open_question=open_question, visibility=visibility, unread_answers=unread_answers, soon=soon))
     shows = [record_table.Chip("all", "All", len(items)),
              *(record_table.Chip(chip.value, chip.label, chip_counts[chip])
                for chip in ListChip if chip != ListChip.ALL)]
@@ -1321,12 +1364,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col style="width:10%">'
                '<col><col style="width:14%"><col class="list-next-step-column"><col style="width:14%">'
                '<col style="width:8%"></colgroup>')
-    settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
     request_timeout = settings.whole("page_request_timeout_seconds")
     delivery_window = record_table.delivery_window_seconds(settings)
     card_motion = page_frame.CardMotion.read(settings)
-    morning = record_table.clock_minutes(settings, "later_morning")
+    later = html.escape(json.dumps(later_settings), quote=True)
     log_max_height = record_table.log_max_height_rem(settings)
     counts = ''
     if include_counts:
@@ -1341,7 +1383,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
                + f' {card_motion.attributes()}'
                + f' data-closed-keys="{html.escape(json.dumps(closed_keys), quote=True)}"'
-               + f' data-park-morning="{morning}" style="--list-log-max-height:{log_max_height}rem">'
+               + f' data-later="{later}" style="--list-log-max-height:{log_max_height}rem">'
                + '<div data-record-filters>'
                + record_table.chip_row('Owner', staff_chips(members, owners), 'all')
                + '<div class="list-producer-filter">'
@@ -1425,10 +1467,14 @@ background:var(--ink-2);border-radius:50%}
 .list-item-fields section{grid-column:span 2}
 .list-item-fields :is(.list-field-state,.list-field-eta){grid-column:auto}
 .list-actions{position:relative}
-:is(.list-tell,.list-actions,.list-parking-actions)>button,.list-park>[data-later-toggle]{
+.list-actions>button{
  border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer
 }
-.list-tell>[data-send-status]:empty{display:none}
+[data-feedback-form] [data-words-actions]{--words-button-padding-inline:6px}
+.list-item-actions{display:flex;gap:8px;flex:none;align-items:flex-end;
+margin-inline-start:auto;padding-inline-start:8px;position:relative}
+.list-item-actions>.later-menu{position:static}
+.list-item-actions>button,.list-item-actions [data-later-toggle]{white-space:nowrap}
 .list-ask{border:1px solid var(--warning);border-radius:8px;padding:12px 14px;margin:0 0 12px}
 .list-ask h3{color:var(--warning);margin:0 0 8px}
 .list-ask dl{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:4px 12px;margin:0 0 10px}
@@ -1438,15 +1484,10 @@ background:var(--ink-2);border-radius:50%}
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}
-.list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
-.list-park [data-later-menu] [data-later-preset]{display:block;width:calc(100% - 12px);margin:6px 6px 4px}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open [data-parked-note]{display:none}
-.list-table:has(.list-park>[data-later-menu]:not([hidden]),.list-eta:focus-visible),
-.list-table tbody:has(.list-park>[data-later-menu]:not([hidden]),.list-eta:focus-visible){overflow:visible}
-.list-tell{display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap}
-.list-tell [value="tell"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-.list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
+.list-table:has(.later-menu>[data-later-menu]:not([hidden]),.list-eta:focus-visible),
+.list-table tbody:has(.later-menu>[data-later-menu]:not([hidden]),.list-eta:focus-visible){overflow:visible}
 .list-log dl{display:grid;grid-template-columns:min(7rem,42%) minmax(0,1fr);gap:2px 12px;margin:4px 0 0}
 .list-log dt{color:var(--ink-3)}.list-log dd{margin:0;overflow-wrap:anywhere}
 .list-log dd>:last-child{margin-bottom:0}
@@ -1490,6 +1531,8 @@ const chipsByQueue=''' + json.dumps(CHIP_BY_QUEUE) + ''';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const chipsByState=Object.fromEntries(Object.entries(queuesByState).map(([state,queue])=>[state,chipsByQueue[queue]]));
+const laterLabel=''' + json.dumps(record_table.LATER_LABEL) + r''';
+const laterBadgePrefix=''' + json.dumps(question_path.LATER_UNTIL_PREFIX) + r''';
 const deliveryParking=''' + json.dumps(the_list.ParkUntilDelivered.DELIVERED) + r''';
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const chipFor=data=>{
@@ -1515,10 +1558,10 @@ function refreshAfterListSave(needed){
 }
 const drafts=new Map();
 const unparkMessages={
- cleared:'Unparked',
- cleared_newer_parking_active:'The original Unpark cleared parking. A newer parking time is active',
- expired:'Parking time already expired',
- no_active_parking:'No active parking time to clear',
+ cleared:''' + json.dumps(BROUGHT_BACK) + r''',
+ cleared_newer_parking_active:'Bring back cleared the original time. A newer Later time is active',
+ expired:'The Later time expired',
+ no_active_parking:'This item has no active Later time',
 };
 function restoreEvidenceDetails(fresh){
  const opened=new Map();
@@ -1538,8 +1581,9 @@ function restoreEvidenceDetails(fresh){
 function matchesWords(data,search){
  if(!search) return true;
  const number=search.replace(/^#?l?(?=\d)/,'');
- return [data.number,data.ownerName,data.title,data.state,data.parked!=='false' ? 'Parked' : '']
-  .some(value=>(value || '').toLowerCase().includes(value===data.number ? number : search));
+ const fields=[data.number,data.ownerName,data.title,data.state];
+ if(isParked(data)) fields.push(laterLabel,'Parked');
+ return fields.some(value=>(value || '').toLowerCase().includes(value===data.number ? number : search));
 }
 function syncUnread(item,form,unread,unreadSort){
  item.dataset.unread=String(unread);
@@ -1562,10 +1606,8 @@ function syncUnread(item,form,unread,unreadSort){
   if(!canRead) read?.remove();
   if(canRead && !read){
    const button=document.createElement('button');button.name='action';button.value='read';
-   button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
-   const remove=form.querySelector('[value="remove"]');
-   if(remove) remove.after(button);
-   else form.querySelector('.list-actions').prepend(button);
+   button.textContent=''' + json.dumps(page_frame.MARK_READ) + r''';button.disabled=Boolean(form.dataset.sending);
+   form.querySelector('.list-item-actions,.list-actions').prepend(button);
   }
  }else{
   dot?.remove();read?.remove();
@@ -1710,7 +1752,10 @@ function bindFeedbackForm(form){
    item.dataset.parked=confirmed.parked;
    item.dataset.unreadDelivery=confirmed.unreadDelivery;
    item.dataset.unreadAnswer=confirmed.unreadAnswer;
-   if(!metadataOnly) unpark.hidden=confirmed.parked==='false' || confirmed.state==='Closed';
+   if(!metadataOnly && unpark){
+    unpark.hidden=confirmed.parked==='false' || confirmed.state==='Closed';
+    if(waitingForm) unpark.closest('.later-menu').hidden=unpark.hidden;
+   }
    syncUnread(item,metadataOnly ? null : form,confirmed.unread,confirmed.unreadSort);
   };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
@@ -1739,7 +1784,7 @@ function bindFeedbackForm(form){
    const sortValues=JSON.parse(item.dataset.sortValues);sortValues[4]=item.dataset.state.toLowerCase();item.dataset.sortValues=JSON.stringify(sortValues);
    if(typeof result.parked_until==='string'){
     let note=item.querySelector('[data-parked-note]');
-    const text=result.parked_until ? 'Parked until '+result.parked_until : '';
+    const text=result.parked_until ? laterBadgePrefix+result.parked_until : '';
     if(!metadataOnly){
      parkedDetail.hidden=!result.parked_until;
      parkedDetail.textContent=text;
@@ -1753,12 +1798,10 @@ function bindFeedbackForm(form){
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    const questionNote=item.querySelector('[data-open-question-note]');
    if(item.dataset.openQuestion==='true'){
-    if(!questionNote){
-     const note=document.createElement('small');
-     note.dataset.openQuestionNote='';
-     note.textContent=''' + json.dumps(ListChip.PRODUCER_ANSWERING.label) + r''';
-     state.after(note);
-    }
+    if(typeof result.waiting_row_html==='string'){
+     if(questionNote) questionNote.outerHTML=result.waiting_row_html;
+     else state.insertAdjacentHTML('afterend',result.waiting_row_html);
+    }else if(!questionNote) state.insertAdjacentHTML('afterend',''' + json.dumps(question_path.waiting_row_note('')) + r''');
    }else questionNote?.remove();
    if(typeof result.check_html==='string'){
     const check=item.querySelector('[data-list-check]');
@@ -1786,13 +1829,8 @@ function bindFeedbackForm(form){
   };
   const words=form.elements.words,until=form.elements.until;
   const tell=form.querySelector('[value="tell"]'),ask=form.querySelector('[value="question"]');
-  const syncTell=()=>{
+  const syncWordsButtons=()=>{
    if(!ask || !tell) return;
-   const name=matching('tell')?.recipientName ?? signed.recipientName;
-   const wordsLabel='Your words for '+name+' about this item';
-   tell.textContent='Tell '+name;
-   words.placeholder=wordsLabel;
-   words.setAttribute('aria-label',wordsLabel);
    ask.disabled=tell.disabled=Boolean(form.dataset.sending) || !words.value.trim();
   };
   // Keep the signed update and recipient from the rendered form.
@@ -1805,8 +1843,9 @@ function bindFeedbackForm(form){
   const draft=drafts.get(key);if(draft && !waitingForm){words.value=draft.words;until.value=draft.until;}
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
-  const matching=action=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
-   (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
+  const matching=(action,preset='')=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
+   (attempt.preset ? attempt.preset===preset : !preset &&
+    (attempt.action==='park-until-delivered' || attempt.until===until.value)) &&
    (action===undefined || attempt.action===action));
   const identity=request=>{form.elements.request.value=request.request;form.elements.token.value=request.token;};
   const retainDraft=()=>{
@@ -1814,16 +1853,21 @@ function bindFeedbackForm(form){
     until:waitingForm ? draft?.until ?? '' : until.value,stamp:draftStamp,unconfirmed});
    identity(matching() ?? fresh);
   };
-  const retain=()=>{retainDraft();syncTell();};
+  const retain=()=>{retainDraft();syncWordsButtons();};
   form.retainDraft=retainDraft;
   form.applySavedState=applySavedState;
   retain();
   const edit=()=>{draftStamp++;retain();};
   words.addEventListener('input',edit);until.addEventListener('input',edit);
   const zone=content.dataset.zone;
-  const parkToggle=form.querySelector('[data-later-toggle]');
-  if(!waitingForm) bindDateTimePicker(form,{zone,defaultMinutes:()=>Number(content.dataset.parkMorning),summaryPrefix:'Parks until ',
-   formatSummary:listPickerSummary(zone),retryTime:()=>Date.parse(matching('park')?.parkingTime ?? '')});
+  const parkToggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
+  let presetTime='',preset='';
+  bindLater(form,()=>zone,()=>JSON.parse(content.dataset.later),(time,key)=>{
+   presetTime=time;preset=key;
+   form.requestSubmit(form.querySelector('[value="park"]'));
+   presetTime=preset='';
+  },{formatSummary:listPickerSummary(zone),
+   retryTime:()=>Date.parse(matching('park')?.parkingTime ?? '')});
   form.addEventListener('submit',async event=>{
    event.preventDefault();
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
@@ -1832,23 +1876,24 @@ function bindFeedbackForm(form){
     cardSubmitBlocked(form,tableView.rowFading(key))) return;
    if(item!==current){item=current;confirmed=confirmation();}
    const submitter=event.submitter,action=submitter?.value || 'tell';
+   if(waitingForm && (action!=='read' && (action!=='unpark' || !unpark))) return;
    const parkForDelivery=action==='park-until-delivered',parks=action==='park' || parkForDelivery;
    const changesParking=parks || action==='unpark';
    const focusUnpark=action==='unpark' && document.activeElement===unpark;
    const usesWords=action==='tell' || action==='question';
    const asksQuestion=action==='question';
    if(usesWords && !words.value.trim()) return;
-   const retry=matching(action);
-   let parkingTime=parkForDelivery ? deliveryParking : retry?.parkingTime ?? until.value;
+   const retry=matching(action,preset);
+   let parkingTime=parkForDelivery ? deliveryParking : retry?.parkingTime ?? (presetTime || until.value);
    if(action==='park'){
-    if(!retry && !/^\d{4}-\d{2}-\d{2}$/.test(parkingTime)){
+    if(!retry && !presetTime && !/^\d{4}-\d{2}-\d{2}$/.test(parkingTime)){
      const at=dateTimeDraftEpoch(zone,parkingTime);
-     if(!(at>Date.now())){notice.textContent='Choose a future parking time.';return;}
+     if(!(at>Date.now())){notice.textContent='Choose a future time.';return;}
      parkingTime=new Date(at).toISOString();
     }
    }
-   if(!waitingForm && changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
-   const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime};
+   if(changesParking) closeDateTimePicker(menu,false);
+   const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,preset};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parks ? 'park' : action);
    if(parks){data.set('until',parkingTime);data.set('words','');}
@@ -1881,10 +1926,9 @@ function bindFeedbackForm(form){
    });
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
-    const unparked=result.unpark_outcome==='cleared';
-    const message=unparkMessages[result.unpark_outcome] ?? 'Unpark result unavailable';
+    const message=unparkMessages[result.unpark_outcome] ?? 'The Bring back result is unavailable';
     const label='Item #'+item.dataset.number;
-    const hiddenMessage=unparked ? label+' unparked.' : label+': '+message+'.';
+    const hiddenMessage=label+': '+message+'.';
     tableView.showActionResult(item,submission,label,{kind:'success',message,hiddenMessage});
    };
    try{
@@ -2018,7 +2062,7 @@ function bindFeedbackForm(form){
    finally{
     if(saved || refused) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
-     setCardSubmitting(form,false,stale ? form : recordDetails(item));syncTell();
+     setCardSubmitting(form,false,stale ? form : recordDetails(item));syncWordsButtons();
      if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm);
@@ -2028,7 +2072,13 @@ function bindFeedbackForm(form){
     });
     if(!stale && focusUnpark && document.hasFocus() &&
        (focusParkedAfterClose || document.activeElement===document.body || document.activeElement===unpark)){
-     const currentUnpark=recordDetails(item).querySelector('[value="unpark"]:not([hidden])');
+     const currentForm=recordDetails(item).querySelector('[data-feedback-form]');
+     const currentUnpark=currentForm?.querySelector('[value="unpark"]:not([hidden])');
+     if(currentUnpark && (!saved || item.dataset.parked!=='false')){
+      const toggle=currentForm.querySelector('[data-later-toggle]');
+      const currentMenu=currentForm.querySelector('[data-later-menu]');
+      if(currentMenu.hidden) toggle.click();
+     }
      const target=saved && item.hidden ? content.querySelector('[data-filter-row="show"] [aria-pressed="true"]')
       : currentUnpark ?? item.querySelector('.list-toggle');
      if(target?.getClientRects().length){

@@ -244,13 +244,19 @@ def read_pending_followup(value: object, where: str) -> PendingFollowup | None:
     if not isinstance(value, dict):
         raise InputError(f"{where}.followup: expected an object")
     fields = cast(dict[str, object], value)
-    check_keys(fields, {"text", "sent"}, where + ".followup")
+    check_keys(fields, {"text", "sent", "recipient"}, where + ".followup")
     text, sent = fields.get("text"), fields.get("sent")
     if not isinstance(text, str) or not text.strip():
         raise InputError(f"{where}.followup.text: expected the follow-up text")
     if not isinstance(sent, str) or not STARTED.match(sent):
         raise InputError(f"{where}.followup.sent: expected YYYY-MM-DDTHH:MM")
-    return PendingFollowup(text=text, sent=sent)
+    pending = PendingFollowup(text=text, sent=sent)
+    if "recipient" in fields:
+        recipient = fields["recipient"]
+        if not isinstance(recipient, str) or not recipient:
+            raise InputError(f"{where}.followup.recipient: expected a staff ID")
+        pending["recipient"] = staff.StaffId(recipient)
+    return pending
 
 
 def read_followups(value: object, where: str) -> tuple[Followup, ...]:
@@ -401,9 +407,10 @@ class QuestionParts(TypedDict):
 
 
 class PendingFollowup(TypedDict):
-    """A follow-up that waits for the asker's reply."""
+    """A question that waits for the recipient's reply."""
     text: str
     sent: str
+    recipient: NotRequired[staff.StaffId]
 
 
 class FollowupExchange(TypedDict):
@@ -2270,7 +2277,10 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
             adopt_state()
             return _NO_QUESTION_RELAY
 
+        relay = _NO_QUESTION_RELAY
+
         def change(item: OutstandingItem, now: datetime) -> None:
+            nonlocal relay
             match action:
                 case "answer" | "withdraw":
                     if isinstance(selected, QuestionRecord):
@@ -2281,7 +2291,10 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                 case "followup":
                     if "followup" in item:
                         raise RegistrationFailure(action, f"{title}: a follow-up already waits for the asker's reply")
-                    item["followup"] = PendingFollowup(text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"))
+                    relay = answer_relay(production, name, question_asker(item, OpenItemWithoutAsker(), identities), identities)
+                    recipient = relay.recipient if isinstance(relay.recipient, str) else selected.owner
+                    item["followup"] = PendingFollowup(
+                        text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"), recipient=recipient)
                     item["waiting_why"] = review_events.require_waiting_why(words)
 
         def record_result(path: Path, item: OutstandingItem, now: datetime) -> None:
@@ -2294,11 +2307,12 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         updated = write_selected_item(selected, production, action, change, close=close,
                                       history=record_result if close else None)
         adopt_state()
-        if action in ("answer", "followup"):
+        if action == "followup":
+            return relay
+        if action == "answer":
             relay = answer_relay(production, name, question_asker(updated, OpenItemWithoutAsker(), identities), identities)
-            if action == "answer":
-                print(relay.line)
-                report(action, "ok", f"{name}: {title}")
+            print(relay.line)
+            report(action, "ok", f"{name}: {title}")
             return relay
         report(action, "ok", title if action == "mark-important" else f"{name}: {title}")
         return _NO_QUESTION_RELAY

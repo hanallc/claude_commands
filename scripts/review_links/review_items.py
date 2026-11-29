@@ -199,7 +199,7 @@ def decode_change_delivery(value: object) -> delivery_state.DeliverySlots:
     question = slots.question
     if isinstance(saved, dict) and cast(dict[str, object], saved).get("kind") == "feedback":
         if isinstance(question, delivery_state.OpenQuestion):
-            return replace(slots, question=OpenFeedback(question.question_id, question.text, question.delivery))
+            return replace(slots, question=OpenFeedback(question.question_id, question.text, question.delivery, question.delivered_to))
         if isinstance(question, delivery_state.AnsweredQuestion):
             return replace(slots, question=CompletedFeedback(question.question_id, question.text, question.answer))
     return slots
@@ -325,6 +325,7 @@ class ReviewItem:
     response: review_submissions.QuestionResponse | None = None
     answer_time: question_path.AnswerTime | AnswerTimeFromLog = AnswerTimeFromLog.USE_LOG
     body_answer_events: frozenset[int] = frozenset()
+    legacy_question_log_labels: tuple[tuple[int, str], ...] = ()
 
     def for_you(self, now: datetime) -> bool:
         """Count Open records whose next action belongs to the user."""
@@ -705,6 +706,17 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
     return found
 
 
+def legacy_question_log_label(words: str) -> str:
+    """Return the current label for a saved legacy action."""
+    if words.startswith('Superseded followup: '):
+        return 'Superseded question: ' + words.removeprefix('Superseded followup: ')
+    if words.startswith('followup: '):
+        return 'question: ' + words.removeprefix('followup: ')
+    if words == 'User chose followup before the answer; superseded the previous wait.':
+        return 'The user sent a new question before the answer.'
+    return words
+
+
 def question_item(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                   unowned: bool = False, zone: ZoneInfo | None = None) -> ReviewItem:
     owner, fields, path = record.owner, record.item, record.path
@@ -773,6 +785,8 @@ def question_item(record: update_registration.QuestionRecord, members: staff.Sta
         if not any(event.words.casefold() in encoded_prompts for event in saved_log):
             logs.append(ReviewLog(aware(parsed.timing.sent, zone), 'nate', prompt))
     body_answer_events.update(len(logs) + position for position in body_log_positions)
+    legacy_labels = tuple((index, label) for index, event in enumerate(saved_log, start=len(logs))
+                          if (label := legacy_question_log_label(event.words)) != event.words)
     logs.extend(saved_log)
     saved_answer_time = fields.get('answered_at')
     status_time = question_path.answer_time(
@@ -788,7 +802,8 @@ def question_item(record: update_registration.QuestionRecord, members: staff.Sta
         ReviewTimes(filed, max(event.time for event in logs), later), tuple(logs),
         actions if state != ReviewState.DONE and not unowned else (), source, entry.urgency, '',
         update_registration.question_queue_name(owner), entry.key, entry.after, entry.value, opened.line(),
-        review_events.waiting_why(fields.get('waiting_why', '')), response, status_time, frozenset(body_answer_events))
+        review_events.waiting_why(fields.get('waiting_why', '')), response, status_time, frozenset(body_answer_events),
+        legacy_question_log_labels=legacy_labels)
 
 
 def store_paths(folders: tuple[Path, ...], sources: list[Path] | None) -> Iterator[Path]:

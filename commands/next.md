@@ -162,7 +162,7 @@ The Review page sends an answer to the producer's current session.
 To answer in chat, run `update_registration.py answer --production <producer name> --item "<its text>"`.
 Use its relay line to send the answer to the producer.
 
-A Question with a pending follow-up stays out of `/next`.
+A Question that waits for the recipient to answer stays out of `/next`.
 Mark a Question important with `update_registration.py mark-important --production <showrunner name> --item "<its text>"`.
 Ask the full Question and show its reason and choices.
 Follow the instructions in the Throughout section of `/showrunner:produce`.

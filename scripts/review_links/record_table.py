@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from scripts.lib import conf
+from scripts.review_links import question_path
 
 
 DELIVERY_WINDOW_SECONDS = 30
@@ -99,6 +100,29 @@ def clock_minutes(settings: conf.ConfigRead, key: str) -> int:
     return int(match[1])*60+int(match[2])
 
 
+LATER_PRESETS = (('soon', ''), ('evening', 'This evening'), ('morning', 'Tomorrow morning'), ('week', 'Next week'))
+# Weekday names in the order of the browser's getUTCDay.
+WEEKDAYS = ('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday')
+
+
+def later_settings(settings: conf.ConfigRead) -> dict[str, int]:
+    """Return the Later menu's preset settings for the page script, in minutes and getUTCDay numbers."""
+    day = settings.text('later_week_day')
+    if day not in WEEKDAYS:
+        raise ValueError(f'review_links.conf: later_week_day={day!r} is not a weekday name such as Monday')
+    return {'soon': settings.whole('later_soon_minutes'), 'evening': clock_minutes(settings, 'later_evening'),
+            'eveningUntil': clock_minutes(settings, 'later_evening_until'), 'morning': clock_minutes(settings, 'later_morning'),
+            'weekDay': WEEKDAYS.index(day), 'weekTime': clock_minutes(settings, 'later_week_time')}
+
+
+def soon_label(minutes: int) -> str:
+    count, unit = (minutes//60, 'hour') if minutes % 60 == 0 else (minutes, 'minute')
+    return f'In {count} {unit}'+('s' if count > 1 else '')
+
+
+DEFAULT_SOON_LABEL = soon_label(60)
+
+
 def date_time_picker(*, field: str, action: str, value: str) -> str:
     """Render the date and time sheet inside an action popover."""
     return ('<div class="later-custom" data-later-custom hidden>'
@@ -111,6 +135,29 @@ def date_time_picker(*, field: str, action: str, value: str) -> str:
             +'<div class="later-save"><span data-later-summary aria-live="polite"></span>'
             +f'<button class="primary" name="{html.escape(action, quote=True)}" value="{html.escape(value, quote=True)}">Save</button>'
             +'</div></div>')
+
+
+LATER_LABEL = question_path.Queue.LATER.label
+
+
+def later_menu(*, field: str, action: str, value: str, soon: str, toggle_id: str = '',
+               extra_choices: str = '') -> str:
+    """Render the shared Later presets and date picker."""
+    presets = ''.join(f'<button type="button" role="menuitem" tabindex="-1" data-later-preset="{key}"><span>{html.escape(label or soon)}</span>'
+                      + '<small></small></button>' for key, label in LATER_PRESETS)
+    choices = (presets + '<hr>'
+               + '<button type="button" role="menuitem" tabindex="-1" data-later-choose><span>Choose a time…</span></button>'
+               + extra_choices + date_time_picker(field=field, action=action, value=value))
+    return later_menu_control(choices, toggle_id=toggle_id)
+
+
+def later_menu_control(choices: str, *, toggle_id: str = '') -> str:
+    """Put the available actions in the shared Later menu."""
+    identity = f' id="{html.escape(toggle_id, quote=True)}"' if toggle_id else ''
+    return ('<div class="later-menu"><button type="button" aria-haspopup="menu" aria-expanded="false"'
+            + f' data-later-toggle{identity}>{LATER_LABEL} <span aria-hidden="true">▾</span></button>'
+            + f'<div role="menu" aria-label="{LATER_LABEL}" data-later-menu hidden>{choices}</div></div>')
+
 
 
 EMPTY_RESULT_STYLE = '''<style>
@@ -206,10 +253,11 @@ min-height:44px;width:100%;text-align:left;border-radius:0}
 .list-table tbody:last-child td{border-bottom:0}.list-row{cursor:pointer}.list-row:hover,.list-row.open{background:var(--hover)}
 .list-table td:nth-child(2),.list-table td:nth-child(5),.list-table td:nth-child(6){color:var(--ink-2)}
 .list-table small{display:block;color:var(--ink-3);font-size:12px;margin-top:4px}
+.list-table [data-open-question-note] .staff-name{display:inline-block;max-width:100%}
 .list-toggle{display:flex;gap:4px;align-items:center;padding:0!important;background:none;border:0;color:var(--ink-2);
 font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-chevron{font-size:22px;line-height:1;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
-.list-state{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
+.list-state{display:inline-block;white-space:nowrap;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
 .warning{color:var(--warning)}.error{color:var(--error)}.accent{color:var(--accent)}.room{color:var(--room)}.muted{color:var(--ink-3)}
 .list-dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .list-table td:last-child{text-align:center}[data-detail]>td{padding:0;background:var(--hover)}
@@ -285,6 +333,13 @@ background:var(--card);border:1px solid var(--line);border-radius:10px;box-shado
 [data-later-menu] [hidden]{display:none!important}
 [data-later-menu] button{margin:0;font:inherit;min-height:40px;padding:6px 14px;border:1px solid var(--ink-3);border-radius:8px;
 background:var(--card);color:var(--ink)}[data-later-menu] .primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
+[data-later-menu] [role=menuitem]{display:flex;justify-content:space-between;align-items:center;gap:24px;width:100%;
+min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;color:var(--ink);text-align:left}
+[data-later-menu] [role=menuitem]:focus{background:var(--accent);color:#fff;outline:none}
+[data-later-menu] small{font-size:12px;color:var(--ink-3)}
+[data-later-menu] [role=menuitem]:focus small{color:inherit;opacity:.85}
+[data-later-menu] hr{border:0;border-top:1px solid var(--line);margin:5px 4px}
+[data-later-menu][data-choosing]>:is([role=menuitem],hr){display:none}
 .later-custom{padding:6px}
 .later-month-header,.later-month-header>div,.later-save{display:flex;align-items:center;justify-content:space-between;gap:4px}
 .later-month-header strong{font-size:14px}
@@ -1511,8 +1566,36 @@ function dateTimeDraftEpoch(zone,wall){
  const draft=parseDateTimeDraft(wall);
  return draft ? dateTimeEpoch(zone,draft.date,draft.minutes) : NaN;
 }
+function laterTimes(now,zone,settings){
+ const today=zoneParts(zone,now);
+ const at=(days,minutes)=>zoneEpoch(zone,today.year,today.month,today.day+days,minutes);
+ const weekday=new Date(Date.UTC(today.year,today.month-1,today.day)).getUTCDay();
+ return {soon:now+settings.soon*60000,
+  evening:today.hour*60+today.minute<settings.eveningUntil ? at(0,settings.evening) : 0,
+  morning:at(1,settings.morning),week:at((settings.weekDay-weekday+7)%7 || 7,settings.weekTime)};
+}
+function bindLater(form,zone,settings,pick,{summaryPrefix='Hides until ',formatSummary,retryTime}={}){
+ const shown=new Intl.DateTimeFormat('en-US',{timeZone:zone(),weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+ const prepareMenu=menu=>{
+  const times=laterTimes(Date.now(),zone(),settings());
+  menu.querySelectorAll('[data-later-preset][type="button"]').forEach(item=>{
+   const at=times[item.dataset.laterPreset];item.hidden=!at;item.dataset.at=at ? String(at) : '';
+   item.querySelector('small').textContent=at ? shown.format(at) : '';
+  });
+ };
+ form.querySelectorAll('[data-later-preset][type="button"]').forEach(item=>item.addEventListener('click',()=>{
+  // Resolve the time again at the click, so a menu left open does not send a stale time.
+  const at=laterTimes(Date.now(),zone(),settings())[item.dataset.laterPreset] || Number(item.dataset.at);
+  if(at>Date.now()) pick(new Date(at).toISOString(),item.dataset.laterPreset);
+ }));
+ bindDateTimePicker(form,{zone:zone(),defaultMinutes:()=>settings().morning,
+  summaryPrefix,formatSummary,retryTime,prepareMenu});
+}
 function closeDateTimePicker(menu,focus){
- menu.hidden=true;menu.querySelector('[data-later-custom]').hidden=true;delete menu.dataset.choosing;
+ menu.hidden=true;
+ const custom=menu.querySelector('[data-later-custom]');
+ if(custom) custom.hidden=true;
+ delete menu.dataset.choosing;
  const toggle=menu.parentElement.querySelector('[data-later-toggle]');toggle.setAttribute('aria-expanded','false');
  if(focus) toggle.focus();
 }
@@ -1526,15 +1609,38 @@ function pickerSummary(zone){
 function bindDateTimePicker(form,{zone,defaultMinutes,summaryPrefix,formatSummary=pickerSummary(zone),
  prepareMenu=()=>{},retryTime=()=>NaN}){
  const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
- const custom=menu.querySelector('[data-later-custom]'),chooseItem=menu.querySelector('[data-later-choose]');
+ if(!menu || !toggle) return;
+ const control=menu.parentElement;
+ control.addEventListener('focusout',event=>{
+  if(menu.hidden) return;
+  if(event.relatedTarget){
+   if(!control.contains(event.relatedTarget)) closeDateTimePicker(menu,false);
+  }else{
+   // The calendar can replace the focused day before it restores focus.
+   queueMicrotask(()=>{
+    if(!menu.hidden && !control.contains(document.activeElement)) closeDateTimePicker(menu,false);
+   });
+  }
+ });
+ const custom=menu.querySelector('[data-later-custom]');
  const items=()=>[...menu.querySelectorAll('[role=menuitem]:not([hidden])')];
  toggle.addEventListener('click',()=>{
   if(!menu.hidden){closeDateTimePicker(menu,true);return;}
   prepareMenu(menu);
   menu.hidden=false;toggle.setAttribute('aria-expanded','true');
-  if(chooseItem) items()[0].focus();
-  else choose();
+  items()[0]?.focus();
  });
+ menu.addEventListener('keydown',event=>{
+  if(event.key==='Escape'){event.preventDefault();closeDateTimePicker(menu,true);return;}
+  if(custom?.contains(event.target)) return;
+  const list=items();
+  if(!list.length) return;
+  const index=list.indexOf(document.activeElement);
+  const next={ArrowDown:index+1,ArrowUp:index-1+list.length,Home:0,End:list.length-1}[event.key];
+  if(next===undefined) return;
+  event.preventDefault();list[next%list.length].focus();
+ });
+ if(!custom) return;
  const grid=custom.querySelector('[data-later-grid]'),time=custom.querySelector('[data-later-time]');
  const focusCalendar=()=> (grid.querySelector('[tabindex="0"]') ?? time).focus();
  const save=custom.querySelector('.later-save button'),month=custom.querySelector('[data-later-month]');
@@ -1601,7 +1707,7 @@ function bindDateTimePicker(form,{zone,defaultMinutes,summaryPrefix,formatSummar
   custom.hidden=false;menu.dataset.choosing='true';draw();
   focusCalendar();
  }
- chooseItem?.addEventListener('click',choose);
+ menu.querySelector('[data-later-choose]').addEventListener('click',choose);
  custom.querySelectorAll('[data-later-month-step]').forEach(button=>button.addEventListener('click',()=>{
   const hadFocus=document.activeElement===button;
   display=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+Number(button.dataset.laterMonthStep),1));
@@ -1628,20 +1734,10 @@ function bindDateTimePicker(form,{zone,defaultMinutes,summaryPrefix,formatSummar
   if(date<today()) return;
   selected=date;display=new Date(date);draw();focusCalendar();
  });
- menu.addEventListener('keydown',event=>{
-  if(event.key==='Escape'){event.preventDefault();closeDateTimePicker(menu,true);return;}
-  if(custom.contains(event.target)){
-   if(event.key==='Enter'){
-    event.preventDefault();update(true);if(!save.disabled) form.requestSubmit(save);
-   }
-   return;
+ custom.addEventListener('keydown',event=>{
+  if(event.key==='Enter'){
+   event.preventDefault();update(true);if(!save.disabled) form.requestSubmit(save);
   }
-  const list=items();
- if(!list.length) return;
- const index=list.indexOf(document.activeElement);
-  const next={ArrowDown:index+1,ArrowUp:index-1+list.length,Home:0,End:list.length-1}[event.key];
-  if(next===undefined) return;
-  event.preventDefault();list[next%list.length].focus();
  });
 }
 document.addEventListener('pointerdown',event=>{

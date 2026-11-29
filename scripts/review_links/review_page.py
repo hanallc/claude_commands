@@ -38,7 +38,7 @@ NEW_ITEM_PATH = '/console/review/new-item'
 ATTACHMENT_PATH = '/console/review/attachment'
 HEADERS = ('Id', 'Type', 'Owner', 'Item', 'State', 'Age')
 CARD_COLUMNS = ('<colgroup><col style="width:17%"><col style="width:13%"><col style="width:14%">'
-                '<col style="width:37%"><col style="width:12%"><col style="width:7%"></colgroup>')
+                '<col style="width:28%"><col style="width:21%"><col style="width:7%"></colgroup>')
 TYPES = tuple(ReviewType)
 WIRE_TYPES = tuple(kind for kind in TYPES if kind != ReviewType.RESPONSE)
 TYPE_CHIPS = (ReviewType.FOR_YOU, *review_items.QUESTION_TYPES,
@@ -47,14 +47,11 @@ ICONS = {ReviewType.QUESTION: 'circle-help', ReviewType.CHANGE: 'diff', ReviewTy
          ReviewType.PROPOSAL: 'lamp', ReviewType.EFFICIENCY: 'zap', ReviewType.BUG: 'bug', ReviewType.RESPONSE: 'inbox',
          ReviewType.FOR_YOU: 'inbox'}
 INDEX_STATES = (ReviewState.OPEN, ReviewState.WAITING, ReviewState.VALIDATING, ReviewState.DONE)
-SHOWS = (('all', 'All'), ('open', 'Open'), (ReviewState.WAITING, 'Waiting'), (ReviewState.DONE, 'Done'),
+SHOWS = (('all', 'All'), ('open', question_path.Queue.NEEDS_ME.label), (ReviewState.WAITING, question_path.Queue.WAITING_FOR_ANSWER.label), (ReviewState.DONE, 'Done'),
          (ReviewState.VALIDATING, 'Validating'))
 LABELS = {ReviewType.QUESTION: 'Questions', ReviewType.CHANGE: 'Changes', ReviewType.INVESTIGATION: 'Investigations',
           ReviewType.PROPOSAL: 'Proposals', ReviewType.EFFICIENCY: 'Efficiencies', ReviewType.BUG: 'Bugs',
           ReviewType.RESPONSE: 'Responses', ReviewType.FOR_YOU: 'For you'}
-LATER_PRESETS = (('soon', ''), ('evening', 'This evening'), ('morning', 'Tomorrow morning'), ('week', 'Next week'))
-# Weekday names in the order of the browser's getUTCDay.
-WEEKDAYS = ('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday')
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)', re.DOTALL)
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
 
@@ -89,6 +86,7 @@ class ReviewIndexEntry(TypedDict):
     waitingWhy: NotRequired[str]
     actionStatus: NotRequired[str]
     unreadAnswer: NotRequired[bool]
+    answererHtml: NotRequired[str]
 
 
 def record_revision(item: ReviewItem, assets: Mapping[str, str]) -> str:
@@ -144,7 +142,9 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
              references[(entry['sourceOwner'],entry['sourceName'],entry['sourceHtml'])],
              entry['title'], INDEX_STATES.index(entry['state']), entry['filed'], entry['updated'],
              entry['hiddenUntil'], '' if entry['urgency']=='normal' else entry['urgency'],
-             *([entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
+             *([entry.get('handoff'), entry.get('waitingWhy'), False, None, entry.get('unreadAnswer'), entry['answererHtml']]
+               if 'answererHtml' in entry
+               else [entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
                 entry.get('actionStatus'), True] if entry.get('unreadAnswer')
                else [None, None, False, entry['actionStatus']] if 'actionStatus' in entry
                else [entry.get('handoff'), entry.get('waitingWhy'), True] if entry['type'] == ReviewType.RESPONSE
@@ -152,21 +152,6 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
                else [entry['handoff']] if 'handoff' in entry else [])] for entry in entries]
     return json.dumps({'n':list(names),'r':rows},ensure_ascii=False,separators=(',',':')).replace(
         '&','\\u0026').replace('<','\\u003c').replace('>','\\u003e')
-
-
-def later_settings(settings: conf.ConfigRead) -> dict[str, int]:
-    """Return the Later menu's preset settings for the page script, in minutes and getUTCDay numbers."""
-    day = settings.text('later_week_day')
-    if day not in WEEKDAYS:
-        raise ValueError(f'review_links.conf: later_week_day={day!r} is not a weekday name such as Monday')
-    return {'soon': settings.whole('later_soon_minutes'), 'evening': record_table.clock_minutes(settings, 'later_evening'),
-            'eveningUntil': record_table.clock_minutes(settings, 'later_evening_until'), 'morning': record_table.clock_minutes(settings, 'later_morning'),
-            'weekDay': WEEKDAYS.index(day), 'weekTime': record_table.clock_minutes(settings, 'later_week_time')}
-
-
-def soon_label(minutes: int) -> str:
-    count, unit = (minutes//60, 'hour') if minutes % 60 == 0 else (minutes, 'minute')
-    return f'In {count} {unit}'+('s' if count > 1 else '')
 
 
 @dataclass(frozen=True)
@@ -268,7 +253,7 @@ class ReviewSnapshot:
         if item.key not in self.unavailable_cards:
             try:
                 body = details(item, ReviewBodyInputs(self.browser, self.members, self.words_rows,
-                    soon_label(self.later.get("soon", 60)), assets, self.zone, self.names)).encode()
+                    record_table.soon_label(self.later.get("soon", 60)), assets, self.zone, self.names)).encode()
             except Exception as error:
                 logging.getLogger(__name__).warning('Review card %s: %s', item.key, error)
         return body
@@ -412,6 +397,23 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
         entry['waitingWhy'] = item.waiting_why
+    if item.state == ReviewState.WAITING and isinstance(item.source, review_items.ChangeSource):
+        question = item.source.slots.question
+        if isinstance(question, change_page.OpenQuestion):
+            recipients = (question.delivery.recipients if isinstance(question.delivery, change_page.DeliveryIntent)
+                          else question.delivered_to)
+            if recipients != (item.owner,):
+                entry['answererHtml'] = ', '.join(names.html(recipient, review_items.name(recipient, members))
+                                                  for recipient in recipients)
+    if item.state == ReviewState.WAITING and isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        fields = item.source.record.item
+        pending = fields.get('followup')
+        if pending is not None:
+            recipient = pending.get('recipient')
+            if recipient is not None:
+                entry['answererHtml'] = names.html(recipient, review_items.name(recipient, members))
+            elif 'review_submission' not in fields:
+                entry['answererHtml'] = ''
     if isinstance(item.source, review_items.ForYouSource):
         entry['actionStatus'] = item.source.row.status
     validate_text(entry['title'])
@@ -509,7 +511,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     request_timeout = settings.whole('page_request_timeout_seconds')
     delivery_window = record_table.delivery_window_seconds(settings)
     card_motion = page_frame.CardMotion.read(settings)
-    later = later_settings(settings)
+    later = record_table.later_settings(settings)
     title_limit = conf.read_or_repository('production').whole('question_title_max_chars')
     log_max_height = record_table.log_max_height_rem(settings)
     index = index_json(entries)
@@ -933,73 +935,49 @@ def assign_menu(item: ReviewItem, names: staff_names.StaffNames) -> str:
 
 
 def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, revision: str, *,
-         soon: str = "In 1 hour", owner: str = '', validator: str = '', assignment: str = '', routes: str = '') -> str:
+         soon: str = record_table.DEFAULT_SOON_LABEL, validator: str = '', assignment: str = '', routes: str = '') -> str:
     if item.state == ReviewState.DONE or (item.type == ReviewType.FOR_YOU and not item.actions):
         return ''
     fields = {'row': item.key, 'token': change_browser.row_token(browser, item.key), 'revision': revision}
     hidden = ''.join(f'<input type="hidden" name="{key}" value="{html.escape(value, quote=True)}">' for key, value in fields.items())
-    closes: list[str] = []
-    returns: list[str] = []
     labels = {'answer': 'Answer', 'works': 'Works', 'not works': 'Does not work', 'validate': 'Ask showrunner to check',
-              'question': 'Ask question', 'feedback': 'Send feedback', 'read': 'Mark read',
+              'question': page_frame.ASK_QUESTION, 'feedback': page_frame.SEND_FEEDBACK, 'read': page_frame.MARK_READ,
               'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
-    acknowledge = ('<button name="outcome" value="read">Mark read</button>'
+    acknowledge = (f'<button name="outcome" value="read">{page_frame.MARK_READ}</button>'
                    if can_acknowledge_answer(item) else '')
-    if item.type == ReviewType.RESPONSE:
-        if not item.actions and not acknowledge:
-            return ''
-        labels.update(read='Got it', question='Ask a follow-up')
-    elif validator:
-        labels['question'] = 'Ask a question'
+    actions: dict[str, str] = {}
     for index, action in enumerate(item.actions):
-        button = f'<button name="outcome" value="{action}"'+(' class="primary"' if index == 0 and not validator else '')+'>'+labels[action]+'</button>'
-        (returns if action == 'question' or (item.type == ReviewType.CHANGE and action in change_page.CHANGE_HANDOFFS)
-         else closes).append(button)
-        if action == 'approve':
-            closes.append(assignment)
-    heading = (page_frame.ReturningActionHeading.SENDS_TO_SHOWRUNNER if item.type == ReviewType.CHANGE
-               else page_frame.ReturningActionHeading.ITEM_RETURNS)
+        primary = ' class="primary"' if index == 0 and not validator else ''
+        actions[action] = f'<button name="outcome" value="{action}"{primary}>{labels[action]}</button>'
+    question = actions.pop('question', '')
+    feedback = actions.pop('feedback', '')
     later = ''
     if (item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
             and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item)):
-        presets = ''.join(f'<button type="button" role="menuitem" tabindex="-1" data-later-preset="{key}">'
-                          +f'<span>{html.escape(label or soon)}</span><small></small></button>' for key, label in LATER_PRESETS)
-        later = ('<button type="button" aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later <span aria-hidden="true">▾</span></button>'
-                 +'<div role="menu" aria-label="Hide until" data-later-menu hidden>'+presets+'<hr>'
-                 +'<button type="button" role="menuitem" tabindex="-1" data-later-choose><span>Choose a time…</span></button>'
-                 +record_table.date_time_picker(field='later', action='outcome', value='later')+'</div>')
-    words = ''
-    if item.type == ReviewType.FOR_YOU or (acknowledge and not (closes or returns or later)):
-        words = '<input type="hidden" name="feedback" value="">'
-    elif closes or returns or later:
-        field = 'words-'+html.escape(item.key, quote=True)
-        if item.type == ReviewType.RESPONSE:
-            placeholder = 'Type your words for Ask a follow-up.'
-        elif validator:
-            placeholder = 'Ask the validator about this item.'
-        else:
-            placeholder = 'Type your words. They go with the button that you press.'
-        words = (f'<label for="{field}">Your words</label><textarea id="{field}" name="feedback" rows="{words_rows}" '
-                 + f'placeholder="{placeholder}"></textarea>')
-    if item.type == ReviewType.RESPONSE:
-        groups = ('<div class="review-actions"><div class="review-action-group"><span>Closes the item</span><div>'
-                  +''.join(closes)+'</div></div><div class="review-action-group"><span>Sends to '
-                  +html.escape(owner)+'</span><div>'+''.join(returns)+'</div></div></div>')
-    elif validator:
-        groups = ('<div class="review-actions"><div class="review-action-group"><span>Sends to '
-                  +html.escape(validator)+'</span><div>'+''.join(returns)+'</div></div></div>')
+        later = record_table.later_menu(field='later', action='outcome', value='later', soon=soon)
+    final_actions = ''.join(button + (assignment if action == 'approve' else '') for action, button in actions.items())
+    if item.type == ReviewType.RESPONSE and not item.actions and not acknowledge:
+        return ''
+    if validator and question:
+        question = (f'<div class="review-action-group"><span>Sends to {html.escape(validator)}</span>'
+                    + '<div>' + question + '</div></div>')
+    if item.type == ReviewType.FOR_YOU or (acknowledge and not (actions or question or feedback or later)):
+        controls = '<input type="hidden" name="feedback" value="">' + final_actions + page_frame.ACTION_STATUS
+    elif actions or question or feedback or later:
+        controls = page_frame.words_actions('words-'+item.key, 'feedback', words_rows, question=question,
+            feedback=feedback, item_actions=later + final_actions)
     else:
-        groups = page_frame.review_action_groups(''.join(closes), ''.join(returns), later, returning_heading=heading)
-    return (f'<form method="post" data-review-form {routes}>'+hidden+words+groups+acknowledge
-            +'<span role="status" data-send-status></span></form>')
+        controls = page_frame.ACTION_STATUS
+    return f'<form method="post" data-review-form {routes}>'+hidden+controls+acknowledge+'</form>'
 
 
 def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
     rows: list[str] = []
     response = item.response
+    labels = dict(item.legacy_question_log_labels)
     for index, entry in enumerate(item.log):
         time = entry.time.isoformat()
-        words = entry.words
+        words = labels.get(index, entry.words)
         if index in item.body_answer_events and words != 'Answered the question':
             words = 'Answered'
         actor = inputs.names.html(entry.who, owner if response is not None and entry.who == item.owner else entry.who)
@@ -1153,7 +1131,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs) -> str:
     return ('<div class="list-panel review-panel '+item.type+'"><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
             +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner))+exchange+'</div>'
             +form(item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets), soon=inputs.soon_label,
-                  owner=owner, validator=validator, routes=review_toast_routes(item, inputs.members),
+                  validator=validator, routes=review_toast_routes(item, inputs.members),
                   assignment=assign_menu(item, names) if 'approve' in item.actions else '')+footer+'</div>')
 
 
@@ -1278,11 +1256,11 @@ def submit_response(item: ReviewItem, outcome: str, words: str, status: change_p
         with update_registration.outstanding_lock(update_registration.outstanding_path(scope)):
             _ = verify_revision()
             update_registration.review_sent_question(source.record, scope, 'read', '')
-        return change_page.NoMessageDelivery(), 'got it'
+        return change_page.NoMessageDelivery(), 'marked read'
     words = new_item_dialog.read_words(words, 'Your words')
     delivery, _ = review_actions.sent_question_action(item, source.record, scope, 'question', words, status,
                                                       verify_revision=verify_revision)
-    return delivery, 'follow-up sent'
+    return delivery, 'question sent'
 
 
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
@@ -1517,16 +1495,8 @@ background:var(--card);border:1px solid var(--line);border-radius:999px;color:va
 [data-review-form] textarea{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);
 color:var(--ink);border:1px solid var(--line);border-radius:8px;resize:vertical}
 .review-actions{margin-top:12px}
-.review-later{margin-left:auto}
 .list-table small[data-new-answer]{color:var(--accent)}
 .list-log span{white-space:pre-wrap}
-.review-actions [data-later-menu] [role=menuitem]{display:flex;justify-content:space-between;align-items:center;gap:24px;width:100%;
-min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;color:var(--ink);text-align:left}
-.review-actions [data-later-menu] [role=menuitem]:focus{background:var(--accent);color:#fff;outline:none}
-[data-later-menu] small{font-size:12px;color:var(--ink-3)}
-[data-later-menu] [role=menuitem]:focus small{color:inherit;opacity:.85}
-[data-later-menu] hr{border:0;border-top:1px solid var(--line);margin:5px 4px}
-[data-later-menu][data-choosing]>:is([role=menuitem],hr){display:none}
 .review-actions button{margin:0;font:inherit;min-height:40px;padding:6px 14px;border:1px solid var(--ink-3);border-radius:8px;
 background:var(--card);color:var(--ink)}.review-actions .primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
 .review-source{grid-column:1/-1;color:var(--ink-3);font-size:12px;margin-top:16px!important}
@@ -1550,6 +1520,7 @@ CARD_VIEW_STYLE = '''<style>
 .review-box-header{flex:none}
 .review-box-header h1{margin:0 0 8px;padding-right:84px;font-size:24px;white-space:pre-line;overflow-wrap:anywhere}
 .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--ink-3);font-size:13px}
+.review-box-meta [data-open-question-note]{display:block;margin-top:4px;font-size:12px;overflow-wrap:anywhere}
 .review-box-scroll{min-height:var(--review-body-min,0px);overflow:auto;scrollbar-gutter:stable}
 :is(.review-box,.review-box-scroll){scrollbar-width:thin;
 scrollbar-color:color-mix(in srgb,var(--ink-3) 45%,var(--card)) transparent}
@@ -1597,6 +1568,16 @@ function updateHandoffAges(root=document){
  }
 }
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
+const needsMeLabel=''' + json.dumps(question_path.Queue.NEEDS_ME.label) + r''';
+const waitingNoteStart=''' + json.dumps(question_path.WAITING_ROW_NOTE_START) + r''';
+const waitingNoteSeparator=''' + json.dumps(question_path.WAITING_ROW_NAME_SEPARATOR) + r''';
+function reviewStateMarkup(entry){
+ const label=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state==='Open' ? needsMeLabel : entry.state;
+ const pill='<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+label+'</span>';
+ if(label!=='Waiting') return pill;
+ const answerers=entry.answererHtml ?? (entry.owner ? colored(entry.ownerName,entry.ownerHtml) : '');
+ return pill+waitingNoteStart+(answerers ? waitingNoteSeparator+answerers : '')+'</small>';
+}
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
 const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
  ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
@@ -1608,7 +1589,6 @@ function reviewCardSummary(entry,titleLimit,icon){
  const first=entry.title.split(/\r?\n/)[0],short=first.slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
  const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
- const stateLabel=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state;
  const validating=entry.state==='Validating' && entry.type==='change';
  const handoff=entry.handoff?.[0];
  const age=handoff ? ' · Validating for <time data-validating-age datetime="'+escapeText(handoff)+'">'
@@ -1620,7 +1600,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   icon+typeLabel,colored(entry.ownerName,entry.ownerHtml)
   +(entry.sourceName!==entry.ownerName ? '<small>· '+colored(entry.sourceName,entry.sourceHtml)+'</small>' : ''),
   '<strong class="review-title" title="'+escapeText(entry.title)+'">'+escapeText(short===entry.title ? short : short+'…')+'</strong>'+handoffLine+reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<small>'+escapeText(urgency)+'</small>' : ''),
-  '<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+stateLabel+'</span>',stamp];
+  reviewStateMarkup(entry),stamp];
  node.innerHTML='<tr class="list-row">'+cells.map((cell,at)=>'<td'+(at===0 ? ' class="record-id"' : '')+' data-label="'+['Id','Type','Owner','Item','State','Age'][at]+'">'+cell+'</td>').join('')
   +'</tr><tr data-detail id="'+panel+'" hidden><td colspan="6"><p data-record-loading role="status">Loading the item…</p></td></tr>';
  return node;
@@ -1644,31 +1624,6 @@ function updateTitleFallback(panel){
  if(!fallback) return;
  fallback.hidden=reviewBodyText(panel.querySelector('[data-review-body]'))
   .includes(plainReviewText(fallback.querySelector('p').textContent));
-}
-function laterTimes(now,zone,settings){
- const today=zoneParts(zone,now);
- const at=(days,minutes)=>zoneEpoch(zone,today.year,today.month,today.day+days,minutes);
- const weekday=new Date(Date.UTC(today.year,today.month-1,today.day)).getUTCDay();
- return {soon:now+settings.soon*60000,
-  evening:today.hour*60+today.minute<settings.eveningUntil ? at(0,settings.evening) : 0,
-  morning:at(1,settings.morning),week:at((settings.weekDay-weekday+7)%7 || 7,settings.weekTime)};
-}
-function bindLater(form,zone,settings,pick){
- const shown=new Intl.DateTimeFormat('en-US',{timeZone:zone(),weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
- const prepareMenu=menu=>{
-  const times=laterTimes(Date.now(),zone(),settings());
-  menu.querySelectorAll('[data-later-preset]').forEach(item=>{
-   const at=times[item.dataset.laterPreset];item.hidden=!at;item.dataset.at=at ? String(at) : '';
-   item.querySelector('small').textContent=at ? shown.format(at) : '';
-  });
- };
- form.querySelectorAll('[data-later-preset]').forEach(item=>item.addEventListener('click',()=>{
-  // Resolve the time again at the click, so a menu left open does not send a stale time.
-  const at=laterTimes(Date.now(),zone(),settings())[item.dataset.laterPreset] || Number(item.dataset.at);
-  closeDateTimePicker(form.querySelector('[data-later-menu]'),false);pick(new Date(at).toISOString());
- }));
- bindDateTimePicker(form,{zone:zone(),defaultMinutes:()=>settings().morning,
-  summaryPrefix:'Hides until ',prepareMenu});
 }
 function installReviewBody(row,text){
  row.dataset.bodyLoaded='true';
@@ -1706,7 +1661,10 @@ function bindReviewForm(form,{zone,settings,remember=()=>rememberReviewDraft(for
   }
   submit(outcome);
  });
- if(later) bindLater(form,zone,settings,until=>submit('later',until));
+ if(later) bindLater(form,zone,settings,until=>{
+  closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
+  submit('later',until);
+ });
 }
 function readReviewDraft(form){
  if(!form?.elements.feedback) return null;
@@ -1856,10 +1814,10 @@ function mountCard(page,replaceCard=false){
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
  const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
- const state=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state,urgency=reviewUrgency(entry);
+ const urgency=reviewUrgency(entry);
  row.innerHTML='<header class="review-box-header"><h1>'+escapeText(entry.title)+'</h1><div class="review-box-meta">'
   +'<span>'+escapeText(entry.id)+'</span><span>'+type+'</span><span>'+colored(entry.ownerName,entry.ownerHtml)+'</span>'
-  +'<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
+  +'<div>'+reviewStateMarkup(entry)+'</div>'
   +(entry.filed ? '<time datetime="'+new Date(entry.filed*1000).toISOString()+'">'+reviewAge(entry.filed*1000)+'</time>' : '')
   +reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<span>'+escapeText(urgency)+'</span>' : '')+'</div></header>'
   +'<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0"><div data-review-detail></div></div>';
@@ -1982,7 +1940,7 @@ function indexEntry(payload,row,at){
  return {key:row[0],id:row[1] || row[0],type:row[13]?'response':kinds[row[2]],owner:owner[0],sourceOwner:source[0],
   ownerName:owner[1],sourceName:source[1],title:row[5],state:states[row[6]],filed:row[7],updated:row[8],
    hiddenUntil:row[9],ownerHtml:owner[2],sourceHtml:source[2],urgency:row[10] || 'normal',handoff:row[11],
-   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,order:at+row[6]*payload.r.length};
+   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,answererHtml:row[16],order:at+row[6]*payload.r.length};
 }
 function readIndex(payload){
  return new Map(payload.r.map((row,at)=>[row[0],indexEntry(payload,row,at)]));

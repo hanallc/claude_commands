@@ -378,9 +378,9 @@ def choice_list(choices: list[str]) -> str:
 
 
 def followup_sections(item: update_registration.OutstandingItem) -> str:
-    """Show each follow-up the user sent and the asker's reply."""
-    return "".join('<h2>Follow-up</h2>' + change_page.review_text_html(each["followup"], inline=True)
-                   + '<h2>Reply</h2>' + answer_html(each["reply"])
+    """Show each question from the user and its answer."""
+    return "".join('<h2>Question</h2>' + change_page.review_text_html(each["followup"], inline=True)
+                   + '<h2>Answer</h2>' + answer_html(each["reply"])
                    for each in item.get("followups", []))
 
 
@@ -526,7 +526,7 @@ def question_section(question: WaitingQuestion, browser: ReviewBrowser, feedback
 <p class="answer-help" id="answer-help-{key}">{ANSWER_HELP}</p>
 <textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>
 <div class="question-actions"><button name="outcome" value="answer" disabled data-needs-text>Answer</button>
-<button name="outcome" value="followup" disabled data-needs-text>Followup</button>
+<button name="outcome" value="followup" disabled data-needs-text>{page_frame.ASK_QUESTION}</button>
 <button name="outcome" value="skip">Skip</button></div></form>'''
     return f'''<section hidden data-type="questions" data-key="{key}" data-tab="{html.escape(question.tab)}" data-pending="true">
 <h1>{html.escape(title)}</h1>
@@ -802,6 +802,7 @@ def save_outcome(production: update_registration.QuestionScope, question: Waitin
 def save_question_record(production: update_registration.QuestionScope, question: WaitingQuestion,
                          outcome: change_page.QuestionOutcome, words: str,
                          save: ExactQuestionSave | SelectedQuestionSave, *,
+                         recipient: staff.StaffId,
                          before_write: Callable[[], None]) -> None:
     """Validate and write one canonical question under its owner's lock."""
     path = update_registration.outstanding_path(production)
@@ -816,7 +817,7 @@ def save_question_record(production: update_registration.QuestionScope, question
         item = current.item
         pending = item.get('followup')
         if pending != question.record.item.get('followup'):
-            raise review_items.ReviewRecordChanged('The follow-up on this question changed.')
+            raise review_items.ReviewRecordChanged('The pending question changed.')
         if current != question.record:
             raise review_items.ReviewRecordChanged('This question changed. Check it again before saving.')
         now = datetime.now(production.zone)
@@ -830,7 +831,8 @@ def save_question_record(production: update_registration.QuestionScope, question
             current = replace(current, status='closed')
         elif outcome in ('followup', 'question'):
             reason = review_events.require_waiting_why(words)
-            item['followup'] = update_registration.PendingFollowup(text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'))
+            item['followup'] = update_registration.PendingFollowup(
+                text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
             item['waiting_why'] = reason
         else:
             raise change_page.AnswerRefused('choose an action on this card')
@@ -936,7 +938,8 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
 
         try:
             if not isinstance(save, QuestionQueueSave):
-                save_question_record(production, question, outcome, words, save, before_write=claim_delivery)
+                save_question_record(production, question, outcome, words, save,
+                                     recipient=recipient, before_write=claim_delivery)
             else:
                 claim_delivery()
                 relay = save_outcome(production, question, outcome, words, identities)
@@ -991,7 +994,7 @@ function bindPage(){
   form?.querySelectorAll('input[name=choice]').forEach(choice=>choice.addEventListener('change',()=>{
    box.value=choice.value;box.dispatchEvent(new Event('input',{bubbles:true}));box.focus();
   }));
-  // Answer and Followup send the box text, so they wait for text.
+  // Answer and Ask question require text.
   const needsText=()=>form.querySelectorAll('[data-needs-text]').forEach(button=>button.disabled=!box.value.trim());
   if(box && form.querySelector('[data-needs-text]')){box.addEventListener('input',needsText);needsText();}
  });
@@ -1062,10 +1065,10 @@ async function save(row,form,outcome){
   state.textContent=reply.answer ? 'Saved: '+reply.answer :
    outcome==='question' ? ''' + json.dumps(page_frame.QUESTION_WAITING.format(owner_role="showrunner")) + r''' :
    outcome==='feedback' ? 'The showrunner will act on this' :
-   outcome==='followup' ? 'Follow-up sent to the asker' : outcome==='skip' ? 'Moved to the end of the list' : 'The showrunner will validate this';
+   outcome==='followup' ? 'Question sent to the asker' : outcome==='skip' ? 'Moved to the end of the list' : 'The showrunner will validate this';
   row.dataset.saveState='saved';
   saved=true;
-  if(!early) moveOn(kind!=='questions' ? 'Review saved.' : outcome==='followup' ? 'Follow-up sent.' : outcome==='skip' ? 'Skipped.' : 'Answer saved.');
+  if(!early) moveOn(kind!=='questions' ? 'Review saved.' : outcome==='followup' ? 'Question sent.' : outcome==='skip' ? 'Skipped.' : 'Answer saved.');
   else if(!saveNotice.hidden && saveNotice.textContent==='Saving review.') saveNotice.textContent='Review saved.';
  }catch(error){
   const undone=error instanceof SendUndone;

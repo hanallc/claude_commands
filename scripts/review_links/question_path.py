@@ -19,6 +19,21 @@ class Queue(StrEnum):
     DONE = "done"
     CLOSED = "closed"
 
+    @property
+    def label(self) -> str:
+        if self is Queue.WAITING_FOR_ANSWER:
+            return "Waiting for answer"
+        return self.value.replace("-", " ").capitalize()
+
+
+WAITING_ROW_NOTE_START = '<small data-open-question-note>' + Queue.WAITING_FOR_ANSWER.label
+WAITING_ROW_NAME_SEPARATOR = " · "
+
+
+def waiting_row_note(answerers: str) -> str:
+    """Render the waiting note with the staff names."""
+    return WAITING_ROW_NOTE_START + (WAITING_ROW_NAME_SEPARATOR + answerers if answerers else "") + '</small>'
+
 
 class UntilDelivered(StrEnum):
     DELIVERED = "delivered"
@@ -32,8 +47,14 @@ class NoLaterTime:
 type LaterValue = datetime | UntilDelivered
 type Later = LaterValue | NoLaterTime
 NO_LATER = NoLaterTime()
+LATER_UNTIL_PREFIX = Queue.LATER.label + " · until "
 NEW_ANSWER = "New answer"
 NEW_ANSWER_HTML = '<small data-new-answer>' + NEW_ANSWER + '</small>'
+
+
+def later_until_label(label: str) -> str:
+    """Format the Later time or condition shown to the user."""
+    return LATER_UNTIL_PREFIX + label if label else ""
 
 
 def read_later(text: str, local_time: Callable[[datetime], datetime]) -> LaterValue:

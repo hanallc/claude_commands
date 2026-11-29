@@ -47,7 +47,7 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
-from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_submissions
+from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -2170,7 +2170,8 @@ class ChangePageTests(unittest.TestCase):
         args = (scope, question, "answer", "Use the compact layout.")
         before_write = Mock()
         with self.assertRaises(TypeError):
-            _ = signature(change_browser.save_question_record).bind(*args, before_write=before_write)
+            _ = signature(change_browser.save_question_record).bind(
+                *args, recipient=self.unit.id, before_write=before_write)
 
         def refuse() -> object:
             raise review_items.ReviewRecordChanged("The selected question changed.")
@@ -2178,7 +2179,24 @@ class ChangePageTests(unittest.TestCase):
         previous = question.record.path.read_bytes()
         with self.assertRaises(review_items.ReviewRecordChanged):
             change_browser.save_question_record(scope, question, "answer", args[3],
-                change_browser.ExactQuestionSave(refuse), before_write=before_write)
+                change_browser.ExactQuestionSave(refuse), recipient=self.unit.id, before_write=before_write)
+        before_write.assert_not_called()
+        self.assertEqual(question.record.path.read_bytes(), previous)
+
+    def test_question_save_refuses_a_changed_pending_question(self) -> None:
+        key = self.file_user_question("Check the selected question")
+        status = change_page.DeliveryStatus(self.root)
+        browser = change_page.ReviewBrowser("fixture", kind="questions")
+        question = next(item for item in change_browser.prepare(browser, status).questions if item.key == key)
+        scope = update_registration.question_scope(question.owner, staff.snapshot())
+        updated = replace(question.record, item={**question.record.item,
+            "followup": update_registration.PendingFollowup(text="Check the new layout.", sent="2026-11-12T12:10")})
+        update_registration.write_question_record(updated)
+        previous = question.record.path.read_bytes()
+        before_write = Mock()
+        with self.assertRaisesRegex(review_items.ReviewRecordChanged, r"^The pending question changed\.$"):
+            change_browser.save_question_record(scope, question, "answer", "Use the compact layout.",
+                change_browser.SelectedQuestionSave(), recipient=self.unit.id, before_write=before_write)
         before_write.assert_not_called()
         self.assertEqual(question.record.path.read_bytes(), previous)
 
@@ -2423,6 +2441,24 @@ class ChangePageTests(unittest.TestCase):
             _, after, _ = self.browser("questions")
             self.assertNotIn(second, after.rows)
             self.assertIn(first, after.rows)
+            snapshot = review_page.build_snapshot(self.root)
+            waiting = next(entry for entry in snapshot.entries if entry["key"] == second)
+            self.assertEqual(waiting["state"], review_items.ReviewState.WAITING)
+            self.assertEqual(waiting["ownerName"], "page-owner")
+            self.assertRegex(waiting.get("answererHtml", ""), r">builder-unit</span>")
+
+            item = snapshot.records[second]
+            source = item.source
+            assert isinstance(source, review_items.QuestionSource)
+            record = source.record
+            pending = record.item.get("followup")
+            assert pending is not None
+            self.assertEqual(pending.get("recipient"), self.unit.id)
+            older = replace(record, item={**record.item, "followup":
+                update_registration.PendingFollowup(text=pending["text"], sent=pending["sent"])})
+            older_item = review_items.question_item(older, snapshot.members)
+            older_row, = review_page.filter_index([older_item], snapshot.members)
+            self.assertEqual(older_row.get("answererHtml"), "")
 
         with self.subTest(outcome="reply"):
             record = staff.snapshot()
@@ -2432,7 +2468,7 @@ class ChangePageTests(unittest.TestCase):
             update_registration.reply(production, texts[second], "The file is layout.toml.", identities=identities)
             _, after, body = self.browser("questions")
             self.assertIn(second, after.rows)
-            self.assertIn("<h2>Follow-up</h2><p>Which file holds it?</p><h2>Reply</h2><p>The file is layout.toml.</p>", body)
+            self.assertIn("<h2>Question</h2><p>Which file holds it?</p><h2>Answer</h2><p>The file is layout.toml.</p>", body)
 
     def test_staff_moves_the_unit_changes_to_its_current_showrunner_tab(self) -> None:
         runner = fixture_member("showrunner", name="sdlc", doc=staff.LiveDoc(local_machine(), self.production))
@@ -3435,7 +3471,8 @@ class ChangePageTests(unittest.TestCase):
             change_page.recover_pending(restarted)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             recovered = restarted.slots(self.page, "C1").question
-            self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery()))
+            self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery(),
+                                                delivered_to=(self.showrunner_id,)))
             self.assertEqual(sum(message.startswith("Change review page-owner/C1: the user asks a question")
                                  for _, _, message in self.messages), 1)
 
@@ -3608,7 +3645,7 @@ class ChangePageTests(unittest.TestCase):
 
         self.assertEqual(transport.call_args_list, sends[:len(delivery.recipients)])
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
-                         replace(question, delivery=change_page.NoDelivery()))
+                         replace(question, delivery=change_page.NoDelivery(), delivered_to=delivery.recipients))
 
     def test_review_question_configuration_refusal_releases_its_claim(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -3645,7 +3682,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(len(self.messages), 1)
         self.assertIn('Question id: '+pending.question_id, self.messages[0][2])
         self.assertEqual(restarted.slots(delivery.page, delivery.row).question,
-                         replace(pending, delivery=change_page.NoDelivery()))
+                         replace(pending, delivery=change_page.NoDelivery(), delivered_to=delivery.recipients))
 
     def test_a_server_restart_delivers_a_pending_question_once(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -3655,7 +3692,8 @@ class ChangePageTests(unittest.TestCase):
         with started_review_server(("127.0.0.1", 0), self.root):
             self.assertTrue(self.delivery_done.is_set())
         saved = status.slots(self.page, "C1").question
-        self.assertEqual(saved, change_page.OpenQuestion(question.question_id, "Which groups?", change_page.NoDelivery()))
+        self.assertEqual(saved, change_page.OpenQuestion(question.question_id, "Which groups?",
+                                                        change_page.NoDelivery(), (self.showrunner_id,)))
         self.assertIn("Question id: " + question.question_id, self.messages[0][2])
         change_page.recover_pending(status)
         self.assertEqual(len(self.messages), 1)
@@ -3669,6 +3707,8 @@ class ChangePageTests(unittest.TestCase):
                 self.assertTrue(self.delivery_done.is_set())
             recovered = change_page.DeliveryStatus(self.root).slots(self.page, "C3").question
             self.assertIsInstance(recovered, change_page.OpenFeedback)
+            assert isinstance(recovered, change_page.OpenFeedback)
+            self.assertEqual(recovered.delivered_to, (self.showrunner_id,))
             self.assertEqual(len(self.messages), count + 1)
             self.assertIn("the user sends feedback to act on", self.messages[-1][2])
             self.assertIn("Feedback id: " + feedback.question_id, self.messages[-1][2])
@@ -3795,6 +3835,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertIn('<div class="answer-actions"><button name="outcome" value="works">Works</button>'
                           + '<button name="outcome" value="not works">Does not work</button>'
                           + '<button name="outcome" value="validate">Ask showrunner to check</button>', body)
+            self.assertIn('value="question">Ask question</button>', body)
             self.assertIn('value="feedback">Send feedback</button></div></form>', body)
             self.assertNotIn('secondary-actions', body)
         with self.subTest(navigation="Skip joins the action row"):
@@ -3865,9 +3906,9 @@ class ChangePageTests(unittest.TestCase):
    check(form.querySelector('.answer-help').textContent.startsWith('A choice fills this.'),'the box has its help line');
    check(getComputedStyle(question.querySelector('h1')).fontSize==='20px','card title size');
    const buttons=[...form.querySelectorAll('button[name=outcome]')];
-   check(buttons.map(button=>button.textContent).join(',')==='Answer,Followup,Skip','the three question buttons');
+   check(buttons.map(button=>button.textContent).join(',')==='Answer,Ask question,Skip','the three question buttons');
    check(new Set(buttons.map(button=>Math.round(button.getBoundingClientRect().top))).size===1,'the three buttons share one row');
-   check(buttons[0].disabled && buttons[1].disabled && !buttons[2].disabled,'Answer and Followup wait for text');
+   check(buttons[0].disabled && buttons[1].disabled && !buttons[2].disabled,'Answer and Ask question require text.');
    check(getComputedStyle(buttons[0]).opacity<getComputedStyle(buttons[2]).opacity,'a disabled button looks disabled');
    check(next.hidden,'a question shows its own Skip, not Skip for now');
    const radios=[...form.querySelectorAll('input[type=radio][name=choice]')];
@@ -3875,13 +3916,13 @@ class ChangePageTests(unittest.TestCase):
    radios[0].click();
    check(box.value==='Compact' && !buttons[0].disabled,'a choice fills the box and enables Answer');
    box.value='Use compact';box.dispatchEvent(new Event('input',{bubbles:true}));
-   check(!buttons[0].disabled && !buttons[1].disabled,'text enables Answer and Followup');
+   check(!buttons[0].disabled && !buttons[1].disabled,'Text enables Answer and Ask question.');
    const sent=stubSave('answer');
    await save(question,form,'answer');
    check(sent().get('outcome')==='answer' && sent().get('feedback')==='Use compact' && !sent().has('choice'),'the answer sends the shared field');
    check(current!==question && question.dataset.pending==='false' && form.hidden,'the answer advances after saving');
    check(!saveNotice.hidden && saveNotice.textContent==='Answer saved.','question save notice');
-   for(const [outcome,notice] of [['followup','Follow-up sent.'],['skip','Skipped.']]){
+   for(const [outcome,notice] of [['followup','Question sent.'],['skip','Skipped.']]){
     for(const row of rows){row.dataset.pending='true';row.querySelector('form').hidden=false;}
     navigate('');const row=current,rowForm=row.querySelector('form');
     rowForm.querySelector('textarea').value=outcome==='skip' ? '' : 'Which file?';

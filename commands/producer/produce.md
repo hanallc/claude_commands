@@ -91,7 +91,7 @@ Add your own item with `the_list.py add --owner <showrunner staff ID> --title <t
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
 Use Delivered only when the whole item is done and nate can check it. Use Working while more work follows.
-Act on nate's Tell. Record his words in the item in the same turn.
+Act on nate's words from **Send feedback** on the List. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 

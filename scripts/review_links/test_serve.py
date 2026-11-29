@@ -4588,7 +4588,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             card = self.request(card_url)
             self.assertEqual(card.status, 200, card.body)
             self.assertIn(b'Use the wide layout.', card.body)
-            self.assertIn(b'Got it', card.body)
+            self.assertIn(b'Mark read', card.body)
 
             send.reset_mock()
             followup = 'Can I use it on a phone?'
@@ -4847,9 +4847,9 @@ class ReviewLinksServerTests(unittest.TestCase):
         for body in (table.body, card.body):
             self.assertIn(b'<h3>How to check</h3>', body)
             self.assertIn(b'Sends to page-owner', body)
-            self.assertIn(b'value="question">Ask a question</button>', body)
+            self.assertIn(b'value="question">Ask question</button>', body)
             self.assertNotIn(b'value="works"', body)
-            self.assertNotIn(b'data-later-toggle', body.split(b'</template>', 1)[0])
+            self.assertNotIn(b'data-later-toggle', body.split(b'data-review-form', 1)[1].split(b'</form>', 1)[0])
         self.assertEqual(missing.status, 404)
         self.assertIn(b'role="status"', missing.body)
 

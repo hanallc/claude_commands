@@ -474,7 +474,7 @@ class TheListTests(unittest.TestCase):
             result, output, error = self.command(*read_command.split()[2:])
         self.assertEqual((result, error), (0, ""))
         self.assertIn("| Latest status |", output)
-        self.assertIn("| 1 | show | dwight | Build plan | New; parked until", output)
+        self.assertIn("| 1 | show | dwight | Build plan | New; Later · until", output)
         self.assertIn("| The build is complete. · 13:00 EST |", output)
 
     def test_assignment_sends_no_notice_for_same_producer_or_morty(self) -> None:
@@ -1812,6 +1812,10 @@ class TheListTests(unittest.TestCase):
                 {"eta": {"kind": "time or status", "value": "After the check"}}}),
             ("spaced request ID", {"feedback": dict(activity, request="bad id")}),
             ("parked", {"action": "Parked", "fields": {"title": "Only a title"}}),
+            ("Later time", {"feedback": dict(activity, parked_until="2026-11-17")}),
+            ("Bring back receipt", {"feedback": dict(activity, unpark_no_change="expired")}),
+            ("Bring back result", {"receipt": {"request": "restore", "action": "unpark",
+                "words": "Bring it back.", "unpark_no_change": "unknown"}}),
             ("closed", {"action": "Closed", "fields": {"state": "Closed"}}),
             ("blank closing words", {"action": "Closed", "fields": {"closing_words": " "}}),
             ("blank request", {"feedback": dict(activity, request="")}),
@@ -1831,12 +1835,20 @@ class TheListTests(unittest.TestCase):
             ("invalid review key", {"action": "Unlinked reviews", "keys": [""]}),
             ("unknown Evidence copy", {"action": "Removed Evidence copy", "copy": "another copy"}),
         )
+        later_errors = {
+            "parked": "The Later log entry has invalid fields.",
+            "Later time": "The List request has an invalid Later time.",
+            "Bring back receipt": "The receipt for Bring back is invalid.",
+            "Bring back result": "The result for Bring back is invalid.",
+        }
         for label, entry in cases:
             with self.subTest(label=label):
                 row = {"time": START.isoformat(), "source": the_list.PAGE_SOURCE, **entry}
                 _ = path.write_text(before.removesuffix("\n") + "\n- " + json.dumps(row) + "\n")
-                with self.assertRaises(the_list.ListError):
+                with self.assertRaises(the_list.ListError) as error:
                     _ = the_list.load(MORTY.id, item.id)
+                if label in later_errors:
+                    self.assertEqual(str(error.exception), f"{item.id}: invalid list item: {later_errors[label]}")
 
     def test_log_reader_and_item_validator_refuse_the_same_field_values(self) -> None:
         item = self.add()
@@ -2237,7 +2249,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(item.state, the_list.ItemState.WORKING)
         self.assertNotIn("| 1 |", self.command("list")[1])
         self.assertIn("| 1 |", self.command("list", "--include-parked")[1])
-        self.assertIn("parked until 2026-11-17 |", self.command("list", "--include-parked")[1])
+        self.assertIn("Later · until 2026-11-17 |", self.command("list", "--include-parked")[1])
         with patch.object(the_list, "now", return_value=datetime(2026, 11, 17, 5, tzinfo=UTC)):
             self.assertIn("| 1 |", self.command("list")[1])
         self.assertEqual(self.command("park", "--id", item.id, "--until", "", "--source", "nate"), (0, "", ""))
@@ -2255,7 +2267,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(parked.log[-1].what, the_list.FieldChange("Parked", {"parked_until": parked.parked_until}))
         with patch.object(the_list, "now", return_value=START + timedelta(days=30)):
             self.assertNotIn(item.title, self.command("list")[1])
-            self.assertIn("parked until delivered", self.command("list", "--include-parked")[1])
+            self.assertIn("Later · until delivered", self.command("list", "--include-parked")[1])
             self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--source", "morty"),
                              (0, "", ""))
             delivered = the_list.load(MORTY.id, item.id)
@@ -2312,6 +2324,8 @@ class TheListTests(unittest.TestCase):
         item = self.add()
         expired = the_list.park(MORTY.id, item.id, START, source="nate")
         plain = self.add()
+        with self.assertRaisesRegex(the_list.ListError, r"^This List item has no receipt for the Bring back request\.$"):
+            _ = the_list.unpark_no_change_reason(plain, "missing-request")
         with patch.object(record_store, "write_text_atomic", wraps=atomic_file.write_text_atomic) as save:
             for current in (expired, plain):
                 with self.subTest(item=current.id):

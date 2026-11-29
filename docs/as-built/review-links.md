@@ -459,7 +459,7 @@ The `for_you.host` setting in `console.conf` names the Tailscale peer that serve
 A navigation entry shows the Lucide `sparkle` icon when its page holds an item added after the user last opened that page.
 An optional `page.<id>.items` key names the page's items function, in the form `python:<module>:<function>`.
 The function takes a `console.NewsRequest` and returns the keys of the items that wait on the page.
-Review uses `review_page.waiting_items` for Open records.
+Review uses `review_page.waiting_items` for records that need the user.
 Images uses `images.waiting_images` for registered images without `feedback_at`.
 The Images page and its items function share the same waiting-record filter.
 Temporary change images stay outside the Images page and its new mark.
@@ -500,7 +500,7 @@ A save response from before the row closed cannot replace the reopened detail.
 The draft stays editable during the refresh and stays in the new detail.
 The next open shows the latest detail.
 A question or feedback on a change or a proposal keeps its row open, and the row shows its own saved result immediately.
-A Tell that completes a proposal keeps the completed result in its open row.
+When a save completes a proposal, its open row shows the result.
 Every other save fades the row out during the save and closes it.
 If the response has no detail, the page requests the detail immediately.
 A confirmed action that closes the item closes the row, even if the detail cannot refresh.
@@ -530,12 +530,12 @@ The log then keeps at least 8 rem of height.
 
 The For you Type chip follows All.
 It uses the same action reader as the console notifier.
-It defaults to Open and keeps the State, Owner, and Search controls.
+It selects Needs me by default and keeps the State, Owner, and Search controls.
 All includes withdrawn actions and their reasons.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Done uses the signed Review form to complete an open manual action through the action store.
-The saved action leaves Open and appears in Done and All at once.
+The saved action leaves Needs me and appears in Done and All at once.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
 The notifier opens the selected action in a live Review document and keeps its drafts.
@@ -549,8 +549,8 @@ The server omits those rows from index responses to older tabs.
 The old addresses redirect to Review with the corresponding type filter.
 The redirect retains the owner, filters, sort and open item.
 Legacy `row` fields become `item` fields.
-Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
-Old Investigations links with `show=open` select Waiting.
+Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Needs me.
+Old Investigations links with `show=open` select Waiting for answer.
 Old Investigations links with `show=all` select All.
 Legacy investigation owner filters retain the exact record owner.
 The Review navigation entry uses the Lucide `inbox` icon.
@@ -560,7 +560,7 @@ Selected-row snapshots retain their signed legacy forms.
 It projects each record into one `ReviewItem`; it stores no second record.
 Each item has an ID, type, owner, source unit, title, state, times, log and permitted actions.
 Each item also exposes `waiting_why`, which is empty on older records without a reason.
-Waiting filers must supply a reason.
+A record with stored state Waiting requires a reason.
 The shared rule refuses empty text and text that contains only spaces.
 Questions store the reason in their registration.
 Investigations and proposals store it in their frontmatter.
@@ -569,21 +569,21 @@ The user's Ask question text supplies the reason.
 Changes store the request reason with their delivery state.
 Validation uses the user's feedback when the feedback contains text.
 Validation uses the stated validation request when the feedback is empty or contains only spaces.
-`waiting_why.py list` lists Waiting items without a reason, with their key, type, title and filer.
+`waiting_why.py list` lists items in stored state Waiting without a reason, with their key, type, title and filer.
 This command does not allocate question IDs or write records.
-`waiting_why.py set --item <key> --text "<reason>"` uses the filer's writer and refuses items outside Waiting.
+`waiting_why.py set --item <key> --text "<reason>"` uses the filer's writer and requires stored state Waiting.
 The writer checks the current state under its lock before it stores the reason.
 Questions use the canonical owner lock, including questions without a current owner.
 The command prints one plain error line for a refused update.
-`investigation.py file` requires `--waiting-why`. The Python `followup` API stores the follow-up words as the reason.
+`investigation.py file` requires `--waiting-why`. The Python `followup` API stores the question as the reason.
 `proposal_issue.record_review` and `efficiency_reviews.record` require `waiting_why` when setting the Waiting mark.
 `candidates.py outcome E<n> deferred --waiting-why "<reason>"` stores the reason beside the ledger.
-The states are **Open**, **Validating**, **Waiting** and **Done**.
+The stored states are Open, Validating, Waiting, and Done.
 Changes use Validating while the showrunner checks the change.
-Records use Waiting while they await an answer or action.
+Records use stored state Waiting while they await an answer or action.
 List and Review use the queue rule in `question_path.py`.
-An active Later value hides the item in Review and puts it in Parked on the List.
-An unread answer puts the item in Open on Review and Needs me on the List.
+An active Later value hides the item in Review and puts it in Later on the List.
+An unread answer puts the item in Needs me on Review and on the List.
 The row shows **New answer** while the answer is unread.
 Review uses the saved answer time or the latest Answer event time.
 An answer is unread if its time is after the last Mark read or Later.
@@ -595,22 +595,22 @@ Review, the question count and `/next` interpret legacy local times in the user'
 Mark read removes the mark.
 Mark read also works when the Question owner is unavailable.
 An active Later value continues to apply after Mark read.
-A decision that still requires an action stays in Open after Mark read if Later does not hide it.
+A decision that still requires an action stays in Needs me after Mark read if Later does not hide it.
 The List and Review keep their existing Later storage formats.
 Validating changes remain visible in Validating and All.
 The count readers and `/next` use this shared reader.
-Open items count in the status line.
+The status line counts items that need the user.
 An open investigation and a deferred efficiency item do not count.
 Questions receive a stable, shared `Q<n>` ID in their registration records.
 The native writer assigns the ID under the question owner's lock.
 All Review reads use the file name for a legacy Question until a native write assigns its ID.
-This includes the Open read and the Review snapshot.
+This includes `review_items.read_open` and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
-Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+Review checks the selected record before it replaces a question that waits for an answer.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
-These questions have the state Open and retain their previous count totals.
+These questions have the stored state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
 The page shows Questions, Responses, Changes, Investigations, Proposals, Efficiencies and Bugs.
@@ -654,12 +654,13 @@ Owner names resolve against all known owners before the type and Show filters ap
 The address uses the resulting selection.
 Type and Show changes restore owners when their rows match again.
 The State row sets the Show filter below the Type row.
-All appears first, followed by Open, Waiting, Done, and Validating.
+All appears first, followed by Needs me, Waiting for answer, Done, and Validating.
+Needs me shows the stored state Open, and Waiting for answer shows the stored state Waiting.
 The Validating chip is hidden when Responses or For you is selected.
 The Owner row follows the State row.
 Exactly one Show chip stays selected. Pressing that chip changes nothing.
 Type and Show counts include an Owner reset if the click would return Owner to All.
-Type counts use Open when a click selects For you or switches from Validating to Responses.
+Type counts use Needs me when a click selects For you or switches from Validating to Responses.
 The table and the three chip rows use the same row data and filter rules.
 The browser counts all matching rows, including rows outside the current scroll window.
 One typed `ReviewIndexEntry` record defines the row data for counts, filters and column sorting.
@@ -680,8 +681,8 @@ The Show chips replace the right count text.
 All includes active Review records and all For you actions.
 Done shows completed For you actions.
 **Ask showrunner to check** moves a change to Validating.
-**Ask question** and **Send feedback** move an open change to Waiting.
-The change leaves Open and its counts when the request starts.
+**Ask question** and **Send feedback** move an open change to **Waiting for answer**.
+The change leaves **Needs me** and its count when the request starts.
 A failed save restores the row and its counts.
 A Validating change opens from its row in Validating and All.
 The row and card show **With <validator> · Validating for <duration>**.
@@ -692,7 +693,7 @@ The conversion uses the saved message destination or the current showrunner when
 The browser updates the duration from the saved handoff time.
 When the record has no handoff time, the page shows **With <validator>**.
 The card shows the item, steps to check it, proof and the log.
-**Ask a question** sends **Your words** to the validator named above the button.
+**Ask question** sends the words to the validator named above the button.
 The card shows **Question for <validator>** and **Answer from <validator>** when the answer arrives.
 The active validation log shows **Asked <validator> to validate**, **Asked a question about validation**, and **Answered the question**.
 The question and answer sections show the full text.
@@ -703,8 +704,8 @@ The next changed snapshot replaces the index.
 An unchanged version retains the index and checks expired Later times.
 The fresh index supplies the state and revision of each active item.
 The browser removes a saved marker when the index moves beyond its submitted revision and saved state.
-A fault returns the change to Open.
-A reply to a question or feedback sent from Open also returns the change to Open.
+A fault returns the change to Needs me.
+A reply to a question or feedback sent from Needs me also returns the change to Needs me.
 A works result moves the change to Done without a notice.
 Review removes the completed change.
 Stable chip IDs retain keyboard focus after a Show load or refresh.
@@ -790,11 +791,11 @@ Review tells you when the current filters hide the new item.
 A save conflict shows its reason and preserves the current filters.
 The Type, Show and Owner chip rows wrap at phone width.
 If a refresh hides the focused Owner chip, focus moves to the selected Owner chip.
-All types that wait on the user have the state Open.
-The Open view shows only Open records.
-Legacy For you Show values select Open.
+All types that wait on the user have the stored state Open.
+Needs me shows the records that need the user.
+Legacy For you Show values select Needs me.
 The records keep their actions and their totals in /next, footer counts and the status line.
-`ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
+`ReviewItem.for_you` keeps its name for automation callers and selects records that need the user under the queue rule.
 The text filter matches the ID and title.
 The address retains the filters, sort and open item.
 An address with only `item` selects All and clears the filters.
@@ -862,11 +863,10 @@ A proposal body includes its issue text without front matter.
 An item fragment selects its summary before any body request.
 An efficiency card shows its ledger line.
 
-Questions offer Answer and Send feedback in the closing group.
+Questions offer Ask question, Send feedback, Later, and Answer.
 A Response shows the original Question, the owner's latest answer, its time and the log.
-**Got it** closes the native Question.
-**Ask a follow-up** sends Your words to the same owner with a new reply token for the same key.
-The Your words placeholder names **Ask a follow-up** as the action that sends the text.
+**Mark read** closes the native Question.
+**Ask question** sends the words to the same owner with a new reply token for the same key.
 The Question waits for that reply, then returns as a Response with the same key.
 Both actions retain the current filters.
 
@@ -909,12 +909,12 @@ The old token stops working when the note gets the new hash.
 
 #### Other Review actions
 
-Changes offer Works and Does not work in the closing group.
+Changes offer Works and Does not work.
 Ask showrunner to check, Ask question and Send feedback transfer the change to the showrunner.
-Investigations offer Mark read and Send feedback in that group.
-Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
+Investigations offer Mark read and Send feedback.
+Proposals and efficiencies offer Approve, Decline, and Send feedback.
 A plan backlog proposal has no issue to hold an answer, so it offers only Later; the user answers it in chat.
-Cards with actions offer Ask question in the return group and **Later** in its own group.
+The words box orders **Ask question**, **Send feedback**, and **Later** before the other actions.
 The menu lists four presets, then a divider and **Choose a time…**:
 1. **In 1 hour**: `later_soon_minutes` from now; the label follows the setting.
 2. **This evening**: `later_evening` today. The item shows only before `later_evening_until`.
@@ -924,7 +924,7 @@ Each preset shows its time on the right, such as `Tue 09:00`, in the user zone.
 The page computes the preset times each time the menu opens.
 A preset click hides the item at once.
 **Choose a time…** shows a calendar and a time field in the same menu.
-Review Later and List Park until share the date and time picker in `record_table.py`.
+Review and the List share the **Later** menu in `record_table.py`.
 The calendar keeps a valid future Later draft when it opens, including a draft restored after a refresh.
 Otherwise, it opens on tomorrow in the user zone, with `later_morning` as its time.
 The month header has previous and next buttons.
@@ -949,18 +949,18 @@ The arrow keys, Home and End move between items, Enter picks one and Escape clos
 A click outside the menu closes it.
 The page refresh waits while a Later menu is open.
 The server stores a preset time, sent as UTC, in the user zone.
-Waiting cards for questions, investigations, proposals and efficiencies retain their Open actions.
+Question, investigation, proposal, and efficiency cards in Waiting for answer retain their Needs me actions.
 Unowned questions retain only Later.
-Waiting cards for these types keep their state and counts until the user acts.
+These cards keep their state and counts until the user acts.
 An action on those cards supersedes the open request.
 The record and the owner's production log retain the superseded wait.
-Questions archive the old followup before the new action saves.
+Questions archive the previous question before the new action saves.
 The Review and change pages use one server check to refuse another change action during an open hand-off.
 The refusal preserves the request and its delivery state.
 The selected Changes route shows the reason from the shared check when the change is Done or with the showrunner.
 Investigations close or replace their open request.
 Proposals replace their review mark; efficiencies also clear a deferred ledger state.
-The primary button comes first.
+Review shows Ask question, Send feedback, Later, then the remaining actions when each is available.
 The shared sender handles all five types, including retries, owner alerts and startup recovery.
 Send feedback sends the words to the owner.
 It finishes the item for questions, investigations, proposals and efficiencies.
@@ -973,15 +973,15 @@ The card uses the delivery record when no log entry matches.
 An older change with only the showrunner's reply in its log shows both the feedback and the reply.
 If a delivery slot write fails, a retry of the same Send keeps its ID and uses the existing log entry.
 Ask question sends the words to the owner.
-A question from Open moves the item to Waiting.
-The owner’s answer returns that item to Open.
+Ask question in Needs me moves the item to Waiting for answer.
+The owner’s answer returns that item to Needs me.
 The answer stays in the item log.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
 Each new request supplies a question ID to identify the pending exchange.
 The existing question ID rule refuses a reply to a superseded exchange.
 `update_registration.py reply` and `investigation.py answer` apply this rule before they save a native answer.
 A native answer without the current question ID cannot replace a newer Review question.
-`change_review.py verdict` refuses a verdict while a change is Waiting for an answer.
+`change_review.py verdict` refuses a verdict while a change waits for an answer.
 These commands retain the existing refusal text and exit 1.
 Each showrunner check uses its delivery attempt as the validation ID.
 Initial and recovered messages include `change_review.py verdict --validation <id>` with the complete answer command.
@@ -994,8 +994,8 @@ Mark read returns the item to Later if the time is still active.
 Saving Later also marks the answer read.
 A legacy Question reply can lack an Answer event.
 Each new native reply saves its Answer event position with the exchange.
-A Change row with an empty Verdict can still show in Open after it moves to Reviewed.
-A validation answer stays in Open, the status counts and `/next` until Mark read.
+A Change row with an empty Verdict can still show in Needs me after it moves to Reviewed.
+A validation answer stays in Needs me, the status counts and `/next` until Mark read.
 The change also stays in Validating until the handoff ends.
 The shared reader ignores any old Later time on a Validating change.
 `<SHOWRUNNER_STATE_DIR>/review-later.json` stores one ISO timestamp for each stable Review key across all five types.
@@ -1008,8 +1008,8 @@ Every action keeps its time, actor and words in the existing record log.
 Closed question records retain the user's words without the answer replay archive's 48-hour limit.
 Ask showrunner to check transfers the next action to the showrunner.
 A successful check moves the change to Done without a notice.
-A fault returns the change to Open.
-A saved answer or feedback action also returns the change to Open.
+A fault returns the change to Needs me.
+A saved answer or feedback action also returns the change to Needs me.
 After a save, the page shows its result.
 A change with the showrunner appears in All as soon as the page reads the saved request.
 The page does not open another card automatically.
@@ -1020,7 +1020,7 @@ Its log keeps the first visible entry at the same place.
 If the assignee becomes unavailable, Assign keeps the choice and shows “not available”.
 Approve refuses an unavailable assignee.
 Select another option to approve.
-The Review navigation entry marks new Open items.
+The Review navigation entry marks new items that need the user.
 Every type except For you actions can set this mark.
 Approved and declined proposals become Done in the shared reader.
 
@@ -1213,8 +1213,8 @@ On a desktop, the log ends with the details beside it.
 On a narrow page, the log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
 Opening a List item leaves its unread state unchanged.
-After a lost Park or Remove reply, The List reads the current row state.
-A confirmed Park or Remove collapses the row.
+After a lost response to Later or Remove, The List reads the current row state.
+A confirmed Later or Remove action collapses the row.
 An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
@@ -1267,7 +1267,7 @@ Hover or focus on the ETA to see the full text.
 On a phone, the ETA wraps to show the full text in the row.
 Past times and past range end times use the same warning color as Check overdue.
 The ETA, next check, and parking time use the local date and time in the form Nov 20 09:00 EST.
-The Park picker uses this date form for the selected time.
+The Later picker uses this date form for the selected time.
 Active parking hides the next check.
 When parking ends, the row shows the current check.
 The server puts parked items after other items in the default order.
@@ -1289,19 +1289,19 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, Needs me, Producer answering, Working, Blocked, and Parked.
+The chip order is All, Needs me, Waiting for answer, Working, Blocked, and Later.
 The List excludes Closed records from rows, filters, and counts.
-Parked includes non-Closed items with an active park and no unread answer.
+Later includes non-Closed items with an active park and no unread answer.
 An unread delivery release belongs to Needs me even if the question remains open.
-Producer answering includes unparked items with an open question and no unread answer or delivery release.
+Waiting for answer includes unparked items with an open question and no unread answer or delivery release.
 The Producer selection limits which items the chip shows and counts.
-Producer answering uses the Show value `producer-answering`.
-Saved links with `waiting-answer` or `morty-answering` select Producer answering.
+Waiting for answer uses the Show value `producer-answering`.
+Saved links with `waiting-answer` or `morty-answering` select Waiting for answer.
 Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
 Working includes other unparked items in New or Working.
 Blocked includes other unparked items in Blocked or Paused.
 All includes every open item, including parked items and Done items.
-The State cell shows the parking end time or delivery condition under the saved state.
+The State cell shows “Later · until <time>” or “Later · until delivered” under the saved state.
 The Unread only switch shows and counts unread items.
 Each chip count reflects the words box and the filters in the other rows.
 In All, each Owner and Producer chip counts matching parked items.
@@ -1368,7 +1368,7 @@ The State cell shows “N changes for you” when every review that needs nate i
 It shows “N reviews for you” for other review types or mixed types.
 Without a review for nate, unfinished reviews show “N reviews waiting on others”.
 A count of 1 takes the singular, for example “1 change for you”.
-When every linked review is Done, it shows “Reviews done — decide: close, keep or park”.
+When every linked review is Done, it shows “Reviews done. Choose Remove, keep the item, or use Later.”
 A missing review key counts as Done.
 An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
@@ -1381,7 +1381,7 @@ The List loads the card document only when the dialog opens.
 The existing Review body route supplies the title, metadata, body, and controls.
 The Review table and the dialog use the same body renderer and action code.
 The dialog places the full title above the metadata, with Close beside the title.
-The metadata shows the Waiting reason and urgency when available.
+The metadata shows the reason for the wait and urgency when available.
 The header reserves a 52 px row for the save status and Show updates.
 A revision conflict keeps the current body and draft until the user selects Show updates.
 The body scrolls between the header and the feedback controls.
@@ -1443,7 +1443,7 @@ An older address with `show=unread` turns on Unread only.
 The search field matches the item number, owner name, title, or state words.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
-Parked items also match the word `Parked`.
+Items in Later also match `Later` and the old search word `Parked`.
 The address retains the owner, producer, status chip, unread switch, search, column, and direction.
 
 A row opens to show its latest status, completion condition, item links, and log.
@@ -1454,8 +1454,8 @@ A refresh restores open Evidence Details by item and log entry.
 Each Details summary has a stable ID based on its item and log entry.
 Each log writer saves a typed event.
 The table and log use the same format for staff names, local ETAs, and field values.
-The table, log, and Park response show parking times in the user zone.
-At local midnight, the Park notice shows only the date. The table, log, and Park response show the time `00:00`.
+The table, log, and Later response show parking times in the user zone.
+At local midnight, the Later notice shows only the date. The table, log, and Later response show the time `00:00`.
 The log uses plain field labels, such as Next step and Latest status.
 The List replays the log in record order to find the previous value of each field.
 Replay starts with the creation defaults for fields that Added omits, except the requester.
@@ -1482,14 +1482,15 @@ The Answer event includes the question ID.
 Link and Unlink events include the review keys.
 Evidence cleanup events name the copy that was removed.
 Request receipts stay in the record and are hidden from the log display.
-The item dialog shows Remove, Park until, and a text box for Ask question and `Tell <producer>` when available.
-The text box uses `Your words for <producer> about this item` as its placeholder and accessible name.
-The page reads the producer name from the staff snapshot.
+The List and Review use the same words box and action order.
+The box says “Type your words. They go with the button that you press.”
+Ask question and Send feedback come first.
+Later comes before Remove on the List and Answer on Review.
+Send feedback on the List sends the words to the item's producer.
 A producer without a staff row shows as its staff ID.
 The List New item button uses the configured page owner or its fallback.
 The owner corner shows that recipient.
 `/recall` sends new requests to morty.
-Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
 Record text uses the shared review formatter for bold text, headings, lists, code spans, and links.
@@ -1511,27 +1512,27 @@ The existing sender delivers it with its retry and alert rules.
 The page applies the Working state from the response, so the row leaves Needs me in place.
 Mark read on any other item sends no message.
 All actions use the record keeper and item ID from the signed form.
-Ask question and Tell use the same path to mark the update read after the action saves.
+Ask question and Send feedback use the same path to mark the update read after the action saves.
 The form signature includes the unread update identity and the feedback recipient's staff ID.
-A new Ask question or Tell request can mark only that update read.
+A new Ask question or Send feedback request can mark only that update read.
 A repeated request cannot mark a newer update read.
-An exact Tell retry uses the read target saved with the feedback.
+An exact Send feedback retry uses the read target saved with the feedback.
 The store checks the update identity under its lock.
 This check preserves an update that arrives between the action save and the read write.
 An update identity includes its time and log history.
 Two updates with the same time keep separate identities.
-Ask question and Tell add no read entry when the form shows no unread update.
+Ask question and Send feedback add no read entry when the form shows no unread update.
 The POST response includes the current unread state.
 The form keeps its signed update until a page refresh shows a new snapshot.
 The page clears the dot and Mark read button when that state is false.
 It restores both controls when the response reports a new unread update.
-Mark read, Park until, and Remove release the link to the item.
+Mark read, a time saved through Later, and Remove release the link to the item.
 If the item stops matching the filters, it starts to fade as soon as the user submits the action.
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
-Tell shows `sent to <producer>` and reports whether the update remains unread.
-Tell applies the current filters. A read item leaves the view when Unread only is on.
-Tell with empty words changes no record.
+**Send feedback** shows `sent to <producer>` and reports whether the update stays unread.
+After Send feedback, a read item leaves the view when Unread only is on.
+Send feedback with empty words changes no record.
 Ask question saves an open question in the item record under the List lock.
 List and Images share the code that saves and sends a question.
 Ask saves the current producer as the question recipient.
@@ -1542,7 +1543,7 @@ The server replies to the browser before it sends the item number, title, questi
 Reassignment keeps the saved recipient. A question without a saved recipient belongs to the record keeper.
 Equal words select the open question. Different words create a new question.
 An exact request retry uses the same question ID after an answer.
-The row moves to Producer answering when the question saves.
+The row moves to Waiting for answer when the question saves.
 The row shows a waiting note when each unanswered question has a live sender or confirmed acceptance.
 Acceptance includes a confirmed place in the transport queue.
 The List changes the search results, chip counts, and totals as soon as the browser receives the save result.
@@ -1564,18 +1565,18 @@ After a successful Ask keeps the row visible, the row toggle receives lost focus
 Focus stays on the user's selection if they move it during the request, including to the parent console.
 On refresh, the List restores focus to an available action button with the same item key and action.
 Column sort buttons keep focus through refresh.
-A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
-If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
+A waiting row shows **Waiting for answer** and the saved recipient names in their staff colors.
+If Ask chose the record keeper because the producer was unavailable, the detail shows `<producer> is not live, so <keeper> will answer.`
 The panel shows each open question with its asked time and the linked review cards.
-An actively parked waiting row shows the parking condition and Unpark.
+An item with an active Later time shows that time and offers **Bring back** in Later.
 A waiting row with an unread answer or delivery release shows Mark read.
-The waiting row keeps its log after Ask saves.
+The waiting row keeps its log after Ask question saves.
 A link opens a filtered-out question or read item in a separate section and preserves the current filters.
 The section does not change the results count.
 The List address preserves a linked item outside the filters when the console reloads.
 It counts in its current status chip.
 Close the linked item or change a filter to dismiss the section.
-An open question adds a Producer answering note below the saved state.
+An open question adds a **Waiting for answer** badge below the saved state.
 The saved recipient, the record keeper, or morty can answer an open question.
 The message supplies the command `the_list.py answer L<N> --keeper <keeper> --question <id> --text "<answer>"`.
 Without `--keeper`, `answer` uses the caller's List folder if it holds the item. Otherwise, it uses morty's folder.
@@ -1605,9 +1606,11 @@ Recovery skips closed or answered questions.
 The server checks deferred questions again after the sender locks become free.
 A new Ask on a Closed item is refused.
 A retry of a saved Ask returns its saved result without sending again.
-An item with an active park stays in Parked while it waits for its first answer.
-A signed Unpark request from an earlier page can clear parking while the item waits for an answer.
-That request moves the item to Producer answering and shows its confirmation next to Show.
+An item with an active park stays in Later while it waits for its first answer.
+Bring back can clear an active park while the item waits for an answer.
+This is the only choice in its Later menu while the item waits.
+The row also shows Mark read when it has an unread answer or delivery release.
+That request moves the item to Waiting for answer and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
 Opening a row leaves its unread state and status chip unchanged.
@@ -1635,44 +1638,42 @@ A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
 Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
-Remove sits at the left edge of the dialog above the four-line text box.
-Park and Remove close the dialog after the save.
+Remove follows Later below the four-line words box.
+Later and Remove close the dialog after the save.
 The table applies the saved state before the next refresh.
-Park, Remove, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
-**Unpark** and **Park until** sit at the right edge of the row.
-The dialog shows a parked item's parking condition above the buttons.
-**Unpark** appears in the form when the item has active parking and its state is outside Closed.
-**Park until** opens the picker.
-**Until delivered** sits above the shared calendar and 24-hour time field.
-Click Until delivered to save this choice and move the item to Parked.
-The picker aligns with the right edge of the text box.
+Later, Remove, Send feedback, Ask question, and Mark read show a message when the page cannot confirm a save.
+**Later** opens the same presets and calendar on both pages.
+The List adds **Until delivered** and **Bring back**.
+Until delivered hides the item until the producer sets Delivered.
+Bring back clears an active Later time.
 The page refresh waits while the picker is open.
 **Save** sends the chosen time in UTC.
-Park writes a date, a time, or `delivered` through `the_list.park` with the List page source.
+Later writes a date, a time, or `delivered` through `the_list.park` with the List page source.
 List and Review use the same Later code to read and write their saved values.
 The server reads a date as midnight in the user zone.
 The writer checks a new parking time against the current time under the List lock.
-The writer checks a Park retry against the parking condition in the receipt or the event with the same request ID.
+The writer checks a Later retry against the parking condition in the receipt or the event with the same request ID.
 The picker can resend the original request and instant after the parking time passes.
 When the saved date has passed, the picker gives focus to an enabled day.
-The page keeps the words for Tell.
-**Unpark** clears parking through `the_list.unpark` and keeps the item state.
+The page keeps the words when a Later save fails.
+**Bring back** clears parking through `the_list.unpark` and keeps the item state.
 It records one Unparked event and saves one notice for the record keeper.
 If the item has no active parking time, the writer saves only a hidden request receipt.
 The receipt records whether the time expired or was absent.
 A replay of that request preserves any newer parking time.
 The response reports the saved request outcome and the current parking state.
-The page shows “Parking time already expired” for an expired time.
-It shows “No active parking time to clear” when the time is absent.
+The page shows “The Later time expired” for an expired time.
+It shows “This item has no active Later time” when the time is absent.
 Both results preserve the parking draft.
-A replay of a successful Unpark reports the original result and any newer active parking time.
-When Unpark clears parking and removes the row from Parked, the page shows “Item #N unparked.”
+A retry of a saved Bring back request reports the original result and any newer active parking time.
+When Bring back removes the row from Later, the page shows “Item #N: Brought back.”
+An open item shows “Brought back” after the same save.
 The page shows confirmations for hidden rows next to the Show filter.
-It keeps one confirmation per hidden row after overlapping Unpark requests.
-Focus moves from **Unpark** to the Parked filter and brings the filter and confirmation into view.
-If All is active when Unpark saves, the item dialog stays open.
-After Unpark, the item's saved state sets its status chip.
-After Park or Unpark saves, the List refreshes the server order even while the item waits for an answer.
+It keeps one confirmation per hidden row after overlapping Bring back requests.
+Focus moves from **Bring back** to the Later filter and brings the confirmation into view.
+If All is active when Bring back saves, the item dialog stays open.
+After Bring back, the item's saved state sets its status chip.
+The List refreshes the server order after a Later time saves or clears.
 
 The CLI commands `park`, `unpark`, `close`, and `reopen` use morty's folder.
 The item's producer can run `the_list.py park --id L<N> --until delivered --source "<nate's words>"`.
@@ -1680,22 +1681,23 @@ Morty can use `--source morty` to set this condition.
 The List ends this park automatically when the producer sets the item state to Delivered.
 The same write clears the park, marks the item unread, and records an Unparked event.
 Linked changes supply review information on the List.
-The List shows historical Unparked events that name a linked change.
+The List shows “Brought back” for Unparked events and names the linked change when available.
 The unread delivery release returns to Needs me with its review links.
-After Mark read, an open question returns the item to Producer answering.
-A dated park stays active until its time, Unpark, or Close.
+After Mark read, an open question returns the item to Waiting for answer.
+A dated park ends at its saved time or when Bring back or Remove saves.
 The shared item writer saves the action and its pending notice in one locked write.
 The notice tells its recipient which action nate completed.
 A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
-Tell saves the user's words in the log and sends them to the item's producer.
-Tell keeps the parking time.
-Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
+Send feedback saves the user's words in the log.
+It sends the words to the item's producer.
+Send feedback keeps the parking time.
+Send feedback moves a Waiting for nate or Delivered item to Working in the same write.
 Remove hides the item at once and closes it when the save succeeds.
-Park moves an item to the parked group at once.
+Later moves an item to the Later group at once.
 The item stays visible in All if it matches the other filters.
-With Unread only on, the row leaves the view when the user presses Mark read, Ask question, or Tell.
+With Unread only on, Mark read, Ask question, or Send feedback removes the row from view.
 The row returns when the server reports an unread update and the row matches the current filters.
 The shared table fades and collapses the row and its open details when an action hides them.
 The request starts without waiting for the animation.
@@ -1705,13 +1707,13 @@ The page applies the saved state and parking status from the response.
 The page uses the saved parking condition to update the labels in the row and dialog.
 A refusal restores the last confirmed item state, parking status, and unread state together.
 The unread state includes the Update sort key.
-If Mark read, Ask question, or Tell loses its response, the page restores the unread flag from before the request.
+If Mark read, Ask question, or Send feedback loses its response, the page restores the previous unread flag.
 The page opens the restored row and shows the reason there.
 The restored row slides back into view.
-After a Park refusal, the page returns focus to **Park until** only if the document body has focus and the control is visible and enabled.
+After a refusal, focus returns to **Later** if the document body has focus and Later is available.
 Each row keeps its own inline failure notice.
 The List uses the same rules as Review for notices above the table.
-If Remove or Park loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
+If Remove or Later loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
 A new action uses a new request ID, even if the previous response did not arrive.
 The page keeps each unconfirmed request ID for an exact retry, even after another action.
 An HTTP 5xx response to Ask question leaves the request unconfirmed.
@@ -1723,12 +1725,12 @@ The row block requires the record's own number, a List state line, and field bul
 Only field bullets and their continuation lines belong to the block.
 A continuation line starts with at least two spaces or a tab.
 A second run changes nothing.
-The page can mark an item read, close it, park it, unpark it, or append feedback and delivery states.
+The List offers Mark read, Remove, Later, Bring back, and Send feedback.
 The page uses signed forms and rejects invalid fields or tokens with HTTP 400.
 The List record saves the request ID, action, and words with each change in one locked write.
 The same write saves the pending notice and its recipient for actions that send a notice.
-For Tell, the recipient is the producer named when the page renders the form.
-For Remove, Park, and Unpark, the recipient is the record keeper.
+For Send feedback, the recipient is the producer named when the page renders the form.
+For Remove and Later actions, the recipient is the record keeper.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
 A retry changes no item fields and saves no second notice.
@@ -1753,8 +1755,8 @@ The Update cell shows `sent to <recipient>` and the time until the next item upd
 The log and retry use the original recipient after reassignment.
 The page retains draft words, dates, actions, request IDs, and tokens during a refresh.
 An unchanged retry uses its saved request ID and token after a lost response.
-After a lost Park or Remove response, the List reads the current item before it restores the row.
-For Park, it checks the receipt for the exact request even when the item already has a parking time.
+After a lost response to Later or Remove, the List reads the current item before it restores the row.
+For Later, it checks the receipt for the exact request even when the item already has a parking time.
 Changed feedback uses the fresh signed request from the page.
 A successful send clears the saved request ID and only the text that the user sent.
 Each successful POST returns a fresh signed request ID for the next action.
@@ -2133,7 +2135,7 @@ Each Change card shows its check text and recorded proof as plain paragraphs tha
 A showrunner Answer on a Change or Investigation card, and a Reply on a Question card, show code blocks with a copy control.
 A code block is fenced code or a line that holds only one backtick span.
 Other backtick spans stay inline code.
-The **Your words** box is `review_words_rows` lines high; the setting starts at 4.
+The `review_words_rows` setting sets the height of the words box. The default is four rows.
 The box accepts line breaks for every outcome.
 The server converts CRLF, CR, and Unicode line separators to newline characters.
 The verdict cell joins stripped, nonblank lines with one space.
@@ -2141,7 +2143,7 @@ The message and a question keep the normalized line breaks.
 Works with text saves `works: <text>`.
 Does not work with text saves `not works: <text>`.
 Send feedback sends the words and transfers the change to the showrunner.
-Each verdict saves the text from **Your words** as its comment.
+Each verdict saves the text from the words box as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
@@ -2156,7 +2158,7 @@ The CLI keeps its current form and still moves the pinned item.
 An unknown key raises `NextError` before the queue changes.
 Rows from an earlier list use their qualified keys.
 
-**Ask question** uses the **Your words** field.
+**Ask question** sends the question from the words box.
 The server refuses empty questions and questions that contain only whitespace.
 It saves no verdict and runs no feature-log command.
 The server stores the question before it sends one message to the row's showrunner.
@@ -2172,7 +2174,7 @@ The command refuses a row without an open question.
 The command refuses an old or unknown question ID.
 The same ID and answer text change nothing and exit 0 on a rerun.
 The same ID with different answer text is refused.
-The row returns to Open after the answer saves.
+The row returns to Needs me after the answer saves.
 The page shows the question and answer below the change, with the usual answer buttons.
 Question and Answer show text lines in paragraphs and use the same list forms as How to check.
 The answer keeps its internal line breaks and strips only whitespace at its two ends.
@@ -2181,7 +2183,7 @@ The user can ask another question or save a verdict.
 
 Send feedback uses the existing sender and stores `kind: feedback`.
 The message includes the feedback ID and the command to record the action.
-The recorded action returns the change to Open.
+The recorded action returns the change to Needs me.
 
 Each answer uses a background `fetch` POST.
 The row shows **Saving…** during the save and **Saved: <result>** after success.
@@ -2274,7 +2276,7 @@ Older selected-row pages use the same staff route.
 The saved verdict selects recipients when a new message attempt begins.
 An exact `works` verdict goes only to the showrunner.
 **Send feedback** and **Ask question** on an open change send the words to the showrunner.
-The change moves to Waiting.
+The change moves to Waiting for answer.
 When one staff unit owns the change, every other verdict also goes to that unit.
 The Producer cell identifies that unit through its fixed staff id.
 An empty Producer cell belongs to the list's staff showrunner.
@@ -2468,7 +2470,7 @@ A send waits a short time before it leaves, so the user can undo it, as in an em
 These sends wait:
 
 1. Review items: each answer except Later and Validate.
-2. The List: Tell and Ask.
+2. The List uses Undo for Send feedback and Ask question.
 3. Images: Approved, Send Feedback and Ask question.
 4. The New item dialog on each console page.
 5. The change browser: each answer except Skip.
@@ -2661,7 +2663,7 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `delivery_tries` and `delivery_pause_seconds` control message attempts.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
-`review_words_rows` sets the height of the Review page **Your words** box from 1 to 20 rows and starts at 4.
+`review_words_rows` sets the height of the Review words box. It accepts 1 to 20 rows and defaults to 4.
 The `later_*` keys set the Review page Later presets; each render reads them.
 `later_soon_minutes` is 1 to 1440 minutes and starts at 60.
 `later_evening`, `later_evening_until`, `later_morning` and `later_week_time` are HH:MM times in the user zone.
