@@ -27,6 +27,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links import console
 
 NO_DATA_FILE: dict[str, object] = {}
+# A shared browser outlives the test that starts it. A test can patch these folders into os.environ and remove them
+# at its end, while the browser still writes there. So the browser takes the values that the process had at import.
+PROCESS_BROWSER_FOLDERS: Mapping[str, str | None] = {name: os.environ.get(name) for name in ("XDG_CACHE_HOME", "XDG_STATE_HOME")}
 # Headless Firefox cannot make a window narrower than this; a narrower page narrows its tab in the shared Firefox.
 FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
@@ -65,6 +68,12 @@ class Browser:
             raise
 
 
+def shared_browser_environment() -> dict[str, str]:
+    """Return the current environment with the browser folders of the process, not of the running test."""
+    environment = {name: value for name, value in os.environ.items() if name not in PROCESS_BROWSER_FOLDERS}
+    return environment | {name: value for name, value in PROCESS_BROWSER_FOLDERS.items() if value is not None}
+
+
 class MarionetteFirefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
@@ -78,7 +87,7 @@ class MarionetteFirefox(Browser):
             process = subprocess.Popen(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, start_new_session=True)
+                stdout=log, stderr=log, env=shared_browser_environment(), start_new_session=True)
         super().__init__(process)
         with self.stop_on_error():
             port_file = profile / "MarionetteActivePort"
@@ -217,7 +226,8 @@ class PageChrome(Browser):
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
                  "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
                  f"--user-data-dir={self.root / 'profile'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, start_new_session=True)
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, env=shared_browser_environment(),
+                start_new_session=True)
         super().__init__(process)
         self.pending: bytearray = bytearray()
         self.sequence: int = 0
