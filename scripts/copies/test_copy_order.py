@@ -313,10 +313,19 @@ class CopyOrderTests(unittest.TestCase):
             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def start(self, command: tuple[str, ...], *options: str, since_age: float = 0,
-              separate_command: bool = True) -> ForkedLauncher:
-        """Fork the copies launcher from this process; it needs no new Python with its imports."""
+              separate_command: bool = True, real: bool = False) -> Launcher:
+        """Fork the copies launcher from this process; it needs no new Python with its imports.
+
+        real=True starts the real command line `python3 -m scripts.copies.copies` with its three pipes.
+        """
         separator = ["--"] if separate_command else []
         argv = ["run", "--repo", str(self.source), "--commit", "HEAD", *options, *separator, *command]
+        if real:
+            assert not since_age, "the real launcher has no clock patch"
+            launched = subprocess.Popen([sys.executable, "-m", "scripts.copies.copies", *argv], cwd=CHECKOUT,
+                env=dict(os.environ), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.processes.append(launched)
+            return launched
         (stdin_read, stdin_write), (stdout_read, stdout_write), (stderr_read, stderr_write) = (
             os.pipe(), os.pipe(), os.pipe())
         child_ends = (stdin_read, stdout_write, stderr_write)
@@ -353,7 +362,7 @@ class CopyOrderTests(unittest.TestCase):
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
 
-    def start_shell_cargo(self, runtime: Path) -> ForkedLauncher:
+    def start_shell_cargo(self, runtime: Path) -> Launcher:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         _ = config.write_text(config.read_text().replace("folders.check=report", "folders.check=enforce"))
         self.assertEqual(conf.read("build_folders").text("folders.check"), "enforce")
@@ -836,7 +845,8 @@ placement_once
     def test_other_commands_use_a_numbered_copy_without_a_queue_request(self) -> None:
         self.queue.hold_starts()
         program = "import json,os,sys; print(json.dumps({'phase':0,'cwd':os.getcwd(),'run':os.environ.get('BUILDLOG_RUN','')}),flush=True); sys.stdin.read(1)"
-        process = self.start((sys.executable, "-c", program))
+        # This test starts the real command line, so one test proves the launcher start with its pipes.
+        process = self.start((sys.executable, "-c", program), real=True)
         started = self.next_step(process)
         checkout = Path(started["cwd"])
         self.assertEqual(checkout, self.copy_root / "origin/copy-order/1")
