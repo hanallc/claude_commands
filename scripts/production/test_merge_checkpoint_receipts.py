@@ -9,13 +9,14 @@ import json
 import subprocess
 import sys
 import unittest
-from typing import cast, final
+from typing import cast, final, override
 
 
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, SCRIPT, configure_test_environment
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -25,6 +26,13 @@ def setUpModule() -> None:
 
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # The startup hook gives the merge_checkpoint.py and progress_history.py starts
+        # the dataclass code cache, as scripts/lib/py does.
+        self.env["PYTHONPATH"] = startup_pythonpath(self.env.get("PYTHONPATH", ""))
+
     # Keep the unit CLI process boundary.
     @process_boundary
     def test_checkpoint_receipt_names_pushed_merge_and_source_once_on_retry(self) -> None:
