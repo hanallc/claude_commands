@@ -912,6 +912,7 @@ Promotion without tests uses natedev.
 When a passing AWS gate requests type checks, natedev runs those checks.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `cloud_gate_slots`.
+The AWS limit of the Builds page counts these slots.
 The route checks `enabled` in `cloud_gate.conf` before it reads deployment state.
 The worker checks both switches before it sends a launch request.
 

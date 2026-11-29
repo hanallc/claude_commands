@@ -34,7 +34,7 @@ from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
 from scripts.build_queue import admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue.test_placement import placement_request
+from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
 from scripts.lib.process_group import send_process_group

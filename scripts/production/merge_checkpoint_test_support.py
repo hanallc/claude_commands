@@ -565,12 +565,14 @@ class MergeCheckpointFixture(unittest.TestCase):
     def refuse_bump_slot(self) -> None:
         git = shutil.which("git")
         assert git is not None
-        self.executable(self.bin / "git", "#!/usr/bin/env python3\nimport os, sys\n"
-                        + "arguments = sys.argv[1:]\n"
-                        + "while arguments[:1] in (['-c'], ['-C']): arguments = arguments[2:]\n"
-                        + "if arguments[:2] == ['worktree', 'add']:\n"
-                        + "    print('fixture slot refused', file=sys.stderr)\n    raise SystemExit(1)\n"
-                        + f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n")
+        # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
+        self.executable(self.bin / "git", "\n".join([
+            "#!/bin/sh", "slot_add() {",
+            '    while [ "$#" -ge 2 ] && { [ "$1" = -c ] || [ "$1" = -C ]; }; do shift 2; done',
+            '    [ "$1" = worktree ] && [ "$2" = add ]', "}",
+            'if slot_add "$@"; then', "    echo 'fixture slot refused' >&2", "    exit 1", "fi",
+            f'exec {shlex.quote(git)} "$@"', "",
+        ]))
 
     @contextmanager
     def refuse_bump_gate_launch(self) -> Generator[None]:

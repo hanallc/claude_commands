@@ -466,7 +466,8 @@ class MergeGateFixture(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": str(git_config),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             "GATE_TEST_STATE": str(self.state),
-            "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1",
+            # Children reuse dataclass code from a private root, never the shared /var/tmp cache.
+            "CLAUDE_DATACLASS_CODE_ROOT": str(self.fixture_root.parent / "dataclass-code"),
             "GATE_FIXTURE_TMP": str(self.fixture_root.parent),
             "GATE_TEST_REPO": str(SCRIPT.parents[2]),
             "GATE_PYTHON": str(self.bin / "suite-python"),
@@ -745,15 +746,24 @@ class MergeGateFixture(unittest.TestCase):
                    + "raise SystemExit(entry.main(sys.argv[1:]))")
         return [str(SCRIPT.parents[1] / "lib/py"), "-c", source]
 
-    def run_promote_only(self, *extra: str, explicit_checkout: bool = True) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [str(SCRIPT.resolve().parents[1] / "lib" / "py"), str(SCRIPT),
-             *(["--repo", str(self.checkout)] if explicit_checkout else []), "--merge-branch", "integration",
-             "--promote-only", "--main-repo", str(self.main),
-             "--ssh", str(self.bin / "ssh"),
-             *([] if "--production" in extra else ["--production", "quiet"]), *extra],
-            cwd=self.root, env=self.environment, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+    def run_promote_only(self, *extra: str, explicit_checkout: bool = True,
+                         own_process: bool = False) -> subprocess.CompletedProcess[str]:
+        arguments = [*(["--repo", str(self.checkout)] if explicit_checkout else []), "--merge-branch", "integration",
+                     "--promote-only", "--main-repo", str(self.main),
+                     "--ssh", str(self.bin / "ssh"),
+                     *([] if "--production" in extra else ["--production", "quiet"]), *extra]
+        if own_process:
+            return subprocess.run(
+                [str(SCRIPT.resolve().parents[1] / "lib" / "py"), str(SCRIPT), *arguments],
+                cwd=self.root, env=self.environment, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        with contextlib.ExitStack() as scope:
+            for name, value in {
+                "NOTIFIER_STATE_DIR": Path(self.environment["NOTIFIER_STATE_DIR"]),
+                "SHOWRUNNER_STATE_DIR": Path(self.environment["SHOWRUNNER_STATE_DIR"]),
+            }.items():
+                _ = scope.enter_context(mock.patch.object(showrunners, name, value))
+            return invoke_cli(gate, lambda: gate.main(arguments), arguments, self.environment, self.root)
 
     def calls(self) -> list[ToolCall]:
         path = self.state / "tools.jsonl"

@@ -37,16 +37,16 @@ class ScalerChildTests(unittest.TestCase):
         child = ScalerChild(__name__)
         try:
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
-            first = child.process
+            first = child.availability.process
             assert first is not None
             _ = first.kill()
             _ = first.wait()
             self.assertEqual(child.read(SuiteMode.GATE), placement.AllowedHost())
-            self.assertIsNot(child.process, first)
+            self.assertIsNot(child.availability.process, first)
         finally:
             child.close()
-        assert child.process is not None
-        self.assertIsNotNone(child.process.poll())
+        assert child.availability.process is not None
+        self.assertIsNotNone(child.availability.process.poll())
         with self.assertRaises(ScalerReadingFailed):
             _ = child.read(SuiteMode.GATE)
 

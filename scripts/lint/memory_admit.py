@@ -1224,7 +1224,8 @@ def member_programs(members: Iterable[int], proc: Path, *, skip_unreadable: bool
         try:
             programs[pid] = _read_proc_text(proc / str(pid) / "comm").strip()
         except OSError as error:
-            if not skip_unreadable and error.errno != errno.ENOENT:
+            # A process that ends during the read gives ESRCH in place of ENOENT.
+            if not skip_unreadable and error.errno not in (errno.ENOENT, errno.ESRCH):
                 raise
     return programs
 
@@ -1294,7 +1295,8 @@ def check_memory_reading(path: Path) -> None:
     if not record_path:
         return
     live_path = os.path.realpath(path)
-    cgroup = Path(live_path).is_relative_to("/sys/fs/cgroup")
+    # realpath gives a clean absolute path, so a text compare gives the result of Path.is_relative_to.
+    cgroup = live_path == "/sys/fs/cgroup" or live_path.startswith("/sys/fs/cgroup/")
     if live_path not in ("/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat") and not cgroup:
         return
     try:

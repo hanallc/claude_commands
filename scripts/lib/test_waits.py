@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import conf, waits
+from scripts.lib import conf, conf_reads, waits
 
 
 class WaitTests(unittest.TestCase):
@@ -24,6 +24,8 @@ class WaitTests(unittest.TestCase):
             waits.WaitSize.MAXIMUM: 7200,
             waits.OwnWait.STEVIE_POOL: 0.5,
         }
+        # The committed values apply only when the gate does not shift numbers.
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(""))
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
             self.assertEqual(set(expected), {*waits.WaitKind, *waits.WaitSize, *waits.OwnWait})
             for key, seconds in expected.items():

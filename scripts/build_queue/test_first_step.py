@@ -17,7 +17,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_targets import gate_targets
 from scripts.buildlog import treekey
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     SCALER_TARGET_NAME, PlacementFixture, adopt_assignment, assignment_for, consume_permission,
     local_candidate, mac_linux_candidate, placement_request, publish_candidate, register_scaler,
 )

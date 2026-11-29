@@ -179,19 +179,23 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                 if partial:
                     real_git = shutil.which("git")
                     assert real_git is not None
-                    self.executable(self.bin / "git", f"""#!/usr/bin/env python3
-import os
-import signal
-import subprocess
-import sys
-args = sys.argv[1:]
-if (args[:3] == ["-C", {str(self.checkout)!r}, "merge"] and "--no-ff" in args[3:-1]
-        and args[-1] == {alpha!r}):
-    result = subprocess.run([{real_git!r}, *args], check=False)
-    if result.returncode == 0:
-        os.kill(os.getppid(), signal.SIGKILL)
-    raise SystemExit(result.returncode)
-os.execv({real_git!r}, [{real_git!r}, *args])
+                    # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
+                    git, checkout, merged = (shlex.quote(word) for word in (real_git, str(self.checkout), alpha))
+                    self.executable(self.bin / "git", f"""#!/bin/sh
+eval "last=\\${{$#}}"
+if [ "$#" -ge 5 ] && [ "$1" = -C ] && [ "$2" = {checkout} ] && [ "$3" = merge ] && [ "$last" = {merged} ]; then
+    index=0
+    for word in "$@"; do
+        index=$((index + 1))
+        if [ "$index" -ge 4 ] && [ "$index" -lt "$#" ] && [ "$word" = --no-ff ]; then
+            {git} "$@"
+            status=$?
+            if [ "$status" -eq 0 ]; then kill -KILL "$PPID"; fi
+            exit "$status"
+        fi
+    done
+fi
+exec {git} "$@"
 """)
                 cause = "fatal: CI discovery failed after publication"
                 formatter_edit = "partial formatter edit\n"
