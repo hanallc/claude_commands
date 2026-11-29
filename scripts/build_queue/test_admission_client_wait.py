@@ -101,7 +101,8 @@ class AdmissionClientWaitTests(unittest.TestCase):
             "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "",
             "HOME": str(self.root)}
         from scripts.lint.test_memory_admit import write_memory_config
-        write_memory_config(self.root / "build_admission.conf", reconnect_seconds="1", waiting_pass_seconds="0.01")
+        # The client retry waits run in real time, so a shorter pass interval only adds service passes.
+        write_memory_config(self.root / "build_admission.conf", reconnect_seconds="1", waiting_pass_seconds="0.1")
         def reply_filter(reply: wire.Reply) -> wire.Reply:
             calls = self.root / "calls.jsonl"
             if isinstance(reply, (wire.Wait, wire.Admitted)) and calls.exists():
