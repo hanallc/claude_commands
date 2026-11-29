@@ -8100,7 +8100,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             "go_id": go_id, "ask": "A1", "item": "fixture-morty/L1", "target": "fixture-unit", "what": "Merge.",
             "time": "2026-11-23T00:00:00+00:00", "client": "192.0.2.9", "page": "page", "used": False,
             "sent": {}, "reported": {}}))
-        # Each child reads the record slowly, so two checks without a shared lock both see it unused.
+        # The child and this test process each read the record slowly, so two checks without a shared lock
+        # both see it unused. This process is the second process, so only one interpreter starts.
         child = textwrap.dedent("""
             import json, sys, time
             from pathlib import Path
@@ -8116,25 +8117,30 @@ class ReviewLinksServerTests(unittest.TestCase):
             with patch.object(go_ledger, "closed_ask", return_value=object()), patch.object(go_ledger, "_read", slow_read):
                 print(json.dumps(go_ledger.check(Path(sys.argv[1]), sys.argv[2], "fixture-unit")), flush=True)
         """)
+        read = go_ledger._read  # pyright: ignore[reportPrivateUsage]
+
+        def slow_read(path: Path) -> go_ledger.GoRecord:
+            value = read(path)
+            time.sleep(0.5)
+            return value
+
         tree = Path(__file__).resolve().parents[2]
-        children = [subprocess.Popen([sys.executable, "-c", child, str(self.root), go_id], cwd=tree, text=True,
-                                     env=os.environ | {"PYTHONPATH": str(tree)}, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    for _ in range(2)]
+        process = subprocess.Popen([sys.executable, "-c", child, str(self.root), go_id], cwd=tree, text=True,
+                                   env=os.environ | {"PYTHONPATH": str(tree)}, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            for process in children:
-                self.assertEqual(cast(IO[str], process.stdout).readline(), "ready\n")
-            for process in children:
-                _ = cast(IO[str], process.stdin).write("go\n")
-                cast(IO[str], process.stdin).flush()
-            outputs = [process.communicate(timeout=TEST_HANG_GUARD_SECS) for process in children]
+            self.assertEqual(cast(IO[str], process.stdout).readline(), "ready\n")
+            _ = cast(IO[str], process.stdin).write("go\n")
+            cast(IO[str], process.stdin).flush()
+            with (patch.object(go_ledger, "closed_ask", return_value=object()),
+                  patch.object(go_ledger, "_read", slow_read)):
+                own = go_ledger.check(self.root, go_id, "fixture-unit")
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         finally:
-            for process in children:
-                process.kill()
-        answers = sorted((cast(go_ledger.GoCheckAnswer, json.loads(output)) for output, _errors in outputs),
-                         key=lambda answer: not answer["ok"])
+            process.kill()
+        answers = sorted((cast(go_ledger.GoCheckAnswer, json.loads(output)), own), key=lambda answer: not answer["ok"])
         self.assertEqual(answers, [{"ok": True, "text": "Merge."}, {"ok": False, "text": "this Go was already used."}],
-                         [errors for _output, errors in outputs])
+                         errors)
 
     def test_go_check_accepts_one_use_by_the_target_only(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
