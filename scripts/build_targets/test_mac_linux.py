@@ -39,7 +39,7 @@ from scripts.buildlog import machine_facts, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.lib.python_startup.sitecustomize import startup_pythonpath
+from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1111,6 +1111,7 @@ FIXTURE_CLAIM = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + '
 
 class MacLinuxRouteTests(unittest.TestCase):
     bootstrap_cache: ClassVar[Path]
+    dataclass_cache: ClassVar[Path]
     root: Path = Path()
     guest_home: Path = Path()
     trace: Path = Path()
@@ -1129,6 +1130,7 @@ class MacLinuxRouteTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         cls.bootstrap_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-bytecode-'))).resolve()
+        cls.dataclass_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-dataclass-'))).resolve()
         _ = subprocess.run(
             [sys.executable, '-I', '-X', f'pycache_prefix={cls.bootstrap_cache}', '-c',
              'import sys\n'
@@ -1245,7 +1247,10 @@ fi
 """
         self.executable(self.repo / 'scripts/lib/py', shim
                         # The startup hook gives each guest start the dataclass code cache, as scripts/lib/py does.
+                        # The guest run shell turns the cache off; the fixture guest uses a cache of this class.
                         + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
+                        + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
+                        + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(self.dataclass_cache))}\n'
                         + f'exec {shlex.quote(sys.executable)} -B "${{options[@]}}" -X {cache_option}'
                         + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
         _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
