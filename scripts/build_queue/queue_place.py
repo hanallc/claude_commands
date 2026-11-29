@@ -20,15 +20,17 @@ import subprocess
 import sys
 import threading
 import time
-from typing import BinaryIO, TypedDict, Unpack
+from typing import TYPE_CHECKING, BinaryIO, TypedDict, Unpack
 
-from scripts.lib import build_folders, atomic_file, cancellation, conf
-from scripts.buildlog import store
-from scripts.build_queue import admission_records
-from scripts.build_queue import program_start as startup
-from scripts.build_queue import step_estimator
-from scripts.lint import memory_admit
-from scripts.build_queue import admission_client, admission_protocol as wire
+from scripts.lib import cancellation
+from scripts.build_queue import admission_client
+# A shell admit, launch or release loads only the client and the wire codec. Functions load the rest when they run.
+if TYPE_CHECKING:
+    from scripts.build_queue import admission_protocol as wire, admission_records
+else:
+    from scripts.build_queue import admission_wire as wire
+    # The wire's deferred records load the queue records at their first use.
+    from scripts.build_queue.admission_wire import records as admission_records
 import uuid
 
 
@@ -53,6 +55,8 @@ class ProgramPurpose(Enum):
 
 def program_purpose(argv: Sequence[str], *, batch: bool = False) -> ProgramPurpose:
     """Classify the complete command before admission or scope startup."""
+    from scripts.lib import conf
+
     if not argv:
         raise QueuePlaceRefused("the program command is empty")
     if Path(argv[0]).name != "rust-analyzer":
@@ -158,6 +162,8 @@ class ProgramTree:
 
     def live_members(self, scope_members: set[int]) -> dict[int, str]:
         """Retain observed descendants after a session change or reparenting."""
+        from scripts.lint import memory_admit
+
         with self.lock:
             processes = memory_admit.process_table(Path("/proc"))
             roots = dict(self.observed)
@@ -193,12 +199,16 @@ class StartedProgram:
 
 
 def program_starts() -> Path:
+    from scripts.buildlog import store
+
     return store.root() / "program-starts"
 
 
 @contextmanager
 def queue_place_folder() -> Generator[Path]:
     """Allocate and remove the folder without installing a signal handler."""
+    from scripts.lib import build_folders
+
     with ExitStack() as cleanup:
         with cancellation.defer_cleanup_signals():
             path = cleanup.enter_context(build_folders.tool_folder("queue-place"))
@@ -207,6 +217,8 @@ def queue_place_folder() -> Generator[Path]:
 
 def cleanup_queue_place_folders() -> None:
     """Remove this account's temporary folders after their exact holders end."""
+    from scripts.lib import build_folders
+
     prefix = build_folders.FOLDER_PREFIXES["queue-place"]
     for path in build_folders.inherited_temporary_parent().glob(prefix + "*"):
         fields = path.name[len(prefix):].split("-", 2)
@@ -223,6 +235,9 @@ def cleanup_queue_place_folders() -> None:
 
 def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming) -> None:
     """Stop recorded programs whose exact holders have ended."""
+    from scripts.lib import atomic_file
+    from scripts.build_queue import program_start as startup
+
     directory = program_starts()
     if not directory.exists():
         return
@@ -259,6 +274,8 @@ def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.
 
 def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
     """Stop scope members until the scope is empty."""
+    from scripts.lint import memory_admit
+
     while members := memory_admit.scope_members(scope):
         number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
         killed_scope = False
@@ -280,6 +297,8 @@ def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
 
 def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
     """Find observed tree members and scope members, including nested scopes."""
+    from scripts.lint import memory_admit
+
     members: set[int] = set()
     try:
         scope = sidecar.read_text().strip()
@@ -306,6 +325,8 @@ class QueuePlace:
     _samples: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def publish_sample(self, suffix: str, value: str) -> None:
+        from scripts.lib import atomic_file
+
         path = self.path.with_suffix(suffix)
         atomic_file.atomic_sample(path, value)
         if self.purpose == ProgramPurpose.RUNNER:
@@ -337,6 +358,8 @@ class QueuePlace:
         return child
 
     def popen(self, argv: Sequence[str], **popen_arguments: Unpack[PopenArguments]) -> subprocess.Popen[bytes]:
+        from scripts.build_queue import program_start as startup
+
         if sys.platform != "linux":
             raise QueuePlaceRefused("a queued program requires Linux")
         if isinstance(self.program, StartedProgram):
@@ -394,6 +417,8 @@ class QueuePlace:
         return process
 
     def _sample(self, tracking: ScopedProgram | ProgramTree, stopped: threading.Event) -> None:
+        from scripts.lint import memory_admit
+
         while True:
             try:
                 scope = self.sidecar.read_text().strip()
@@ -621,6 +646,10 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
 
     A complete Cargo command sizes from its step history, as each Cargo step does.
     """
+    from scripts.lib import atomic_file
+    from scripts.lib import conf
+    from scripts.build_queue import step_estimator
+
     # A name requests a batch place. A complete command permits purpose selection.
     try:
         if isinstance(program, str):
@@ -794,6 +823,8 @@ def shell_wait(args: ShellArguments) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Run a program in its queue place, or serve a shell step's admit, launch or release."""
+    from scripts.build_queue import program_start as startup
+
     argv = sys.argv[1:] if argv is None else argv
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):

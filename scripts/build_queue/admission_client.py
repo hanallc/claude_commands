@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Callable, Protocol, cast
 import uuid
 
 from scripts.build_queue import execution_identity
-from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue import admission_code, snapshot_codec
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import REPLACED_REASON
 from scripts.build_queue.admission_wire import assignment_what
@@ -40,9 +40,11 @@ from scripts.build_hold.shared_state_defaults import DEFAULT_ADMISSION_SOCKET
 from scripts.build_targets import target_config
 from scripts.direct import step_selection
 if TYPE_CHECKING:
-    from scripts.build_queue import admission_protocol as wire, admission_records as records
+    from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
 else:
     from scripts.build_queue import admission_wire as wire
+    # The wire's deferred placement loads the placement types at their first use.
+    from scripts.build_queue.admission_wire import placement
 from scripts.build_queue.system_clock import SystemClock
 
 from scripts.lib import conf, process_stat
