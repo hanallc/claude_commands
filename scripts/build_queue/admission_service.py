@@ -6490,7 +6490,8 @@ done
         for index, candidate in enumerate(candidates):
             if is_mac_linux_guest(candidate.destination) and isinstance(candidate.eligibility, placement.EvidenceNeeded):
                 return candidates[:index + 1]
-            if candidate.destination.provider == "scaler" and self._aws_answer_due(request, candidate):
+            if (candidate.destination.provider == "scaler" and index + 1 < len(candidates)
+                    and self._aws_answer_due(request, candidate)):
                 return candidates[:index + 1]
         return candidates
 
