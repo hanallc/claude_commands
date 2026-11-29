@@ -7,7 +7,7 @@ assignment.py updates review counts when a source changes or a deadline passes.
 The review cache is `<showrunner state>/counts/<staff id>`.
 Its first line contains the review counts.
 Its second line contains the next deadline, or an empty value.
-The remaining lines contain watched paths and optional unit details.
+The remaining lines contain watched paths, a format tag, and optional unit details.
 The final unit detail uses `source=unit:<staff id>`.
 The cache time records when the read began.
 """
@@ -30,6 +30,8 @@ from scripts.review_links import review_later
 from scripts.production.update_registration import QuestionStaff
 from scripts.statusline.rebuild_row import write_status_cache as write_cache
 from scripts.lib.user_zone import user_zone
+
+REVIEW_CACHE_FORMAT = "review-cache=1"
 
 try:
     from scripts.review_links import for_you
@@ -123,7 +125,7 @@ def write(instance: Path) -> Path:
     except (OSError, ValueError, showrunner_footer.FooterError):
         line = ""
         due = retry_due(sources)
-    write_cache(cache, line, due, sources, began)
+    write_cache(cache, line, due, sources, began, details=REVIEW_CACHE_FORMAT)
     return cache
 
 
@@ -153,7 +155,7 @@ def write_unit(identity: str) -> Path:
     except (OSError, ValueError, staff.StaffRefused, showrunner_footer.FooterError):
         line = ""
         due = retry_due(sources)
-    write_cache(cache, line, due, sources, began, details=f"source=unit:{identity}")
+    write_cache(cache, line, due, sources, began, details=f"{REVIEW_CACHE_FORMAT}\nsource=unit:{identity}")
     return cache
 
 

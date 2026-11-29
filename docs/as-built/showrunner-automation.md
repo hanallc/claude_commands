@@ -878,17 +878,9 @@ An open Review exchange requires the shared answer command and its current quest
 `records` skips invalid records, reports each path and cause on stderr, and watches those paths for cache refresh.
 Invalid UTF-8 receives the same refusal as invalid record fields.
 
-The status line counts only answer-ready investigations after questions.
-A unit or producer counts only its own investigations.
-A showrunner counts its own investigations and its units' investigations through the existing production unit scope.
-A showrunner without a production document counts its own investigations and watches its investigation folder.
-Child showrunners retain their own counts.
-Read investigations do not count.
 The console's Review page shows investigations with Owner and Show filters.
-The user selects Mark read on an answer-ready card to remove it from the default view and the status line count.
+The user selects Mark read on an answer-ready card to remove it from the default view.
 New answers mark the navigation entry until the user visits the page.
-The count cache watches each folder and record that it reads.
-A missing folder uses its nearest existing parent until the folder appears.
 
 ### Updates, time, log and questions: `update_registration.py`
 
@@ -1055,7 +1047,8 @@ Pane labels do not identify a consultation.
   Unit counts omit unrouted changes.
   Showrunner sessions retain the full production counts.
   `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
-  Each cache retains the counts line, deadline, and watched paths.
+  Each cache retains the counts line, deadline, watched paths, and the `review-cache=1` format tag.
+  The status line refreshes a cache without the current format tag.
   A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
   A unit cache ends with `source=unit:<staff id>`.
   A source marker mismatch forces a refresh, even when the cache is newer than staff.
