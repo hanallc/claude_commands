@@ -37,7 +37,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, scratch
+from scripts.lib import build_folders, conf, process_group, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
@@ -126,8 +126,7 @@ class GateProcessTreeTests(unittest.TestCase):
                 self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
                 self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
             finally:
-                os.killpg(fixture.pid, signal.SIGKILL)
-                _ = fixture.wait()
+                process_group.stop_process_group(fixture)
 
 
 class GateBytecodeTests(unittest.TestCase):
