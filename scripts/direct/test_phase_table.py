@@ -699,11 +699,14 @@ class PhaseTableTests(unittest.TestCase):
             }
             _ = environment.pop("CODEX_THREAD_ID", None)
             _ = environment.pop("CLAUDE_CODE_SESSION_ID", None)
-            result = invoke_recorder(
-                [command, "--session-dir", str(self.session_dir), *arguments],
-                environment,
-                self.working_dir,
-            )
+            # This test reads the built table. The note refresh is a separate
+            # process that cannot change the recorder result, so it is not started.
+            with patch.object(phase_table, "vault_present", return_value=False):
+                result = invoke_recorder(
+                    [command, "--session-dir", str(self.session_dir), *arguments],
+                    environment,
+                    self.working_dir,
+                )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         record(

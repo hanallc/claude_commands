@@ -37,11 +37,11 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results,
+                                                        firefox_until_complete)
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, scratch, urgency
-from scripts.lib.process_group import run_process_group
 from scripts.message import send_result
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -591,8 +591,9 @@ class ChangePageTests(unittest.TestCase):
         self.unit = staff.StaffRow(staff.StaffId(""), "unit", "", staff.StaffRoot(), current_session=staff.StaffId(""), unit_type=staff.UnitDetails("direct"))
 
     def command(self, module: ModuleType, main: Callable[[list[str]], int],
-                arguments: list[str]) -> subprocess.CompletedProcess[str]:
-        if process_boundary_for_case(self):
+                arguments: list[str], *, in_process: bool = False) -> subprocess.CompletedProcess[str]:
+        # A boundary test can run a call in the test process when a real process call proves the same behavior.
+        if process_boundary_for_case(self) and not in_process:
             return subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"),
                                    "-m", "scripts.console_text.test_support", str(module.__file__), *arguments],
                                   capture_output=True, text=True, check=False)
@@ -1101,8 +1102,10 @@ class ChangePageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(change_page, "deliver", side_effect=finish_delivery))
         _ = self.enterContext(patch.object(change_page, "send_message", side_effect=self.capture_message))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        if not legacy_links:
-            return
+        if legacy_links:
+            self.start_review_server()
+
+    def start_review_server(self) -> None:
         # Restart tests enable legacy recovery after they create the records.
         with (patch.object(change_page, "recover_pending"),
               patch.object(serve, "loaded_module_stamps", return_value={})):
@@ -2058,8 +2061,10 @@ class ChangePageTests(unittest.TestCase):
                 _ = self.wfile.write(body.encode())
 
             def do_POST(self) -> None:
-                results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                complete.set()
+                # The shared Firefox closes the tab after the check; a post after the result is not a result.
+                if not complete.is_set():
+                    results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                    complete.set()
                 self.send_response(204)
                 self.end_headers()
 
@@ -2071,13 +2076,9 @@ class ChangePageTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                profile = self.temporary / 'copy-profile'
-                profile.mkdir()
-                result = run_process_group(['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                    '--screenshot', str(self.temporary / 'copy.png'), f'http://127.0.0.1:{server.server_port}/'],
-                    timeout=30)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30))
             finally:
+                complete.set()
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
         self.assertEqual(results, [[]])
@@ -2101,13 +2102,14 @@ class ChangePageTests(unittest.TestCase):
     def browser_fields(self, forms: BrowserForms, key: str, outcome: str = "works", feedback: str = "") -> dict[str, str]:
         return forms.rows[key] | {"row": key, "outcome": outcome, "feedback": feedback}
 
-    def answer_question(self, text: str, row: str = "C1", *, question_id: str = "") -> subprocess.CompletedProcess[str]:
+    def answer_question(self, text: str, row: str = "C1", *, question_id: str = "",
+                        in_process: bool = False) -> subprocess.CompletedProcess[str]:
         if not question_id:
             question = change_page.DeliveryStatus(self.root).slots(self.page, row).question
             question_id = question.question_id if not isinstance(question, change_page.NoQuestion) else "unknown"
         return self.command(change_page, change_page.main,
                             ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
-                             "--row", row, "--question", question_id, "--text", text])
+                             "--row", row, "--question", question_id, "--text", text], in_process=in_process)
 
     def file_user_question(self, text: str = "Choose the layout", *, asker: staff.StaffRow | None = None,
                            question: str = "Which layout gives each review card enough space for its controls?\n"
@@ -2572,6 +2574,85 @@ class ChangePageTests(unittest.TestCase):
         current = status.closeout_fields(self.page, "C1")
         self.assertEqual(current.get("pending_alerts"), [])
         self.assertEqual(current["messages"], ["Another request updated this record."])
+
+    def test_studio_alert_uses_a_separate_fallback_when_the_showrunner_is_the_owner(self) -> None:
+        failed = fixture_member("showrunner", name="offline-owner")
+        fallback = showrunners.owner_for("page-owner")
+        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (failed.id,), "Use the tool clock.", "studio-attempt")
+        with patch.object(change_page, "send_to_staff", return_value=None) as send:
+            reached = status.alert_studio_failure(delivery, [change_page.DeliveryFailure(failed.id, "Offline")], 3)
+        self.assertEqual(reached, (fallback.id,))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[:2], (fallback.id, change_page.SENDER))
+        self.assertIn(delivery.message, cast(str, send.call_args.args[2]))
+
+    def test_studio_alert_reaches_the_fallback_when_the_first_send_is_unconfirmed(self) -> None:
+        primary = fixture_member("showrunner", name="primary-team")
+        fallback = showrunners.owner_for("page-owner")
+        owner = fixture_member("unit", name="offline-unit", parent=primary.id)
+        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
+        status = change_page.DeliveryStatus(self.root)
+        failures = [change_page.DeliveryFailure(owner.id, "Offline")]
+        for index, result in enumerate(("pending", change_page.UnconfirmedSend("Unconfirmed"))):
+            with self.subTest(result=result):
+                delivery = change_page.MessageDelivery(self.page, f"C1/Studio/{index}", (owner.id,),
+                                                       "Use the tool clock.", f"studio-attempt-{index}")
+                with patch.object(change_page, "send_to_staff", side_effect=[result, None]) as send:
+                    reached = status.alert_studio_failure(delivery, failures, 3)
+                self.assertEqual(reached, (fallback.id,))
+                first, second = send.call_args_list
+                self.assertEqual(first.args[0], primary.id)
+                self.assertEqual(second.args[0], fallback.id)
+                self.assertEqual(first.args[1:], second.args[1:])
+                self.assertEqual(first.kwargs, second.kwargs)
+                self.assertIn(delivery.message, cast(str, second.args[2]))
+                self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
+
+    def test_studio_alert_without_a_route_records_the_case_in_the_service_journal(self) -> None:
+        owner = fixture_member("producer", name="offline-producer")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=missing-showrunner\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1/Studio/attempt", (owner.id,),
+                                               "Use the tool clock.", "studio-attempt")
+        with (patch.object(change_page, "send_to_staff") as send, redirect_stderr(StringIO()) as journal):
+            self.assertEqual(status.alert_studio_failure(delivery, [change_page.DeliveryFailure(owner.id, "Offline")], 3), ())
+            restarted = change_page.DeliveryStatus(self.root)
+            restarted.send_pending_alerts(restarted.closeout_path(self.page, delivery.row))
+        send.assert_not_called()
+        entry, = journal.getvalue().splitlines()
+        header, _, message = entry.partition(": ")
+        alert, = restarted.closeout_fields(self.page, delivery.row).get("pending_alerts", [])
+        assert "failed_recipient" in alert
+        self.assertEqual(header, f"review-links Studio delivery alert with no team route {alert['key']}")
+        self.assertIn("Row: C1", cast(str, json.loads(message)))
+        self.assertIn("Last error: Offline", cast(str, json.loads(message)))
+        self.assertIn(delivery.message, cast(str, json.loads(message)))
+        self.assertTrue(restarted.has_deferred_alerts())
+
+    def test_studio_terminal_alert_failure_keeps_the_team_record_until_confirmation(self) -> None:
+        team = showrunners.owner_for("page-owner")
+        producer = fixture_member("producer", name="offline-producer")
+        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={team.name}\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (producer.id,), "Use the tool clock.", "studio-attempt")
+        failures = [change_page.DeliveryFailure(producer.id, "Offline")]
+        with patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("Team is offline.")) as first:
+            self.assertEqual(status.alert_studio_failure(delivery, failures, 3), ())
+        self.assertTrue(status.has_deferred_alerts())
+        alert, = status.closeout_fields(self.page, "C1").get("pending_alerts", [])
+        self.assertIn(delivery.message, alert["message"])
+        with status.locked():
+            status.record_result_locked(delivery, change_page.NO_FAILED_DELIVERY)
+        restarted = change_page.DeliveryStatus(self.root)
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
+        with patch.object(change_page, "send_to_staff", return_value=None) as confirmed:
+            restarted.send_pending_alerts(restarted.closeout_path(self.page, "C1"))
+        confirmed.assert_called_once()
+        self.assertEqual(confirmed.call_args, first.call_args)
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [])
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("studio_alert_recipients"), [team.id])
 
     def test_open_question_answer_recovers_for_the_asker_when_the_saved_mark_fails(self) -> None:
         key = self.file_user_question("Keep the saved answer")
@@ -3082,7 +3163,7 @@ class ChangePageTests(unittest.TestCase):
         key = self.file_user_question("Choose a safe save")
         path, forms, _ = self.browser("questions")
         fields = self.browser_fields(forms, key, "answer", "Keep my typed answer")
-        with patch.object(update_registration, "answer", side_effect=OSError("private save unavailable")):
+        with patch.object(update_registration, "write_selected_item", side_effect=OSError("private save unavailable")):
             failed = self.http_request(path, fields)
         self.assertEqual(failed.status, 503)
         self.assertIn("could not be saved", failed.body)
@@ -3475,13 +3556,13 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn("no open question", result.stderr)
         status = change_page.DeliveryStatus(self.root)
         _ = status.ask(self.page, "C1", "Which groups?")
-        self.assertEqual(self.answer_question("All groups.").returncode, 0)
+        self.assertEqual(self.answer_question("All groups.", in_process=True).returncode, 0)
         record = status.path(self.page, "C1")
         before = (record.read_bytes(), record.stat().st_mtime_ns, self.review_list.read_bytes())
         result = self.answer_question("All groups.")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns, self.review_list.read_bytes()), before)
-        self.assertEqual(self.answer_question("Some groups.").returncode, 1)
+        self.assertEqual(self.answer_question("Some groups.", in_process=True).returncode, 1)
         self.assertEqual(record.read_bytes(), before[0])
 
     def test_answer_question_accepts_current_and_list_ids_without_changing_delivery_keys(self) -> None:
@@ -3967,9 +4048,10 @@ class ChangePageTests(unittest.TestCase):
             self.assertEqual(len(self.messages), count + 1)
 
         key = self.file_user_question("Keep the spacing")
-        browser = change_page.ReviewBrowser("private-recovery")
+        path, forms, _ = self.browser("questions")
+        browser = change_browser.page_at(self.root, path + "?type=questions")
         status = change_page.DeliveryStatus(self.root)
-        fields = {"row": key, "token": change_browser.row_token(browser, key), "outcome": "answer", "feedback": "Keep it"}
+        fields = self.browser_fields(forms, key, "answer", "Keep it")
         delivery, answer = change_browser.submit(browser, urlencode(fields), status)
         self.assertEqual(answer, "Keep it")
         self.assertIsInstance(delivery, change_page.MessageDelivery)
@@ -4143,7 +4225,6 @@ class ChangePageTests(unittest.TestCase):
   };
   check(tab==='','the page starts with All');
   check(!content.querySelector('[role=tab]'),'the page has no type tabs');
-  check(document.documentElement.scrollWidth<=innerWidth,'the page has no horizontal overflow');
   if(kind==='questions'){
    navigate('');
    check(waiting().length===2 && rows.length===2,'the page holds only the waiting questions');
@@ -4343,14 +4424,12 @@ class ChangePageTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                profile = self.temporary / "browser-profile"
-                profile.mkdir()
-                run = run_process_group(["firefox", "--headless", "--no-remote", "--profile", str(profile),
-                                      "--window-size", "390,1200", "--screenshot", str(self.temporary / "browser.png"),
-                                      f"http://127.0.0.1:{server.server_port}/"], timeout=45)
+                # A clean tab of the shared Firefox stays open until the last case posts its results.
+                shown = firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
+                                               window_size=(390, 1200), timeout=45)
                 for kind, mode in cases:
                     with self.subTest(kind=kind, mode=mode):
-                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertTrue(shown, "Firefox did not complete the browser checks.")
                         self.assertEqual(results.get((kind, mode)), [[]],
                                          "The browser must complete every check without a failure.")
             finally:

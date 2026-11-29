@@ -39,7 +39,6 @@ from scripts.build_targets.target_config import pinned_target_names
 from scripts.build_targets.targets import (
     ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
 )
-from scripts.lib import conf_reads
 from scripts.lib import conf as tunables
 from scripts.message import session_send
 from scripts.lib.atomic_file import write_text_atomic
@@ -47,7 +46,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 
 from scripts.production import showrunners, staff, session_staff
-from scripts.production import unit_lookup
+from scripts.production import stall_watch_config, unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.whoami import account, usage_store
 
@@ -66,7 +65,7 @@ PROJECTS_DIR = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / 
 SESSIONS = Path(os.environ.get("STALL_WATCH_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
 SEND = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
 PS = os.environ.get("STALL_WATCH_PS") or "ps"
-WATCH_DEFAULTS = Path(__file__).resolve().parents[2] / "config/stall_watch.conf"
+WATCH_DEFAULTS = stall_watch_config.WATCH_DEFAULTS
 WAITING_KINDS = ("done", "blocked", "gate", "decision")
 COMPACTION_WAKE_KIND = "blocked"
 HOLDING_KIND = "holding"
@@ -657,28 +656,8 @@ def prompt_alert_seconds() -> float:
 
 def watch_config(*, status_defaults: bool = False, packaged_only: bool = False) -> Mapping[str, str]:
     """Read person-edited settings at use, without an import-time cache."""
-    defaults = WATCH_DEFAULTS
-    path = defaults if packaged_only else Path(os.environ.get("STALL_WATCH_CONFIG") or defaults)
-    paths = (defaults, path) if status_defaults and path != defaults else (path,)
-    fields: dict[str, str] = {}
-    shifts: dict[str, conf_reads.ShiftedConfigKey] = {}
-    for source in paths:
-        try:
-            content = conf_reads.read_text(source)
-        except FileNotFoundError:
-            if status_defaults and source != defaults:
-                continue
-            raise
-        origins = conf_reads.shift_origins(source, content)
-        for line in content.splitlines():
-            if line.strip() and not line.lstrip().startswith("#") and "=" in line:
-                key, value = line.split("=", 1)
-                fields[key] = value
-                if (origin := origins.get(key)) is not None:
-                    shifts[key] = origin
-                elif shifts:
-                    _ = shifts.pop(key, None)
-    return conf_reads.ShiftTracedValues(fields, shifts) if shifts else fields
+    return stall_watch_config.watch_config(status_defaults=status_defaults, packaged_only=packaged_only,
+                                           defaults=WATCH_DEFAULTS)
 
 
 def name_spans(text: str, name: str) -> list[tuple[int, int]]:

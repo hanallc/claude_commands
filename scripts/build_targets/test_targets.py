@@ -780,10 +780,12 @@ class ReservationTests(IsolatedTargetTest):
                 self.assertNotIsInstance(saved, mac_test.NoRun)
                 assert not isinstance(saved, mac_test.NoRun)
                 self.assertEqual(saved["submitting_session"], "cleanup-session")
-                self.assertEqual({key: value for key, value in saved.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")},
-                                 {key: value for key, value in retained.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")})
+                owner_fields = ("pid", "proc_start", "submitting_session", "cleanup_pending",
+                                "cleanup_previous_pid", "cleanup_previous_proc_start")
+                self.assertEqual({key: value for key, value in saved.items() if key not in owner_fields},
+                                 {key: value for key, value in retained.items() if key not in owner_fields})
+                self.assertEqual((saved.get("cleanup_previous_pid"), saved.get("cleanup_previous_proc_start")),
+                                 (retained["pid"], retained["proc_start"]))
 
 
 class ValueTests(unittest.TestCase):

@@ -1,7 +1,7 @@
 """An approved value change is validated, committed alone, pushed and pulled or queued."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -43,11 +43,15 @@ class TuneTests(PublicationTestCase):
             program.chmod(0o755)
 
     def run_tune(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), *arguments], cwd=self.repository.checkout,
-            env=self.repository.env, capture_output=True, text=True, check=False,
-            timeout=TEST_HANG_GUARD_SECS,
-        )
+        """Run the tune command in this process with the command line's environment and folder.
+
+        The locked-main test starts the script itself, so the command line start keeps its test.
+        """
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.repository.env, clear=True), chdir(self.repository.checkout), \
+                redirect_stdout(output), redirect_stderr(errors):
+            status = tune.main(list(arguments))
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())
 
     def snapshot(self) -> tuple[str, str, str, bytes, int, bytes]:
         repo = self.repository

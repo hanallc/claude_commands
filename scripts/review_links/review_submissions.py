@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from importlib import import_module
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -1288,11 +1289,21 @@ class ListFilingRoute(TypedDict):
 
 
 @dataclass(frozen=True)
+class PendingProducerFiling:
+    """Keep the selected List owner and producer while the keeper is unavailable."""
+
+    owner: staff.StaffId
+    producer: staff.StaffId
+    unit: str
+    source: str
+
+
+@dataclass(frozen=True)
 class ListFilingUnavailable:
     """The List row has no producer that can take it."""
 
     reason: str
-    assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
+    retry: ListCommandAssignee | ListWindowAssignee | PendingProducerFiling = ListWindowAssignee.RECIPIENT
 
 
 def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
@@ -1345,7 +1356,7 @@ def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipi
         source = "nate via /new_item"
     producer = _list_filing_producer(member, members)
     if isinstance(producer, ListFilingUnavailable):
-        return replace(producer, assignee=assignee)
+        return replace(producer, retry=assignee)
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
     if member.kind == "unit":
         route["unit_id"] = member.id
@@ -1363,15 +1374,13 @@ def assigned_member(assignment: new_item_dialog.Assignment, recipient: staff.Sta
     return row
 
 
-def _plan_producer_filing(member: staff.StaffRow, recipient: staff.StaffRow, notice: new_item_dialog.Notice,
+def _plan_producer_filing(filing: PendingProducerFiling,
                           members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
     keeper = list_producer(conf.read_or_repository("console"), members)
     if isinstance(keeper, PageOwnerUnavailable):
-        return ListFilingUnavailable("The List has no active producer.")
-    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
-              and notice.from_command else "nate via New item")
-    return ListFilingRoute(keeper=keeper.id, owner=member.id, producer=recipient.id,
-                           unit=member.name if member.kind == "unit" else "", source=source)
+        return ListFilingUnavailable("The List has no active producer.", filing)
+    return ListFilingRoute(keeper=keeper.id, owner=filing.owner, producer=filing.producer,
+                           unit=filing.unit, source=filing.source)
 
 
 @dataclass(frozen=True)
@@ -1385,6 +1394,8 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     try:
         routing = (folder / "list-filing.json").read_text(encoding="utf-8")
     except FileNotFoundError:
+        if record_store.saved_path_exists(folder / "list-filing.json"):
+            raise
         return NoListFiling()
     fields = cast(object, json.loads(routing))
     if not isinstance(fields, dict):
@@ -1394,6 +1405,14 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         return NoListFiling()
     reason = values.get("unavailable")
     if isinstance(reason, str):
+        if "owner" in values:
+            owner, producer = values["owner"], values.get("producer")
+            unit, source = values.get("unit"), values.get("source")
+            if not (isinstance(owner, str) and isinstance(producer, str)
+                    and isinstance(unit, str) and isinstance(source, str)):
+                raise OSError(f"Invalid List route for request {saved.request_id}.")
+            return ListFilingUnavailable(reason, PendingProducerFiling(
+                staff.StaffId(owner), staff.StaffId(producer), unit, source))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
                     else ListWindowAssignee.RECIPIENT)
         return ListFilingUnavailable(reason, assignee)
@@ -1415,15 +1434,19 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
 def retry_list_filing_route(saved: SavedSubmission, unavailable: ListFilingUnavailable,
                             members: staff.StaffSnapshot) -> ListFilingRoute:
     """Resolve the assignee again and save the route before reserving a List number."""
-    recipient = members.by_id(saved.owner)
-    if recipient is None:
-        raise OSError(f"The recipient for {saved.id} is unavailable.")
-    assignment = saved.details.assignment
-    if isinstance(assignment, new_item_dialog.ChosenAssignee):
-        member = assigned_member(assignment, recipient, members)
-        route = _plan_producer_filing(member, recipient, saved.details.notice, members)
+    if record_store.saved_path_exists(list_filing_reservation(saved)):
+        current = list_filing_route(saved)
+        if isinstance(current, dict):
+            return current
+        raise OSError(f"Cannot read the reserved List route for {saved.id}.")
+    retry = unavailable.retry
+    if isinstance(retry, PendingProducerFiling):
+        route = _plan_producer_filing(retry, members)
     else:
-        route = _plan_list_filing(unavailable.assignee, recipient, members)
+        recipient = members.by_id(saved.owner)
+        if recipient is None:
+            raise OSError(f"The recipient for {saved.id} is unavailable.")
+        route = _plan_list_filing(retry, recipient, members)
     if isinstance(route, ListFilingUnavailable):
         raise OSError(f"Cannot file {saved.id} on the List: {route.reason}")
     _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
@@ -2242,7 +2265,7 @@ def _browser_payload_hash(request: NewItemRequest, words: str, evidence: Evidenc
                           uploads: tuple[_ImageUpload, ...], screenshot: new_item_dialog.SubmissionScreenshot,
                           delivery: InitialDelivery | NoInitialDelivery) -> str:
     digest = "" if isinstance(screenshot, new_item_dialog.NoPageScreenshot) else screenshot.digest
-    # Keep the same fingerprint for a draft sent from the old List and from the Studio.
+    # Use the same fingerprint for a List draft from either page.
     page = "list" if new_item_dialog.is_list_submission_page(request.page) else request.page
     fields: list[object] = [request.kind, request.recipient_id, words, new_item_dialog.evidence_fields(evidence),
                             _image_fingerprints(uploads), page, request.page_recipient,
@@ -2638,7 +2661,10 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
             if producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
-                    route = _plan_producer_filing(member, recipient, request.notice, current)
+                    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
+                              and notice.from_command else "nate via New item")
+                    unit = member.name if member.kind == "unit" else ""
+                    route = _plan_producer_filing(PendingProducerFiling(member.id, recipient.id, unit, source), current)
             elif list_page_request and isinstance(initial_delivery, InitialDelivery):
                 route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
             pending_file = folder / "pending.json"
@@ -2682,8 +2708,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
                     _write_request_file(folder / "list-filing.json", route)
                 elif isinstance(route, ListFilingUnavailable):
                     fields = {"unavailable": route.reason}
-                    if isinstance(route.assignee, ListCommandAssignee):
-                        fields["assignee"] = route.assignee.id
+                    retry = route.retry
+                    if isinstance(retry, ListCommandAssignee):
+                        fields["assignee"] = retry.id
+                    elif isinstance(retry, PendingProducerFiling):
+                        fields.update(owner=retry.owner, producer=retry.producer, unit=retry.unit, source=retry.source)
                     _write_request_file(folder / "list-filing.json", fields)
                 if isinstance(list_preview, RequestedListPreview) and isinstance(screenshot, new_item_dialog.PageScreenshot):
                     _write_request_file(folder / "list-preview.json",
@@ -2993,9 +3022,14 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
         with scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
-            return save()
+            changed = save()
     except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
+    record = members if members is not None else staff.snapshot()
+    file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],
+                         import_module("scripts.review_links.answer_sources").file_saved_submission)
+    file_exchange(scoped, record)
+    return changed
 
 
 @dataclass(frozen=True)

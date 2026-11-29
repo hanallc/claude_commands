@@ -82,6 +82,9 @@ with (conf_reads.record_reads(fixture / "trim-config-reads"),
 
 def shell_environment(root: Path) -> dict[str, str]:
     """Give the test shells only the settings they need."""
+    # An empty private prefix hides the tree bytecode, so each trim child compiled the sweep modules again.
+    bytecode = ({"PYTHONPYCACHEPREFIX": os.environ["PYTHONPYCACHEPREFIX"]} if "PYTHONPYCACHEPREFIX" in os.environ
+                else {"PYTHONDONTWRITEBYTECODE": "1"})
     return {
         **fixture_zsh_environment(),
         "CONF_DIR": str(root / "config"),
@@ -89,7 +92,7 @@ def shell_environment(root: Path) -> dict[str, str]:
         "TMPDIR": str(root / "tmp"),
         "PATH": str(root / "bin") + os.pathsep + os.environ["PATH"],
         "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
-        "PYTHONPYCACHEPREFIX": os.environ.get("PYTHONPYCACHEPREFIX", str(root / "pycache")),
+        **bytecode,
         "LINT_SWEEP_STATE_DIR": str(root / "sweep-state"),
         "BUILDLOG_DIR": str(root / "buildlog"),
         "LINT_SWEEP_DOC_INDEX_MIB": DOC_INDEX_MIB,

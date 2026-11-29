@@ -24,7 +24,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from functools import cached_property
-from typing import TextIO, cast, override
+from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
 from scripts.lint import tmp_sweep
@@ -1000,6 +1000,33 @@ class ProcessUseTests(TmpSweepCase):
         (task / "fd/3").touch()
         uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
         self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17,)))
+
+    def test_a_thread_with_an_extra_permitted_capability_hides_its_process(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        fake_process_status(process, "S", threads=2)
+        fake_process(process / "task", 18)
+        task = process / "task/18"
+        (task / "root").symlink_to("/")
+        _ = (task / "comm").write_text("fixture-thread\n")
+        readlink = os.readlink
+
+        def refuse_thread(path: AnyStr) -> AnyStr:
+            if os.fsencode(task) in os.fsencode(path):
+                raise PermissionError(EACCES, "denied")
+            return readlink(path)
+
+        for capabilities, expected in (
+            (0b0001, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), kernel_hidden=(
+                tmp_sweep.KernelHiddenProcess(17, "fixture-thread"),))),
+            (0, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), unreadable_process_pids=(17,))),
+        ):
+            with self.subTest(capabilities=capabilities), mock.patch.object(os, "readlink", side_effect=refuse_thread):
+                fake_process_status(task, "S", capabilities=capabilities)
+                uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+                self.assertEqual(uses, expected)
 
     def test_fake_proc_never_compares_kernel_resources(self) -> None:
         (self.proc / "self").symlink_to(str(os.getpid()))

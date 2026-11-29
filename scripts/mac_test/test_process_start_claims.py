@@ -20,7 +20,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.lib import process_start as identity
 from scripts.build_queue import placement, admission_protocol as wire
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, placement_request, publish_candidate, assignment_for, coordinator_holder,
 )
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
