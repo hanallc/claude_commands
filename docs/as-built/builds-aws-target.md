@@ -1446,6 +1446,9 @@ Placement does not try a type and region whose median box time, boot included, i
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
 A type without runs is tried; `lifetime_minutes` is not a measurement.
+A box that expires without a final result writes an `expired` launch history row.
+Its life, launch to expiry, counts as box time, so a type too slow for the box life stops being tried.
+The billed run list keeps only finished runs.
 The worker ranks alternatives by recent quota refusals, estimated live quota use, and recent zone refusals.
 The quota check adds the new box to known live gate vCPUs.
 A G or VT type uses the G and VT quota. Other types use the Standard quota.
@@ -1472,7 +1475,8 @@ A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".
 Without runs of that vCPU count, it uses all runs of the mode.
-Without any runs, it uses `lifetime_minutes`.
+Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types`.
+A type with more vCPUs gets that time divided by its share, so twice the vCPUs gives half the time.
 The AWS page shows the same expected cost and refusals per launch, without the remote transfer and regional delay.
 Its expected cost includes the unmeasured seconds.
 `remote_region_transfer_usd=0.00015` applies when the region differs from the home region.

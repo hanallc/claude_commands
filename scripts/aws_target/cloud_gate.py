@@ -794,7 +794,7 @@ class GateWorker:
         _ = cleanup_attempts(attempts, self)
 
     def record_launch(self, request: dict[str, object], size: str, zone: str,
-                      result: Literal['launched', 'refused', 'finished'], reason: str = '', *, gate_s: float = 0) -> None:
+                      result: Literal['launched', 'refused', 'finished', 'expired'], reason: str = '', *, gate_s: float = 0) -> None:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
@@ -1342,6 +1342,9 @@ class GateWorker:
                         break
                     self.pause(settings().number('result_poll_s'))
                 if not row:
+                    # Placement reads this row as box time, so a type too slow for the box life stops being chosen.
+                    self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
+                                       'The instance expired without a final result')
                     raise ValueError('The instance expired without a final result')
             finally:
                 with cancellation.defer_cleanup_signals():

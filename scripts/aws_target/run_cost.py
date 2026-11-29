@@ -10,7 +10,7 @@ from enum import Enum
 import json
 from pathlib import Path
 from statistics import median
-from typing import cast
+from typing import Final, cast
 
 from scripts.aws_target import hana_spend, ledger
 from scripts.aws_target.ledger import gate_vcpus as gate_vcpus
@@ -89,6 +89,10 @@ def scopes() -> tuple[RunScope, ...]:
 ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 # The region has no Spot quota room.
 QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
+
+
+# The launch row result of a box that reached its life with no final result.
+EXPIRED_RESULT: Final = 'expired'
 
 
 @dataclass(frozen=True)
@@ -476,7 +480,9 @@ class GateRunPricing:
     evidence: RunEvidence
     home: str
     modes: tuple[str, ...]
+    # A type with no box time gets this many seconds at default_vcpus, and half of it at twice the vCPUs.
     default_seconds: Decimal
+    default_vcpus: int
     remote_transfer_usd: Decimal
     region_transfer_usd: dict[str, Decimal]
     wait_usd_per_minute: Decimal
@@ -488,15 +494,20 @@ class GateRunPricing:
                     modes: tuple[str, ...]) -> GateRunPricing:
         return cls(evidence, home, modes,
                    Decimal(values.whole('lifetime_minutes') * 60),
+                   min((vcpus for name in values.words('instance_types') if (vcpus := gate_vcpus(name))), default=0),
                    conf.decimal(values.text('remote_region_transfer_usd')),
                    region_numbers(values, 'region_transfer_usd'),
                    conf.decimal(values.text('gate_wait_usd_per_minute')),
                    region_numbers(values, 'region_extra_gate_seconds'),
                    region_numbers(values, 'unmeasured_region_extra_seconds'))
 
+    def default_box_seconds(self, size: str) -> Decimal:
+        vcpus = gate_vcpus(size)
+        return self.default_seconds * self.default_vcpus / vcpus if vcpus and self.default_vcpus else self.default_seconds
+
     def expected_usd(self, price: Decimal, size: str, region: str) -> Decimal:
         box_and_refusals = self.evidence.expected_usd(
-            price, size, region, self.modes, self.wait_usd_per_minute, self.default_seconds,
+            price, size, region, self.modes, self.wait_usd_per_minute, self.default_box_seconds(size),
             unmeasured_extra_s=self.unmeasured_extra_seconds.get(region, Decimal(0)),
         )
         transfer = self.region_transfer_usd.get(region, self.remote_transfer_usd) if region != self.home else Decimal(0)
@@ -661,6 +672,7 @@ def _run_evidence(runs: Sequence[FinishedGateRun], rows: Sequence[dict[str, obje
     launched: dict[tuple[str, str, str], int] = defaultdict(int)
     attempts: dict[str, list[tuple[Decimal, str]]] = defaultdict(list)
     low, high = Decimal(str(start.timestamp())), Decimal(str(end.timestamp()))
+    launch_times = {str(row.get('attempt', '')): number(row['time']) for row in rows if row.get('result') == 'launched'}
     for row in rows:
         at = number(row['time'])
         if not low <= at < high:
@@ -670,6 +682,12 @@ def _run_evidence(runs: Sequence[FinishedGateRun], rows: Sequence[dict[str, obje
         key = str(row.get('instance_type', '')), str(row.get('region') or home), _run_kind(str(row.get('mode', NO_MODE)))
         if result == 'launched':
             launched[key] += 1
+        elif result == EXPIRED_RESULT and (launch_at := launch_times.get(str(row.get('attempt', '')))) is not None:
+            # A box that reached its life with no result gives no gate time, but its box time is at least this.
+            size, region, mode = key
+            by_region[size, region, mode].append(at - launch_at)
+            by_type[size, mode].append(at - launch_at)
+            by_mode[mode].append(at - launch_at)
         elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS | QUOTA_REFUSALS:
             refused[key] += 1
     waits: list[Decimal] = []
