@@ -5,9 +5,16 @@ from __future__ import annotations
 import os
 import select
 import signal
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack
 from multiprocessing.context import ForkProcess
+from pathlib import Path
+from types import FrameType
 from unittest.mock import patch
 
 from scripts.lib import fork_test_support
@@ -81,6 +88,84 @@ class ForkChildrenTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 _ = os.fstat(descriptor)
         self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+
+def process_gone(pid: int) -> bool:
+    """Tell whether a process has ended; a zombie has ended."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return state == "Z"
+
+
+def wait_for(condition: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.01)
+
+
+def session_tool() -> int:
+    """Start a helper in the own process group, then wait for SIGTERM and report the argv and environment."""
+    def stop(number: int, frame: FrameType | None) -> None:
+        del number, frame
+        print("stopped", os.environ["FORK_TEST_VALUE"], sys.argv[1], flush=True)
+        raise SystemExit(7)
+
+    _ = signal.signal(signal.SIGTERM, stop)
+    helper = subprocess.Popen(["sleep", "60"])
+    _ = Path("helper").write_text(str(helper.pid))
+    print("error line", file=sys.stderr)
+    while True:
+        signal.pause()
+
+
+def group_tool() -> int:
+    print("output line", flush=True)
+    print("error line", file=sys.stderr)
+    _ = Path("ready").write_text("ready\n")
+    while True:
+        signal.pause()
+
+
+class LiveMainTests(unittest.TestCase):
+    def test_a_session_child_ends_on_terminate_and_its_group_ends_with_the_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            with fork_test_support.ForkChildren() as children:
+                child = children.start_main(session_tool, ["tool", "argument"],
+                                            {"FORK_TEST_VALUE": "value", "PATH": os.environ["PATH"]}, folder,
+                                            combined_output=True, new_session=True)
+                self.assertEqual(os.getsid(child.pid), child.pid)
+                self.assertEqual(os.getpgid(child.pid), child.pid)
+                wait_for((folder / "helper").exists, "the helper pid")
+                helper = int((folder / "helper").read_text())
+                self.assertIsNone(child.poll())
+                child.terminate()
+                output, errors = child.communicate()
+                self.assertEqual(child.returncode, 7)
+                self.assertEqual(child.poll(), 7)
+                self.assertEqual((output, errors), ("error line\nstopped value argument\n", ""))
+                self.assertEqual(os.getpgid(helper), child.pid)
+            wait_for(lambda: process_gone(helper), "the group to end")
+
+    def test_a_group_child_keeps_separate_streams_and_reports_its_kill(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            with fork_test_support.ForkChildren() as children:
+                child = children.start_main(group_tool, ["tool"], {}, folder)
+                self.assertEqual(os.getpgid(child.pid), child.pid)
+                self.assertNotEqual(os.getsid(child.pid), child.pid)
+                wait_for((folder / "ready").exists, "the child to write")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _ = child.communicate(timeout=0.05)
+                child.kill()
+                self.assertEqual(child.communicate(), ("output line\n", "error line\n"))
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                child.terminate()
+                self.assertEqual(child.returncode, -signal.SIGKILL)
 
 
 if __name__ == "__main__":
