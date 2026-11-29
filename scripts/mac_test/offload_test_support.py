@@ -32,7 +32,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
 from scripts.lib import test_hang_guard
-from scripts.lib.fork_test_support import forked_main
+from scripts.lib.fork_test_support import ForkChild, ForkChildren, forked_main
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
@@ -275,6 +275,13 @@ exec(compile(Path(__file__).read_text(), __file__, "exec"), globals())
 '''
 
 
+def launcher_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Give the environment that `lib/py offload.py` gives the launcher, with the startup hook first."""
+    startup = str(SCRIPT.resolve().parents[1] / "lib/python_startup")
+    return {**environment, "PYTHONPATH": startup + (
+        ":" + environment["PYTHONPATH"] if "PYTHONPATH" in environment else "")}
+
+
 def forked_cli(main: Callable[[], int], arguments: list[str], environment: Mapping[str, str], cwd: Path, *,
                combined_output: bool, timeout: float, admission: AdmissionFixture) -> subprocess.CompletedProcess[str]:
     """Run the launcher as `lib/py offload.py` would, in a forked child without its cold imports.
@@ -282,10 +289,7 @@ def forked_cli(main: Callable[[], int], arguments: list[str], environment: Mappi
     The child has its own pid and exits, so a claim it holds outlives its launcher.
     The fork happens in a turn of the private admission loop, so the loop thread holds no lock at the fork.
     """
-    startup = str(SCRIPT.resolve().parents[1] / "lib/python_startup")
-    child_environment = {**environment, "PYTHONPATH": startup + (
-        ":" + environment["PYTHONPATH"] if "PYTHONPATH" in environment else "")}
-    return forked_main(main, [str(SCRIPT), *arguments], child_environment, cwd,
+    return forked_main(main, [str(SCRIPT), *arguments], launcher_environment(environment), cwd,
                        timeout=timeout, combined_output=combined_output, fork_guard=admission.loop_turn())
 
 
@@ -664,7 +668,11 @@ raise SystemExit(offload.main())
         start_new_session: bool = False,
         runner_options: tuple[str, ...] = (),
         call_id: str = "call-signal",
-    ) -> subprocess.Popen[str]:
+    ) -> subprocess.Popen[str] | ForkChild:
+        """Start the launcher while the test runs; offload.py runs in a live forked child, as forked_cli runs it.
+
+        A copied runner script, an ignored interrupt or a startup path of the test needs a new interpreter.
+        """
         self.result_path.unlink(missing_ok=True)
         arguments = [
             str(SCRIPT.resolve().parents[1] / "lib/py"),
@@ -684,6 +692,12 @@ raise SystemExit(offload.main())
             "--",
             *nextest_arguments,
         ]
+        environment = {**self.environment, **(extra or {})}
+        if script == SCRIPT and not ignore_interrupt and "PYTHONPATH" not in (extra or {}):
+            children = self.enterContext(ForkChildren())
+            return children.start_main(offload.main, [str(SCRIPT), *arguments[2:]], launcher_environment(environment),
+                                       self.root, combined_output=True, new_session=start_new_session,
+                                       fork_guard=caller_admission(self, self.root, self.environment).loop_turn())
         if ignore_interrupt:
             arguments = [
                 "/bin/sh",
@@ -695,7 +709,7 @@ raise SystemExit(offload.main())
         return subprocess.Popen(
             arguments,
             cwd=self.root,
-            env={**self.environment, **(extra or {})},
+            env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -877,7 +891,7 @@ raise SystemExit(offload.main())
         self.fail(f"timed out waiting for {path}")
 
     def read_until_output(
-        self, process: subprocess.Popen[str], expected: str
+        self, process: subprocess.Popen[str] | ForkChild, expected: str
     ) -> str:
         output = process.stdout
         if output is None:
@@ -938,7 +952,7 @@ raise SystemExit(offload.main())
         self.assertFalse((self.state_directory / "unreachable_until").exists())
         return output
 
-    def wait_for_ignored_signals(self, process: subprocess.Popen[str]) -> None:
+    def wait_for_ignored_signals(self, process: subprocess.Popen[str] | ForkChild) -> None:
         expected = sum(1 << (number - 1) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
         deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
         while time.monotonic() < deadline:

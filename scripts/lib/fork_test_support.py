@@ -16,7 +16,7 @@ import traceback
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing.context import ForkContext
 from multiprocessing.process import BaseProcess
 from tempfile import TemporaryFile
@@ -123,16 +123,29 @@ def _run_main(main: Callable[[], int | None], argv: Sequence[str], environment: 
         os._exit(status)
 
 
+def _text(output: bytes | bytearray) -> str:
+    """Decode child output with universal newlines, as a text-mode subprocess pipe does."""
+    return output.decode().replace("\r\n", "\n").replace("\r", "\n")
+
+
 @dataclass(frozen=True)
 class ForkChild(AbstractContextManager["ForkChild"]):
-    """One child whose lifetime and output files belong to a ForkChildren scope."""
+    """One child whose lifetime and output belong to a ForkChildren scope.
+
+    A start child writes to output files. A start_main child writes to pipes, as a subprocess.Popen
+    child with stdout=PIPE does, so a test can read its output while it runs.
+    """
 
     _process: BaseProcess
     _stdout: TextIO
     _stderr: TextIO
     # The read end of a pipe whose write end only the child holds: it reads end of file at the exit.
     # A child that closes all other descriptors also closes the end that Process.join waits on.
+    # Only a start_main child has it.
     _exit_reader: int | None = None
+    # The output that the pipes of a start_main child gave, and the pipes that are still open.
+    _received: dict[int, bytearray] = field(default_factory=dict)
+    _open: set[int] = field(default_factory=set)
 
     @property
     def pid(self) -> int:
@@ -143,6 +156,13 @@ class ForkChild(AbstractContextManager["ForkChild"]):
 
     def is_alive(self) -> bool:
         return self._process.is_alive()
+
+    @property
+    def stdout(self) -> TextIO:
+        """The read end of the stdout pipe of a start_main child, as subprocess.Popen.stdout gives it."""
+        if self._exit_reader is None:
+            raise RuntimeError("Only a start_main child has an output pipe.")
+        return self._stdout
 
     @property
     def returncode(self) -> int | None:
@@ -173,13 +193,20 @@ class ForkChild(AbstractContextManager["ForkChild"]):
         return result.stdout, result.stderr
 
     def result(self, timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
-        if (self._exit_reader is not None and self._process.exitcode is None
-                and not select([self._exit_reader], [], [], timeout)[0]):
-            raise TimeoutError("The forked test child did not finish.")
-        self._process.join(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        if self._exit_reader is not None:
+            self._read_pipes(deadline)
+            if (self._process.exitcode is None
+                    and not select([self._exit_reader], [], [], max(0.0, deadline - time.monotonic()))[0]):
+                raise TimeoutError("The forked test child did not finish.")
+        self._process.join(timeout=max(0.0, deadline - time.monotonic()))
         status = self._process.exitcode
         if status is None:
             raise TimeoutError("The forked test child did not finish.")
+        if self._exit_reader is not None:
+            output = _text(self._received[self._stdout.fileno()])
+            errors = "" if self._stderr is self._stdout else _text(self._received[self._stderr.fileno()])
+            return subprocess.CompletedProcess([], status, output, errors)
         _ = self._stdout.seek(0)
         output = self._stdout.read()
         # A child with combined output writes stderr to the stdout file.
@@ -187,6 +214,18 @@ class ForkChild(AbstractContextManager["ForkChild"]):
             return subprocess.CompletedProcess([], status, output, "")
         _ = self._stderr.seek(0)
         return subprocess.CompletedProcess([], status, output, self._stderr.read())
+
+    def _read_pipes(self, deadline: float) -> None:
+        """Read the output pipes to end of file, as subprocess.Popen.communicate does, and keep what they gave."""
+        while self._open:
+            ready = select(list(self._open), [], [], max(0.0, deadline - time.monotonic()))[0]
+            if not ready:
+                raise TimeoutError("The forked test child did not close its output.")
+            for stream in ready:
+                block = os.read(stream, 65536)
+                self._received[stream] += block
+                if not block:
+                    self._open.remove(stream)
 
     @override
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
@@ -267,24 +306,26 @@ class ForkChildren(AbstractContextManager["ForkChildren"]):
         """Start a command main in a live forked child in place of a new interpreter.
 
         The child is set up as forked_main sets it up, and the call returns while it runs.
-        With combined_output, stderr goes to the stdout file, as with `stderr=subprocess.STDOUT`.
+        Its stdout and stderr are pipes, as with `stdout=subprocess.PIPE, stderr=subprocess.PIPE`.
+        With combined_output, stderr goes to the stdout pipe, as with `stderr=subprocess.STDOUT`.
         With new_session, the child leads a new session, as with `start_new_session=True`;
         else it leads a new process group. The parent holds fork_guard only for the fork.
         """
-        stdout = self._scope.enter_context(TemporaryFile(mode="w+"))
-        stderr = stdout if combined_output else self._scope.enter_context(TemporaryFile(mode="w+"))
-        self._streams.extend((stdout, stderr))
+        stdout, output_writer = self._output_pipe()
+        stderr, errors_writer = (stdout, output_writer) if combined_output else self._output_pipe()
         reader, writer = self.pipe()
         process = self._context.Process(target=_run_main, args=(
-            main, tuple(argv), dict(environment), folder, prepare, stdout.fileno(), stderr.fileno(), writer,
+            main, tuple(argv), dict(environment), folder, prepare, output_writer, errors_writer, writer,
             new_session))
-        child = ForkChild(process, stdout, stderr, reader)
+        pipes = {stdout.fileno(), stderr.fileno()}
+        child = ForkChild(process, stdout, stderr, reader, {pipe: bytearray() for pipe in pipes}, pipes)
         _ = self._scope.enter_context(child)
         _ = sys.stdout.flush()
         _ = sys.stderr.flush()
         with fork_guard if fork_guard is not None else nullcontext():
             process.start()
-        self._close_descriptor(writer)
+        for descriptor in (writer, output_writer, errors_writer):
+            self._close_descriptor(descriptor)
         if not new_session:
             self._set_group(child)
             return child
@@ -293,6 +334,14 @@ class ForkChildren(AbstractContextManager["ForkChildren"]):
             raise TimeoutError("The forked test child did not start its session.")
         _ = os.read(reader, 1)
         return child
+
+    def _output_pipe(self) -> tuple[TextIO, int]:
+        """Give the read end as a file that the scope closes, and the write end as a descriptor that the scope owns."""
+        reader, writer = self.pipe()
+        self._descriptors.remove(reader)
+        stream = self._scope.enter_context(open(reader, encoding="utf-8"))
+        self._streams.append(stream)
+        return stream, writer
 
     @staticmethod
     def _set_group(child: ForkChild) -> None:
@@ -358,6 +407,5 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
         for stream in read:
             os.close(stream)
         _, status = os.waitpid(pid, 0)
-    output, errors = (read[stream].decode().replace("\r\n", "\n").replace("\r", "\n")
-                      for stream in (output_read, errors_read))
+    output, errors = (_text(read[stream]) for stream in (output_read, errors_read))
     return subprocess.CompletedProcess(list(argv), os.waitstatus_to_exitcode(status), output, errors)

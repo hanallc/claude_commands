@@ -115,7 +115,8 @@ def session_tool() -> int:
         raise SystemExit(7)
 
     _ = signal.signal(signal.SIGTERM, stop)
-    helper = subprocess.Popen(["sleep", "60"])
+    # The helper does not hold the output pipes, so communicate reads end of file at the child exit.
+    helper = subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _ = Path("helper").write_text(str(helper.pid))
     print("error line", file=sys.stderr)
     while True:
@@ -123,6 +124,9 @@ def session_tool() -> int:
 
 
 def group_tool() -> int:
+    print("first line", flush=True)
+    while not Path("continue").exists():
+        time.sleep(0.01)
     print("output line", flush=True)
     print("error line", file=sys.stderr)
     _ = Path("ready").write_text("ready\n")
@@ -151,13 +155,16 @@ class LiveMainTests(unittest.TestCase):
                 self.assertEqual(os.getpgid(helper), child.pid)
             wait_for(lambda: process_gone(helper), "the group to end")
 
-    def test_a_group_child_keeps_separate_streams_and_reports_its_kill(self) -> None:
+    def test_a_group_child_streams_separate_outputs_and_reports_its_kill(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             with fork_test_support.ForkChildren() as children:
                 child = children.start_main(group_tool, ["tool"], {}, folder)
                 self.assertEqual(os.getpgid(child.pid), child.pid)
                 self.assertNotEqual(os.getsid(child.pid), child.pid)
+                self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertEqual(os.read(child.stdout.fileno(), 4096), b"first line\n")
+                _ = (folder / "continue").write_text("continue\n")
                 wait_for((folder / "ready").exists, "the child to write")
                 with self.assertRaises(subprocess.TimeoutExpired):
                     _ = child.communicate(timeout=0.05)
