@@ -21,12 +21,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 from threading import Thread
 from typing import Literal, TypedDict, cast, final
 
 from scripts.copies import shell_syntax as shell
+from scripts.hooks import showrunner_guard_writes
 from scripts.lib import git_files
 
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
@@ -98,6 +100,7 @@ class EnrolledPaths:
 class Enrolled:
     paths: EnrolledPaths
     session_id: str
+    staff_id: str
     claude_home: Path
     transcript: Path | NoTranscript
 
@@ -208,10 +211,17 @@ def policy_timeout() -> float:
 def hook_timeout() -> float:
     """Reserve time to resolve scope and render the policy decision."""
     try:
-        return policy_timeout() + 5
+        policy_seconds = policy_timeout()
     except (OSError, ValueError):
-        # The front still needs time to refuse a protected call.
-        return 7
+        policy_seconds = 2
+    return policy_seconds + post_hook_timeout()
+
+
+def post_hook_timeout() -> float:
+    try:
+        return showrunner_guard_writes.report_budget() + 5
+    except (OSError, ValueError):
+        return 5
 
 
 def resolve_production_paths(doc: Path) -> EnrolledPaths | NotEnrolled:
@@ -286,7 +296,7 @@ def _enrollment(payload: dict[str, object], resolver: Resolver) -> Enrolled | Un
     if isinstance(paths, NotEnrolled):
         return paths
     home = (Path.home() / ".claude").resolve()
-    return Enrolled(paths, session, home, _transcript(payload, session, home))
+    return Enrolled(paths, session, row.id, home, _transcript(payload, session, home))
 
 
 def _protected_roots(
@@ -1403,7 +1413,7 @@ def _protected_shared_write(
 
 def _scope(
     enrollment: Enrolled | UnusableEnrollment, candidates: tuple[TargetCandidate, ...],
-    resolver: Resolver, cwd: Path | Unknown,
+    read_roots: Callable[[], tuple[set[Path], tuple[Unknown, ...]]], cwd: Path | Unknown,
 ) -> tuple[tuple[Operation, ...], tuple[Unknown, ...]]:
     operations: list[Operation] = []
     unknowns: list[Unknown] = []
@@ -1411,7 +1421,7 @@ def _scope(
     git_roots: set[Path] = set()
     if any(isinstance(candidate, (FileWrite, GitChange, GitRepositoryWrite)) for candidate in candidates):
         try:
-            roots, unread = _protected_roots(enrollment, resolver)
+            roots, unread = read_roots()
             unknowns.extend(unread)
         except Exception as error:
             unknowns.append(Unknown("target", str(error)))
@@ -1502,6 +1512,7 @@ def evaluate(
     policy: Policy = decide,
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
     tools: frozenset[str] = CLAUDE_TOOLS | CODEX_TOOLS,
+    record_writes: bool = False,
 ) -> Decision:
     try:
         payload = _object(cast(object, json.loads(raw)))
@@ -1520,6 +1531,25 @@ def evaluate(
         return Allow()
     if isinstance(enrollment, Unknown):
         return enrollment
+    protected = cache(lambda: _protected_roots(enrollment, resolver))
+    decision = _evaluate_tool(tool, payload, enrollment, protected, policy, policy_timeout_seconds)
+    if record_writes and isinstance(enrollment, Enrolled) and not isinstance(decision, Deny):
+        def report_roots() -> list[Path]:
+            roots, unread = protected()
+            if unread:
+                raise ValueError(unread[0].reason)
+            return sorted(roots)
+
+        showrunner_guard_writes.capture(payload, enrollment.session_id, enrollment.staff_id, enrollment.claude_home,
+                                        report_roots)
+    return decision
+
+
+def _evaluate_tool(
+    tool: str, payload: dict[str, object], enrollment: Enrolled | UnusableEnrollment,
+    protected: Callable[[], tuple[set[Path], tuple[Unknown, ...]]], policy: Policy,
+    policy_timeout_seconds: float | ConfiguredBudget,
+) -> Decision:
     cwd: Path | Unknown = Unknown("target", "Agent does not need a working directory")
     if tool != "Agent":
         try:
@@ -1527,7 +1557,7 @@ def evaluate(
         except Exception as error:
             cwd = Unknown("target", str(error))
     try:
-        operations, unknowns = _scope(enrollment, _operations(tool, payload, cwd), resolver, cwd)
+        operations, unknowns = _scope(enrollment, _operations(tool, payload, cwd), protected, cwd)
     except Exception as error:
         reason = enrollment.reason if isinstance(enrollment, UnusableEnrollment) else str(error)
         return Unknown("target", reason)
@@ -1549,7 +1579,7 @@ def claude_front(
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
 ) -> Decision:
     return evaluate(raw, resolver=resolver, policy=policy, policy_timeout_seconds=policy_timeout_seconds,
-                    tools=CLAUDE_TOOLS)
+                    tools=CLAUDE_TOOLS, record_writes=True)
 
 
 def codex_front(
@@ -1559,7 +1589,25 @@ def codex_front(
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
 ) -> Decision:
     return evaluate(raw, resolver=resolver, policy=policy, policy_timeout_seconds=policy_timeout_seconds,
-                    tools=CODEX_TOOLS)
+                    tools=CODEX_TOOLS, record_writes=True)
+
+
+def post_tool_front(
+    raw: str, *, resolver: Resolver = resolve_production_paths, tools: frozenset[str] = CLAUDE_TOOLS,
+) -> int:
+    try:
+        payload = _object(cast(object, json.loads(raw)))
+        tool = payload.get("tool_name")
+        if isinstance(tool, str) and tool in tools:
+            enrollment = _enrollment(payload, resolver)
+            if isinstance(enrollment, Enrolled):
+                showrunner_guard_writes.compare(payload, enrollment.session_id, enrollment.staff_id,
+                                                enrollment.claude_home)
+            elif isinstance(enrollment, (Unknown, UnusableEnrollment)):
+                raise ValueError(enrollment.reason)
+    except Exception as error:
+        showrunner_guard_writes.report_fault(error)
+    return 0
 
 
 class HookDecision(TypedDict):
@@ -1582,16 +1630,19 @@ def emit(decision: Decision) -> None:
         print(json.dumps(response))
 
 
+GuardEvent = Literal["PreToolUse", "PostToolUse"]
+
+
 class ClaudeRegistration(TypedDict):
     settings: str
-    event: Literal["PreToolUse"]
+    event: GuardEvent
     matcher: str
     command: str
 
 
 class CodexRegistration(TypedDict):
     codex_home: str
-    event: Literal["PreToolUse"]
+    event: GuardEvent
     tool: str
     command: str
 
@@ -1611,14 +1662,15 @@ class RegisteredGuard:
     timeout: object
 
 
-def _registrations(path: Path, checkout: Path, script: str, arguments: tuple[str, ...] = ()) -> Iterable[RegisteredGuard]:
+def _registrations(path: Path, checkout: Path, event: GuardEvent, script: str,
+                   arguments: tuple[str, ...] = ()) -> Iterable[RegisteredGuard]:
     settings = _read_object(path)
     if settings.get("disableAllHooks") is True:
         return
     commands = _object(settings.get("hooks"))
     launcher = checkout / "scripts/lib/py"
     front = checkout / "scripts/hooks" / script
-    for value in _items(commands.get("PreToolUse")):
+    for value in _items(commands.get(event)):
         group = _object(value)
         matcher = group.get("matcher", "*")
         if not isinstance(matcher, str):
@@ -1657,58 +1709,64 @@ def _longer_timeout(timeout: object, policy_seconds: float) -> bool:
 
 
 def _claude_registrations(
-    settings: Path, checkout: Path, policy_seconds: float, problems: list[str],
+    settings: Path, checkout: Path, event: GuardEvent, seconds: float, problems: list[str],
 ) -> list[ClaudeRegistration]:
     covered: set[str] = set()
     entries: list[ClaudeRegistration] = []
-    for registration in _registrations(settings, checkout, "hook_dispatch.py", ("pre_tool_use",)):
+    argument = "pre_tool_use" if event == "PreToolUse" else "post_tool_use"
+    for registration in _registrations(settings, checkout, event, "hook_dispatch.py", (argument,)):
         tools = _matched_tools(registration.matcher, CLAUDE_TOOLS)
         if not tools:
             continue
         covered.update(tools)
-        if not _longer_timeout(registration.timeout, policy_seconds):
-            problems.append(f"{settings}: Claude guard timeout must exceed {policy_seconds:g} seconds "
+        if not _longer_timeout(registration.timeout, seconds):
+            problems.append(f"{settings}: Claude {event} guard timeout must exceed {seconds:g} seconds "
                             + f"for {', '.join(sorted(tools))}")
             continue
-        entries.append({"settings": str(settings), "event": "PreToolUse", "matcher": registration.matcher,
+        entries.append({"settings": str(settings), "event": event, "matcher": registration.matcher,
                         "command": registration.command})
     if missing := CLAUDE_TOOLS - covered:
-        problems.append(f"{settings}: missing Claude guard for {', '.join(sorted(missing))}")
+        problems.append(f"{settings}: missing Claude {event} guard for {', '.join(sorted(missing))}")
     return entries
 
 
 def _codex_registrations(
-    home: Path, checkout: Path, policy_seconds: float, problems: list[str],
+    home: Path, checkout: Path, budgets: Sequence[tuple[GuardEvent, float]], problems: list[str],
 ) -> list[CodexRegistration]:
     path = home / "hooks.json"
-    covered: set[str] = set()
-    registrations: list[tuple[str, str, int]] = []
+    registrations: list[tuple[GuardEvent, str, str, int]] = []
     entries: list[CodexRegistration] = []
-    for registration in _registrations(path, checkout, "pre-tool-use-showrunner-guard-codex.py"):
-        tools = _matched_tools(registration.matcher, CODEX_TOOLS)
-        if not tools:
-            continue
-        covered.update(tools)
-        timeout = registration.timeout
-        if not isinstance(timeout, int) or not _longer_timeout(timeout, policy_seconds):
-            problems.append(f"{path}: Codex guard timeout must exceed {policy_seconds:g} seconds "
-                            + f"for {', '.join(sorted(tools))}")
-            continue
-        registrations.append((registration.matcher, registration.command, timeout))
-        entries.extend({"codex_home": str(home), "event": "PreToolUse", "tool": tool, "command": registration.command}
-                       for tool in sorted(tools))
-    if missing := CODEX_TOOLS - covered:
-        problems.append(f"{path}: missing Codex guard for {', '.join(sorted(missing))}")
+    for event, seconds in budgets:
+        covered: set[str] = set()
+        prefix = "pre" if event == "PreToolUse" else "post"
+        for registration in _registrations(path, checkout, event, f"{prefix}-tool-use-showrunner-guard-codex.py"):
+            tools = _matched_tools(registration.matcher, CODEX_TOOLS)
+            if not tools:
+                continue
+            covered.update(tools)
+            timeout = registration.timeout
+            if not isinstance(timeout, int) or not _longer_timeout(timeout, seconds):
+                problems.append(f"{path}: Codex {event} guard timeout must exceed {seconds:g} seconds "
+                                + f"for {', '.join(sorted(tools))}")
+                continue
+            registrations.append((event, registration.matcher, registration.command, timeout))
+            entries.extend({"codex_home": str(home), "event": event, "tool": tool, "command": registration.command}
+                           for tool in sorted(tools))
+        if missing := CODEX_TOOLS - covered:
+            problems.append(f"{path}: missing Codex {event} guard for {', '.join(sorted(missing))}")
     if registrations:
         installer = vars(import_module("scripts.hooks.codex_hooks"))
-        check = cast(Callable[[Path, Sequence[tuple[str, str, int]]], list[str]], installer["check_showrunner_guard"])
+        check = cast(Callable[[Path, Sequence[tuple[GuardEvent, str, str, int]]], list[str]],
+                     installer["check_showrunner_guard"])
         problems.extend(check(home, registrations))
     return entries
 
 
 GUARD_FILES = (
     "scripts/hooks/showrunner_guard.py",
+    "scripts/hooks/showrunner_guard_writes.py",
     "scripts/hooks/pre-tool-use-showrunner-guard-codex.py",
+    "scripts/hooks/post-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/hook_dispatch.py",
     "config/showrunner_write_guard.conf",
 )
@@ -1747,24 +1805,29 @@ def record_ready(
     checkout = checkout.resolve()
     try:
         policy_seconds = policy_timeout()
+        report_seconds = showrunner_guard_writes.report_budget()
         revision = _main_revision(checkout)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"showrunner guard: record-ready: {error}", file=sys.stderr)
         return 1
     claude: list[ClaudeRegistration] = []
     codex: list[CodexRegistration] = []
+    budgets: tuple[tuple[GuardEvent, float], ...] = (
+        ("PreToolUse", policy_seconds + report_seconds), ("PostToolUse", report_seconds),
+    )
     problems: list[str] = []
     _check_guard_blobs(checkout, revision, problems)
     if not claude_settings or not codex_homes:
         problems.append("both Claude settings and Codex homes are required")
     for path in claude_settings:
         try:
-            claude.extend(_claude_registrations(path.absolute(), checkout, policy_seconds, problems))
+            for event, seconds in budgets:
+                claude.extend(_claude_registrations(path.absolute(), checkout, event, seconds, problems))
         except (OSError, RuntimeError, ValueError) as error:
             problems.append(str(error))
     for home in codex_homes:
         try:
-            codex.extend(_codex_registrations(home.absolute(), checkout, policy_seconds, problems))
+            codex.extend(_codex_registrations(home.absolute(), checkout, budgets, problems))
         except (OSError, RuntimeError, ValueError) as error:
             problems.append(str(error))
     if problems:
@@ -1790,6 +1853,10 @@ def _record_installed_guard() -> int:
     registrations = cast(tuple[object, ...], dispatcher["PRE_TOOL_USE"])
     if dispatcher["SHOWRUNNER_GUARD"] not in registrations:
         print("showrunner guard: record-ready: Claude dispatcher has no showrunner guard registration", file=sys.stderr)
+        return 1
+    post_registrations = cast(tuple[object, ...], dispatcher["POST_TOOL_USE"])
+    if dispatcher["SHOWRUNNER_GUARD_POST"] not in post_registrations:
+        print("showrunner guard: record-ready: Claude dispatcher has no PostToolUse guard registration", file=sys.stderr)
         return 1
     home = Path.home()
     checkout = home / ".claude"

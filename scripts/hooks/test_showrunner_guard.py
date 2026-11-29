@@ -21,6 +21,15 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
+CLAUDE_COMMANDS = {
+    event: f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/hook_dispatch.py" {argument}'
+    for event, argument in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"))
+}
+CODEX_COMMANDS = {
+    event: ('"$HOME/.claude/scripts/lib/py" '
+            + f'"$HOME/.claude/scripts/hooks/{prefix}-tool-use-showrunner-guard-codex.py"')
+    for event, prefix in (("PreToolUse", "pre"), ("PostToolUse", "post"))
+}
 AGENT_REASON = (
     "An enrolled showrunner may write only through the permitted paths and routes below. "
     "Refuse built-in `Agent` launches, including read-only launches. "
@@ -191,16 +200,17 @@ def policy(enrolled, operations):
         raise RuntimeError("fixture policy error")
     return {"decision": "allow"}
 
-if front in ("dispatch", "dispatch with refusal"):
+if front in ("dispatch", "dispatch with refusal", "dispatch post"):
     from scripts.hooks import hook_dispatch
     production_doc.LegacyProduction = guard.NotEnrolled
     production_doc.EnrolledPaths = guard.EnrolledPaths
     production_doc.resolve_production_paths = resolve
-    registrations = (hook_dispatch.SHOWRUNNER_GUARD,)
+    event = "post_tool_use" if front == "dispatch post" else "pre_tool_use"
+    registrations = (hook_dispatch.SHOWRUNNER_GUARD_POST if event == "post_tool_use" else hook_dispatch.SHOWRUNNER_GUARD,)
     if front == "dispatch with refusal":
         registrations += (hook_dispatch.HookSpec(str(Path.cwd() / "refusing_hook.py"), "Bash"),)
-    hook_dispatch.EVENTS["pre_tool_use"] = registrations
-    sys.argv = ["hook_dispatch.py", "pre_tool_use"]
+    hook_dispatch.EVENTS[event] = registrations
+    sys.argv = ["hook_dispatch.py", event]
     hook_dispatch.main()
 
 main = guard.main if front == "claude" else runpy.run_path(front)["main"]
@@ -238,6 +248,10 @@ def json_object(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise AssertionError(f"Expected a JSON object. Received {value!r}.")
     return cast(dict[str, object], value)
+
+
+def guard_group(matcher: str, command: str, timeout: int = 30) -> dict[str, object]:
+    return {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": timeout}]}
 
 
 class GuardFixture(unittest.TestCase):
@@ -714,20 +728,16 @@ class ShowrunnerGuardTests(GuardFixture):
             self.assertIn(AGENT_REASON, self.assert_deny(result))
 
 
-class GuardReadinessTests(GuardFixture):
+class GuardReadinessFixture(GuardFixture):
     def commit_fixture_main(self) -> str:
+        from scripts.hooks.showrunner_guard import GUARD_FILES
+
         self.create_main()
-        installed_files = (
-            "scripts/hooks/showrunner_guard.py",
-            "scripts/hooks/pre-tool-use-showrunner-guard-codex.py",
-            "scripts/hooks/hook_dispatch.py",
-            "config/showrunner_write_guard.conf",
-        )
-        for filename in installed_files:
+        for filename in GUARD_FILES:
             target = self.main / filename
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((ROOT / filename).read_bytes())
-        _ = self.git("add", "--", *installed_files)
+        _ = self.git("add", "--", *GUARD_FILES)
         _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                      "commit", "-m", "Install the fixture guard")
         launcher = self.main / "scripts/lib/py"
@@ -769,6 +779,8 @@ raise SystemExit(record_ready(checkout, (first_settings, second_settings), (firs
             *(str(path) for path in (self.main, destination, *settings, *codex_homes)),
         ])
 
+
+class GuardReadinessTests(GuardReadinessFixture):
     def test_record_ready_replaces_the_proof_only_with_all_registrations(self) -> None:
         revision = self.commit_fixture_main()
         settings = (self.main / "settings.json", self.home / ".claude-linked/settings.json")
@@ -778,15 +790,11 @@ raise SystemExit(record_ready(checkout, (first_settings, second_settings), (firs
         destination = self.home / ".local/state/showrunner/guard-ready.json"
         destination.parent.mkdir(parents=True)
         _ = destination.write_text('{"version":0}\n')
-        claude_command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/hook_dispatch.py" pre_tool_use'
-        codex_command = ('"$HOME/.claude/scripts/lib/py" '
-                         '"$HOME/.claude/scripts/hooks/pre-tool-use-showrunner-guard-codex.py"')
-        claude_registration = [{"matcher": CLAUDE_MATCHER, "hooks": [
-            {"type": "command", "command": claude_command, "timeout": 30}]}]
-        codex_registrations = [{"matcher": tool, "hooks": [{"type": "command", "command": codex_command, "timeout": 30}]}
-                               for tool in ("Bash", "apply_patch")]
-        _ = settings[0].write_text(json.dumps({"hooks": {"PreToolUse": claude_registration}}))
-        _ = (codex_homes[0] / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": codex_registrations}}))
+        _ = settings[0].write_text(json.dumps({"hooks": {
+            event: [guard_group(CLAUDE_MATCHER, command)] for event, command in CLAUDE_COMMANDS.items()}}))
+        _ = (codex_homes[0] / "hooks.json").write_text(json.dumps({"hooks": {
+            event: [guard_group(tool, command) for tool in ("Bash", "apply_patch")]
+            for event, command in CODEX_COMMANDS.items()}}))
         self.prepare_app_server()
         guard_path = "scripts/hooks/showrunner_guard.py"
         changed_path = "scripts/hooks/pre-tool-use-showrunner-guard-codex.py"
@@ -807,20 +815,17 @@ raise SystemExit(record_ready(checkout, (first_settings, second_settings), (firs
             with self.subTest(case=case):
                 claude_timeout = 2 if case == "short Claude timeout" else 30
                 codex_timeout = 2 if case == "short Codex timeout" else 30
-                claude_groups = [{"matcher": CLAUDE_MATCHER, "hooks": [
-                    {"type": "command", "command": claude_command, "timeout": claude_timeout}]}]
-                codex_groups = [
-                    {"matcher": tool, "hooks": [
-                        {"type": "command", "command": codex_command, "timeout": codex_timeout}]}
-                    for tool in ("Bash", "apply_patch")
-                ]
                 _ = settings[1].write_text(json.dumps({"hooks": {
-                    "PreToolUse": [] if case == "missing Claude" else claude_groups}}))
+                    event: [] if case == "missing Claude" and event == "PreToolUse" else
+                    [guard_group(CLAUDE_MATCHER, command, claude_timeout)]
+                    for event, command in CLAUDE_COMMANDS.items()}}))
                 _ = (codex_homes[1] / "hooks.json").write_text(json.dumps({"hooks": {
-                    "PreToolUse": codex_groups[:1] if case == "missing Codex" else codex_groups}}))
+                    event: [guard_group(tool, command, codex_timeout) for tool in (
+                        ("Bash",) if case == "missing Codex" and event == "PreToolUse" else ("Bash", "apply_patch"))]
+                    for event, command in CODEX_COMMANDS.items()}}))
                 self.trust_registrations(codex_homes[:1] if case == "untrusted Codex" else codex_homes)
                 if case == "disabled Codex":
-                    self.environment["STUB_DISABLED_COMMAND"] = codex_command
+                    self.environment["STUB_DISABLED_COMMAND"] = CODEX_COMMANDS["PostToolUse"]
                 if case == "main has no guard files":
                     _ = self.git("update-ref", "refs/heads/main", empty_revision, revision)
                 if case == "installed file differs":
@@ -847,13 +852,13 @@ raise SystemExit(record_ready(checkout, (first_settings, second_settings), (firs
                 recorded_at = datetime.fromisoformat(cast(str, proof["recorded_at"]))
                 self.assertEqual(recorded_at.utcoffset(), UTC.utcoffset(recorded_at))
                 self.assertCountEqual(cast(list[dict[str, str]], proof["claude"]), [{
-                    "settings": str(path), "event": "PreToolUse",
-                    "matcher": CLAUDE_MATCHER, "command": claude_command,
-                } for path in settings])
+                    "settings": str(path), "event": event, "matcher": CLAUDE_MATCHER, "command": command,
+                } for path in settings for event, command in CLAUDE_COMMANDS.items()])
                 codex = cast(list[dict[str, str]], proof["codex"])
-                self.assertCountEqual(codex, [{"codex_home": str(home), "event": "PreToolUse",
-                                               "tool": tool, "command": codex_command}
-                                              for home in codex_homes for tool in ("Bash", "apply_patch")])
+                self.assertCountEqual(codex, [{"codex_home": str(home), "event": event,
+                                               "tool": tool, "command": command}
+                                              for home in codex_homes for event, command in CODEX_COMMANDS.items()
+                                              for tool in ("Bash", "apply_patch")])
 
     def test_record_ready_discovers_installed_client_registrations(self) -> None:
         revision = self.commit_fixture_main()
@@ -869,16 +874,11 @@ raise SystemExit(record_ready(checkout, (first_settings, second_settings), (firs
 
         hooks = self.main / "scripts/hooks"
         guard = hooks / "showrunner_guard.py"
-        claude_command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/hook_dispatch.py" pre_tool_use'
-        codex_command = ('"$HOME/.claude/scripts/lib/py" '
-                         '"$HOME/.claude/scripts/hooks/pre-tool-use-showrunner-guard-codex.py"')
-        for folders, filename, matcher, command in (
-            (claude_dirs, "settings.json", CLAUDE_MATCHER, claude_command),
-            (codex_homes, "hooks.json", "Bash|apply_patch", codex_command),
+        for folders, filename, matcher, commands in (
+            (claude_dirs, "settings.json", CLAUDE_MATCHER, CLAUDE_COMMANDS),
+            (codex_homes, "hooks.json", "Bash|apply_patch", CODEX_COMMANDS),
         ):
-            registration = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [
-                {"type": "command", "command": command, "timeout": 30},
-            ]}]}}
+            registration = {"hooks": {event: [guard_group(matcher, command)] for event, command in commands.items()}}
             for folder in folders:
                 _ = (folder / filename).write_text(json.dumps(registration))
         self.prepare_app_server()
@@ -892,26 +892,32 @@ from scripts.hooks import hook_dispatch
 guard, registration = sys.argv[1:]
 spec = hook_dispatch.SHOWRUNNER_GUARD
 other_hooks = tuple(hook for hook in hook_dispatch.PRE_TOOL_USE if hook != spec)
-hook_dispatch.PRE_TOOL_USE = (*other_hooks, spec) if registration == "installed" else other_hooks
+hook_dispatch.PRE_TOOL_USE = other_hooks if registration == "missing pre" else (*other_hooks, spec)
+if registration != "missing post":
+    hook_dispatch.POST_TOOL_USE = (*hook_dispatch.POST_TOOL_USE, hook_dispatch.SHOWRUNNER_GUARD_POST)
 sys.argv = [guard, "record-ready"]
 runpy.run_path(guard, run_name="__main__")
 """
-        result = self.run_fixture(["-c", driver, str(guard), "missing"])
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Claude dispatcher has no showrunner guard registration", result.stderr)
-        self.assertEqual(destination.read_text(), '{"version":0}\n')
+        for registration, diagnostic in (
+            ("missing pre", "Claude dispatcher has no showrunner guard registration"),
+            ("missing post", "Claude dispatcher has no PostToolUse guard registration"),
+        ):
+            with self.subTest(registration=registration):
+                result = self.run_fixture(["-c", driver, str(guard), registration])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(destination.read_text(), '{"version":0}\n')
 
         result = self.run_fixture(["-c", driver, str(guard), "installed"])
         self.assertEqual(result.returncode, 0, result.stderr)
         proof = json_object(cast(object, json.loads(destination.read_text())))
         self.assertEqual(proof["revision"], revision)
         self.assertCountEqual(cast(list[dict[str, str]], proof["claude"]), [{
-            "settings": str(folder / "settings.json"), "event": "PreToolUse",
-            "matcher": CLAUDE_MATCHER, "command": claude_command,
-        } for folder in claude_dirs])
+            "settings": str(folder / "settings.json"), "event": event, "matcher": CLAUDE_MATCHER, "command": command,
+        } for folder in claude_dirs for event, command in CLAUDE_COMMANDS.items()])
         self.assertCountEqual(cast(list[dict[str, str]], proof["codex"]), [{
-            "codex_home": str(home), "event": "PreToolUse", "tool": tool, "command": codex_command,
-        } for home in codex_homes for tool in ("Bash", "apply_patch")])
+            "codex_home": str(home), "event": event, "tool": tool, "command": command,
+        } for home in codex_homes for event, command in CODEX_COMMANDS.items() for tool in ("Bash", "apply_patch")])
 
 
 if __name__ == "__main__":

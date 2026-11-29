@@ -98,6 +98,21 @@ SHOWRUNNER_GUARD = ShowrunnerGuardHook()
 
 
 @dataclass(frozen=True)
+class ShowrunnerGuardPostHook:
+    filename: str = "showrunner_guard_writes.py"
+    matcher: str = SHOWRUNNER_GUARD.matcher
+
+    @property
+    def timeout(self) -> float:
+        from scripts.hooks.showrunner_guard import post_hook_timeout
+
+        return post_hook_timeout()
+
+
+SHOWRUNNER_GUARD_POST = ShowrunnerGuardPostHook()
+
+
+@dataclass(frozen=True)
 class HookResult:
     filename: str
     exit_code: int
@@ -137,6 +152,7 @@ STOP = (
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
+SHOWRUNNER_GUARD_POST_PATH = (HOOKS / SHOWRUNNER_GUARD_POST.filename).resolve()
 
 
 class ToolEventPayload(TypedDict, total=False):
@@ -176,6 +192,11 @@ def _execute(path: Path) -> None:
     if path == COPY_POLICY_PATH:
         from scripts.copies.copy_guard import main as copy_policy_main
         copy_policy_main()
+        return
+    if path == SHOWRUNNER_GUARD_POST_PATH:
+        from scripts.hooks.showrunner_guard import post_tool_front
+
+        _ = post_tool_front(sys.stdin.read())
         return
     specification = importlib.util.spec_from_file_location("__main__", path)
     if specification is None or specification.loader is None:
@@ -375,8 +396,10 @@ def _merge_permissions(specifics: Sequence[dict[str, object]], merged: dict[str,
 def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult:
     """Combine script outcomes using the explicit policy in this module's docstring."""
     guard_reports = [
-        line for result in results if result.filename == SHOWRUNNER_GUARD.filename and result.exit_code == 0
-        for line in result.stderr.splitlines() if line.startswith("showrunner guard: unknown ")
+        line for result in results
+        if result.filename in (SHOWRUNNER_GUARD.filename, SHOWRUNNER_GUARD_POST.filename) and result.exit_code == 0
+        for line in result.stderr.splitlines()
+        if line.startswith(("showrunner guard: unknown ", "showrunner guard report: "))
     ]
     refusals = [result.stderr.rstrip("\n") for result in results if result.exit_code == 2]
     if refusals:

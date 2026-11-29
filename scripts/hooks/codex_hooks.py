@@ -101,6 +101,10 @@ class CodexHook:
             from scripts.hooks.showrunner_guard import hook_timeout
 
             return math.ceil(hook_timeout())
+        if self.name == "showrunner-guard-post":
+            from scripts.hooks.showrunner_guard import post_hook_timeout
+
+            return math.ceil(post_hook_timeout())
         return self._timeout
 
     def handler(self) -> dict[str, object]:
@@ -114,6 +118,10 @@ class CodexHook:
 SHOWRUNNER_GUARD = CodexHook(
     "showrunner-guard", PythonHookScript("pre-tool-use-showrunner-guard-codex.py"),
     "PreToolUse", matcher="Bash|apply_patch",
+)
+SHOWRUNNER_GUARD_POST = CodexHook(
+    "showrunner-guard-post", PythonHookScript("post-tool-use-showrunner-guard-codex.py"),
+    "PostToolUse", matcher="Bash|apply_patch",
 )
 
 
@@ -555,14 +563,11 @@ def _failure(entry: LocatedHook | MissingHook, listed: list[dict[str, object]]) 
     return f"{entry.hook.name}: hooks/list " + "; ".join(differences)
 
 
-def check_showrunner_guard(home: Path, registrations: Sequence[tuple[str, str, int]]) -> list[str]:
+def check_showrunner_guard(home: Path, registrations: Sequence[tuple[str, str, str, int]]) -> list[str]:
     """Check that Codex can run the registered showrunner guard handlers."""
     hooks: list[CodexHook] = []
-    for matcher, command, timeout in dict.fromkeys(registrations):
-        hook = CodexHook(f"showrunner guard ({matcher})", PythonHookScript("pre-tool-use-showrunner-guard-codex.py"),
-                         "PreToolUse", timeout, matcher)
-        hook.command = command
-        hooks.append(hook)
+    for event, matcher, command, timeout in dict.fromkeys(registrations):
+        hooks.append(CodexHook(f"showrunner guard {event} ({matcher})", command, event, timeout, matcher))
     path = str(home / "hooks.json")
     try:
         server = AppServer(_command_binary(), str(home))
