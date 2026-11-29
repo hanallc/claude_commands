@@ -466,7 +466,8 @@ class MergeGateFixture(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": str(git_config),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             "GATE_TEST_STATE": str(self.state),
-            "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1",
+            # Children reuse dataclass code from a private root, never the shared /var/tmp cache.
+            "CLAUDE_DATACLASS_CODE_ROOT": str(self.fixture_root.parent / "dataclass-code"),
             "GATE_FIXTURE_TMP": str(self.fixture_root.parent),
             "GATE_TEST_REPO": str(SCRIPT.parents[2]),
             "GATE_PYTHON": str(self.bin / "suite-python"),
