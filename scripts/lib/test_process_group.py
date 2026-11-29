@@ -244,6 +244,18 @@ class DescendantSignalTests(unittest.TestCase):
             self.assertEqual(child.wait(timeout=TEST_HANG_GUARD_SECS), 0)
             self.assertFalse(path.exists())
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux provides pidfds.")
+    def test_pidfd_cleanup_stops_a_survivor_after_the_leader_exits(self) -> None:
+        with (
+            subprocess.Popen(["sleep", "60"]) as leader,
+            subprocess.Popen(["sleep", "60"]) as survivor,
+        ):
+            with process_group.fixture_pidfd_cleanup((leader.pid, survivor.pid)):
+                leader.terminate()
+                self.assertEqual(leader.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGTERM)
+                self.assertIsNone(survivor.poll())
+            self.assertEqual(survivor.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
+
     def test_signals_a_grandchild_through_a_pidfd(self) -> None:
         if sys.platform != "linux":
             owner = os.getpid()

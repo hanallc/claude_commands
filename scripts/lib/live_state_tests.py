@@ -50,6 +50,7 @@ class Origin(Enum):
     PID = "positive fixture PID"
     POSITIVE_PID = "positive PID before direct-child proof"
     SELF_PID = "PID of the test process"
+    GROUP_NUMBER = "numeric process group without a retained handle"
     TARGET_STATE = "target claim state root"
     FORK_RESULT = "fork result before the parent-side check"
     CHILD_PID_PIPE = "fixture pipe that carries started child PIDs"
@@ -210,7 +211,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/direct/test_verify_token_renew.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a rejected renewal.", (
-        (329, "test_renew_requires_the_matching_holder_pid",
+        (331, "test_renew_requires_the_matching_holder_pid",
          'wrong = self.board(board, "renew", "same", "cargo", "--pid", str(os.getppid()), "--hold", "30")'),
     )),
     *kept_sites("scripts/direct/test_verify_tree_cancel_lint.py", Access.PROCESS, Effect.READ,
@@ -244,9 +245,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the status of a child that the process group fixture started.", (
-        (305, "test_a_finished_command_returns_at_once_and_leaves_no_child",
+        (317, "test_a_finished_command_returns_at_once_and_leaves_no_child",
          'state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,'),
-        (305, "test_a_timeout_stops_the_command_and_its_child",
+        (317, "test_a_timeout_stops_the_command_and_its_child",
          'state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,'),
     )),
     *kept_sites("scripts/lib/test_testing_folders.py", Access.TEMPORARY, Effect.READ,
@@ -434,7 +435,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the caller's parent PID to check the signal refusal.", (
-        (276, "test_refuses_the_callers_parent",
+        (288, "test_refuses_the_callers_parent",
          'parent = os.getppid()'),
     )),
     *kept_sites("scripts/mac_test/test_failed_probe_mark.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
@@ -463,7 +464,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/style/test_style_sync.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "On macOS, pause the verifier PID from the lint fixture report.", (
-        (1383, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
+        (1379, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
          'os.kill(verifier, signal.SIGSTOP)'),
     )),
     *kept_sites("scripts/lib/test_build_folders.py", Access.TEMPORARY, Effect.READ,
@@ -544,6 +545,7 @@ STATE_ROOT_ENV = {
     "design_roles.state_root": "DESIGN_ROLES_STATE", "astra_roles.state_root": "ASTRA_ROLES_STATE",
     "record_store.state_root": "SHOWRUNNER_STATE_DIR", "showrunner_state.state_root": "SHOWRUNNER_STATE_DIR",
 }
+ENVIRONMENT_PATH_NAMES = FIXTURE_ENV.keys() | TARGET_STATE_VARIABLES | set(STATE_ROOT_ENV.values())
 CANDIDATE = re.compile(
     r"/(?:build|home|etc|proc|sys/fs/cgroup)\b|\.local/state|\bstate_(?:home|root)\b|"
     + r"\b(?:HOME|TMPDIR|CONF_DIR|STAFF_FILE|XDG_STATE_HOME|BUILD_TARGETS_STATE_DIR|MAC_TEST_STATE_DIR|gettempdir|expanduser)\b|\.home\(|"
@@ -568,9 +570,20 @@ type Function = ast.FunctionDef | ast.AsyncFunctionDef
 type Origins = frozenset[Origin]
 type SetupStep = Function | str
 
+
+@final
+@dataclass(eq=False)
+class SavedPath(ast.expr):
+    """Keep the path facts from the time an environment saves a value."""
+
+    origins: Origins
+    token: str
+    private_parent: bool = False
+
+
 PROCESS_ORIGINS = frozenset({
     Origin.CHILD, Origin.PID, Origin.PIDFD, Origin.FORK_RESULT, Origin.PROCESS_REPORT, Origin.UNOWNED_PID,
-    Origin.POSITIVE_PID, Origin.SELF_PID,
+    Origin.POSITIVE_PID, Origin.SELF_PID, Origin.GROUP_NUMBER,
 })
 
 
@@ -801,7 +814,7 @@ class TestCaseScan:
             yield Finding(self.source.path, line, name, access, self.source.lines[line - 1].strip())
 
     def invoke(self, name: str, frame: Frame, arguments: tuple[ast.expr, ...] = (),
-               *, persist: bool = False) -> Origins:
+               *, persist: bool = False, deferred: bool = False) -> Origins:
         function = self.methods.get(name)
         if function is None or name in self.active:
             return frozenset()
@@ -816,10 +829,15 @@ class TestCaseScan:
             if default is not None:
                 local.bindings[parameter.arg] = default
         for parameter, argument in zip(parameters, arguments):
-            local.paths[parameter.arg] = self.value(argument, frame)
+            origins = self.value(argument, frame)
+            if deferred and Origin.PID in origins:
+                origins = (origins - {Origin.PID}) | {Origin.UNOWNED_PID}
+            local.paths[parameter.arg] = origins
             bound = frame.bindings.get(dotted(argument), argument)
             if isinstance(bound, ast.Constant):
                 local.bindings[parameter.arg] = bound
+            elif proves(origins, Origin.PRIVATE) and self.has_private_parent(argument, frame):
+                local.bindings[parameter.arg] = SavedPath(origins, self.path_token(argument, frame), private_parent=True)
             else:
                 _ = local.bindings.pop(parameter.arg, None)
         returned = self.block(function.body, local)
@@ -832,6 +850,8 @@ class TestCaseScan:
         return returned
 
     def value(self, node: ast.AST, frame: Frame) -> Origins:
+        if isinstance(node, SavedPath):
+            return node.origins
         if node in frame.values:
             return frame.values[node]
         if key := dotted(node):
@@ -865,7 +885,13 @@ class TestCaseScan:
                     frozenset({Origin.QUEUE_FIXTURE}), frozenset({Origin.ADMISSION_FIXTURE}),
                 }:
                     return frozenset({Origin.PRIVATE})
-                if node.attr in {"parent", "parents", "name", "directory"}:
+                if node.attr in {"parent", "parents"} and Origin.PRIVATE in owner:
+                    if node.attr == "parent" and self.has_private_parent(node.value, frame):
+                        return owner
+                    return owner - {Origin.PRIVATE}
+                if node.attr in {"parent", "parents"}:
+                    return owner
+                if node.attr in {"name", "directory"}:
                     return owner
         if isinstance(node, ast.Constant):
             return literal_origin(string(node))
@@ -992,6 +1018,8 @@ class TestCaseScan:
             return frozenset({Origin.FORK_RESULT})
         if target == "os.getpid":
             return frozenset({Origin.SELF_PID})
+        if target == "os.getpgid":
+            return frozenset({Origin.GROUP_NUMBER})
         if last in {"private_slice_name", "private_scope_name"} and last in self.methods:
             function = self.methods[last]
             statement = function.body[-1]
@@ -1036,6 +1064,26 @@ class TestCaseScan:
             return self.value(node.func.value, frame)
         return frozenset()
 
+    def has_private_parent(self, node: ast.expr, frame: Frame, seen: frozenset[str] = NO_BINDINGS,
+                           *, known_private: bool = False) -> bool:
+        if isinstance(node, SavedPath):
+            return node.private_parent
+        name = dotted(node)
+        if name in frame.bindings and name not in seen:
+            saved_private = known_private or proves(frame.paths.get(name, frozenset()), Origin.PRIVATE)
+            return self.has_private_parent(frame.bindings[name], frame, seen | {name}, known_private=saved_private)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            suffix = string(node.right)
+            return (bool(suffix) and not suffix.startswith("/") and ".." not in suffix.split("/")
+                    and posixpath.normpath(suffix) != "."
+                    and (known_private or proves(self.value(node.left, frame), Origin.PRIVATE)))
+        if isinstance(node, ast.Call):
+            if self.source.target(node.func) in {"Path", "pathlib.Path", "str"} and len(node.args) == 1:
+                return self.has_private_parent(node.args[0], frame, seen, known_private=known_private)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"resolve", "absolute"}:
+                return self.has_private_parent(node.func.value, frame, seen, known_private=known_private)
+        return False
+
     def environment_path(self, key: str, frame: Frame) -> Origins:
         if key in ENV_PATHS:
             return frozenset({Origin.PRIVATE if FIXTURE_ENV[key] in frame.isolation.covered else ENV_PATHS[key]})
@@ -1045,7 +1093,8 @@ class TestCaseScan:
         if isinstance(node, ast.Call):
             name = dotted(node.func).removeprefix("self.")
             function = self.methods.get(name)
-            if function is not None and not node.args and not node.keywords:
+            if (function is not None and not node.args and not node.keywords
+                    and isinstance(last := function.body[-1], ast.Return) and isinstance(last.value, ast.Dict)):
                 statements = tuple(ast.walk(function))
                 returns = [item.value for item in statements if isinstance(item, ast.Return)]
                 if len(returns) == 1 and isinstance(mapping := returns[0], ast.Dict):
@@ -1058,6 +1107,27 @@ class TestCaseScan:
                         for value in mapping.values
                     ]
                     return ast.Dict(keys=mapping.keys, values=values)
+        return node
+
+    def save_binding(self, node: ast.expr, frame: Frame) -> ast.expr:
+        if (bound := frame.bindings.get(dotted(node))) is not None:
+            return bound
+        mapping = self.environment_mapping(node)
+        if isinstance(mapping, ast.Dict):
+            values: list[ast.expr] = []
+            for key, value in zip(mapping.keys, mapping.values):
+                if key is None:
+                    value = self.save_binding(value, frame)
+                elif string(key) in ENVIRONMENT_PATH_NAMES and not isinstance(value, SavedPath):
+                    value = SavedPath(self.value(value, frame), self.path_token(value, frame))
+                values.append(value)
+            return ast.Dict(keys=mapping.keys, values=values)
+        if (isinstance(node, ast.Call) and node.args
+                and self.source.target(node.func) == "scripts.lint.memory_test_support.config_environment"
+                and not isinstance(node.args[0], SavedPath)):
+            directory = node.args[0]
+            saved = SavedPath(self.value(directory, frame), self.path_token(directory, frame))
+            return ast.Call(func=node.func, args=[saved, *node.args[1:]], keywords=node.keywords)
         return node
 
     def environment_value(self, node: ast.expr, name: str) -> ast.expr | None:
@@ -1074,6 +1144,8 @@ class TestCaseScan:
         return None
 
     def path_token(self, node: ast.expr, frame: Frame, seen: frozenset[str] = NO_BINDINGS) -> str:
+        if isinstance(node, SavedPath):
+            return node.token
         name = dotted(node)
         if name in frame.bindings and name not in seen:
             return self.path_token(frame.bindings[name], frame, seen | {name})
@@ -1342,8 +1414,17 @@ class TestCaseScan:
         if last == "signal_descendant" and target != "scripts.lib.process_group.signal_descendant":
             self.report(call.lineno, Access.SIGNAL)
         signal_api, signal_call = api, call
-        if last in {"addCleanup", "callback"} and args:
+        deferred = last in {"addCleanup", "callback"} and bool(args)
+        if deferred:
             signal_api = short_api(self.source.target(args[0]))
+            helper = dotted(args[0]).removeprefix("self.").removeprefix("cls.")
+            callback = self.methods.get(helper)
+            if callback is not None and any(
+                    self.value(argument, frame) & {Origin.GROUP_NUMBER, Origin.PID} for argument in args[1:]):
+                raw_signals = (SIGNAL_CALLS - {"signal.pidfd_send_signal"}) | {"process_group.send_process_group"}
+                if any(short_api(self.source.target(item.func)) in raw_signals
+                       for statement in callback.body for item in self.source.calls_in(statement)):
+                    _ = self.invoke(helper, frame.copy(), tuple(args[1:]), deferred=True)
             signal_call = ast.Call(func=args[0], args=args[1:], keywords=call.keywords)
         signal_name = signal_api.rpartition(".")[2]
         if signal_api in SIGNAL_CALLS or signal_name == "send_process_group":
@@ -1553,7 +1634,7 @@ class TestCaseScan:
                     keys: list[ast.expr | None] = [None] * (1 + len(call.args))
                     keys.extend(ast.Constant(item.arg) if item.arg else None for item in call.keywords)
                     values = [frame.bindings[binding], *call.args, *(item.value for item in call.keywords)]
-                    frame.bindings[binding] = ast.Dict(keys=keys, values=values)
+                    frame.bindings[binding] = self.save_binding(ast.Dict(keys=keys, values=values), frame)
             if isinstance(call.func, ast.Attribute):
                 receiver = dotted(call.func.value)
                 if call.func.attr == "wait" and proves(self.value(call.func.value, frame), Origin.CHILD):
@@ -1747,11 +1828,11 @@ class TestCaseScan:
                     if isinstance(target, ast.Subscript) and self.source.target(target.value) == "os.environ":
                         self.environment_override(string(target.slice), node.value, frame)
                     if name := dotted(target):
-                        frame.bindings[name] = frame.bindings.get(dotted(node.value), node.value)
+                        frame.bindings[name] = self.save_binding(node.value, frame)
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
                 frame.assign(node.target, self.expression(node.value, frame))
                 if name := dotted(node.target):
-                    frame.bindings[name] = node.value
+                    frame.bindings[name] = self.save_binding(node.value, frame)
             elif isinstance(node, ast.Return) and node.value is not None:
                 returns.update(self.expression(node.value, frame))
             else:

@@ -22,6 +22,7 @@ from typing import ClassVar, TextIO, cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.build_hold.owning_session import NoOwningSession
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.copies import copies
@@ -923,6 +924,42 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         self.assertEqual(copies.owned_remote_mirrors("second-owner"), [second])
         self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [first.path])
         self.assertEqual(json.loads((Path(second.path) / ".copy-record.json").read_text())["owner"], "second-owner")
+
+    def test_mac_adopts_a_wait_claim_after_leasing_its_mirror(self) -> None:
+        selected = self.mirror_record("selected-owner", self.mirror.parent / "slot-1")
+        unused = self.mirror_record("unused-owner", self.mirror.parent / "slot-2")
+        self.assertEqual(publish_mirror(selected), 0)
+        self.assertEqual(publish_mirror(unused), 0)
+        with self.admission() as (controller, config, request), copies.remote_lease(unused):
+            paths = mac_test.state_paths("mac")
+            session = NoOwningSession()
+            args = mac_test.CliArguments()
+            args.pid, args.target = os.getpid(), "mac"
+            args.repo_root, args.package = str(request.repo_root), request.package
+            args.settings = str(self.root / "target.conf")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(mac_test.command_claim_wait(args, paths, session=session), 0)
+            reserved, = claim_state.read_claims(paths)
+            identity = claim_state.claim_identity(reserved.record)
+            request = replace(request, admission=offload.MacClaimFromWait(args.pid, identity, session))
+            complete = controller.complete_claim
+
+            def adopt(arguments: Sequence[str], attempt: offload.LocalClaimAttempt) -> None:
+                self.assertEqual(arguments[arguments.index("--from-pid") + 1], str(args.pid))
+                with self.assertRaises(copies.BusyRemoteMirror), copies.remote_lease(selected):
+                    self.fail("Claim adoption must hold the selected mirror lease.")
+                complete(arguments, attempt)
+
+            with mock.patch.object(controller, "complete_claim", side_effect=adopt) as adoption:
+                result = offload.run_offload(controller, config, request, 0)
+            adoption.assert_called_once()
+            self.assertEqual(claim_state.read_claims(paths), ())
+        self.assertIsInstance(result, offload.PassedOnMac)
+        self.assertEqual(controller.attempt_evidence.slot, 1)
+        self.assertEqual(copies.owned_remote_mirrors("unused-owner"), [unused])
+        self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [selected.path])
+        self.assertEqual(json.loads((Path(unused.path) / ".copy-record.json").read_text())["owner"], unused.owner)
+        self.assertEqual(json.loads((Path(selected.path) / ".copy-record.json").read_text())["owner"], "new-owner")
 
     def test_refresh_keeps_the_owner_until_the_selected_run_starts(self) -> None:
         mirror = self.mirror_record()

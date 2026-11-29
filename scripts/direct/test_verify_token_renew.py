@@ -16,6 +16,7 @@ from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, v
 from scripts.direct import verify_lint_scope_test_support as lint_support
 from scripts.direct.test_verify_lint_scope import assert_clippy_calls
 from scripts.direct.verify_lint_cache_test_support import VerifyLintCacheFixture
+from scripts.lib.process_group import fixture_pidfd_cleanup
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -56,12 +57,13 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
             self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
             self.assertEqual((lock / "holder").read_text().strip(), "first")
         finally:
+            self.enterContext(fixture_pidfd_cleanup(self.live_group_processes(process.pid)))
+            self.started_groups.discard(process.pid)
             (self.root / "release").touch()
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-            self.started_groups.discard(process.pid)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertFalse(lock.exists())
-        # There must be no heartbeat left in the call's session after release.
+        # Check the call's session for a heartbeat after release.
         survivors = self.live_group_processes(process.pid)
         self.assertEqual(survivors, [], f"Live PIDs in the fixture session: {survivors}")
 

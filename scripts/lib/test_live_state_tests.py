@@ -159,6 +159,30 @@ class LiveStateTests(unittest.TestCase):
                 )
                 self.assertEqual(self.findings(guarded), [])
 
+    def test_saved_group_number_cannot_be_a_cleanup_argument(self) -> None:
+        source = """\
+import os, signal, subprocess
+from unittest import TestCase
+from scripts.lib.process_group import send_process_group
+def kill_group(group):
+    send_process_group(group, signal.SIGKILL)
+class Tests(TestCase):
+    def test_group(self):
+        leader = subprocess.Popen(command, start_new_session=True)
+        group = os.getpgid(leader.pid)
+        self.addCleanup(kill_group, group)
+        leader.wait()
+        self.assertFalse(group_running(group))
+"""
+        finding, = self.findings(source)
+        self.assertEqual((finding.line, finding.access), (5, check.Access.SIGNAL))
+        retained = source.replace(
+            "from scripts.lib.process_group import send_process_group",
+            "from scripts.lib.process_group import open_descendant_pidfd",
+        ).replace("send_process_group(group, signal.SIGKILL)", "signal.pidfd_send_signal(group, signal.SIGKILL)")
+        retained = retained.replace("group = os.getpgid(leader.pid)", "group = open_descendant_pidfd(leader.pid)")
+        self.assertEqual(self.findings(retained), [])
+
     def test_signal_descendant_checks_a_reported_pid(self) -> None:
         source = (
             "import os\n"
@@ -565,6 +589,32 @@ def test_proc():
                                  .replace("    Path('/proc').iterdir()\n    Path('/proc/1').is_dir()\n", ""))
         self.assertEqual(finding.access, check.Access.PROCESS)
 
+    def test_saved_environment_resolves_config_at_assignment(self) -> None:
+        source = """\
+import os, tempfile
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+from scripts.lib import conf
+class Tests(TestCase):
+    def environment(self):
+        return {"CONF_DIR": str(self.config)}
+    def test_config(self):
+        self.config = Path("/etc")
+        environment = self.environment()
+        self.config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, environment, clear=True):
+            conf.read("lint")
+"""
+        for assignment in ('environment = self.environment()', 'environment = {"CONF_DIR": str(self.config)}'):
+            with self.subTest(assignment=assignment):
+                fixture = source.replace('environment = self.environment()', assignment)
+                finding, = self.findings(fixture)
+                self.assertEqual(finding.access, check.Access.CONFIG)
+                private = fixture.replace('self.config = Path("/etc")',
+                                          'self.config = Path(self.enterContext(tempfile.TemporaryDirectory()))')
+                self.assertEqual(self.findings(private), [])
+
     def test_temp_parent_probe_requires_private_candidates_and_a_reset_cache(self) -> None:
         source = """\
 from pathlib import Path
@@ -580,9 +630,12 @@ def test_temp():
         self.assertEqual(self.findings(source), [])
         for changed in (source.replace("[missing]", "[missing, '/tmp']"),
                         source.replace("'tempdir'", "'unrelated'"),
-                        source.replace("'tempdir', None", "'tempdir', '/tmp'")):
+                        source.replace("'tempdir', None", "'tempdir', '/tmp'"),
+                        source.replace("Path(root) / 'missing'", "Path(root).parent"),
+                        source.replace("Path(root) / 'missing'", "Path(root).parents[0]")):
             finding, = self.findings(changed)
             self.assertEqual(finding.access, check.Access.TEMPORARY)
+        self.assertEqual(self.findings(source.replace("Path(root) / 'missing'", "(Path(root) / 'child').parent")), [])
 
     def test_repository_config_read_under_a_cast_context(self) -> None:
         source = """\

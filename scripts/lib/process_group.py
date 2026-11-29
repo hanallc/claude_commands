@@ -7,8 +7,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -79,6 +79,26 @@ def signal_descendant(pid: int, signum: int) -> None:
         signal.pidfd_send_signal(descriptor, signum)
     finally:
         os.close(descriptor)
+
+
+def _kill_fixture_pidfd(descriptor: int) -> None:
+    with suppress(ProcessLookupError):
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+
+
+@contextmanager
+def fixture_pidfd_cleanup(pids: Iterable[int]) -> Generator[None]:
+    """Stop the original fixture processes through Linux pidfds."""
+    with ExitStack() as cleanup:
+        if sys.platform == "linux":
+            for pid in pids:
+                try:
+                    descriptor = open_descendant_pidfd(pid)
+                except ProcessLookupError:
+                    continue
+                _ = cleanup.callback(os.close, descriptor)
+                _ = cleanup.callback(_kill_fixture_pidfd, descriptor)
+        yield
 
 
 @contextmanager
