@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+from pathlib import Path
+from select import select
 import signal
 import subprocess
+import sys
+import time
 import traceback
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from multiprocessing.context import ForkContext
 from multiprocessing.process import BaseProcess
@@ -153,3 +157,77 @@ class ForkChildren(AbstractContextManager["ForkChildren"]):
             for descriptor in passed:
                 self._close_descriptor(descriptor)
         return child
+
+
+def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment: Mapping[str, str], folder: Path, *,
+                timeout: float, combined_output: bool = False,
+                prepare: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a command main in a forked child in place of a new interpreter.
+
+    The child has its own pid, only the standard streams, the default signal handlers of a new
+    interpreter, and the given environment, folder and argv. Locks and process checks see a
+    separate process; the child does not import the modules again. With combined_output,
+    stderr goes to the stdout pipe, as with `stderr=subprocess.STDOUT`. At the deadline the
+    child gets SIGKILL and the call raises subprocess.TimeoutExpired, as `subprocess.run` does.
+    """
+    output_read, output_write = os.pipe()
+    errors_read, errors_write = os.pipe()
+    _ = sys.stdout.flush()
+    _ = sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code: int | None = 1
+        try:
+            _ = os.dup2(output_write, 1)
+            _ = os.dup2(output_write if combined_output else errors_write, 2)
+            os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+            # A new interpreter starts with the default handlers, not the handlers of the test runner.
+            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2):
+                if signal.getsignal(number) != signal.SIG_IGN:
+                    _ = signal.signal(number, signal.SIG_DFL)
+            if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+                _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+            sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+            sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
+            os.environ.clear()
+            os.environ.update(environment)
+            os.chdir(folder)
+            sys.argv = list(argv)
+            if prepare is not None:
+                prepare()
+            code = main()
+        except SystemExit as stop:
+            if isinstance(stop.code, int) or stop.code is None:
+                code = stop.code
+            else:
+                print(stop.code, file=sys.stderr)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            with suppress(OSError, ValueError):
+                _ = sys.stdout.flush()
+                _ = sys.stderr.flush()
+            os._exit(code or 0)
+    os.close(output_write)
+    os.close(errors_write)
+    read = {output_read: bytearray(), errors_read: bytearray()}
+    open_streams = set(read)
+    deadline = time.monotonic() + timeout
+    try:
+        while open_streams:
+            ready = select(list(open_streams), [], [], max(0.0, deadline - time.monotonic()))[0]
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+                raise subprocess.TimeoutExpired(list(argv), timeout)
+            for stream in ready:
+                block = os.read(stream, 65536)
+                read[stream] += block
+                if not block:
+                    open_streams.remove(stream)
+    finally:
+        for stream in read:
+            os.close(stream)
+        _, status = os.waitpid(pid, 0)
+    output, errors = (read[stream].decode().replace("\r\n", "\n").replace("\r", "\n")
+                      for stream in (output_read, errors_read))
+    return subprocess.CompletedProcess(list(argv), os.waitstatus_to_exitcode(status), output, errors)
