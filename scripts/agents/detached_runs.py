@@ -232,7 +232,20 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
             path.with_suffix(PENDING_STOP_SUFFIX).unlink(missing_ok=True)
         if _has_saved_cgroup(current):
             path.with_suffix(process_stop.RUN_SLICE_RECORD_SUFFIX).unlink(missing_ok=True)
+            if current["status"] == "running":
+                _release_run_slice(current)
     return fields
+
+
+def _release_run_slice(record: RunRecord) -> None:
+    """Stop the unit of the ended run slice. Every end path finishes its record in the writer."""
+    run_slice = record.get("command_slice")
+    if not process_stop.is_slice_identity(run_slice):
+        return
+    try:
+        process_stop.release_slice(run_slice)
+    except OSError as error:
+        print(f"detached_runs: {record['run_id']}: the run slice unit did not stop: {error}", file=sys.stderr)
 
 
 def _recover_staged_pane_stop(path: Path, record: RunRecord) -> RunRecord:
