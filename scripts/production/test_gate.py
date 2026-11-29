@@ -63,6 +63,16 @@ class GateModuleOwnerTests(unittest.TestCase):
                 self.assertEqual({name: environment[name] for name in admission_records.OWNER_VARIABLES
                                   if environment.get(name)}, owner)
 
+    def test_a_module_gets_private_roots_over_inherited_live_roots(self) -> None:
+        live = {"SHOWRUNNER_STATE_DIR": str(Path.home() / ".local/state/showrunner"),
+                "SESSION_TEMP_ROOT": "/session"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).absolute()
+            environment = gate.test_module_environment(root, {"PATH": os.defpath, **live})
+            self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
+            self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
+            self.assertFalse((root / "showrunner-state").exists())
+
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
