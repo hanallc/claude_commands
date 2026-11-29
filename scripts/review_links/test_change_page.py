@@ -1582,7 +1582,7 @@ class ChangePageTests(unittest.TestCase):
                 change_page.recover_review_messages(restarted)
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
             send.assert_called_once_with(recipient.id, change_page.SENDER, sent_message,
-                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt))
+                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt), urgent=True)
         self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertNotIn(native.reply_token, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertIsInstance(review_actions.prepare_submission_delivery(native, request.words, restarted),

@@ -1908,7 +1908,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                             f"session:{later_owner.current_session}", change_page.SENDER,
                             sent_message(delivery, case.status),
                             key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
-                            recipient_key=later_owner.id)
+                            recipient_key=later_owner.id, urgent=True)
                         self.assertEqual(register.call_count, 2)
                         if scenario == "transfer-two-reopen":
                             sources += (later_owner,)
@@ -2060,7 +2060,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                     send.assert_called_once_with(
                         f"session:{sent_to.current_session}", change_page.SENDER, sent_message(delivery, case.status),
                         key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
-                        recipient_key=sent_to.id)
+                        recipient_key=sent_to.id, urgent=True)
                     captures = 2 if later_owner is not None or scenario == "config-reopen" else 1
                     self.assertEqual(register.call_count, captures + len(original_images))
 
@@ -4544,6 +4544,8 @@ class ReviewLinksServerTests(unittest.TestCase):
         def deliver(recipient: str, _sender: str, _message: str, *options: str
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
             attempts.append((recipient, options[options.index("--key") + 1]))
+            # The notice of a Scheduled item that nate files passes the review hold at once.
+            self.assertIn("--urgent", options)
             if recipient == producer:
                 return send_result.UnconfirmedSendOutcome(), "The notice failed."
             return sent, ""
