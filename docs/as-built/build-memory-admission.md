@@ -333,6 +333,10 @@ Without a counter, Stage and Done show `—`.
 If a queue read fails, the page keeps the guest row from the last successful reading.
 `memory_feed.step_key` uses `mac-linux` and the consume time.
 The key stays the same when the queue confirms the attempt, so the tooltip stays open.
+A run that the queue assigned to a scaler target, such as `claude-aws`, shows in Running too.
+Its row has `scaler_run` with the target name and the state `running`.
+The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
+The tooltip shows `Runs on` and `Named targets`. Without a counter, Stage and Done show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
 The server puts the same version in the HTML. Nanosecond file times distinguish writes in the same second.
 At startup and on its timer, the page compares the HEAD version with its loaded version.
