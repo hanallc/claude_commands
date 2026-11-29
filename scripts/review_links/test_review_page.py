@@ -2694,14 +2694,17 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         with self.subTest(finding='F035'):
             self.assertNotIn(efficiency, snapshot.records)
-            self.assertIn(str(marks).encode(), snapshot.page)
+            self.assertNotIn(str(marks).encode(), snapshot.page)
         with self.subTest(finding='F040 Later times'):
             until = snapshot.records[key].times.later
             assert isinstance(until, datetime)
             self.assertIsNotNone(until.tzinfo)
             self.assertEqual(until.replace(tzinfo=None), datetime(2030, 12, 1, 12))
-            self.assertIn(str(later).encode(), snapshot.page)
+            self.assertNotIn(str(later).encode(), snapshot.page)
             self.assertNotIn(bad_key, snapshot.records)
+        notice = b'2 records could not load. Each owner team has a Bug.'
+        self.assertEqual(snapshot.page.count(notice), 1)
+        self.assertIn(b'data-retry-review-read>Retry</button>', snapshot.page)
 
     def test_snapshot_omits_the_path_of_a_skipped_change_from_the_page_and_index(self) -> None:
         path = self.fixture.review_list

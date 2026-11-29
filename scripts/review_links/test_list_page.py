@@ -4610,7 +4610,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             news = list_page.waiting_updates(console.NewsRequest(self.root))
         self.assertIn('<strong>Valid item</strong>', body)
         self.assertNotIn('<strong>Invalid item</strong>', body)
-        self.assertEqual(news, frozenset({f"{MORTY.id}/{good.id}/{NOW.isoformat()}"}))
+        notice = '1 record could not load. Its owner team has a Bug.'
+        self.assertEqual(body.count(f'<span>{notice}</span>'), 1)
+        self.assertNotIn(str(path), body)
+        report, = (item for item in the_list.records(MORTY.id)
+                   if item.title == "Review record could not load")
+        self.assertEqual(report.producer, MORTY.id)
+        self.assertEqual(news, frozenset({f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (good, report)}))
         self.assertEqual(len(errors.getvalue().splitlines()), 2)
 
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
@@ -11453,10 +11459,19 @@ async function openItem(number){
 }
 async function pressWithWords(number,words,count,press){
  openIfClosed(number);
- draft(number,words);
- press(detail(number));
- await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]
-  .some(status=>status.textContent.includes('The sender has not confirmed delivery.')),'Wait for the delivery status.');
+ const doc=frame.contentDocument;
+ let deliveryNotice=false;
+ // A refresh can remove the notice before the next test check.
+ const observer=new MutationObserver(()=>{
+  deliveryNotice ||= [...doc.querySelectorAll('[data-send-status],[data-hidden-action-status]')]
+   .some(status=>status.textContent.includes('The sender has not confirmed delivery.'));
+ });
+ observer.observe(doc.body,{childList:true,subtree:true});
+ try{
+  draft(number,words);
+  press(detail(number));
+  await until(()=>deliveryNotice,'Wait for the delivery status.');
+ }finally{observer.disconnect();}
  await until(()=>{openIfClosed(number);return retries(number).length===count;},'Show the pending retries.');
 }
 async function reloadAndRetry(number,expected){

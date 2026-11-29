@@ -2838,7 +2838,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + record_table.render_inline_detail()
                + SCHEDULE_TEMPLATES + '<script>const listSourceFailure='
                + json.dumps((page_frame.source_failure_text(1), page_frame.SOURCE_FAILURE_PLURAL))
-               + ';' + SCRIPT + '</script>')
+               + ';</script><script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
 
