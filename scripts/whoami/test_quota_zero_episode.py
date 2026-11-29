@@ -19,6 +19,7 @@ from unittest import mock
 from scripts.lib import conf, file_lock
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 
@@ -534,12 +535,16 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_paid_credits_with_a_blocked_other_workers_head_promise_only_the_queue(self) -> None:
         self.assert_queued_credits_wait_without_a_fallback_promise("codex3")
 
+    def spend_one_credit_per_minute(self, through: int) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        self.history([(minute, 6370 - minute) for minute in range(0, through + 1, 10)])
+
     def test_queued_workers_credit_forecast_promises_only_the_entry_and_moves_nothing(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex1")
         with mock.patch.object(quota_alert, "switch_to_claude", side_effect=AssertionError("queued forecast routed work")):
             _ = self.alert()
             self.phone.reset_mock()
-            self.history([(0, 6370), (30, 6340), (60, 6310)])
+            self.spend_one_credit_per_minute(60)
             _ = self.alert(self.now + timedelta(hours=1), balance="6310")
         forecast, = self.zero_pushes()
         self.assertEqual(forecast.id, "quota.codex_credits_forecast")
@@ -611,7 +616,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.swap.assert_not_called()
 
     def test_credit_forecast_retry_after_queue_removal_restores_the_never_queued_notice(self) -> None:
-        self.history([(0, 6370), (30, 6340), (60, 6310)])
+        self.spend_one_credit_per_minute(60)
         _ = self.alert()
         _ = self.alert(self.now + timedelta(hours=1), balance="6310")
         expected_push = self.zero_pushes()[-1]
@@ -1117,6 +1122,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         from scripts.notify.push_texts import catalog, render_entry
         from scripts.whoami import run_out
 
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         self.now = datetime(2026, 10, 14, 12, tzinfo=timezone.utc)
         owner_resets = {1: datetime(2026, 10, 20, 4, 58, tzinfo=timezone.utc),
                         2: datetime(2026, 10, 22, 11, tzinfo=timezone.utc)}
@@ -1164,10 +1170,9 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         observed_minutes = 20 if example.name == "unknown_use" else 60
                         numeric_balance = 6370 if source == 1 else 2114
                         _ = run_out.READINGS_LOG.write_text("".join(json.dumps({
-                            "account": f"codex{source}", "at": at.isoformat(), "remaining": 0, "credits": credits,
-                        }) + "\n" for at, credits in (
-                            (self.now - timedelta(minutes=observed_minutes), numeric_balance + used),
-                            (self.now, numeric_balance))))
+                            "account": f"codex{source}", "at": (self.now - timedelta(minutes=age)).isoformat(),
+                            "remaining": 0, "credits": numeric_balance + used * age / observed_minutes,
+                        }) + "\n" for age in range(observed_minutes, -1, -10)))
 
                         def scenario_readings(checked: datetime, **_ignored: object) -> quota_alert.CodexAlertPassReadings:
                             readings = base_readings(checked, selected=source, balance=None if unknown_balance else balance,
@@ -1485,7 +1490,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         _ = self.alert()
         self.phone.reset_mock()
         self.relay.reset_mock()
-        self.history([(0, 6370), (30, 6340), (60, 6310)])
+        self.spend_one_credit_per_minute(60)
         _ = self.alert(self.now + timedelta(minutes=58), balance="6310")
         self.phone.assert_not_called()
         self.relay.assert_not_called()
@@ -1498,7 +1503,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(push.message, f"6,310 credits left; they run out about {run_out:%a %H:%M}.")
         self.assertIn("Claude", push.values["destination"])
         self.assertEqual(self.relayed_texts(), [])
-        self.history([(0, 6370), (60, 6310), (90, 6280), (120, 6250)])
+        self.spend_one_credit_per_minute(120)
         _ = self.alert(self.now + timedelta(hours=2), balance="6250")
         _ = self.alert(self.now + timedelta(hours=2, minutes=2), balance="6250")
         self.assertEqual((len(self.zero_pushes()), self.relay.call_count), (1, 0))
@@ -1523,9 +1528,11 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(self.zero_pushes()[-1].message, "6,360 credits left; the run-out time is unknown.")
 
     def test_zero_forecast_uses_the_observed_half_hour_for_its_run_out_rate(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         _ = self.alert()
         self.phone.reset_mock()
-        self.history([(30, 120), (60, 90)])
+        # Skip the empty balance and the purchase in the first half hour.
+        self.history([(0, 0), (15, 0), (30, 120), (40, 110), (50, 100), (60, 90)])
         with mock.patch.dict(os.environ, {"USER_ZONE": "America/Phoenix"}):
             _ = self.alert(self.now + timedelta(hours=1), balance="90")
         run_out = self.now + timedelta(hours=2, minutes=30) - timedelta(hours=7)

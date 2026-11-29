@@ -21,7 +21,7 @@ This document describes the implementation and its constraints.
 | `scripts/accounts/login_sittings.py` | Weekly and safety reminders from stored Claude login end dates. |
 | `scripts/accounts/refusals.py` | Provider refusals and the freshness of usage readings. |
 | `scripts/accounts/moves.py` | Move outcomes, waits, assignment routing, and replay evidence. |
-| `scripts/accounts/unit_watchdog.py` | Recovery from pane launch records and fresh session liveness. |
+| `scripts/accounts/unit_watchdog.py` | Recovery on the units group account from fresh session liveness. |
 | `scripts/accounts/outage_alerts.py` | Durable alert claims for retained record-driven restart paths. |
 | `scripts/whoami/agent_accounts.py` | Account identity, Codex homes, worker selection, and credit policy. |
 | `scripts/whoami/note_file.py` | Numbered account notes and the shared notes-folder resolver. |
@@ -559,10 +559,13 @@ A session move's opening message selects only its [own worker children](shutdown
 ## Recovery and alert ownership
 
 The unit watchdog reads current names, parents, sessions, and folders from staff.
-It reads the account from the pane launch record and checks current process liveness.
+It restarts a unit on the account selected for the units group and checks current process liveness.
+A unit start that fails during a move starts its recovery at once, with no grace pass.
 It saves pending jobs before it starts detached recovery services.
 Each child resolves the current staff session before resume.
 The watchdog skips a member while an account move holds its row lock.
+A move stops no live unit when the current pane evidence cannot prove its later absence. The unit keeps running and the move reports the reason.
+A unit that stays down after a failed move start sends one alert.
 A queued recovery holds the same row lock through its liveness check and resume.
 Historical jobs remain keyed by session id.
 Account notes keep historical rows without using them as current counts.
@@ -698,9 +701,13 @@ The whole-window rate needs a reading at or before the lookback start and a newe
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
-An empty account with a current reading shows a dash and the tooltip **The weekly quota is used up.**
+For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
+The credit rate includes the balance from the usage store at its recorded time.
+A zero credit balance shows a dash and the tooltip **The paid credits are used up.**
+If the forecast uses weekly quota and that balance is zero, the tooltip says **The weekly quota is used up.**
 If the rate is missing, both cells show a dash with an explanation.
-If the quota lasts until the reset, **empty at** shows a dash with that explanation.
+If the forecast reaches or passes the weekly reset, **empty at** shows the date.
+The tooltip says which balance lasts until the reset.
 The page shows times in the user's time zone.
 The Claude expiry push still uses the whole-window rate.
 

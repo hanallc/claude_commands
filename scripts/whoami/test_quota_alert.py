@@ -41,6 +41,8 @@ from scripts.notify.user_action import NoActionRequired
 from scripts.whoami.quota_alert_test_support import Notes, REAL_RECIPIENTS, REAL_TELL_USER, REGISTRY as REGISTRY, running
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_stop import ProcessLifetime
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 
 setUpModule = support.setUpModule
 
@@ -296,6 +298,32 @@ class RecipientFailureTests(unittest.TestCase):
                 reply = subprocess.CompletedProcess([], code, f"{header}: fixture unavailable", "")
                 with self.subTest(header=header), mock.patch.object(subprocess, "run", return_value=reply):
                     self.assertEqual(quota_alert.tell_user(push), quota_alert.PushFailed(f"stdout: {reply.stdout}"))
+
+
+class CreditForecastTests(support.CodexZeroEpisodeFixture):
+    def test_credit_forecast_uses_the_same_gap_limit_as_the_page(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        now = self.now + timedelta(hours=1)
+        for minutes, expected in (
+            ((0, 60), "90 credits left; the run-out time is unknown."),
+            (range(0, 61, 10), f"90 credits left; they run out about {now + timedelta(minutes=90):%a %H:%M}."),
+        ):
+            with self.subTest(minutes=minutes):
+                quota_alert.STATE.unlink(missing_ok=True)
+                _ = self.alert()
+                self.phone.reset_mock()
+                self.history([(minute, 150 - minute) for minute in minutes])
+                _ = self.alert(now, balance="90")
+                forecast, = self.zero_pushes()
+                self.assertEqual(forecast.id, "quota.codex_credits_forecast")
+                self.assertEqual(forecast.message, expected)
+
+    def test_credit_forecast_reports_zero_balance_without_history(self) -> None:
+        _ = self.alert()
+        self.phone.reset_mock()
+        _ = self.alert(self.now + timedelta(hours=1), balance="0")
+        forecast, = self.zero_pushes()
+        self.assertEqual(forecast.message, "The paid credits are used up.")
 
 
 def write_settings(config: quota_alert.Config) -> None:

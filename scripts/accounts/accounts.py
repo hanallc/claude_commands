@@ -4429,7 +4429,7 @@ def _stored_usage(
     stale_codex = [status.home for status in codex
                    if status.login and (_is_stale(stored.get(usage_store.key("Codex", status.login)), now, account_config=account_config)
                        or _credit_reading(stored.get(usage_store.key("Codex", status.login),
-                           usage_store.StoredUsage()), now, account_config=account_config)[0] == "stale")]
+                           usage_store.StoredUsage()), now, account_config=account_config).in_use == "stale")]
     if stale or stale_codex:
         with ThreadPoolExecutor() as pool:
             reads: list[tuple[Future[agent_accounts.Report],
@@ -4679,6 +4679,7 @@ class StatusRow:
     # Filled only for local sessions, and only when the read uses include_models=True; a peer sends counts without names.
     named_sessions_by_role: dict[str, tuple[NamedSession, ...]] = field(default_factory=dict)
     stored_weekly_reset: datetime | NoResetKnown = field(default_factory=NoResetKnown)
+    credit_read_at: datetime | StatusUnavailable = field(default_factory=StatusUnavailable)
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -4855,7 +4856,7 @@ class AccountUsageRateInputs:
     now: datetime
     lookback: timedelta
     rows: Mapping[str, StatusRow]
-    histories: Mapping[str, list[run_out.Reading]]
+    history: run_out.AccountReadingHistory
     source_resets: Mapping[str, datetime]
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
 
@@ -4884,7 +4885,7 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
     resets.update({row.label: row.stored_weekly_reset for row in rows
                    if isinstance(row.stored_weekly_reset, datetime)})
     return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
-                                  {row.label: row for row in rows}, run_out.read_readings(run_out.READINGS_LOG),
+                                  {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
                                   resets, arrivals)
 
 
@@ -4919,7 +4920,7 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
     if row is None:
         return run_out.NoUsageRate()
     current, reset = weekly_rate_reading(row)
-    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.histories,
+    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.history.weekly,
                                    current_reset=reset, source_resets=inputs.source_resets, arrivals=inputs.arrivals[label])
 
 
@@ -4994,31 +4995,39 @@ def _reading_is_old(read_at: datetime, now: datetime, *, account_config: conf.Co
     return now - read_at > timedelta(minutes=account_config.whole("usage_stale_minutes"))
 
 
+@dataclass(frozen=True)
+class StoredCreditStatus:
+    in_use: str
+    balance: float | Literal["unlimited"] | StatusUnavailable
+    observed_at: datetime | StatusUnavailable = field(default_factory=StatusUnavailable)
+
+
 def _credit_reading(
     usage: usage_store.StoredUsage, now: datetime,
- *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> tuple[str, float | Literal["unlimited"] | StatusUnavailable]:
+ *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StoredCreditStatus:
     account_config = read_account_settings(account_config)
     credits = usage.get("credits")
     if credits is None:
-        return ("unavailable", StatusUnavailable("unavailable"))
+        return StoredCreditStatus("unavailable", StatusUnavailable("unavailable"))
     read_at = _stored_time(credits["at"])
     if read_at is None:
-        return ("unavailable", StatusUnavailable("unavailable"))
+        return StoredCreditStatus("unavailable", StatusUnavailable("unavailable"))
     if _reading_is_old(read_at, now, account_config=account_config):
-        return ("stale", StatusUnavailable(f"stale since {read_at:%Y-%m-%d %H:%M %Z}"))
+        return StoredCreditStatus("stale", StatusUnavailable(f"stale since {read_at:%Y-%m-%d %H:%M %Z}"))
     balance = credits["balance"]
     try:
         amount = math.inf if balance == "unlimited" else float(balance)
     except ValueError:
-        return ("unavailable", StatusUnavailable("unavailable"))
+        return StoredCreditStatus("unavailable", StatusUnavailable("unavailable"))
     if math.isnan(amount):
-        return ("unavailable", StatusUnavailable("unavailable"))
+        return StoredCreditStatus("unavailable", StatusUnavailable("unavailable"))
     left: float | Literal["unlimited"] = "unlimited" if math.isinf(amount) else amount
     windows = [window for window in (usage.get("five_hour"), usage.get("weekly")) if window is not None]
     current = [window for window in windows if _is_current(window, now)]
     if any(window["left"] <= 0 for window in current):
-        return ("yes" if amount > 0 else "no", left)
-    return ("no" if "weekly" in usage and len(current) == len(windows) else "unavailable", left)
+        return StoredCreditStatus("yes" if amount > 0 else "no", left, read_at)
+    in_use = "no" if "weekly" in usage and len(current) == len(windows) else "unavailable"
+    return StoredCreditStatus(in_use, left, read_at)
 
 
 def _status_row(
@@ -5030,9 +5039,8 @@ def _status_row(
     weekly: float | StatusUnavailable | WeeklyNotReadSince = StatusUnavailable()
     resets: datetime | StatusUnavailable = StatusUnavailable()
     stored_weekly_reset: datetime | NoResetKnown = NoResetKnown()
-    credits: float | Literal["unlimited"] | StatusUnavailable = StatusUnavailable()
+    credits = StoredCreditStatus(NO_VALUE, StatusUnavailable())
     read_at: datetime | StatusUnavailable = StatusUnavailable()
-    on_credits = NO_VALUE
     login = status.login if status.is_set_up and status.account_is_safe_to_inspect else ""
     if login:
         read_at = _read_at(usage) or StatusUnavailable()
@@ -5052,16 +5060,16 @@ def _status_row(
             if isinstance(read_at, datetime) and isinstance(stored_weekly_reset, datetime) and stored_weekly_reset <= now:
                 weekly = WeeklyNotReadSince(read_at, usage_store.weekly_read_skip(held))
             if tool == "codex":
-                on_credits, credits = _credit_reading(held, now, account_config=account_config)
+                credits = _credit_reading(held, now, account_config=account_config)
     return StatusRow(status.label, tool, status.folder, login, roles,
-        weekly, resets, credits, on_credits,
+        weekly, resets, credits.balance, credits.in_use,
         tool == "codex" and isinstance(agent_accounts.codex_credits_setting(status.label), agent_accounts.CreditsOn),
         read_at, usage_store.latest_read_outcome(usage or usage_store.StoredUsage()) if login
         else agent_accounts.UsageReadOutcome.OK,
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
         login_ends_at=agent_accounts.login_end_from_iso((usage or {}).get("login_ends_at"))
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
-        stored_weekly_reset=stored_weekly_reset)
+        stored_weekly_reset=stored_weekly_reset, credit_read_at=credits.observed_at)
 
 
 def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> tuple[str, ...]:
