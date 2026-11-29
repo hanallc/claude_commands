@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -365,6 +365,24 @@ class _Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+
+
+# Tests run in name order, so a test that closes an idle shared browser makes the next user start a new one.
+# load_tests runs these tests where the close starts no new browser. Each close stays, so peak memory stays.
+_RUNS_FIRST: set[str] = set()
+_RUNS_LAST: set[str] = set()
+
+
+def closes_idle_firefox[**P](test: Callable[P, None]) -> Callable[P, None]:
+    """Run the test first, before a test opens the shared Firefox that it closes."""
+    _RUNS_FIRST.add(test.__name__)
+    return test
+
+
+def closes_idle_chrome[**P](test: Callable[P, None]) -> Callable[P, None]:
+    """Run the test last, after the last test that uses the class Chrome that it closes."""
+    _RUNS_LAST.add(test.__name__)
+    return test
 
 
 class ListPageTests(unittest.TestCase):
@@ -1331,6 +1349,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 </script>'''
         self.browser_actions(markup, "", probe)
 
+    @closes_idle_chrome
     def test_new_item_opens_above_the_review_box_and_its_screenshot_shows_the_box(self) -> None:
         from scripts.review_links.test_page_frame import WINDOW_BROWSERS, WINDOW_PROBE, window_probe_results
 
@@ -1402,6 +1421,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                                                       list_page.PAGE_PATH, browser), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    @closes_idle_chrome
     def test_browser_linked_review_send_blocks_a_second_form(self) -> None:
         from scripts.review_links.test_page_frame import window_probe_results
 
@@ -1474,6 +1494,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    @closes_idle_chrome
     def test_browser_review_links_open_one_card_without_leaving_the_list(self) -> None:
         if self._chrome is not None:
             self._chrome.close()
@@ -4456,6 +4477,7 @@ window.fetch=async(_path,options={})=>{
                 self.assertTrue(state.get("scheduled_note", "").endswith(note))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    @closes_idle_firefox
     def test_browser_schedule_filters_repeat_menu_and_scopes(self) -> None:
         # Close idle Firefox before this Chrome test uses several renderers.
         if self._firefox is not None:
@@ -10163,6 +10185,7 @@ window.fetch=async(_path,options={})=>{
         assert_status_states(self, list_page.render(self.root / "reviews", include_counts=False).decode(), 15)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    @closes_idle_chrome
     def test_browser_sort_filters_hash_refresh_open_rows_and_phone_cards(self) -> None:
         if self._chrome is not None:
             self._chrome.close()
@@ -10737,6 +10760,18 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify([...failed,...er
                     finally:
                         server.shutdown()
                         thread.join(5)
+
+
+def _close_order(test: unittest.TestCase | unittest.TestSuite) -> int:
+    name = test.id().rpartition(".")[2] if isinstance(test, unittest.TestCase) else ""
+    return 0 if name in _RUNS_FIRST else 2 if name in _RUNS_LAST else 1
+
+
+def load_tests(_loader: unittest.TestLoader, tests: unittest.TestSuite, _pattern: str | None) -> unittest.TestSuite:
+    ordered = unittest.TestSuite()
+    for group in tests:
+        ordered.addTests(sorted(group if isinstance(group, unittest.TestSuite) else [group], key=_close_order))
+    return ordered
 
 
 if __name__ == '__main__':
