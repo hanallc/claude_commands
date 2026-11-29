@@ -17,6 +17,21 @@ def commit(checkout: Path, subject: str) -> None:
                            "commit", "--allow-empty", "-m", subject)
 
 
+def record(number: int, title: str, state: the_list.ItemState = the_list.ItemState.DONE) -> list_page.ListRecord:
+    return list_page.ListRecord(staff.StaffId("fixture"), Mock(spec=the_list.ListItem,
+        id=f"L{number}", number=number, title=title, state=state))
+
+
+def new_checkout(test: unittest.TestCase) -> tuple[Path, Path]:
+    folder = Path(test.enterContext(tempfile.TemporaryDirectory()))
+    checkout = folder / "checkout"
+    checkout.mkdir()
+    _ = version_notice.git(checkout, "init", "-b", "main")
+    commit(checkout, "Initial commit")
+    version_notice.start(folder, checkout)
+    return folder, checkout
+
+
 class VersionNoticeTests(unittest.TestCase):
     def test_scan_keeps_one_line_per_list_item_across_merged_commits(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -34,10 +49,7 @@ class VersionNoticeTests(unittest.TestCase):
         commit(checkout, "Update Review (List 499)")
         _ = git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                 "merge", "--no-ff", "feature", "-m", "Merge a console change")
-        keeper = staff.StaffId("fixture")
-        rows = [list_page.ListRecord(keeper, Mock(spec=the_list.ListItem,
-            id=f"L{number}", number=number, title=title)) for number, title in (
-                (493, "Open the shared overlay"), (499, "Show the List item number"))]
+        rows = [record(493, "Open the shared overlay"), record(499, "Show the List item number")]
         with patch.object(list_page, "records", return_value=rows) as records:
             version_notice.start(folder, checkout)
             version_notice.start(folder, checkout)
@@ -48,9 +60,8 @@ class VersionNoticeTests(unittest.TestCase):
                          {(493, "fixture/L493", "Open the shared overlay"),
                           (499, "fixture/L499", "Show the List item number")})
         commit(checkout, "Update the console tests")
-        with patch.object(list_page, "records") as records:
+        with patch.object(list_page, "records", return_value=rows):
             version_notice.start(folder, checkout)
-        records.assert_not_called()
         updated = version_notice.read(folder)
         self.assertNotEqual(updated.revision, notice.revision)
         self.assertEqual(updated.changes, notice.changes)
@@ -67,10 +78,10 @@ class VersionNoticeTests(unittest.TestCase):
         previous = version_notice.Notice("a" * 40, (kept, cleared))
         _ = (folder / version_notice.FILE).write_text(json.dumps(asdict(previous)), encoding="utf-8")
 
-        with patch.object(list_page, "records") as records:
+        rows = [record(493, kept.title), record(504, "Update the Studio filters", the_list.ItemState.WORKING)]
+        with patch.object(list_page, "records", return_value=rows):
             version_notice.start(folder, checkout)
 
-        records.assert_not_called()
         revision = git(checkout, "rev-parse", "--verify", "HEAD").strip()
         self.assertEqual(version_notice.read(folder), version_notice.Notice(revision, (kept,)))
 
@@ -95,8 +106,7 @@ class VersionNoticeTests(unittest.TestCase):
             return git(checkout, *arguments)
 
         change = version_notice.Change(504, "fixture/L504", "Update the Studio filters")
-        row = list_page.ListRecord(staff.StaffId("fixture"),
-            Mock(spec=the_list.ListItem, id="L504", number=change.number, title=change.title))
+        row = record(change.number, change.title)
         with patch.object(list_page, "records", return_value=[row]) as records:
             with patch.object(version_notice, "git", side_effect=fail_scan):
                 with self.assertRaises(subprocess.CalledProcessError) as raised:
@@ -115,4 +125,43 @@ class VersionNoticeTests(unittest.TestCase):
             version_notice.start(folder, folder)
         git.assert_called_once_with(folder, "rev-parse", "--verify", "HEAD")
         records.assert_not_called()
+        self.assertEqual(version_notice.read(folder), version_notice.Notice("a" * 40))
+
+    def test_an_unfinished_item_waits_and_shows_when_its_work_is_finished(self) -> None:
+        folder, checkout = new_checkout(self)
+        commit(checkout, "Start the Studio change (List 696)")
+        commit(checkout, "Close the old notice (List 670)")
+        working = [record(696, "Studio change", the_list.ItemState.WORKING),
+                   record(670, "Old notice", the_list.ItemState.CLOSED)]
+        with patch.object(list_page, "records", return_value=working):
+            version_notice.start(folder, checkout)
+        waiting = version_notice.read(folder)
+        self.assertEqual((waiting.changes, waiting.pending), ((), (696,)))
+        self.assertEqual(waiting.payload("t")["changes"], [])
+
+        commit(checkout, "Update the console tests")
+        delivered = [record(696, "Studio change", the_list.ItemState.DELIVERED)]
+        with patch.object(list_page, "records", return_value=delivered):
+            version_notice.start(folder, checkout)
+        shown = version_notice.read(folder)
+        self.assertEqual((shown.changes, shown.pending),
+                         ((version_notice.Change(696, "fixture/L696", "Studio change"),), ()))
+
+    def test_a_shown_line_whose_item_is_working_again_waits(self) -> None:
+        folder, checkout = new_checkout(self)
+        shown = version_notice.Change(626, "fixture/L626", "Mac mirror")
+        baseline = version_notice.read(folder).revision
+        _ = (folder / version_notice.FILE).write_text(
+            json.dumps(asdict(version_notice.Notice(baseline, (shown,)))), encoding="utf-8")
+        commit(checkout, "Update the console tests")
+        with patch.object(list_page, "records",
+                          return_value=[record(626, "Mac mirror", the_list.ItemState.WORKING)]):
+            version_notice.start(folder, checkout)
+        notice = version_notice.read(folder)
+        self.assertEqual((notice.changes, notice.pending), ((), (626,)))
+
+    def test_a_record_without_pending_reads_as_no_waiting_items(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / version_notice.FILE).write_text(
+            json.dumps({"revision": "a" * 40, "changes": []}), encoding="utf-8")
         self.assertEqual(version_notice.read(folder), version_notice.Notice("a" * 40))
