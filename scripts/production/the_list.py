@@ -4246,8 +4246,10 @@ def _record_keeper(morty: staff.StaffId | _NoActiveMorty, caller: staff.StaffId,
     return morty
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+@cache
+def _parser(prog: str) -> argparse.ArgumentParser:
+    """Build the command parser once for each program name. Parsing does not change it."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     confirm = commands.add_parser("confirm", help="confirm the current scheduled run")
     _ = confirm.add_argument("--id", required=True)
@@ -4310,6 +4312,11 @@ def main(argv: list[str] | None = None) -> int:
             _ = command.add_argument("--all", action="store_true")
             _ = command.add_argument("--include-parked", action="store_true")
             _ = command.add_argument("--latest-status", action="store_true", help="show the latest status column")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
     name = cast(str, args.command)
     if name in ("link", "unlink") and not cast(list[ReviewByShownId | ReviewByKey], args.reviews):
