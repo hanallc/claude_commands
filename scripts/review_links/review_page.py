@@ -1593,7 +1593,10 @@ column-gap:24px;row-gap:0;border:0;padding:0}
 REVIEW_CARD_SCRIPT = r'''
 const escapeText=value=>String(value).replace(/[&<>"']/g,letter=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[letter]));
 const colored=(name,markup)=>markup || escapeText(name);
-const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,entry.state,entry.filed];
+// The Age column sorts by age, so its down arrow puts the largest age first.
+// A record with no filed time sorts as the oldest, as before.
+const ageSortValue=filed=>filed ? -filed : 0;
+const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,entry.state,ageSortValue(entry.filed)];
 const detailId=key=>'review-detail-'+encodeURIComponent(key);
 function reviewAge(since,full=false){
  const minutes=Math.max(0,Math.floor((Date.now()-since)/60000));

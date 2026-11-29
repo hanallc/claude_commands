@@ -7633,6 +7633,33 @@ window.fetch=async(url,options)=>{
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_age_down_arrow_puts_the_largest_age_first(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        now = datetime.now(user_zone())
+        records = [replace(change, key=f'change-{days}', id=f'C{days}',
+                           times=replace(change.times, filed=now - timedelta(days=days))) for days in (2, 9, 5)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
+ try{
+  const ids=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.key);
+  const header=document.querySelector('[data-sort="5"]');
+  check(ids().length===3,'The three changes show.');
+  header.click();
+  check(header.textContent.endsWith('↑') && ids().join()==='change-2,change-5,change-9',
+   'The up arrow puts the smallest age first.');
+  header.click();
+  check(header.textContent.endsWith('↓') && header.parentElement.getAttribute('aria-sort')==='descending' &&
+   ids().join()==='change-9,change-5,change-2','The down arrow puts the largest age first.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
         self.check_card_motion(browser_markup(self.root), r"""
  document.querySelector('[data-sort="4"]').click();

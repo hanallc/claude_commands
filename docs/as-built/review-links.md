@@ -714,6 +714,8 @@ It shows that failure when the row or its details are hidden.
 It also confirms when a manual For you action completes.
 The next save attempt or reload clears this notice.
 Filter and sort changes apply at once.
+The Age column sorts by age: the down arrow puts the largest age first, and the up arrow the smallest age first.
+The page opens in the server order until the user selects a column.
 The reduced motion preference disables row animations.
 The shared `record-id` class keeps each ID and its expand arrow on one line.
 Each row becomes a card at phone width.
