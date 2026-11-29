@@ -100,6 +100,13 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         self.assertEqual(doc[doc.index("--verb") + 1], "doc")
         self.assertIn("extra", doc)
         self.assertIn("Mac only (Mac-only docs + Swift)", result.stderr)
+        # Each local step writes its record with the target folder its step context names.
+        records = (cast(dict[str, object], json.loads(line)) for path in (root / "buildlog").glob("*/*.jsonl")
+                   for line in path.read_text().splitlines())
+        steps = [record for record in records if record["kind"] == "step"]
+        self.assertEqual([row["step"] for row in steps], ["check", "mend", "fmt", "taplo", "clippy", "nextest", "nextest"])
+        self.assertEqual({row["call_id"] for row in steps}, {row["id"] for row in rows[:4]})
+        self.assertEqual({row["target_dir"] for row in steps}, {str(root / "target")})
         self.assert_removed()
 
     def test_comma_steps_keep_one_run_identity_in_a_numbered_copy(self) -> None:
