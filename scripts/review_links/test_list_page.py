@@ -7706,9 +7706,7 @@ window.fetch=(url,options)=>{
                       patch.object(list_page, "alert_showrunners", return_value=(OTHER,) if alerted else ()),
                       patch.object(change_page, "alert_delivery_failures", return_value=alerted) as alert):
                     first = list_page.deliver_with_outcome(delivery)
-                    expected = (change_page.FailedDelivery if scenario.startswith("owner failed")
-                                else change_page.DeliveryUnconfirmed)
-                    self.assertIsInstance(first, expected)
+                    self.assertIsInstance(first, change_page.FailedDelivery)
                     saved = the_list.load(MORTY.id, identity)
                     feedback = the_list.feedback_requests(saved)[fields["request"]]
                     self.assertEqual(feedback.state, "alerted" if alerted else "pending")
@@ -7970,7 +7968,7 @@ window.fetch=(url,options)=>{
         item = self.add("Remove this duplicate")
         fields = self.fields(item, "remove")
         delivery = list_page.submit(self.root / "reviews", urlencode(fields))
-        with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("offline")),
+        with (patch.object(change_page, "send_to_staff", return_value="pending"),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
             list_page.deliver(delivery)
         alert.assert_called_once()
@@ -11448,7 +11446,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         item = self.add("The item with four questions")
         cases = (("Already answered?", question_outcome()), ("Sent to the owner?", question_outcome()),
                  ("The owner refused?", question_outcome("refused", "The owner is offline.")),
-                 ("What happened?", (send_result.UnconfirmedSendOutcome(), "The response is missing.")))
+                 ("What happened?", question_outcome("retry", "Another sender owns the key.")))
         for words, outcome in cases:
             current = the_list.load(MORTY.id, item.id)
             delivery = list_page.submit(root, urlencode(self.fields(current, "question", words=words)), status)
@@ -14021,8 +14019,7 @@ const park=preset=>card=>{
         def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str) -> Literal["pending"] | None:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
-            pending_tries = tries if "Words for second Park." in message else int(
-                "Words for first Park." in message or recipient == OWNER.id)
+            pending_tries = tries if "Words for" in message or recipient == OWNER.id else 0
             return "pending" if attempts[delivery] <= pending_tries else None
 
         with (patch.object(serve, "ReviewLinksHandler", Probe),
@@ -14031,6 +14028,7 @@ const park=preset=>card=>{
               patch.object(review_link, "tailscale_ip", side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__),
               patch.object(go_ledger, "natedev_address", return_value=False),
               patch.object(list_page, "counts_strip", return_value=""),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
               patch.object(change_page, "send_to_staff", side_effect=send) as sender,
               started_review_server(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -14047,18 +14045,21 @@ const park=preset=>card=>{
         second_park = [call for call in sender.call_args_list if "Words for second Park." in cast(str, call.args[2])]
         first_go = [call for call in sender.call_args_list if "What: Run the first check.\n" in cast(str, call.args[2])]
         second_go = [call for call in sender.call_args_list if "What: Run the second check.\n" in cast(str, call.args[2])]
-        self.assertEqual([call.args[0] for call in first_park], [MORTY.id, MORTY.id])
+        self.assertEqual([call.args[0] for call in first_park], [MORTY.id] * (tries + 1))
         self.assertEqual([call.args[0] for call in second_park], [DWIGHT.id] * (tries + 1))
-        self.assertEqual(first_park[0], first_park[1])
+        self.assertEqual(first_park, [first_park[0]] * (tries + 1))
         self.assertEqual(second_park, [second_park[0]] * (tries + 1))
         self.assertNotEqual(first_park[0].kwargs["key"], second_park[0].kwargs["key"])
         for sends in (first_go, second_go):
-            self.assertEqual([call.args[0] for call in sends], [OWNER.id, MORTY.id, OWNER.id])
+            self.assertEqual([call.args[0] for call in sends], [OWNER.id, MORTY.id, *([OWNER.id] * tries)])
             self.assertEqual(sends[0], sends[-1])
             self.assertIn("Nate's words:\nProceed.", cast(str, sends[-1].args[2]))
         self.assertNotEqual(first_go[0].kwargs["key"], second_go[0].kwargs["key"])
         self.assertEqual(sender.call_args_list[-2:], [second_go[-1], first_go[-1]])
-        self.assertEqual(len(sender.call_args_list), tries + 10)
+        park_notices = [call for call in sender.call_args_list
+                        if call not in first_park + second_park + first_go + second_go]
+        self.assertEqual([call.args[0] for call in park_notices], [MORTY.id])
+        self.assertIn("parked", cast(str, park_notices[0].args[2]))
         park_log = the_list.load(MORTY.id, parked.id).log
         go_log = the_list.load(MORTY.id, asked.id).log
         self.assertEqual(sum(isinstance(change.what, the_list.FieldChange) and change.what.action == "Parked"
@@ -14952,26 +14953,26 @@ async function until(condition,message){
 
     def test_pending_park_notice_waits_for_confirmation_and_recovers(self) -> None:
         root = self.root / "reviews"
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         item = self.add("Check pending Park delivery")
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         request = self.fields(item, "park", until="delivered", words="Keep the full result.")
         submission = list_page.submit(root, urlencode(request))
         with patch.object(change_page, "send_to_staff", return_value="pending") as pending:
             outcome = list_page.deliver_with_outcome(submission)
-        self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
+        self.assertIsInstance(outcome, change_page.FailedDelivery)
         saved = the_list.load(MORTY.id, item.id)
         notices = the_list.feedback_requests(saved)
-        self.assertEqual(notices[request["request"]].state, "sent")
+        self.assertEqual(notices[request["request"]].state, "pending")
         self.assertEqual(notices[request["request"] + "-words"].state, "pending")
-        keeper_send, *words_sends = pending.call_args_list
+        keeper_send, *words_sends = [call for call in pending.call_args_list if call.kwargs.get("purpose") != "alert"]
         self.assertEqual(keeper_send.args[0], MORTY.id)
         self.assertTrue(all(attempt.args[0] == DWIGHT.id for attempt in words_sends))
         with (patch.object(change_page, "send_to_staff") as send,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated"))):
             list_page.recover_pending(root)
             list_page.recover_pending(root)
-        send.assert_called_once()
-        self.assertEqual(send.call_args, words_sends[-1])
+        self.assertCountEqual(send.call_args_list, [keeper_send, *words_sends])
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(the_list.feedback_requests(saved)[request["request"] + "-words"].state, "sent")
 
@@ -15005,6 +15006,7 @@ async function until(condition,message){
 
     def test_park_words_stay_retryable_when_the_keepers_send_is_pending(self) -> None:
         root = self.root / "reviews"
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         item = self.add("Park with notes")
         fields = self.fields(item, "park", until="delivered", words="Check the notes.")
         submission = list_page.submit(root, urlencode(fields))
@@ -15012,19 +15014,19 @@ async function until(condition,message){
         assert isinstance(delivery, list_page.ListFeedbackDelivery)
         self.assertEqual(delivery.request, fields["request"])
         with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
-              patch.object(change_page, "alert_delivery_failures") as alert):
-            self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.DeliveryUnconfirmed)
+              patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
+            self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.FailedDelivery)
             self.assertIsInstance(list_page.words_delivery_status(delivery), change_page.DeliveryUnconfirmed)
             list_page.recover_pending(root)
         self.assertEqual(pending.call_args_list, [pending.call_args, pending.call_args])
-        alert.assert_not_called()
+        self.assertEqual(alert.call_count, 2)
         self.assertEqual(pending.call_args.args[0], MORTY.id)
         self.assertIn("Nate's words:\nCheck the notes.", cast(str, pending.call_args.args[2]))
         saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[delivery.request].state, "sent")
+        self.assertEqual(the_list.feedback_requests(saved)[delivery.request].state, "pending")
         log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW,
                                  staff_names.StaffNames(staff.snapshot()), frozenset()).markup
-        self.assertIn("Feedback delivery unconfirmed to", log)
+        self.assertIn("Feedback for morty", without_role_colors(log))
         self.assertIn("Check the notes.", log)
         self.assertNotIn("Feedback sent to", log)
         _ = the_list.unpark(MORTY.id, item.id, source="morty")
@@ -15042,8 +15044,8 @@ async function until(condition,message){
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for action in ("park", "unpark", "read", "tell", "remove"):
             for box in ("", " \n "):
-                for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
-                                            ("offline", True), ("offline", False), ("uncertain", False)):
+                for transport, alert_ok in ((None, True), ("pending", True), ("pending", False),
+                                            ("offline", True), ("offline", False)):
                     with self.subTest(action=action, box=box, transport=transport, alert_ok=alert_ok):
                         state = the_list.ItemState.WAITING_FOR_NATE if action == "read" else the_list.ItemState.WORKING
                         item = self.add("Check the existing notice", state)
@@ -15053,15 +15055,15 @@ async function until(condition,message){
                         words = box + "Keep these words." + box if action == "tell" else box
                         fields = self.fields(item, action, until="delivered" if action == "park" else "", words=words)
                         submission = list_page.submit(root, urlencode(fields))
-                        error = (change_page.UnconfirmedSend("uncertain") if transport == "uncertain"
-                                 else OSError("offline") if transport == "offline" else None)
+                        error = OSError("offline") if transport == "offline" else None
+                        failed = transport is not None
                         with (patch.object(change_page, "send_to_staff",
                                            return_value=transport, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
-                        count = 3 if error is not None else 1
+                        count = 3 if failed else 1
                         self.assertEqual(send.call_count, count)
-                        self.assertEqual(alert.call_count, int(error is not None))
+                        self.assertEqual(alert.call_count, int(failed))
                         saved = the_list.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
                         recipient = DWIGHT.id if action in ("read", "tell") else MORTY.id
@@ -15070,7 +15072,7 @@ async function until(condition,message){
                         source = the_list.folder(MORTY.id) / f"{item.id}.md"
                         key = change_page.review_delivery_key(source, item.id, fields["request"])
                         self.assertTrue(all(attempt.kwargs["key"] == key for attempt in send.call_args_list))
-                        expected = "sent" if error is None else "alerted" if alert_ok else "pending"
+                        expected = "sent" if not failed else "alerted" if alert_ok else "pending"
                         self.assertEqual(notice.state, expected)
                         self.assertNotIn("Nate's words:", notice.words)
                         if action == "park":
@@ -15147,8 +15149,8 @@ async function until(condition,message){
         root = self.root / "reviews"
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for words in ("", " \n ", "Check the result."):
-            for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
-                                        ("offline", True), ("offline", False), ("uncertain", False)):
+            for transport, alert_ok in ((None, True), ("pending", True), ("pending", False),
+                                        ("offline", True), ("offline", False)):
                 with self.subTest(words=words, transport=transport, alert_ok=alert_ok):
                     item = self.add("Check the ask")
                     ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
@@ -15160,19 +15162,19 @@ async function until(condition,message){
                     if words:
                         fields["words"] = words
                     go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
-                    error = (change_page.UnconfirmedSend("uncertain") if transport == "uncertain"
-                             else OSError("offline") if transport == "offline" else None)
+                    error = OSError("offline") if transport == "offline" else None
+                    failed = transport is not None
                     with (patch.object(change_page, "send_to_staff",
                                        return_value=transport, side_effect=error) as send,
                           patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                         _ = list_page.deliver_go(root, go_id)
                     recipients = (OWNER.id, MORTY.id)
                     self.assertEqual([attempt.args[0] for attempt in send.call_args_list],
-                                     list(recipients) * (1 if error is None else 3))
-                    self.assertEqual(alert.call_count, int(error is not None))
+                                     list(recipients) * (3 if failed else 1))
+                    self.assertEqual(alert.call_count, len(recipients) if failed else 0)
                     entry = go_ledger.read(root, go_id)
-                    self.assertEqual(entry["sent"], dict.fromkeys(recipients, error is None))
-                    self.assertEqual(entry["reported"], dict.fromkeys(recipients, error is not None))
+                    self.assertEqual(entry["sent"], dict.fromkeys(recipients, not failed))
+                    self.assertEqual(entry["reported"], dict.fromkeys(recipients, failed and alert_ok))
                     self.assertTrue(all(cast(str, attempt.args[2]).partition("\n\nNate's words:\n")[2] == words.strip()
                                         for attempt in send.call_args_list))
                     source = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -15180,6 +15182,39 @@ async function until(condition,message){
                     self.assertTrue(all(attempt.kwargs["key"] == key for attempt in send.call_args_list))
                     closed, = the_list.load(MORTY.id, item.id).asks
                     self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
+
+    def test_go_reports_only_the_recipient_with_a_sent_alert(self) -> None:
+        root = self.root / "reviews"
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        item = self.add("Check the ask")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
+                               what="Run the check.", why="The check needs approval.",
+                               config=False, requester=MORTY.id, source="morty")
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+        fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page="/console/list.html")
+        go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+
+        def deliver() -> None:
+            self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.FailedDelivery)
+
+        with (patch.object(list_page, "alert_showrunners", return_value=(OTHER,)),
+              patch.object(change_page, "send_to_staff", side_effect=[
+                  "pending", OSError("Offline."), "pending", None,
+                  OSError("Still offline."), None, None]) as send):
+            deliver()
+            first = go_ledger.read(root, go_id)
+            self.assertEqual(first["sent"], {OWNER.id: False, MORTY.id: False})
+            self.assertEqual(first["reported"], {OWNER.id: False, MORTY.id: True})
+            deliver()
+        last = go_ledger.read(root, go_id)
+        self.assertEqual(last["sent"], {OWNER.id: False, MORTY.id: True})
+        self.assertEqual(last["reported"], {OWNER.id: True, MORTY.id: True})
+        alerts = [call for call in send.call_args_list if call.kwargs.get("purpose") == "alert"]
+        self.assertEqual(len(alerts), 3)
+        self.assertEqual(alerts[0].kwargs["key"], alerts[-1].kwargs["key"])
+        reported = [entry.what.recipient for entry in the_list.load(MORTY.id, item.id).log
+                    if isinstance(entry.what, the_list.GoNotDelivered)]
+        self.assertEqual(reported, [MORTY.id, OWNER.id])
 
     def test_signed_actions_use_the_keeper_of_each_visible_item(self) -> None:
         root = self.root / "reviews"
@@ -15322,8 +15357,9 @@ async function until(condition,message){
         for header in reports:
             with (self.subTest(outcome=header.outcome, detail=header.detail),
                   patch.object(unrouted_alert, "message_outcome",
-                               return_value=(send_result.ConfirmedSendOutcome(header), header.detail))):
-                self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.DeliveryUnconfirmed)
+                               return_value=(send_result.ConfirmedSendOutcome(header), header.detail)),
+                  patch.object(list_page, "alert_showrunners", return_value=())):
+                self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
                 saved = the_list.load(MORTY.id, item.id)
                 self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].state, "pending")
                 state = list_page.action_state(MORTY.id, saved)
@@ -15358,7 +15394,7 @@ async function until(condition,message){
             list_page.deliver(delivery)
 
         def chips() -> tuple[str, str]:
-            page = list_page.render(root, include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+            page = list_page.render(root, include_counts=False).decode()
             self.assertIn('data-state="Paused"', page)
             answering = re.search(r'id="filter-show-producer-answering"[^>]*data-filter-count="(\d+)"', page)
             blocked = re.search(r'id="filter-show-blocked"[^>]*data-filter-count="(\d+)"', page)
@@ -15380,12 +15416,12 @@ async function until(condition,message){
         _ = self.studio_avatars(MORTY.id)
         root = self.root / "reviews"
         item = self.add("Check this task", the_list.ItemState.PAUSED, number=1)
-        initial = list_page.render(root, include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+        initial = list_page.render(root, include_counts=False).decode()
         delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Check the result.")))
         with patch.object(change_page, "send_to_staff", return_value=None):
             list_page.deliver(delivery)
         result = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
-        fresh = list_page.render(root, include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+        fresh = list_page.render(root, include_counts=False).decode()
         steps = r"""
  const chip=name=>document.getElementById('filter-show-'+name);
  const checkCounts=()=>chip('blocked').dataset.filterCount==='0' &&
@@ -15690,7 +15726,7 @@ async function until(condition,message){
         setup = '''<script>
 window.fetch=async(_path,options={})=>{
  if(options.method!=='POST') throw new Error('Fixture refresh refused');
- return {headers:new Headers(),ok:true,json:async()=>({unread:'UNREAD'})};
+ return {headers:new Headers(),ok:true,json:async()=>({unread:'UNREAD',tell_delivered:true})};
 };
 </script>'''
         probe = '''<script>
@@ -15802,7 +15838,7 @@ window.fetch=async(_path,options={})=>{
   'With Undo off, Mark read sends directly and Tell requests a hold.');
  check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
   'Tell uses the request and token for dwight.');
- finishPost({unread:'false'});await flush();
+ finishPost({unread:'false',tell_delivered:true});await flush();
  check(current.querySelector('[data-send-status]').textContent==='sent to dwight',
   'The success message names dwight.');
 '''
@@ -15823,7 +15859,7 @@ window.fetch=async(_path,options={})=>{
        'The refreshed form keeps the server label for the signed Tell retry.');
  const second=submit('tell',current);
  check(second.id===first.id && second.token===first.token,'Tell keeps its original signed route.');
- finishPost({unread:'false'});await flush();
+ finishPost({unread:'false',tell_delivered:true});await flush();
 '''
         refresh_markup = json.dumps(refreshed).replace('</', '<\\/')
         self.browser_action_sequence(retry.replace('REFRESHED', refresh_markup), add_item=False,
@@ -15844,7 +15880,7 @@ window.fetch=async(_path,options={})=>{
         self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id)),
                          {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
-        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == MORTY.id:
                 raise RuntimeError("fixture offline")

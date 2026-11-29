@@ -28,7 +28,7 @@ from scripts.lib import atomic_file, conf, main_publish
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list, unrouted_alert
+from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
 
 SOURCE = "nate via /new_item"
@@ -716,14 +716,15 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
 def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str) -> bool:
     message = _assignment_message(notice, identity)
     try:
-        outcome, error = unrouted_alert.message_outcome(
-            notice.recipient, "morty", message, "--recipient-kind", notice.role,
-            *change_page.review_send_options(key, notice.recipient))
+        outcome, error = change_page.console_words_outcome(
+            notice.recipient, "morty", message, key, notice.recipient, "--recipient-kind", notice.role)
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:
-        if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
-                "sent", "kept", "queued", "skipped"}:
+        if isinstance(outcome, change_page.UnprovedDelivery):
+            error = outcome.reason
+        elif isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
+                "sent", "queued", "skipped"}:
             return True
     print(f"new_item: {identity} notice to {notice.recipient}: {error}", file=sys.stderr)
     return False

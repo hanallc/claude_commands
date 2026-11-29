@@ -2732,7 +2732,8 @@ function installCardTransport(view){
         registration = re.search(r"^registration: (.+)$", text, re.MULTILINE)
         assert registration is not None
         fields = cast(dict[str, object], json.loads(registration[1]))
-        fields["review_submission"] = {"images": [], "reply_token_sha256": "bad hash"}
+        details = new_item_dialog.ReviewSubmission("fixture", "b" * 64, new_item_dialog.NoEvidence(), ())
+        fields["review_submission"] = {**new_item_dialog.stored_submission(details), "reply_token_sha256": "bad hash"}
         _ = path.write_text(text[:registration.start(1)] + json.dumps(fields) + text[registration.end(1):])
 
         with self.assertLogs(review_items.__name__, level="WARNING") as logged:
@@ -8138,7 +8139,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                         raise OSError('fixture delivery completion failed')
                     write(target, content, mode=mode)
 
-                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "") -> None:
+                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "",
+                                    **_options: str) -> None:
                     nonlocal original_sends
                     if message == original_message:
                         original_sends += 1

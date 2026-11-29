@@ -2154,11 +2154,15 @@ A dated park stays active until its time, Unpark, or Close.
 The shared item writer saves the action and its pending notice in one locked write.
 The notice tells its recipient which action nate completed.
 A Go next-step notice names the item's producer as its recipient.
+The Go ledger marks each failed recipient as reported after the sender confirms its alert.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
-Tell, Ask question, answers, and Go use the urgent send route to pass a session's review hold.
-A kept message and a repeat skip without delivery proof leave delivery unconfirmed.
+Console words use the urgent send route, so they pass a session's review hold.
+A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
+A question send that stays unconfirmed retries later.
+Any other send that stays unconfirmed after the last try is a failure that alerts.
+A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
 Remove hides the item at once and closes it when the save succeeds.

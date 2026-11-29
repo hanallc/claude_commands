@@ -848,6 +848,10 @@ def read_submission(value: object) -> ReviewSubmission:
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
+    if "reply_token_sha256" in row:
+        digest = row["reply_token_sha256"]
+        if not isinstance(digest, str) or not reply_tokens.valid_hash(digest):
+            raise SubmissionError("Invalid reply token hash.")
     revision = row.get("reply_wait_revision", reply_proofs.INITIAL_REPLY_WAIT)
     if not isinstance(revision, str):
         raise SubmissionError("Invalid reply wait revision.")

@@ -2801,6 +2801,9 @@ window.fetch = (path, options) => {
         with self.assertRaises(record_store.SubmissionError):
             new_item_dialog.require_reply_token(restored, token)
         new_item_dialog.require_reply_token(restored.with_reply_proof(proof), token)
+        for invalid in ("bad hash", None):
+            with self.subTest(hash=invalid), self.assertRaisesRegex(record_store.SubmissionError, "Invalid reply token hash"):
+                _ = new_item_dialog.read_submission({**fields, "reply_token_sha256": invalid})
 
     def test_legacy_reply_token_has_the_same_digest_as_the_stored_proof(self) -> None:
         token = reply_tokens.RawReplyToken("a" * 43)

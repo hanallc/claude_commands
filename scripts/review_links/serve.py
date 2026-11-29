@@ -3753,7 +3753,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         pending = not isinstance(delivery, change_page.NoMessageDelivery)
         repair_feedback = action == the_list.ReportVerdict.NOT_FIXED
         has_words = isinstance(submission, list_page.ListActionWithWords)
-        state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved", "clear-top": "saved",
+        state = "saved" if repair_feedback else {"read": "read", "tell": "saved", "question": "saved", "top": "saved", "clear-top": "saved",
                  list_page.ListTagAction.ADD: "saved", list_page.ListTagAction.REMOVE: "saved"}.get(action, "sent")
         reply = {"state": state, "delivery_pending": pending, **saved_fields}
         if action == "read":
@@ -3771,8 +3771,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if action not in ("read", "question"):
                 reply.update(held_delivery_result(outcome, not pending))
             if action == "tell" and isinstance(delivery, list_page.ListFeedbackDelivery):
-                if not isinstance(outcome, change_page.DeliveryConfirmed):
-                    reply["state"] = "saved"
+                if isinstance(outcome, change_page.DeliveryConfirmed):
+                    reply["state"] = "sent"
                 try:
                     with server.list_store_access(), server.staff_read_scope():
                         item = list_page.saved_action_state(delivery.keeper, delivery.identity, status=server.delivery_status)

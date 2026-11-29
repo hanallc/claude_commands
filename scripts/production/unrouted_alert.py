@@ -33,8 +33,11 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str
     """Return the confirmed transport result and its diagnostic."""
     result = subprocess.run(session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *options),
                             capture_output=True, text=True, check=False)
-    return (send_result.send_outcome(result.returncode, result.stdout),
-            (result.stderr or result.stdout).strip() or "message delivery failed")
+    error = (result.stderr or result.stdout).strip() or "message delivery failed"
+    if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
+        # send.py refuses a usage or roster fault on stderr alone, before transport.
+        return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", error, "")), error
+    return send_result.send_outcome(result.returncode, result.stdout), error
 
 
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,

@@ -222,7 +222,7 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
         return ListChip.SCHEDULED
     if state == the_list.ItemState.REPAIRED:
         return ListChip.NEEDS_ME
-    if question_item and not parked:
+    if question_item and not parked and not tell_delivered:
         if state is the_list.ItemState.WAITING_FOR_NATE:
             return ListChip.QUESTIONS
         if state is the_list.ItemState.WORKING:
@@ -997,7 +997,7 @@ class TellDelivery(NamedTuple):
 
     @property
     def delivered(self) -> bool:
-        return self.feedback.state == "sent"
+        return self.feedback.state == "sent" and not self.feedback.action_words_unconfirmed
 
     def note(self, keeper: staff.StaffId, names: staff_names.StaffNames, today: datetime) -> str:
         identity = self.feedback.recipient_id(keeper)
@@ -2431,19 +2431,10 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, the_list.PriorityWordsRequest)
                else change_page.review_delivery_key(source, item.id, feedback.request))
         recipients = feedback.recipient_ids(delivery.keeper)
-        repair = feedback.action is the_list.ReportVerdict.NOT_FIXED
         attempted = True
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
-        pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
-                                                 tries, settings.number("delivery_pause_seconds"), key=key,
-                                                 confirm=repair or separate_words or feedback.studio_save_notice,
-                                                 pending_recipients=pending_recipients if feedback.carries_action_words else None)
-        if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
-            if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
-                outcome = change_page.FailedDelivery(
-                    feedback.request, source, item.id, "The owner did not receive the Studio notice.")
-            return feedback
+                                                 tries, settings.number("delivery_pause_seconds"), key=key)
         if isinstance(delivery, review_actions.StudioNoticeDelivery):
             row = f"{item.id}/Studio/{feedback.request}"
             page = change_page.ReviewPage(source, source.parent, (row,), "")
@@ -2465,9 +2456,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 with status.locked():
                     status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
         if not failures:
-            if not pending_recipients:
-                outcome = change_page.DeliveryConfirmed()
-            return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=bool(pending_recipients))
+            outcome = change_page.DeliveryConfirmed()
+            return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
         if feedback.state == "sent":
             return feedback
@@ -2628,11 +2618,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     notice = the_list.feedback_requests(item).get(next_step)
     producer = None if notice is None else notice.recipient_id(keeper)
     with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
-    pending_words: set[staff.StaffId] = set()
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        return change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
-                                             pending_recipients=pending_words if entry.get("feedback") else None)
+        return change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key)
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
     failures = send_go(plain, message)
@@ -2650,7 +2638,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
             _ = send(item, notice)
         else:
             the_list.deliver_feedback(keeper, item.id, next_step, send)
-    go_ledger.mark_sent(ledger, go_id, sent, pending_words)
+    go_ledger.mark_sent(ledger, go_id, sent, set())
     if pending and with_next_step is not None and with_next_step not in entry["sent"]:
         deliver(ListFeedbackDelivery(keeper, item.id, next_step))
     # Report each failed recipient to nate once per Go; a resend at a later start reports nothing new.
@@ -2659,16 +2647,20 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     if not new:
         if failures:
             return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
-        if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
+        if not set((*pending, *words_unconfirmed)) <= set(sent):
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()
     owners = tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in pending)
-    _ = change_page.alert_delivery_failures(new, tries, source=source, row=item.id, message=message,
-                                            recipients=owners, attempt=go_id, title="List Go needs attention")
-    reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
-    for recipient in reported:
-        _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
-    go_ledger.mark_reported(ledger, go_id, reported)
+    reported: list[staff.StaffId] = []
+    for failure in new:
+        if isinstance(failure.recipient, change_page.MissingRecipient):
+            continue
+        if change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
+                                               recipients=owners, attempt=go_id, title="List Go needs attention"):
+            _ = the_list.log_go_not_delivered(keeper, item.id, go_id, failure.recipient)
+            reported.append(failure.recipient)
+    if reported:
+        go_ledger.mark_reported(ledger, go_id, reported)
     return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
 
 
@@ -3034,7 +3026,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
                 open_question=False, open_ask=False, visibility=the_list.QuestionAttention(), unread_answers=frozenset(),
                 schedule=the_list.NoSchedule.UNSET, mark=TopPriorityMark.HIDDEN, routing=routing,
-                selected_tags=selection.tags, hidden=True,
+                selected_tags=selection.tags, tell=current_tell(entry.item), hidden=True,
                 linked_items=linked_items_html(entry, linked_records)))
     shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
              for chip in ListChip]
@@ -3830,7 +3822,7 @@ const chipFor=data=>{
  if(data.state==='Repaired') return 'needs-me';
  if(data.state==='Scheduled') return 'scheduled';
  const parked=isParked(data);
- if(data.questionItem!==undefined && !parked){
+ if(data.questionItem!==undefined && !parked && data.tellDelivered!=='true'){
   if(data.state==='Waiting for nate') return 'questions';
   if(data.state==='Working') return 'working';
  }
@@ -5241,9 +5233,11 @@ function bindFeedbackForm(form,view=tableView){
      }else if(action==='tell' || rejectsRepair){
       const recipient=repair?.payload.receiver ?? receiver;
       const deliveryFailed=rejectsRepair ? !repairDelivered : Boolean(result.send_failure);
-      const message=(deliveryFailed && (result.send_failure || 'The sender has not confirmed delivery.')) ||
-       (result.delivery_pending ? 'Delivery pending.' :
-        'sent to '+recipient+(result.unread==='true' ? '; update remains unread' : ''));
+      const notice='sent to '+recipient+(result.unread==='true' ? '; update remains unread' : '');
+      let message=notice;
+      if(deliveryFailed) message=result.send_failure || 'The sender has not confirmed delivery.';
+      else if(result.delivery_pending) message='Delivery pending.';
+      else if(action==='tell' && !result.tell_delivered) message='Words saved.';
       const kind=deliveryFailed ? 'failure' : 'success';
       view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind,message});
      }else view.applyAction();
