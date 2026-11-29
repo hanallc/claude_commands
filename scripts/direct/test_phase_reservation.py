@@ -1411,20 +1411,20 @@ class PhaseRepairTests(unittest.TestCase):
     def repair(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.run_verb("repair", *arguments)
 
-    def named_repair_in_process(self) -> subprocess.CompletedProcess[str]:
-        arguments = ["repair", "--session-dir", str(self.session), "--phase", "34h",
-                     "--repo", str(self.repo), "--to", "r2"]
+    def run_verb(self, verb: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run the verb through main in this process, with the environment and exit status of a script run."""
+        command = [verb, "--session-dir", str(self.session), "--phase", "34h", "--repo", str(self.repo), *arguments]
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.dict(os.environ, self.environment), contextlib.redirect_stdout(stdout), \
+        with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(stdout), \
                 contextlib.redirect_stderr(stderr):
-            status = phase_reservation.main(arguments)
-        return subprocess.CompletedProcess(arguments, status, stdout.getvalue(), stderr.getvalue())
-
-    def run_verb(self, verb: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, phase_reservation.__file__, verb, "--session-dir",
-                               str(self.session), "--phase", "34h", "--repo", str(self.repo), *arguments],
-                              env=self.environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            try:
+                status = phase_reservation.main(command)
+            except SystemExit as stop:
+                if isinstance(stop.code, str):
+                    print(stop.code, file=sys.stderr)
+                status = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
+        return subprocess.CompletedProcess(command, status, stdout.getvalue(), stderr.getvalue())
 
     def state(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.directory / phase_reservation.STATE_FILE).read_text()))
@@ -1552,7 +1552,7 @@ class PhaseRepairTests(unittest.TestCase):
     def test_repair_to_reports_a_visible_record_after_directory_sync_fails(self) -> None:
         self.named_repair_board()
         with mock.patch.object(atomic_file, "sync_folder", side_effect=OSError("fixture sync failure")):
-            failure = self.named_repair_in_process()
+            failure = self.repair("--to", "r2")
         self.assertEqual(failure.returncode, 1)
         self.assertIn("record names r2", failure.stderr)
         self.assertIn("directory sync failed", failure.stderr)
@@ -1579,7 +1579,7 @@ class PhaseRepairTests(unittest.TestCase):
         record = self.directory / phase_reservation.STATE_FILE
         before = record.read_bytes()
         with mock.patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
-            failure = self.named_repair_in_process()
+            failure = self.repair("--to", "r2")
         self.assertEqual(record.read_bytes(), before)
         session = DIRECTOR_SESSION + ".phase-34h"
         self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
@@ -1597,7 +1597,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.named_repair_board()
         log = self.directory / phase_reservation.REPAIRS_FILE
         with mock.patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
-            failure = self.named_repair_in_process()
+            failure = self.repair("--to", "r2")
         self.assertNotEqual(failure.returncode, 0)
         self.assertFalse(log.exists())
         for _attempt in range(2):
@@ -1648,7 +1648,7 @@ class PhaseRepairTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 1, reply, "")
 
                 with mock.patch.object(subprocess, "run", side_effect=discard_check_confirmation):
-                    failure = self.named_repair_in_process()
+                    failure = self.repair("--to", "r2")
                 self.assertEqual(self.record_bytes(), before)
                 self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
                 self.assertEqual(failure.returncode, 1, failure.stderr)
