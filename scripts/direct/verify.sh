@@ -2422,7 +2422,7 @@ stop_assigned_gpu_unit() {
 
 cancel_tree_run() {
     after_tree_change || return 0
-    local runner_pid
+    local runner_pid status=$TREE_CHANGED_STATUS
     find_mac_runner_pid
     trap '' USR2
     stop_tree_watch
@@ -2437,7 +2437,8 @@ cancel_tree_run() {
     if [[ -n "${RUN_STEP_PID:-}" ]]; then
         "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$RUN_STEP_PID" KILL 2>/dev/null || { [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$RUN_STEP_PID" >&2; }
         wait_for_verify_child "$RUN_STEP_PID" 2>/dev/null || true
-        wait_for_verify_step_group "$RUN_STEP_PID"
+        # Cleanup goes on after a failed group wait. The exit status reports the failure.
+        wait_for_verify_step_group "$RUN_STEP_PID" || status=$?
         RUN_STEP_PID=""
     fi
     # Reacquisition creates .again in the step's subshell. Both names belong
@@ -2452,7 +2453,7 @@ cancel_tree_run() {
     if [[ -s "$TREE_WATCH_DIR/fired.path" ]]; then changed_path=" ($(< "$TREE_WATCH_DIR/fired.path"))"; fi
     printf 'verify.sh: cancelled — the tree changed while %s ran%s, so this result would be stale. Resubmit the %s when your edits are done.\n' "$CMD" "$changed_path" "$CMD" >&2
     note_event cancelled "${RUN_STARTED}" "$(( SECONDS - RUN_STARTED ))" "" 0 "$TREE_CHANGED_STATUS"
-    exit "$TREE_CHANGED_STATUS"
+    exit "$status"
 }
 
 remove_tree_watch() {
