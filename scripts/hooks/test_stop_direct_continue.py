@@ -25,6 +25,9 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 HOOK = Path(__file__).with_name("stop-direct-continue.py")
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
 SESSION = fixture_runtime_id("fixture-director")
 # A 200k window reserves 33k for compaction and 25k for the handoff.
 THRESHOLD = 142_000
@@ -150,7 +153,7 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         write_text_atomic(root / "staff.json", json.dumps({"schema": 2, "rows": [row.to_json()]}))
         environment = {
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
-            "PYTHONDONTWRITEBYTECODE": "1", "HERDR_BIN": MISSING_HERDR_BIN,
+            "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(root / "state"), 
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
@@ -557,6 +560,10 @@ class DirectorStopTests(unittest.TestCase):
     def test_blocked_within_a_sentence_above_the_threshold_wakes(self) -> None:
         with director_stop_fixture() as fixture:
             self.assert_blocked(fixture.call(last_assistant_message="The first test was blocked by a missing fixture."))
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":
