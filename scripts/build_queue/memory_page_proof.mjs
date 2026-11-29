@@ -94,9 +94,10 @@ function waitForMoveHandle(evaluate, rowId) {
 
 // nate's standing orders for the Builds page (docs/plans/builds-page-standing-orders.md), checked at 1440 px and 900 px
 // on the served reading, which has rows in the shape of the live feed. The path names the page to check.
-// With a shot folder, the check first saves the Running and Queued card at each width as real-<width>.png.
+// With a shot folder, save the Running and Queued card and a crop of the four-icon row.
 async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
   await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
+  const columns = {};
   for (const width of [1440, 900]) {
     await call('Emulation.setDeviceMetricsOverride', {width,height:1100,deviceScaleFactor:1,mobile:false});
     await navigate(path);
@@ -161,12 +162,30 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
             [icon.getAttribute('aria-label'), ['run', 'dim'].find(state => icon.classList.contains(state)) || '']),
           hover:kind === 'row' || kind === 'wait' ? tipText(key, latest).join('\\n').toLowerCase() : ''};
       });
+      const four = [...walk.querySelectorAll('tr.wait td.machine')].find(cell => cell.children.length === 4);
+      if (!four) throw new Error('The proof has no waiting row with four icons.');
+      const fourBounds = four.getBoundingClientRect();
+      const iconBoxes = [...four.children].map(icon => icon.getBoundingClientRect());
+      const queueHead = walk.querySelector('.walk-table tr.queue-head').getBoundingClientRect();
       return {rows, headers:[...walk.querySelectorAll('thead th, tr.queue-head th')].map(cell => cell.textContent),
+        fourFits:iconBoxes.every(box => box.top === iconBoxes[0].top && box.right <= fourBounds.right),
+        columns:[...walk.querySelectorAll('.walk-table thead th')].map(cell => {
+          const {left, width} = cell.getBoundingClientRect();
+          return [left, width];
+        }),
+        fourClip:{x:card.left+scrollX,y:queueHead.top+scrollY-4,width:card.width,
+          height:fourBounds.bottom-queueHead.top+8,scale:1},
         clip:{x:card.left+scrollX,y:card.top+scrollY,width:card.width,height:card.height,scale:1}};
     })()`);
+    columns[width] = shown.columns;
+    assert.ok(shown.fourFits, `The four machine icons do not fit on one line at ${width} px.`);
     if (shotFolder) {
       const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
       await writeFile(join(shotFolder, `real-${width}.png`), Buffer.from(shot.data,'base64'));
+      if (width === 900) {
+        const crop = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.fourClip});
+        await writeFile(join(shotFolder,'four-icon-dark.png'), Buffer.from(crop.data,'base64'));
+      }
     }
     const kinds = new Set(shown.rows.map(row => row.kind));
     assert.ok(kinds.has('tools') && kinds.has('row') && kinds.has('wait'), `The real-shape rows did not all show at ${width} px.`);
@@ -207,6 +226,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         assert.match(row.hover, word(machine), `Orders 3 and 5: the hover of ${where} does not name ${machine}.`);
     }
   }
+  return columns;
 }
 
 async function assertRowCenters(evaluate) {
@@ -752,6 +772,8 @@ try {
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-aws']});
+          const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
+            key:'shot-aws-wait', targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci:true,admitted:true,started_at:reading.read_at-120,
             machine:'natedev',used:0.5,reserved:0,counted:0.5,ci_runners:[{state:'busy',job:'doctests'}]};
           reading.walk = [rust, guest, mac, ci];
@@ -781,25 +803,25 @@ try {
             waiting.since = reading.read_at - 90;
             await call('Emulation.setTimezoneOverride', {timezoneId:'America/Los_Angeles'});
           }
-          servedReading = reading;
           const navigateQueueRows = async width => {
             const showHandle = !shootBefore && width === 1440;
+            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait]} : reading;
             // The narrow layout checks use the read-only view.
-            queueFixture = showHandle ? reading : null;
+            queueFixture = showHandle ? servedReading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
             if (showHandle) await waitForMoveHandle(evaluate, waiting.move.row_id);
           };
           const machineGraphics = {
-            'natedev':['🐧', null],
+            'natedev':['#machine-linux', null],
             'mac':['#machine-apple', null],
-            'mac-linux':['#machine-apple', '🐧'],
-            'aws':['#machine-cloud', '🐧'],
+            'mac-linux':['#machine-linux', '#machine-apple'],
+            'aws':['#machine-cloud', '#machine-linux'],
             'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
           };
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
           const runningIcon = name => [...expectedIcon(name), 'img', 'run'];
-          const waitingIcons = ['natedev','hana-aws'].map(name => [...expectedIcon(name), 'img', 'dim']);
+          const waitingIcons = names => names.map(name => [...expectedIcon(name), 'img', 'dim']);
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           // At 800 px the walk uses compact gaps. At 900 px the font metrics determine the gaps.
           let rows;
@@ -823,8 +845,14 @@ try {
               const waitingName = chart(keys[4]).querySelector('.name');
               const handle = chart(keys[4]).querySelector('.queue-grip');
               const iconDetails = icon => [icon?.getAttribute('aria-label'), icon?.dataset.machine,
-                icon?.querySelector('svg use')?.getAttribute('href') ?? icon?.querySelector('.machine-emoji')?.textContent,
-                icon?.getAttribute('data-badge')];
+                icon?.querySelector('svg use')?.getAttribute('href'),
+                icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
+              const rowIcons = key => [...(table(key)?.querySelectorAll('td.machine .machine-icon') ?? [])].map(icon =>
+                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))]);
+              const sizes = selector => [...walk.querySelectorAll(selector)].map(icon => {
+                const {width, height} = icon.getBoundingClientRect();
+                return [width, height];
+              });
               return {headers:[...walk.querySelectorAll('thead th')].map(cell => cell.textContent),
                 tight:walk.classList.contains('tight'),
                 keptCut:keptChart ? [...keptChart.querySelectorAll('.name, .owner'), ...keptTable.cells]
@@ -837,8 +865,10 @@ try {
                 trackWidth:walk.querySelector('.track').getBoundingClientRect().width,
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.verify').textContent,
                   table(key).querySelector('.step').textContent]),
-                icons:keys.map(key => [...table(key).querySelectorAll('td.machine .machine-icon')].map(icon =>
-                  [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))])),
+                icons:keys.map(rowIcons),
+                cloudIcons:rowIcons('wait:shot-aws-wait'),
+                iconSizes:sizes('td.machine .machine-icon'),
+                badgeSizes:sizes('td.machine .machine-badge'),
                 wrappedIcons:[...walk.querySelectorAll('tbody td.machine')].filter(cell =>
                   new Set([...cell.querySelectorAll('.machine-icon')].map(icon => Math.round(icon.getBoundingClientRect().top))).size > 1)
                   .map(cell => cell.closest('tr').dataset.tip),
@@ -867,7 +897,10 @@ try {
                 ['queue','builds','','gate'],['terminal','hana','','build'],['hana CI','','',''],
                 ['admin-console','builds','','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
-                [runningIcon('natedev')],waitingIcons]);
+                [runningIcon('natedev')],waitingIcons(waiting.targets)]);
+              if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+              assert.ok(rows.iconSizes.every(([w,h]) => w === 28 && h === 24), 'A machine icon changed box size.');
+              assert.ok(rows.badgeSizes.every(([w,h]) => w === 14 && h === 14), 'A symbol badge changed box size.');
               assert.deepEqual(rows.wrappedIcons, [], `A Machine icon row wraps at ${width} px.`);
               assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
               assert.deepEqual(rows.colors, [['role.unit-director','role.showrunner'],['role.unit-director','role.showrunner']]);
@@ -1116,11 +1149,11 @@ try {
           servedReading.ram = {...servedReading.ram, build_tools_bytes:real.build_tools_bytes};
           // The queue-move stub gives the page a token, so the reorder handles draw.
           queueFixture = servedReading;
-          await checkStandingOrders(navigate, evaluate, call, standingProof && beforePage ? 'before.html' : 'memory_live.html',
+          const columns = await checkStandingOrders(navigate, evaluate, call, standingProof && beforePage ? 'before.html' : 'memory_live.html',
             standingProof ? folder : '');
           queueFixture = null;
           if (standingProof) {
-            console.log(JSON.stringify({pass:true}));
+            console.log(JSON.stringify({pass:true,columns}));
             break browserProof;
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});

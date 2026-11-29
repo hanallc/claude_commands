@@ -306,8 +306,8 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
-The Machine cell shows one bright Apple icon with a 🐧 badge.
-The Apple icon has a white fill and a black outline in light and dark modes.
+The Machine cell shows one bright Tux icon with a small Apple badge.
+The Apple badge has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Named targets`.
 The tooltip wraps long fields and fits the visible viewport when it opens, its content changes, or the window changes size.
@@ -2411,16 +2411,16 @@ On 2026-11-23, Nate said: “where it is running should be what shows in the run
 On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): the `Machine` column shows icons, not names.
 `MACHINE_ICONS` in `memory_live.html` gives each known machine its icon.
 
-- `natedev` uses the 🐧 emoji by itself.
+- `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
-- `mac-linux` uses the Apple silhouette with a 🐧 badge.
-- `aws` uses the cloud with a 🐧 badge.
+- `mac-linux` uses Tux with a small Apple badge.
+- `aws` uses the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.
 
-A hidden `<svg>` defines the Apple and cloud symbols once.
-Each SVG icon references its symbol with `<use href>`.
-CSS draws each badge from the icon's `data-badge` value.
+A hidden `<svg>` defines the Tux, Apple, and cloud symbols.
+Each SVG icon and SVG badge references its symbol with `<use href>`.
+CSS uses the icon's `data-badge` value for emoji badges.
 Each icon records its machine in `data-machine` and uses that name in `aria-label`.
 A running row shows one bright icon in a faint box for the machine that runs the step.
 The feed's `machine` field is the one source for that machine.

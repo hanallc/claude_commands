@@ -349,12 +349,12 @@ class MemoryHoverTests(unittest.TestCase):
 
     def test_each_machine_has_its_icon_in_both_states(self) -> None:
         forms = {
-            "natedev": (None, None, "🐧"),
+            "natedev": ("#machine-linux", None, None),
             "mac": ("#machine-apple", None, None),
-            "mac-linux": ("#machine-apple", "🐧", None),
-            "aws": ("#machine-cloud", "🐧", None),
-            "hana-aws": ("#machine-cloud", "🌸", None),
-            "hana-gpu": ("#machine-cloud", "⚡", None),
+            "mac-linux": ("#machine-linux", "#machine-apple", None),
+            "aws": ("#machine-cloud", "#machine-linux", None),
+            "hana-aws": ("#machine-cloud", None, "🌸"),
+            "hana-gpu": ("#machine-cloud", None, "⚡"),
         }
         rendered = self.page_expression(
             'data.states.flatMap(state => data.names.map(name => machineIcon(name, state))).join("")',
@@ -362,22 +362,20 @@ class MemoryHoverTests(unittest.TestCase):
         icons = ElementTree.fromstring(f"<root>{rendered}</root>")
         self.assertEqual(len(icons), 2 * len(forms))
         for index, state in enumerate(("run", "dim")):
-            for offset, (name, (symbol, badge, emoji)) in enumerate(forms.items()):
+            for offset, (name, (symbol, badge_symbol, emoji_badge)) in enumerate(forms.items()):
                 with self.subTest(name=name, state=state):
                     icon = icons[index * len(forms) + offset]
                     self.assertEqual(icon.get("class"), f"machine machine-icon {state}")
                     self.assertEqual(icon.get("data-machine"), name)
                     self.assertEqual(icon.get("aria-label"), name)
                     self.assertEqual(icon.get("role"), "img")
-                    self.assertEqual(icon.get("data-badge"), badge)
-                    self.assertEqual(len(icon), 1)
-                    self.assertEqual(icon[0].get("aria-hidden"), "true")
-                    if emoji is None:
-                        self.assertEqual(icon[0].tag, "svg")
-                        self.assertEqual([use.get("href") for use in icon[0].findall("use")], [symbol])
-                    else:
-                        self.assertEqual(icon[0].get("class"), "machine-emoji")
-                        self.assertEqual("".join(icon.itertext()), emoji)
+                    self.assertEqual(icon.get("data-badge"), emoji_badge)
+                    expected: list[tuple[str | None, list[str | None]]] = [(None, [symbol])]
+                    if badge_symbol is not None:
+                        expected.append(("machine-badge", [badge_symbol]))
+                    self.assertEqual([(svg.get("class"), [use.get("href") for use in svg.findall("use")])
+                                      for svg in icon], expected)
+                    self.assertTrue(all(svg.tag == "svg" and svg.get("aria-hidden") == "true" for svg in icon))
 
     def role_setup(self) -> str:
         members = tuple(staff.StaffRow(staff.StaffId(name), "unit", name, staff.StaffRoot(),
