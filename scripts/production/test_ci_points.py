@@ -48,20 +48,13 @@ if name in ("send.py", "claude", "systemd-run", "ssh", "nix", "cargo-berth", "no
     raise SystemExit(0)
 raise SystemExit(99)
 '''
-WORKFLOW_PARSER_STUB = r'''#!__PYTHON__
-import json
-import os
-from pathlib import Path
-import sys
-
-state = Path(os.environ["CI_POINTS_TEST_STATE"])
-source = sys.stdin.read()
-with (state / "workflow-sources.jsonl").open("a", encoding="utf-8") as output:
-    output.write(json.dumps(source) + "\n")
-try:
-    print(json.dumps(json.loads(source)))
-except json.JSONDecodeError:
-    sys.exit("Invalid workflow syntax")
+# A shell stub: each ci start runs it once for each workflow, and sh with jq starts fast.
+# The x keeps the last newline of the source.
+WORKFLOW_PARSER_STUB = r'''#!/bin/sh
+source=$(cat; printf x)
+source=${source%x}
+printf '%s' "$source" | jq -Rs . >> "$CI_POINTS_TEST_STATE/workflow-sources.jsonl"
+printf '%s' "$source" | jq -c . 2>/dev/null || { echo "Invalid workflow syntax" >&2; exit 1; }
 '''
 # A shell stub: each fetch and push of a test runs it, and sh starts fast. Git quotes the path in single quotes.
 GIT_SSH_STUB = r'''#!/bin/sh
@@ -265,7 +258,7 @@ class CiPointsTests(unittest.TestCase):
                      "systemd-run", "ssh", "nix", "cargo-berth"):
             self.stub(self.bin / name)
         parser = self.bin / "uv"
-        self.write(parser, WORKFLOW_PARSER_STUB.replace("__PYTHON__", sys.executable))
+        self.write(parser, WORKFLOW_PARSER_STUB)
         parser.chmod(0o755)
         git_ssh = self.bin / "fixture-git-ssh"
         self.write(git_ssh, GIT_SSH_STUB.replace("__PYTHON__", sys.executable))
