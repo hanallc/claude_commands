@@ -10,9 +10,11 @@ from scripts.lib import names
 from scripts.lib.test_names import clear_runtime_names, fixture_names, new_command_errors
 from scripts.agents.test_support import write_machine_config
 
+import copy
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,7 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from functools import cached_property
 
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 from unittest import mock
 
 from scripts.production import staff, session_staff
@@ -90,6 +92,18 @@ def setUpModule() -> None:
 
 
 class RosterTests(unittest.TestCase):
+    # Each test gets the same root path, so the complete roster is built once and copied for each test.
+    class_root: ClassVar[Path] = Path()
+    # The pane world state of the built roster; its own process folder is not part of the state.
+    built_world: ClassVar[dict[str, object] | None] = None
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.class_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.built_world = None
+
     @cached_property
     def pane_world(self) -> PaneWorld:
         return PaneWorld()
@@ -112,7 +126,9 @@ class RosterTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         # Fixture processes run as this test's own pid: never read the real account it runs on.
         _ = self.enterContext(mock.patch.object(account, "process_config_dir", return_value=None))
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.class_root / "root"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
         bind_private_run_roots(self, self.root / "private-runs")
         self.home = self.root / "home"
         self.sessions = self.root / "sessions"
@@ -234,7 +250,7 @@ class RosterTests(unittest.TestCase):
             cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
         ]
         self.addCleanup(pane_patches.clear)
-        self._build_complete_roster()
+        self._complete_roster()
         self._herdr_process(991099, 0, ["herdr", "--session", "native", "server"])
         self._herdr_process(991100, 991099, ["claude"], HERDR_PANE_ID="w1:p1", SHOWRUNNER_UNIT="alpha", SHOWRUNNER_UNIT_ID="unit-one")
 
@@ -333,6 +349,23 @@ class RosterTests(unittest.TestCase):
         del server_pid
         run.mkdir(parents=True, exist_ok=True)
         self._publish_workers(run / unit_runs.STATE_FILE, entries)
+
+    def _complete_roster(self) -> None:
+        """Build the complete roster in the first test; copy the built files and pane world in each later test."""
+        built = self.class_root / "built"
+        private = ("process_directory", "process_cleanup")
+        if self.built_world is None:
+            self._build_complete_roster()
+            _ = shutil.copytree(self.root, built, symlinks=True)
+            type(self).built_world = copy.deepcopy(
+                {name: value for name, value in cast(dict[str, object], vars(self.pane_world)).items()
+                 if name not in private})
+            return
+        # shutil.copy gives each file the time of this copy, as a new build gives it the time of this test.
+        _ = shutil.copytree(built, self.root, symlinks=True, copy_function=shutil.copy, dirs_exist_ok=True)
+        self.production_doc = self.root / "alpha-production.md"
+        self.director_run = self.runs / "director-run"
+        vars(self.pane_world).update(copy.deepcopy(self.built_world))
 
     def _build_complete_roster(self) -> None:
         runner_cwd = self.home / "projects" / "runner"
