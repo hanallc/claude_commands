@@ -923,6 +923,10 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "from unittest.mock import patch\n"
             + "from scripts.hooks import hook_dispatch as dispatch\n"
             + "from scripts.production.cli_fixture import invoke_cli\n"
+            # A real dispatcher process handles one event and imports these once. This driver handles many events,
+            # so it imports them once here, and each event's worker starts with them as a real dispatcher worker does.
+            + "for module in dispatch._shared_dependencies(dispatch.EVENTS['pre_tool_use']):\n"
+            + "    __import__(module)\n"
             + "payloads = json.load(sys.stdin)['payloads']\nresults = []\n"
             + "for payload in payloads:\n"
             + "    with patch.object(sys, 'stdin', StringIO(json.dumps(payload))):\n"
