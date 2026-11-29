@@ -1276,7 +1276,7 @@ Below the Prices and quotas card, the page shows one run table per standard type
 Each run table has one line per candidate region.
 The user asked for this layout on 2026-11-14 through builds. Each line has these columns.
 
-1. The median box time for the selected runs in minutes, from launch through finish, with one decimal such as `7.5`.
+1. The median box time for the selected runs in minutes, from launch through finish or expiry, with one decimal such as `7.5`.
    Times come from `cloud-gate-launches.jsonl` over the last `run_cost_days` days.
 2. Runs gives the number of runs used to calculate the median.
    A region without its own runs uses the type's runs in other regions, and the cell says `elsewhere`.

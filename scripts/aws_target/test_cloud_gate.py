@@ -933,6 +933,25 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(run.jobs[1].returncode, 124)
                 self.assertEqual(ledger.mapping(row['record'])['vcpus'], 32)
 
+    def test_a_box_that_expires_without_a_result_writes_an_expired_row(self) -> None:
+        folder = self.root / 'expires'
+        folder.mkdir()
+        request = {**self.request, 'attempt': 'expires', 'source_key': '', 'expires': int(self.now) + 60}
+        cloud_gate.save(folder / 'request.json', request)
+        fake = FakeGateAws()
+        fake.has_result = False
+        fake.log = 'Runner: 1 module, whole machine, 32 CPUs\n'
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=fake),
+            self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
+            outcome = worker.execute(folder, request, self.deployment)
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The instance expired without a final result'})
+        rows = [ledger.mapping(cast(object, json.loads(line)))
+                for line in (self.state / 'cloud-gate-launches.jsonl').read_text().splitlines()]
+        launched, expired = (next(row for row in rows if row['result'] == result) for result in ('launched', 'expired'))
+        self.assertEqual((expired['attempt'], expired['instance_type']), ('expires', launched['instance_type']))
+        self.assertGreaterEqual(float(str(expired['time'])), ledger.instant(request, 'expires'))
+
     def test_finished_result_wins_when_polling_crosses_the_time_limit(self) -> None:
         import sqlite3
         _ = index.update()
