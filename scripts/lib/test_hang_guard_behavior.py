@@ -266,3 +266,38 @@ except FixtureHang as error:
 
             self.assertIn("fixture: process tree", written.getvalue())
             self.assertEqual(len(written.getvalue().splitlines()), 1)
+
+    @unittest.skipUnless(HAS_PROC, "the process tree pins /proc directories")
+    def test_process_tree_skips_children_of_a_reused_parent(self) -> None:
+        read_bytes = Path.read_bytes
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            root_pid = os.getpid()
+            leader, parent, child = (root_pid + offset for offset in (1, 2, 3))
+            _ = (proc / "uptime").write_text("120.0 0.0\n", encoding="ascii")
+            for pid, ppid, group, command in (
+                (root_pid, os.getppid(), os.getpgrp(), b"root"),
+                (leader, root_pid, leader, b"group leader"),
+                (parent, leader, leader, b"original parent"),
+                (child, parent, leader, b"apparent child"),
+            ):
+                entry = proc / str(pid)
+                entry.mkdir()
+                write_process_stat(entry, ppid, group, 100)
+                _ = (entry / "cmdline").write_bytes(command)
+
+            def replace_parent(path: Path) -> bytes:
+                self.assertNotEqual(path.resolve(), proc / str(child) / "cmdline")
+                command = read_bytes(path)
+                if command == b"original parent":
+                    write_process_stat(proc / str(parent), leader, leader, 200)
+                return command
+
+            written = io.StringIO()
+            with patch.object(test_hang_guard, "PROC_ROOT", proc), patch.object(Path, "read_bytes", replace_parent), \
+                 redirect_stderr(written):
+                test_hang_guard.write_process_tree("fixture")
+
+            self.assertIn("group leader", written.getvalue())
+            self.assertNotIn("original parent", written.getvalue())
+            self.assertNotIn("apparent child", written.getvalue())

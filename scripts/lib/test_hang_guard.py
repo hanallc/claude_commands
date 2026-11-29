@@ -123,17 +123,23 @@ def _process_tree(name: str) -> str:
     ticks = os.sysconf("SC_CLK_TCK")
     uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
     processes = _process_stats(proc)
-    tree = _tree_depths(processes, os.getpid())
-    # A descendant must lead the group. The test can share its own group with the runner.
-    groups = {pid for pid in tree if pid == processes[pid].group} - {os.getpgrp()}
+    root = os.getpid()
+    tree = _tree_depths(processes, root)
     lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s syscw command)"]
-    outside: list[str] = []
+    verified: set[int] = set()
     for pid, depth in tree.items():
+        owner = processes[pid]
+        if pid != root and owner.parent not in verified:
+            continue
         try:
-            row = _process_row(proc, processes[pid], uptime, ticks)
+            row = _process_row(proc, owner, uptime, ticks)
         except (OSError, ValueError, IndexError):
             continue
+        verified.add(pid)
         lines.append(f"{'  ' * depth}{row.line()}")
+    # A verified descendant must lead the group. The runner can share the test process group.
+    groups = {pid for pid in verified if pid == processes[pid].group} - {os.getpgrp()}
+    outside: list[str] = []
     for pid in sorted(processes.keys() - tree.keys()):
         owner = processes[pid]
         if owner.group not in groups:

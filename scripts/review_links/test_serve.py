@@ -80,7 +80,7 @@ from scripts.review_links import (
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
-from scripts.lib.process_group import run_process_group
+from scripts.lib.process_group import run_process_group, stop_process_group, wait_for_group_leader_exit
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -7371,6 +7371,27 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(self.server.RequestHandlerClass, handler)
         join.assert_not_called()
 
+    def test_version_notice_probe_leaves_firefox_unreaped_until_cleanup(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+
+        @contextmanager
+        def page(*_args: object, **_kwargs: object) -> Generator[None]:
+            try:
+                yield
+            finally:
+                self.assertIsNone(process.returncode)
+                stop_process_group(process)
+
+        def open_browser(folder: Path, *, timeout: float) -> SimpleNamespace:
+            self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
+            _ = (folder / "firefox.log").write_text("fixture exit\n")
+            return SimpleNamespace(process=process, page=page, close=lambda: stop_process_group(process))
+
+        with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
+             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
+            _ = self.check_version_notice_browser(b"")
+
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
                                      undo_seconds: int | None = None, setup: bytes = b"") -> tuple[version_notice.Notice, Path]:
@@ -7413,7 +7434,10 @@ addEventListener('DOMContentLoaded', async () => {
             changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
         notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
         state = case.root / version_notice.FILE
-        results: queue.Queue[list[str] | int] = queue.Queue()
+        class FirefoxExited(Exception):
+            pass
+
+        results: queue.Queue[list[str] | FirefoxExited] = queue.Queue()
         step = "Load the console."
         root = case.root
         shell = self.request("/console/").body.replace(b"</head>", setup + b"</head>", 1)
@@ -7457,7 +7481,14 @@ addEventListener('DOMContentLoaded', async () => {
             started_watcher: threading.Thread | None = None
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
-                watcher = threading.Thread(target=lambda: results.put(browser.process.wait()), daemon=True)
+                def watch_exit() -> None:
+                    try:
+                        wait_for_group_leader_exit(browser.process)
+                    except ChildProcessError:
+                        return  # Cleanup already reaped the leader.
+                    results.put(FirefoxExited())
+
+                watcher = threading.Thread(target=watch_exit, daemon=True)
 
                 def run(place: str, picture: Path | None = None) -> None:
                     nonlocal step
@@ -7467,9 +7498,9 @@ addEventListener('DOMContentLoaded', async () => {
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
                             self.fail(f"The version notice probe stopped at this step. {step}")
-                        if isinstance(result, int):
+                        if isinstance(result, FirefoxExited):
                             log = (Path(folder) / "firefox.log").read_text(errors="replace")
-                            self.fail(f"Firefox exited with status {result} during this step. {step}\n{log}")
+                            raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
                         if picture is not None:
                             browser.screenshot(picture)
@@ -7481,6 +7512,8 @@ addEventListener('DOMContentLoaded', async () => {
                     run(route + "&shot=1", Path(proof))
                     state.unlink()
                 run(route)
+            except FirefoxExited as error:
+                self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
                 browser.close()

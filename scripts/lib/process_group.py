@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
+from math import inf
 from typing import IO
 
 STOP_WAIT_SECONDS = 10
@@ -64,18 +65,20 @@ def run_process_group(command: Sequence[str], *, timeout: float,
     return result
 
 
-def wait_for_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[bytes], timeout: float) -> None:
+def wait_for_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[bytes], timeout: float = inf) -> None:
     """Wait for the leader to exit and leave it available for group cleanup."""
     if not hasattr(os, "waitid") and sys.platform == "darwin":
         with closing(select.kqueue()) as queue:
             event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
                                  flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
             with suppress(ProcessLookupError):
-                if not queue.control([event], 1, timeout):
+                if not queue.control([event], 1, None if timeout == inf else timeout):
                     raise subprocess.TimeoutExpired(process.args, timeout)
         return
     deadline = time.monotonic() + timeout
-    flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+    flags = os.WEXITED | os.WNOWAIT
+    if timeout != inf:
+        flags |= os.WNOHANG
     while True:
         status = os.waitid(os.P_PID, process.pid, flags)
         if status is not None and status.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED):
@@ -84,6 +87,19 @@ def wait_for_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen
         if remaining <= 0:
             raise subprocess.TimeoutExpired(process.args, timeout)
         time.sleep(min(LEADER_CHECK_SECONDS, remaining))
+
+
+def group_leader_has_exited(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> bool:
+    """Check for exit and let group cleanup reap the leader."""
+    if process.returncode is not None:
+        return True
+    try:
+        wait_for_group_leader_exit(process, timeout=0)
+    except subprocess.TimeoutExpired:
+        return False
+    except ChildProcessError:
+        return True
+    return True
 
 
 def _signal_unreaped_leader(process: subprocess.Popen[str] | subprocess.Popen[bytes], signum: int) -> None:
