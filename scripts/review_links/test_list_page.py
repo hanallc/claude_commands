@@ -2221,6 +2221,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
  if(event.source!==parent || event.origin!==location.origin || !event.data.clickListLink) return;
+ // The status line grows in the same task as the click, before the frozen top is measured again.
+ if(event.data.tallBanner){
+  document.querySelector('[data-page-status]').style.minHeight='60px';
+  document.documentElement.dataset.topAtClick=String(scrollY);
+ }
  if(event.data.pendingWords){
   const search=document.querySelector('#list-search');
   search.value=event.data.pendingWords;search.dispatchEvent(new Event('input'));
@@ -2278,7 +2283,6 @@ frame.addEventListener('load',async()=>{
    check(win.scrollY===270,'the previous page can scroll to 270');
   }
   const banner=doc.querySelector('[data-page-status]');
-  if(scenario==='banner') banner.style.minHeight='60px';
   const originalTop=win.scrollY,beforeJump=win.location.href;
   const original=new URL(beforeJump),params=new URLSearchParams(original.hash.slice(1));
   if(pendingWords){params.set('q',pendingWords);original.hash=String(params);}
@@ -2296,7 +2300,7 @@ frame.addEventListener('load',async()=>{
    addEventListener('message',record);
    const timeout=setTimeout(done,1500);
   });
-  win.postMessage({clickListLink:number,pendingWords},location.origin);await updated;await frames(win);
+  win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
   if(debounced){
    await debounced;
    check(!target.hidden && expanded(target) && search.value==='','the target stays open after the pending input settles');
@@ -2367,7 +2371,9 @@ frame.addEventListener('load',async()=>{
     check(win.scrollY===270,'Back restores scroll to 270, got '+win.scrollY);
    }else{
     check(win.location.href===originalPlace,'Back restores the frame address');
-    check(inView(link) && Math.abs(win.scrollY-originalTop)<=1,'Back restored scroll '+win.scrollY+' instead of '+originalTop);
+    // The taller status line moves the page before the click, so Back returns to the place at the click.
+    const clickTop=scenario==='banner' ? Number(doc.documentElement.dataset.topAtClick) : originalTop;
+    check(inView(link) && Math.abs(win.scrollY-clickTop)<=1,'Back restored scroll '+win.scrollY+' instead of '+clickTop);
    }
    check(selected('show')===originalShow && !source.hidden && expanded(source),'Back restores the open source');
    check(filters().every((value,index)=>value===originalFilters[index]),'Back restores the staff chips, search and switch.');

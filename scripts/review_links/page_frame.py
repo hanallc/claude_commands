@@ -167,6 +167,8 @@ function pageActionsBox(area){
  return {top:home.top,left,right:home.right,bottom,width:home.right-left,height:bottom-home.top};
 }
 function stuckPageActionsBottom(){
+ // The resize observer can run after this read, so measure the frozen top first.
+ measurePageActions();
  const padding=getComputedStyle(document.documentElement).getPropertyValue('--page-top-height');
  return parseFloat(padding) || 0;
 }
