@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import subprocess
 
@@ -93,14 +94,23 @@ def supervisor_records() -> dict[Path, frozenset[int]] | ProcessTableUnavailable
     if not Path("/proc/self").exists():
         return ProcessTableUnavailable()
     found: dict[Path, set[int]] = {}
-    for process in Path("/proc").iterdir():
-        if not process.name.isdecimal():
-            continue
-        parts = _proc_args(process)
-        for index, part in enumerate(parts[:-2]):
-            if Path(part).name == "detached_runs.py" and parts[index + 1] == "supervise" and parts[index + 2]:
-                found.setdefault(Path(parts[index + 2]).resolve(), set()).add(int(process.name))
-                break
+    with os.scandir("/proc") as entries:
+        for process in entries:
+            if not process.name.isdecimal():
+                continue
+            try:
+                with open(os.path.join(process.path, "cmdline"), "rb") as source:
+                    raw = source.read()
+            except OSError:
+                continue
+            # A supervisor has "supervise" as a whole argument; this check skips the other processes at low cost.
+            if b"\0supervise\0" not in raw:
+                continue
+            parts = raw.decode(errors="replace").split("\0")
+            for index, part in enumerate(parts[:-2]):
+                if Path(part).name == "detached_runs.py" and parts[index + 1] == "supervise" and parts[index + 2]:
+                    found.setdefault(Path(parts[index + 2]).resolve(), set()).add(int(process.name))
+                    break
     return {path: frozenset(pids) for path, pids in found.items()}
 
 
