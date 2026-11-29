@@ -369,15 +369,15 @@ class FirstStepTests(unittest.TestCase):
             seen = fixture.root / "seen.txt"
             # The child records the targets that a gate in it reads.
             _ = script.write_text("import os, pathlib, sys\n"
-                                  f"pathlib.Path({str(seen)!r}).write_text(os.environ.get('BUILDLOG_GATE_TARGETS', '-'))\n"
-                                  "sys.exit(17)\n")
+                                  + f"pathlib.Path({str(seen)!r}).write_text(os.environ.get('BUILDLOG_GATE_TARGETS', '-'))\n"
+                                  + "sys.exit(17)\n")
             probe = source / "probe.py"
             _ = probe.write_text(script.read_text())
             wrapped = ("env", "python3", str(script), *GATE_COMMAND[2:])
             plain = ("python3", str(probe))
             first = ("python3", str(script), *MODULE_GATE_COMMAND[2:])
             parent = client.OuterReservation("parent", os.getpid())
-            cases = ((wrapped, ["--targets", "natedev"], "natedev"), (wrapped, [], "-"),
+            cases: tuple[tuple[tuple[str, ...], list[str], str], ...] = ((wrapped, ["--targets", "natedev"], "natedev"), (wrapped, [], "-"),
                      (plain, ["--targets", "natedev"], "natedev"), (plain, [], "-"),
                      (first, ["--targets", "natedev"], "-"))
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
