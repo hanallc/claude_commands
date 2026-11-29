@@ -34,7 +34,6 @@ from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
 from scripts.production.production_admission import require_admission
-from scripts.production.checkpoint_gate import report
 
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
@@ -53,6 +52,7 @@ from scripts.usage import agents_log
 
 from scripts.lib import conf, names
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.step_report import report
 from scripts.agents.remote import local_machine
 
 if TYPE_CHECKING:

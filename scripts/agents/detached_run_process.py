@@ -9,6 +9,9 @@ import subprocess
 from scripts.lib import conf
 
 
+PROC_DIR = Path("/proc")
+
+
 @dataclass(frozen=True)
 class ProcessCommandText:
     """The process command from ps has no argument boundaries."""
@@ -89,12 +92,15 @@ class ProcessTableUnavailable:
     """This machine has no /proc process table."""
 
 
-def supervisor_records() -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
-    """Map each record that a live supervisor names to the supervisor process IDs."""
-    if not Path("/proc/self").exists():
+def supervisor_records(processes: Path = PROC_DIR) -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
+    """Map each record that a live supervisor names to the supervisor process IDs.
+
+    A test passes a folder of links to its own processes, so the scan reads no other process.
+    """
+    if not (PROC_DIR / "self").exists():
         return ProcessTableUnavailable()
     found: dict[Path, set[int]] = {}
-    with os.scandir("/proc") as entries:
+    with os.scandir(processes) as entries:
         for process in entries:
             if not process.name.isdecimal():
                 continue

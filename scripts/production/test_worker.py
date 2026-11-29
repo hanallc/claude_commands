@@ -11,11 +11,13 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import subprocess
 import sys
+import tempfile
 import time
 from threading import Event, Timer, current_thread
 from types import SimpleNamespace
@@ -30,9 +32,8 @@ from uuid import UUID, uuid4
 
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.environment_test_support import patched_environment
-from scripts.agents import detached_run_process, detached_runs, restart_support, shutdown, stop_resume, worker_lifecycle
+from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
-from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts
@@ -42,6 +43,7 @@ from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.direct import assign, progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own_processes, skip_fsync
 from scripts.production import fake_unit_host, staff, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
@@ -61,101 +63,71 @@ from scripts.herdr import herdr
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
-def run_compaction_helper_fixture() -> int:
-    """Run the helper CLI with a private pane transport and notice sink."""
-    case, worker_pane, worker_terminal, transcript, notices, done, *arguments = sys.argv[1:]
-    source = Path(transcript)
-    run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-
-    class HelperPane(herdr.Herdr):
-        @override
-        def composer(self, pane: str) -> herdr.NoComposer:
-            assert pane == worker_pane
-            return herdr.NoComposer()
-
-        @override
-        def wait_turn_end(self, pane: str, timeout_ms: int) -> herdr.WaitTimedOut:
-            assert pane == worker_pane and timeout_ms >= 0
-            return herdr.WaitTimedOut()
-
-    def observe(parent: staff.StaffId, row: staff.StaffRow, record: staff.StaffSnapshot) -> worker_panes.OpenWorker:
-        assert row.reports_to(parent) and record.by_id(row.id) == row
-        return worker_panes.OpenWorker(row, worker_pane, worker_terminal, herdr.AgentStatus.IDLE)
-
-    def close_pane(parent: staff.StaffId, name: staff.WorkerName, *,
-                   lock: worker_panes.WorkerLockHold) -> worker_panes.Closed:
-        row = worker_admission.find_worker(staff.snapshot(), parent, name.value)
-        assert row is not None and lock.owns(row)
-        return worker_panes.Closed()
-
-    def check_target(target: str, *, action: str, place: herdr.HerdrPlace, terminal: str,
-                     **options: object) -> bool:
-        del options
-        row = staff.snapshot().by_current_session(target)
-        return (row is not None and row.kind == "worker" and action == "keys"
-                and place.pane == worker_pane and terminal == worker_terminal)
-
-    def record_prompt(line: str) -> None:
-        with source.open("a") as stream:
-            _ = stream.write(json.dumps({"type": "event_msg", "payload": {
-                "type": "user_message", "message": line}}) + "\n")
-
-    def pane_transport(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-        if command[0] != os.environ["HERDR_BIN"]:
-            return run_process(command, **options)
-        assert case != "receipt with failed confirmation", command
-        assert command[3:6] == ["agent", "prompt", worker_pane], command
-        line = command[6]
-        if line == "/compact":
-            if case == "failure before input":
-                raise OSError("fixture compaction failed")
-            with source.open("a") as stream:
-                _ = stream.write('{"type":"compacted"}\n')
-            return subprocess.CompletedProcess(command, 0, "{}", "")
-        record_prompt(line)
-        raise OSError("fixture lost the prompt response")
-
-    def refuse_confirmation(run: Path, instance_id: str, completion_id: str, *, worker_thread: str) -> None:
-        assert run == Path(arguments[arguments.index("--session-dir") + 1])
-        assert instance_id == arguments[arguments.index("--dispatch-id") + 1]
-        assert completion_id == arguments[arguments.index("--completion-id") + 1]
-        assert worker_thread
-        raise OSError("fixture could not save confirmation")
-
-    def notify(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
-        assert membership.rows
-        with Path(notices).open("a") as stream:
-            _ = stream.write(json.dumps(send.body_text(options)) + "\n")
-        return send.Result("sent", "private director")
-
-    with (ExitStack() as faults, patch.object(worker_panes, "observe_worker", new=observe),
-          patch.object(worker_panes, "close", new=close_pane),
-          patch.object(herdr, "check_target", new=check_target),
-          patch.object(herdr, "Herdr", new=HelperPane),
-          patch.object(subprocess, "run", new=pane_transport),
-          patch.object(send, "_send", new=notify)):
-        if case == "receipt with failed confirmation":
-            run = Path(arguments[arguments.index("--session-dir") + 1])
-            record = staff.snapshot()
-            row = record.by_id(staff.StaffId(arguments[arguments.index("--worker-id") + 1]))
-            assert row is not None
-            delivery = progress_history.dispatch_delivery(worker_panes.worker_pass(row, run, record=record))
-            assert delivery.line
-            record_prompt(delivery.line)
-            _ = faults.enter_context(patch.object(progress_history, "confirm_assignment_submission", new=refuse_confirmation))
-        code = worker.main(arguments)
-    with Path(done).open("w") as stream:
-        _ = stream.write(f"{int(code)}\n")
-    return code
-
-
 DETACHED_FIXTURE_DEAD_PID = 2 ** 22 + 12345
 DETACHED_FIXTURE_MAX_PID = 2_147_483_647
 
 
+# One models_config.sh read for each set of inputs in this module. A key names every input, with each private
+# test folder written as a mark, so tests with the same inputs in different folders share one read.
+LAUNCH_SETTINGS: dict[str, subprocess.CompletedProcess[str]] = {}
+
+
+def private_folders(root: Path, environment: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    """Name the test's private folders and their marks: the test root and the staff config folder."""
+    folders = [(str(root), "<test-root>")]
+    staff_config = Path(environment.get("STAFF_CONFIG", ""))
+    if staff_config.parent.name.startswith("staff-config-"):
+        folders.append((str(staff_config.parent), "<staff-config>"))
+    return tuple(folders)
+
+
+def marked(text: str, folders: tuple[tuple[str, str], ...]) -> str:
+    for folder, mark in folders:
+        text = text.replace(folder, mark)
+    return text
+
+
+def unmarked(text: str, folders: tuple[tuple[str, str], ...]) -> str:
+    for folder, mark in folders:
+        text = text.replace(mark, folder)
+    return text
+
+
+def launch_settings_key(args: list[str], options: dict[str, object], folders: tuple[tuple[str, str], ...]) -> str:
+    """Name every input of one models_config.sh launch-settings read: arguments, table, environment and files.
+
+    A file in a private folder is named by its bytes, and any other file by its size and change time.
+    """
+    environment = cast(dict[str, str], options.get("env") or os.environ)
+    home = Path(environment.get("HOME", str(Path.home())))
+    catalogs = Path(environment.get("CLAUDE_CONFIG_DIR", str(home / ".claude"))) / "cache/model-catalog"
+    claude = shutil.which("claude", path=environment.get("PATH"))
+    files = [Path(environment.get(name, str(home / default))) for name, default in (
+        ("CODEX_CONFIG_FILE", ".codex/config.toml"), ("CODEX_MODELS_CACHE_FILE", ".codex/models_cache.json"),
+        ("CODEX_CATALOG_SYNC_STATE_FILE", ".local/state/codex-agent-catalog-sync/last_success"),
+        ("CODEX_PACER_TIER_FILE", ".local/state/codex-pacer/tier"),
+        ("MODELS_CONFIG_FILE", ".claude/config/models.conf"), ("STAFF_CONFIG", ".claude/config/staff.conf"))]
+    files.extend(sorted(catalogs.glob("*-cc.json")))
+    files.extend([Path(args[4])] + ([Path(claude)] if claude else []))
+
+    def signature(path: Path) -> tuple[str, int, int] | tuple[str, str] | str:
+        try:
+            if any(path.is_relative_to(folder) for folder, _ in folders):
+                return str(path), path.read_bytes().hex()
+            status = path.stat()
+        except OSError:
+            return str(path)
+        return str(path), status.st_mtime_ns, status.st_size
+
+    key = (tuple(args), options.get("input"), tuple(sorted(environment.items())),
+           tuple(signature(path) for path in files))
+    return marked(json.dumps(key),
+                  tuple((json.dumps(folder)[1:-1], mark) for folder, mark in folders))
+
+
 @contextmanager
 def detached_fixture_processes() -> Generator[None]:
-    """Report the synthetic supervisor as absent without asking the host."""
+    """Report the synthetic supervisor as absent and scan only this test's processes for supervisors."""
     read = detached_run_process.process_args
 
     def process_args(pid: int) -> (
@@ -165,7 +137,9 @@ def detached_fixture_processes() -> Generator[None]:
         absent = pid in (DETACHED_FIXTURE_DEAD_PID, DETACHED_FIXTURE_MAX_PID)
         return detached_run_process.ProcessAbsent() if absent else read(pid)
 
-    with patch.object(detached_run_process, "process_args", side_effect=process_args):
+    processes = tempfile.TemporaryDirectory(prefix="own-processes-")
+    with (processes, patch.object(detached_run_process, "process_args", side_effect=process_args),
+          patch.object(detached_run_process, "supervisor_records", new=lambda: SUPERVISOR_RECORDS(own_processes(Path(processes.name))))):
         yield
 
 
@@ -362,6 +336,16 @@ class DispatchAgent:
         _ = case.enterContext(patch.object(os, "kill", side_effect=self.fixture.world.signal))
 
     def run(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[:1] == ["bash"] and args[3:4] == ["launch-settings"]:
+            folders = private_folders(self.fixture.root, cast(dict[str, str], kwargs.get("env") or os.environ))
+            key = launch_settings_key(args, kwargs, folders)
+            if key not in LAUNCH_SETTINGS:
+                done = self.run_process(args, **kwargs)
+                LAUNCH_SETTINGS[key] = subprocess.CompletedProcess(
+                    args, done.returncode, marked(done.stdout, folders), marked(done.stderr, folders))
+            kept = LAUNCH_SETTINGS[key]
+            return subprocess.CompletedProcess(args, kept.returncode, unmarked(kept.stdout, folders),
+                                               unmarked(kept.stderr, folders))
         if args[0] != MISSING_HERDR_BIN:
             return self.run_process(args, **kwargs)
         action, pane = args[4:6]
@@ -476,6 +460,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(patch.object(os, "fsync", new=skip_fsync))
         self.fixture = set_up_fixture(self.addCleanup, pane_fixtures.WorkerPaneTests("runTest"))
         _ = write_config_fixture(self.fixture.root / "conf/shutdown.conf")
         _ = write_config_fixture(self.fixture.root / "conf/detached_runs.conf")
@@ -1483,6 +1468,10 @@ class WorkerCommandTests(unittest.TestCase):
 
 
     def test_restore_continues_an_active_pass_after_production_pause_and_resume(self) -> None:
+        # Only this test runs shutdown; its import costs about 0.8 s for each module that loads this file.
+        from scripts.agents import shutdown
+        from scripts.agents.test_support import write_machine_config
+
         self.agent.without_done = True
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
@@ -3074,7 +3063,7 @@ class WorkerCommandTests(unittest.TestCase):
                 command = [command[0], "-c", "raise SystemExit(0)"]
             else:
                 fixture = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
-                           + "from scripts.production.test_worker import run_compaction_helper_fixture; "
+                           + "from scripts.production.worker_compaction_fixture import run_compaction_helper_fixture; "
                            + "raise SystemExit(run_compaction_helper_fixture())")
                 command = [command[0], "-c", fixture, str(Path(command[1]).parents[2]), outcome, current.pane, current.terminal,
                            str(source), str(notices), str(done), *command[2:]]

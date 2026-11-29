@@ -52,6 +52,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
@@ -61,6 +62,7 @@ import json
 import math
 import os
 from pathlib import Path
+import py_compile
 import re
 from secrets import token_hex
 import select
@@ -74,24 +76,23 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
 
 from scripts.agents import remote
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, land_main, main_push_lock, session_folder, unit_runs, waiting_rows
+from scripts.lib import build_folders, cancellation, conf, main_push_lock, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
-from scripts.lint import memory_admit, sweep
+from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
 from scripts.production import (  # noqa: E402
-    affected_modules, behavior_check, change_review, land_runs, nightly_schedule, promotion, session_staff,
-    showrunners, staff, unit_config, unit_lookup, unit_names,
+    affected_modules, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
@@ -105,7 +106,6 @@ from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, SelectionRun, select_affected,
 )
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
-from scripts.build_hold import build_hold  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
@@ -114,7 +114,7 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import scratch  # noqa: E402
 from scripts.test_times import gate_record
-from scripts.build_queue import admission_client, admission_records, admission_wire, first_step, placement  # noqa: E402
+from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
 from scripts.build_queue.admission_client import (  # noqa: E402
@@ -124,6 +124,10 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.build_queue.queue_place import (  # noqa: E402
     HeldReservation, QueuePlace, QueuePlaceRefused, no_hold_wait, queue_place, release_place, suite_scope_prefix,
 )
+
+if TYPE_CHECKING:
+    # Only some gate paths use these modules, so each such function imports them; tests that load gate skip the cost.
+    from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
 GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
@@ -525,6 +529,7 @@ class BuildHoldWait:
     started: float = field(default=0.0, init=False)
 
     def admits(self) -> bool:
+        from scripts.build_hold import build_hold
         try:
             directory = build_hold.holder_directory()
             holds = build_hold.natedev_holds(directory)
@@ -551,6 +556,7 @@ class BuildHoldWait:
         return self.seconds + (time.monotonic() - self.started if self.waiting else 0.0)
 
     def wait_until_free(self) -> None:
+        from scripts.build_hold import build_hold
         if self.admits():
             return
         with local_release_waiter(build_hold.holder_directory(), build_hold.release_directory()) as events:
@@ -610,6 +616,7 @@ class ReleaseLockState(Enum):
 
 
 def release_lock_state() -> ReleaseLockState:
+    from scripts.build_hold import build_hold
     try:
         with (build_hold.release_directory() / "release.lock").open("r") as lock:
             try:
@@ -678,6 +685,7 @@ def slower_than_recorded(seconds: float, recorded: float) -> bool:
 
 
 def gate_state_dir() -> Path:
+    from scripts.production import land_runs
     return land_runs.state_dir()
 
 
@@ -1291,6 +1299,25 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+# compileall skips each path that this pattern finds. One process imports each test module.
+_TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
+
+
+def compile_bytecode(repo: Path, folder: Path) -> None:
+    """Compile the modules of the checkout one time into the private bytecode folder of this gate.
+
+    Test processes write no bytecode. Without this folder, each process compiles each module that it imports.
+    The gate interpreter runs each module, so the files match its cache tag.
+    Each file checks the hash of its source at import, so a changed source compiles again.
+    A file that does not compile stays out of the folder, and its import reports the error.
+    """
+    previous = sys.pycache_prefix
+    sys.pycache_prefix = str(folder)
+    try:
+        _ = compileall.compile_dir(repo / "scripts", quiet=2, rx=_TEST_MODULE_PATH,
+                                   invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    finally:
+        sys.pycache_prefix = previous
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
@@ -1472,6 +1499,7 @@ class PassedTreeLedger:
 
     @property
     def path(self) -> Path:
+        from scripts.production import land_runs
         selected = os.environ.get("GATE_PASSED_DIR")
         directory = land_runs.default_state_dir() if selected is None else Path(selected).expanduser()
         return directory / "passed-trees.jsonl"
@@ -2101,6 +2129,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         elif reservation is not None:
             environment = reservation.child_environment(environment)
         _ = environment.pop("PYTHONPATH", None)
+        bytecode = temporary / "bytecode"
+        compile_bytecode(repo, bytecode)
+        environment["PYTHONPYCACHEPREFIX"] = str(bytecode)
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
@@ -2479,6 +2510,7 @@ class NoRecordedPush:
 
 
 def push_record_path(repo: Path, operation: str, source: str) -> Path:
+    from scripts.production import land_runs
     selected = os.environ.get("GATE_PASSED_DIR")
     directory = land_runs.default_state_dir() if selected is None else Path(selected).expanduser()
     identity = json.dumps([str(repo.resolve()), operation, source]).encode()
@@ -2545,6 +2577,8 @@ def checkpoint_retry_record(repo: Path, origin: str, checkpoint: str, head: str,
 
 def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WAIT_S,
             release_lock_poll_s: float = 0.2) -> None:
+    from scripts.lib import land_main
+    from scripts.production import change_review, promotion
     from scripts.production.checkpoint_gate import Stop
 
     main_repo = Path(str(args.main_repo)).expanduser().resolve()
@@ -2763,6 +2797,7 @@ def merge_for_gate(repo: Path, checkpoint: str, message: str) -> str:
 
 
 def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
+    from scripts.production import behavior_check, change_review, promotion
     hold = BuildHoldWait()
     hold.wait_until_free()
     repo = Path(args.repo).expanduser().resolve()
@@ -2893,6 +2928,7 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
 
 def gate_production(args: GateArguments) -> Path:
     """Resolve the publication checkout from the exact staff document."""
+    from scripts.production import change_review, promotion
     from scripts.production.production_doc import EnrolledPaths, LegacyProduction, Refusal, production_field, resolve_production_paths
 
     try:
@@ -2921,6 +2957,7 @@ def change_review_list(args: GateArguments, document: Path | None = None) -> tup
     The production is --production, else the calling showrunner's. Rows always name their
     production, so --change-review needs --production too.
     """
+    from scripts.production import change_review
     if args.change_review and not args.production:
         raise GateRefused("--change-review needs --production: every row's list names its production")
     try:
@@ -2939,8 +2976,11 @@ def change_review_list(args: GateArguments, document: Path | None = None) -> tup
 
 
 def record_changes(repo: Path, review_list: Path, production: Path, merge_branch: str, *,
-                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
+                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer | None = None) -> None:
     """Scan published merges after every promotion step succeeds."""
+    from scripts.production import change_review
+    if known_producer is None:
+        known_producer = change_review.UNKNOWN_PRODUCER
     try:
         rows = change_review.list_ready(repo, production, merge_branch, review_list=review_list,
                                         known_producer=known_producer)
@@ -2955,6 +2995,7 @@ def record_changes(repo: Path, review_list: Path, production: Path, merge_branch
 
 
 def nightly_owner(args: GateArguments) -> str:
+    from scripts.production import change_review
     try:
         doc = change_review.production_doc(args.production)
     except change_review.ChangeReviewError:
@@ -3003,6 +3044,7 @@ def nightly_check_values(result: GateRun) -> dict[str, str]:
 
 
 def push_nightly_result(args: GateArguments, result: GateRun | Exception) -> None:
+    from scripts.production import nightly_schedule
     try:
         from scripts.message import send_budget
         from scripts.notify import push_texts, review
@@ -3309,6 +3351,7 @@ def _nightly_plan_author(issue: str, production: staff.StaffId,
 
 def _nightly_author(repo: Path, tip: str, blamed: str, receipts: Sequence[NightlyMergeReceipt],
                     members: staff.StaffSnapshot, production: staff.StaffId) -> staff.StaffRow | NoNightlyAuthor:
+    from scripts.production import change_review
     subject = checked_git(repo, "show", "-s", "--format=%s", blamed)
     match = re.fullmatch(rf"fast-track\(({unit_names.NAME.pattern})\):\s+.+", subject)
     if match:
@@ -3424,6 +3467,7 @@ def _notify_nightly_type_authors(repo: Path, tip: str, result_id: str, type_fail
 def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
                      type_failures: Sequence[GateJobResult] = (), result_id: str = "",
                      author_notices: Sequence[str] = ()) -> NightlyNoticeReceived | NightlyNoticeUnreceived:
+    from scripts.production import change_review
     requires_full = bool(failed) or not type_failures
     try:
         names = read_step_names()
@@ -3494,6 +3538,7 @@ def _nightly_unit(args: GateArguments) -> str:
 
 
 def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
+    from scripts.build_queue import first_step
     unit = _nightly_unit(args)
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
@@ -3617,6 +3662,7 @@ class GateAssignmentRefused(GateRefused):
 
 def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]:
     """Limit direct gates to natedev and Mac Linux."""
+    from scripts.build_queue import first_step
     requested = first_step.gate_targets(args.command, source)
     if not requested:
         return ()
@@ -3634,6 +3680,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]
 @contextmanager
 def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget]:
     """Keep the placement for the test checkout until the suites end."""
+    from scripts.build_queue import first_step
     if not isinstance(target, NoGateAssignment):
         yield target
         return
@@ -3719,6 +3766,8 @@ def release_local_gate(assignment: LocalGateAssignment, status: int) -> None:
 def current_gate_placement(mode: SuiteMode, gate_job: StepJob | GateJobNotRecorded, *, source: Path | None = None
                            ) -> admission_wire.Assignment | admission_wire.LocalPlacementGranted | NoGateAssignment:
     """Return the queue assignment for this gate after the queue confirms it. This changes no queue state."""
+    from scripts.build_hold import build_hold
+    from scripts.build_queue import first_step
     path = os.environ.get("BUILDLOG_PLACEMENT_FILE")
     if path is None:
         return NO_GATE_ASSIGNMENT
@@ -4098,6 +4147,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
+    from scripts.lint import sweep
     for machine in ("natedev", "Mac"):
         try:
             if machine == "natedev":
@@ -4143,6 +4193,7 @@ def parse_nightly_arguments(arguments: Sequence[str], parser: argparse.ArgumentP
 
 def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentParser, *,
                          repo_default: str) -> GateArguments:
+    from scripts.build_queue import first_step
     parser.description = __doc__
     add_suite_arguments(parser, repo_default=repo_default)
     for name in ("merge-branch", "unit-branch", "checkpoint", "previous-checkpoint", "unit", "phase"):
@@ -4224,6 +4275,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
     handed_off = copies.take_prepared_gate_handoff()
     arguments = list(sys.argv[1:] if argv is None else argv)

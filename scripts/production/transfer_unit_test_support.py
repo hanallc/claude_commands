@@ -16,7 +16,7 @@ from unittest import mock
 from scripts.herdr import fake_herdr
 from scripts.production import showrunners
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.rename_test_support import bind_staff_fixture
+from scripts.production.bind_staff_test_support import bind_staff_fixture
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id, unit_membership
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import write_fixture_git_config
