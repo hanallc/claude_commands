@@ -59,9 +59,10 @@ A new unit or style production uses `worktree` as its main short name. The branc
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
 - `worktrees.py next-flat` lists one old path with its kind, staff owner, fix command, and the count of other items.
   It lists old links first, old flat checkouts second, and unused folders last. It sorts paths within each kind.
-  For an unused folder, it prints `rm -r -- '<path>'` with shell quoting for the path.
-  An unused folder contains no checkout, model path, staff location, or live session start path.
-  The command reports only the largest unused folder in each unused subtree.
+  A folder with no checkout, model path, staff location, or live session start path is unused.
+  For such a folder, it prints `rm -r -- '<path>'` with shell quoting for the path.
+  It reports only the largest unused folder in each unused subtree.
+  An unused checkout with an occupied destination uses `git worktree remove`.
   It names the missing information when it cannot give a fix command.
   Add `--json` for one JSON object. An empty result has `left` set to zero.
   The command reads the paths and records. It does not execute the fix.
@@ -135,17 +136,46 @@ Until the move finishes, `make` reports the moved destination as occupied.
 After the archive, repeat the same move or run migration to link the output and record its assignment.
 
 For a worktree without a list row, migration first checks staff ownership.
+It recognizes a producer's name in a worktree record or a model folder.
 It then checks the folder name, the worktree record, and the commit subject in that order.
 It can remove known machine, repo, and production prefixes from old names to find the staff unit name.
-Migration keeps a worktree when the available names cannot identify a staff unit.
+When these sources give no unit, the branch can supply it.
+A model folder belongs to its unit when the branch is exactly `<unit>-<short>`.
+For an old folder, the branch must end with the short name that migration derives from the folder.
+Migration prints `unit unknown` when the branch and short name do not match.
 
-Migration derives the short name by removing known repo, checkout, machine, production, and unit words from the old folder name. It uses `worktree` if the result is empty. For a result made of digits, it tries the branch name with the same words removed. It adds `p` if the name still contains only digits. It keeps checkouts with no proved unit or with conflicting destinations.
+Migration derives the short name by removing known repo, checkout, machine, production, and unit words from the old folder name.
+It uses `worktree` if the result is empty.
+For a result made of digits, it tries the branch name with the same words removed.
+It adds `p` if the name still contains only digits.
 
-Migration keeps the showrunner checkouts until Nate answers question 4. This includes the Hana merge checkout and showrunner checkouts recorded in archived production documents. It keeps the user's `~/worktrees/nate_style-message-clarity` checkout. Tool-owned checkouts, such as Claude Code worktrees and temporary gate checkouts, stay with their tools.
+When another branch occupies the destination, migration checks the source for local changes.
+A clean checkout is unused if its tip is on `origin/main` or in the occupant branch.
+`next-flat` reports it as an unused folder with a `git worktree remove` command when no staff or live session uses it.
+Removal needs Nate's go.
+For other occupied destinations, migration keeps the source and prints `short name occupied at <path>; the new name waits for nate`.
+
+Migration prints a `unit_move.py move-folder` command for each old showrunner checkout, including the Hana merge checkout.
+The command names the staff row and the destination `~/worktrees/<repo>/<name>/worktree`.
+Migration prints a plain `worktrees.py move` command for an archived showrunner checkout when the session records show no live use.
+`next-flat` reports the same commands.
+Each command needs Nate's go.
+Migration leaves these checkouts and sessions in place.
+It keeps the user's `~/worktrees/nate_style-message-clarity` checkout.
+Tool-owned checkouts, such as Claude Code worktrees and temporary gate checkouts, stay with their tools.
 
 Migration keeps build unit folders, numbered copies, CI runner folders, and main outputs. It keeps checkouts that contain the build root or a build repository folder. A legacy scratch clone stays with its linked worktrees if migration must keep one of them.
 
-Both modes plan again when a saved move still has its original source. Only execution removes that saved record. Execution lists any staged copy for manual review and keeps the copy on disk. A previously published copy stays with its record for review. A move with an unverified source identity also stays with its record.
+Both modes plan again when a saved move still has its original source.
+Only execution removes that saved record.
+Execution lists any staged copy for manual review and keeps the copy on disk.
+A previously published copy stays with its record for review.
+Migration marks a saved move finished when both paths are absent and it has no backup or staged copy.
+For a relocated move, a dangling old link to the recorded destination also means both checkouts are absent.
+`next-flat` reports that link for removal with Nate's go.
+A dry run reports the change to the record.
+A move with an unverified source identity stays with its record.
+Finishing a move creates no link at the old path.
 
 A clone stays if its current linked checkouts differ from the planned set.
 A move renames the checkout into the destination only when both paths are on the same mount.
@@ -173,7 +203,10 @@ Either check can explain why the kernel hides the paths. A thread can hold a cap
 The kernel also refuses `kcmp` for such a thread, so the scan cannot read whether it shares the leader's paths.
 A hidden thread counts as a hidden process, the same as a hidden leader.
 Migration prints `not checked (hidden by the kernel): <pid> <comm>` once per hidden process.
-Other read errors for processes of the current user keep every candidate.
+On Linux, migration repeats a scan that finds unreadable processes.
+A process that becomes readable can still block a move if it uses a checkout.
+A PID that no longer exists does not block a move.
+An unreadable PID that still exists keeps every candidate.
 An incomplete process scan keeps every candidate on either host.
 
 Migration holds busy claims and copy leases through source relocation. A copy request waits for another process to release the unit allocation lock. A second request from the same process fails immediately.
