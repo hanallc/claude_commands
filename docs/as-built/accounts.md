@@ -453,12 +453,23 @@ Successful Codex recovery clears the flag and broadcasts OFF after the workers a
 Recovery also clears the flag when no Claude assignment fallback was saved.
 An unfinished Claude switch or failed restoration retains the flag until recovery can finish.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
-When the flag goes on, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
-That command stops each Codex worker of every local parent, busy or idle, under the worker's lock, and proves the stop from a new pane observation.
+When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
+That command uses pane proof to stop the Codex workers of local parents.
+At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
+When it cannot move them, it starts an account stop before it sends the mode notice.
+A queued move also starts the account stop at weekly zero because a queued entry can leave workers running.
+The quota pass checks the current time and saved weekly reading under the state lock.
+On Linux, the stop compares the resolved absolute `CODEX_HOME` paths.
+It pins and stops each match with SIGSTOP before it checks the process again and sends SIGKILL.
+It sends SIGCONT when the final check fails. It skips Claude processes and other users.
+It reports every signal and each process read, signal, or exit check failure.
+It waits up to `kill_grace_seconds` for exit.
+It starts account cleanup once per episode after it confirms that all matched processes have exited.
+The cleanup uses pane proof and sends no signals.
 It ends each open pass of a stopped worker as `canceled`, also for a Codex worker whose pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
 Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.
-A live detached run of a stopped worker continues; the report names its result file and its log.
+A live detached run without the stopped account's `CODEX_HOME` can continue. The report names its result file and its log.
 Its result goes to the director: `send.deliver_worker_text` sends the text for a stopped or closed worker to the holder and starts no worker.
 No command starts workers when the flag goes off; the next assign of a director starts its worker.
 

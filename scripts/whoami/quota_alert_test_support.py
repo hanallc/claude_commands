@@ -40,6 +40,7 @@ from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import read_note
 from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.production import showrunners
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 
 from scripts.message import send
@@ -118,7 +119,8 @@ def configured_recipients(config: quota_alert.Config, here: str | None = None) -
 
 
 def setUpModule() -> None:
-    """The times these tests expect are Pacific; the user's zone setting must not change them."""
+    """Isolate the process table, time zone, and role map."""
+    _ = unittest.enterModuleContext(isolated_hard_stop())
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))

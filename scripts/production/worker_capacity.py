@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Stop every Codex worker on this machine when Codex capacity ends.
+"""Stop Codex workers when capacity ends.
 
-quota_alert.py starts `stop` when no-worker mode goes on. Each Codex worker
-stops with proof, each open pass of a stopped worker ends as canceled, and each
-affected unit director gets one report. Claude workers are not touched.
+At weekly zero with credits off, the quota pass kills the account's processes.
+This command uses pane proof to finish the worker records of that account.
+Other stops use pane proof before they signal a worker.
 
 No command starts workers again. When capacity returns, quota_alert.py sends
 the notice, and the next assign of a unit director starts its worker.
 
-A live detached run of a stopped worker continues. Its result goes to the
-director, because delivery to a stopped or closed worker goes to the holder.
-That run keeps the stopped worker's pane open; the run end closes the pane.
+A detached run outside the stopped process tree can continue.
+Its result goes to the director.
 """
 from __future__ import annotations
 try:
@@ -18,12 +17,14 @@ try:
 except FileNotFoundError:
     pass
 
+import os
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from threading import Event, Lock
 from typing import Literal
 
@@ -31,7 +32,7 @@ from scripts.agents import detached_runs, restart
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import conf
-from scripts.production import broadcast, session_staff, showrunners, staff, worker
+from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
 from scripts.whoami import quota_state
 
 SENDER = "worker-capacity"
@@ -73,11 +74,23 @@ class WorkerNotStopped:
     reason: str
 
 
+@dataclass(frozen=True)
+class ExhaustedAccountCleanup:
+    home: Path
+
+
+class StopAllWorkers(Enum):
+    IN_NO_WORKER_MODE = "stop all local Codex workers in no-worker mode"
+
+
 class StopSweep:
-    def __init__(self) -> None:
+    def __init__(self, scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_WORKER_MODE) -> None:
+        self.scope = scope
         self.mode_ended: Event = Event()
 
     def active(self) -> bool:
+        if isinstance(self.scope, ExhaustedAccountCleanup):
+            return True
         if not quota_state.no_worker_mode():
             self.mode_ended.set()
         return not self.mode_ended.is_set()
@@ -116,6 +129,9 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
         state = _observe(parent, row)
         if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return WorkerNotStopped(row.name, state.reason)
+        if (isinstance(state, worker_panes.OpenWorker) and isinstance(sweep, StopSweep)
+                and isinstance(sweep.scope, ExhaustedAccountCleanup)):
+            return WorkerNotStopped(row.name, "a worker process remains live after the account stop")
         try:
             run = worker_panes.worker_run(row)
             with suppress(FileNotFoundError):
@@ -228,9 +244,9 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))
 
 
-def stop() -> int:
-    """Stop the Codex workers of every local parent and report to each affected director."""
-    sweep = StopSweep()
+def stop(scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_WORKER_MODE) -> int:
+    """Stop workers in the selected scope and report to each affected director."""
+    sweep = StopSweep(scope)
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
         return 0
@@ -240,12 +256,12 @@ def stop() -> int:
     scanned = worker_panes.parent_run_index(record)
     client = herdr.Herdr(herdr.shared_session())
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
-               if isinstance(record.backends.get(state.row.id), staff.CodexBackend)]
+               if isinstance(backend := record.backends.get(state.row.id), staff.CodexBackend)
+               and (not isinstance(scope, ExhaustedAccountCleanup) or backend.codex_home == scope.home)]
     if not targets:
         return 0
-
-    faults: list[str] = []
     delivered = True
+    faults: list[str] = []
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         pending: dict[Future[WorkerStopped | WorkerNotStopped | StopSkipped], staff.StaffRow] = {}
         by_parent: dict[staff.StaffId, list[Future[WorkerStopped | WorkerNotStopped | StopSkipped]]] = {}
@@ -268,8 +284,9 @@ def stop() -> int:
                 if sweep.active():
                     delivered = _send(str(parent.id), text) and delivered
     if faults and sweep.active():
-        text = "\n".join(["Codex worker stop is incomplete. A Codex worker that still runs can spend credits.", *faults])
-        for line in text.splitlines():
+        heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
+        text = "\n".join([heading, *faults])
+        for line in [heading, *faults]:
             print(line, file=sys.stderr, flush=True)
         recipient = showrunners.load_settings_from(showrunners.CONFIG)["faults_to"]
         if sweep.active():
@@ -284,6 +301,10 @@ def main(arguments: list[str]) -> int:
         print(USAGE, file=sys.stderr, flush=True)
         return 2
     try:
+        if (home := os.environ.get(codex_hard_stop.CLEANUP_HOME_ENV)):
+            if not Path(home).is_absolute():
+                raise ValueError("the account stop requires an absolute Codex home")
+            return stop(ExhaustedAccountCleanup(Path(home)))
         return stop()
     except (staff.StaffUnreadable, herdr_types.HerdrFailure, OSError, ValueError) as error:
         print(f"worker-capacity: {' '.join(str(error).split())}", file=sys.stderr, flush=True)

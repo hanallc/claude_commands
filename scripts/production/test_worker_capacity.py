@@ -20,14 +20,19 @@ from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.production import broadcast, session_staff, showrunners, staff, worker, worker_capacity
+from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker, worker_capacity
 from scripts.production import test_worker as worker_fixture
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 from scripts.whoami import quota_state
 
 FAULTS_TO = "fault-reader"
 HEADING = "Codex workers have no capacity. This is the stop report for your Codex workers."
 FAULT_HEADING = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(isolated_hard_stop())
 
 
 class WorkerCapacityTests(StaffTestCase):
@@ -209,6 +214,22 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.stop_row.call_count, 2)
         self.close.assert_not_called()
         self.assertIn("Stopped: implementer.", self.sent[0][2])
+
+    def test_account_cleanup_cancels_only_that_accounts_pass_without_signals(self) -> None:
+        home = self.root / "codex"
+        other = fixture_worker("other", self.parent.id, backend=staff.CodexBackend(Path.home() / ".codex2"))
+        stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
+        self.first = [stopped, self.open_worker(other), self.open_worker(self.claude)]
+        self.later = [stopped]
+        with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home), "CODEX_HOME": str(home)}),
+              mock.patch.object(quota_state, "no_worker_mode", return_value=False),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("cleanup cannot kill"))):
+            self.assertEqual(worker_capacity.main(["stop"]), 0)
+        self.stop_row.assert_not_called()
+        self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
+        self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+        self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
+            HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
 
     def test_a_stopped_codex_worker_leaves_the_restart_record_while_its_pane_stays(self) -> None:
         self.assertNotEqual(shutdown_record.record_path(), Path.home() / ".local/state/shutdown/restart.json")

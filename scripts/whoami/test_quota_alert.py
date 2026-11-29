@@ -5,11 +5,15 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import socket
 import subprocess
 import shutil
 import tempfile
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +22,7 @@ from unittest import mock
 
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
-from scripts.production import showrunners
+from scripts.production import codex_hard_stop, showrunners
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -31,8 +35,121 @@ from scripts.notify.push_texts import RenderedPush
 from scripts.notify.user_action import NoActionRequired
 from scripts.whoami.quota_alert_test_support import Notes, REAL_RECIPIENTS, REAL_TELL_USER, REGISTRY as REGISTRY, running
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.process_stop import ProcessLifetime
 
 setUpModule = support.setUpModule
+
+
+class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
+    def test_weekly_zero_with_credits_off_reads_only_the_empty_process_table(self) -> None:
+        _ = self.note(1, "off")
+        read_table = codex_hard_stop._stop_account  # pyright: ignore[reportPrivateUsage]
+
+        def read_private_table(home: bytes, root: Path,
+                               kill: Callable[[ProcessLifetime], None]) -> codex_hard_stop.HardStopReport:
+            self.assertNotEqual(root.resolve(), Path("/proc"))
+            self.assertEqual(list(root.iterdir()), [])
+            return read_table(home, root, kill)
+
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(codex_hard_stop, "_stop_account", side_effect=read_private_table) as read):
+            _ = self.alert()
+
+        read.assert_called_once()
+
+    def test_weekly_zero_stop_rechecks_time_and_usage_after_the_state_lock(self) -> None:
+        _ = self.note(1, "off")
+        state_file = quota_alert.state_file
+        reset = self.readings(self.now).checked_homes[0].report.weekly_reset
+        assert reset is not None
+        for change in ("weekly reset", "recovered usage"):
+            with self.subTest(change=change):
+                quota_alert.STATE.unlink(missing_ok=True)
+                usage_store.store_file().unlink(missing_ok=True)
+                clock = reset - timedelta(seconds=2)
+                readings = self.readings(clock)
+
+                @contextmanager
+                def lock_state(*, stop_on_mode_entry: bool = True) -> Generator[quota_alert.State]:
+                    nonlocal clock
+                    with state_file(stop_on_mode_entry=stop_on_mode_entry) as state:
+                        if not stop_on_mode_entry:
+                            clock += timedelta(seconds=2 if change == "weekly reset" else 1)
+                            if change == "recovered usage":
+                                recovered = self.readings(clock, left=50).checked_homes[0].report
+                                usage_store.save([recovered], clock)
+                        yield state
+
+                with (mock.patch.object(quota_alert, "_utc_now", side_effect=lambda: clock),
+                      mock.patch.object(quota_alert, "state_file", side_effect=lock_state),
+                      mock.patch.object(codex_hard_stop, "stop_live", wraps=codex_hard_stop.stop_live) as stop):
+                    _ = quota_alert.alert([], codex_readings=readings)
+
+                stop.assert_not_called()
+
+    def test_only_exhausted_accounts_without_a_move_start_an_account_stop(self) -> None:
+        account_home = self.root / ".codex1"
+        scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
+        launch = cast(Callable[..., subprocess.CompletedProcess[str]], quota_alert.subprocess.run)
+        for left, credits, spare, queued, stops, moves_started, exit_delayed in (
+            (1, "off", 0, False, 0, 0, False),
+            (0, "on", 0, False, 0, 0, False),
+            (0, "off", 50, False, 0, 1, False),
+            (0, "off", 50, True, 1, 0, False),
+            (0, "off", 0, False, 1, 0, False),
+            (0, "off", 0, False, 1, 0, True),
+        ):
+            with self.subTest(left=left, credits=credits, spare=spare, queued=queued, exit_delayed=exit_delayed):
+                quota_alert.STATE.unlink(missing_ok=True)
+                usage_store.store_file().unlink(missing_ok=True)
+                next_moves.next_moves_file().unlink(missing_ok=True)
+                self.swap.reset_mock()
+                self.broadcasts.stops.clear()
+                _ = self.note(1, credits, left=left)
+                if queued:
+                    _ = next_moves.add_next_move("workers", 1, "codex1")
+                attempts: list[Path] = []
+                process = ProcessLifetime(34001, "fixture start")
+
+                def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...]) -> codex_hard_stop.HardStopReport:
+                    attempts.append(home)
+                    if len(attempts) == 1:
+                        self.assertEqual(awaiting_exit, ())
+                        if exit_delayed:
+                            return codex_hard_stop.HardStopReport((process.pid,), (
+                                codex_hard_stop.ProcessStopFailure(process.pid, "exit not confirmed after SIGKILL"),
+                            ), (process,))
+                        return codex_hard_stop.HardStopReport((), (
+                            codex_hard_stop.ProcessStopFailure(process.pid, "fixture could not signal process"),))
+                    self.assertEqual(awaiting_exit, (process,) if exit_delayed else ())
+                    return codex_hard_stop.HardStopReport(() if exit_delayed else (process.pid,), ())
+
+                def launch_cleanup(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    if scope in arguments:
+                        self.assertEqual(attempts, [account_home] * (2 if exit_delayed else 1))
+                    return launch(arguments, **options)
+
+                with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+                      mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
+                      mock.patch.object(quota_alert.subprocess, "run", side_effect=launch_cleanup) as launched):
+                    for minute in (0, 2):
+                        _ = self.alert(self.now + timedelta(minutes=minute), left=left, spare_left=spare)
+                    if stops:
+                        _ = self.note(1, "on")
+                        _ = self.alert(self.now + timedelta(minutes=4))
+                        _ = self.note(1, "off", left=100)
+                        _ = self.alert(self.now + timedelta(minutes=6), left=100)
+                account_options = [argument for call in launched.call_args_list for argument in cast(list[str], call.args[0])
+                                   if argument.startswith(f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}=")]
+                self.assertEqual(attempts, [account_home] * (2 * stops))
+                self.assertEqual(account_options, [scope] * stops)
+                self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]] * stops)
+                self.assertEqual(self.swap.call_count, moves_started)
+                if moves_started:
+                    self.assertEqual(self.swap.call_args.kwargs["worker_moves"], "detach")
+                if queued:
+                    self.assertEqual(len(next_moves.read_next_moves()), 1)
+                    self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
 
 
 class RecipientFailureTests(unittest.TestCase):
