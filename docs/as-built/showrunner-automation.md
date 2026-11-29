@@ -73,10 +73,12 @@ Resume restores the folder from the merge branch and resumes `current_session`.
 
 `add_unit.py` runs through `scripts/lib/py`.
 It takes `--production <showrunner name>` and the unit name.
-Its mode is `--plan <path>`, `--brief <words>`, or `--standby`.
-Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume`, `--cwd`, `--timeout`, and `--check`.
+An optional positional remit selects the mode. `names_a_plan` reads a remit with no whitespace that contains `/` or ends in `.md` as a plan file; other text is a brief.
+With no remit, `recorded_plan` reads `.unit.toml`, then the parked configuration of a retired unit, then the Units table Plan cell (`default_plan`). A Plan cell of `standby` or `permanent` marks those modes. With no recorded plan (`PlanNotRecorded`), the unit waits on standby.
+A remit that differs from the existing row stays refused, except a brief to a plan file.
+Other options include `--account`, `--model`, `--port`, `--resume`, `--attach`, `--cwd`, and `--timeout`.
 
-- **Request.** `launch_request` keeps the requested staff name. It creates no suffix or alias. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd` and `--plan`.
+- **Request.** `launch_request` keeps the requested staff name. It creates no suffix or alias. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd` and a plan file or the recorded plan.
   Shutdown restart resumes staff sessions directly. It does not call `add_unit.py`.
 
 - New work and restores launch without an account hold or admission claim.
@@ -123,7 +125,7 @@ Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume
   Unreadable records retain their error for the caller.
   The stall watch uses the current director's held runs, as described under Calibration and gotchas.
 
-- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--attach`, `--cwd`, and `--plan`. add_unit stops the old session, then runs the launch.
+- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> <unit plan>`. A waiting unit gives no plan. Promotion uses the same staff name with `--attach`, `--cwd`, and the plan. Shutdown recovery, showrunner restore and the nightly review start give no plan and use the recorded plan. add_unit stops the old session, then runs the launch.
 
 ### Shared runtime configuration
 

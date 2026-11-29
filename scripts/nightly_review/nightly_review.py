@@ -5,7 +5,7 @@
 /etc/nixos cc9a0e9 (2026-10-19). The review is the permanent nightly-review of one production:
 wrap never retires it, so it keeps one conversation across nights. Each launch sends that unit the
 night's job, `/nightly_review config rust messages` for NIGHT=<date>. When the unit is gone, launch
-first starts it through add_unit.py --permanent, which uses the configured units account, checks shutdown holds and trust,
+first starts it through add_unit.py from its recorded plan, which uses the configured units account, checks shutdown holds and trust,
 and keeps the unit's launch flags (its own settings, ~/rust, /etc/nixos and ~/.claude).
 The unit does the modes in order; for each it writes NIGHT/<mode>.md and messages natedev, which
 distills the proposals into NIGHT/digest.md and the ledger (/watcher). The night is skipped when no
@@ -353,7 +353,7 @@ def live_unit(production: NightlyProduction, *, resolver: RowResolver
 def tonight(day: date) -> list[str]:
     """Send the night's review to the live unit, starting it first through add_unit when it is gone."""
     from scripts.message import session_send
-    from scripts.production import session_staff, staff, unit_config
+    from scripts.production import session_staff, staff
 
     resolver = session_staff.RowResolver(staff.snapshot())
     production = nightly_production(resolver=resolver)
@@ -366,12 +366,9 @@ def tonight(day: date) -> list[str]:
     try:
         claude = live_unit(production, resolver=resolver)
         if isinstance(claude, NightlyUnitNotLive):
-            plan = selection.config.plan
-            launch = (["--permanent"] if isinstance(plan, unit_config.PermanentPlan) else
-                      ["--standby"] if isinstance(plan, unit_config.StandbyPlan) else
-                      ["--plan", plan.path.as_posix()])
+            # add_unit reads the unit's recorded plan, so the launch names no plan.
             started = subprocess.run([sys.executable, str(SCRIPTS / "production" / "add_unit.py"), "--production",
-                                      production.name, selection.unit.name, *launch], capture_output=True, text=True, check=False)
+                                      production.name, selection.unit.name], capture_output=True, text=True, check=False)
             if started.returncode != 0:
                 return [f"{selection.unit.name}: not started: {failure_detail(started)}"]
             lines.append(f"{selection.unit.name}: started")

@@ -28,7 +28,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
         )
         for name, arguments in cases:
             with self.subTest(name=name):
-                result = self.cli(name, "--plan", "docs/plans/given.md", *arguments)
+                result = self.cli(name, "docs/plans/given.md", *arguments)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (2, "", f"StaffRefused: unit name {name!r} must not end in -unit\n"))
                 self.assertEqual(self.staff.staff_file.read_bytes(), state)
@@ -40,7 +40,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
         before = self.staff.staff_file.read_bytes()
         repository = self.repository_state()
 
-        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        result = self.cli("alpha", "docs/plans/given.md")
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr,

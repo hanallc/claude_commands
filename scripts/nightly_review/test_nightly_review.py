@@ -302,11 +302,11 @@ class TonightTests(NightlyReviewTests):
         self.assertIn("NIGHT=2026-09-29", nightly_review.job(NIGHT))
         self.assertEqual((self.root / "nights/2026-09-29/launch.log").read_text(), f"{SESSION}: tonight's review sent\n")
 
-    def test_a_gone_unit_is_started_through_add_unit_as_permanent_then_sent(self) -> None:
+    def test_a_gone_unit_is_started_through_add_unit_from_its_recorded_plan_then_sent(self) -> None:
         lines, calls = self.tonight([nightly_review.NightlyUnitNotLive(), UNIT], [done(), done()])
         self.assertEqual(lines, [f"{SESSION}: started", f"{SESSION}: tonight's review sent"])
         self.assertEqual(calls[0], [sys.executable, str(nightly_review.SCRIPTS / "production/add_unit.py"),
-                                    "--production", "build-followups", SESSION, "--permanent"])
+                                    "--production", "build-followups", SESSION])
         self.assertEqual(calls[1][calls[1].index("--to") + 1], f"uds:{UNIT.socket}")
 
     def test_a_refused_start_names_add_units_reason_and_sends_nothing(self) -> None:
@@ -350,7 +350,7 @@ class NightlyProductionTests(NightlyReviewTests):
         self.assertEqual(nightly_review.nightly_production(),
                          nightly_review.NightlyProduction(destination, "new-alias-owner"))
 
-    def test_stopped_responsibility_holder_starts_its_own_name_and_configured_launch_mode(self) -> None:
+    def test_stopped_responsibility_holder_starts_its_own_name_from_its_recorded_plan(self) -> None:
         _ = self.doc("review-alias", "standby")
         member = next(row for row in staff.snapshot().find(kind="unit"))
         member = staff.rename(member.id, "auditor")
@@ -358,8 +358,7 @@ class NightlyProductionTests(NightlyReviewTests):
             "pid": 42, "sessionId": member.current_session, "name": "review-auditor",
             "messagingSocketPath": "/private/auditor.sock", "updatedAt": 1, "tmux": "", "formerNames": [],
         }
-        for plan, launch in (("standby", ["--standby"]), ("permanent", ["--permanent"]),
-                             ("docs/review.md", ["--plan", "docs/review.md"])):
+        for plan in ("standby", "permanent", "docs/review.md"):
             with self.subTest(plan=plan):
                 _ = (self.root / "review-alias-unit/.unit.toml").write_text(
                     f'plan = {json.dumps(plan)}\nresponsibilities = ["nightly-review"]\n')
@@ -371,7 +370,7 @@ class NightlyProductionTests(NightlyReviewTests):
                     lines = nightly_review.tonight(NIGHT)
                 calls = [cast(list[str], call.args[0]) for call in run.call_args_list]
                 self.assertEqual(calls[0], [sys.executable, str(nightly_review.SCRIPTS / "production/add_unit.py"),
-                                           "--production", "review-alias-owner", "auditor", *launch])
+                                           "--production", "review-alias-owner", "auditor"])
                 self.assertEqual(len(calls), 2, calls)
                 self.assertEqual(calls[1][calls[1].index("--to") + 1], "uds:/private/auditor.sock")
                 self.assertIn("tonight's review sent", lines[-1])

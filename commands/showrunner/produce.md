@@ -450,10 +450,10 @@ Retire, wrap, and promote stop workers and retain their rows and conversations f
 Only worker end or permanent unit removal deletes their rows.
 
 For each unit without a live unit director, run
-`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan>`.
+`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> <unit plan>`.
 `<name>` is the unit's staff row name; the existing row is adopted.
-Use `--standby` for a unit waiting for an assignment. Tell the user one line
-per unit director: its session name and the place add_unit printed (its tab in `agents`).
+For a unit waiting for an assignment, give no plan: a unit with no recorded plan waits on standby.
+Tell the user one line per unit director: its session name and the place add_unit printed (its tab in `agents`).
 
 When a unit director is blocked on a full context, first read its pane with
 `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit> --ansi`
@@ -461,7 +461,7 @@ to confirm the block remains and no compaction is running. Type `/compact` with
 `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> /compact`.
 
 **Resume.** To bring back a unit director whose session ended, use
-   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan> --resume <session-id> --cwd <recorded cwd>`.
+   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> <unit plan> --resume <session-id> --cwd <recorded cwd>`.
    `add_unit.py` starts it on the pane launch's account, else the configured units account, using the latest turn's model and effort, launch or role defaults per field, and `--model` precedence.
    If it reports the units account is not configured, stop and tell the user its line: `accounts.py move units <claudeN>` sets it.
 </LaunchUnits>

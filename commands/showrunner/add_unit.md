@@ -1,14 +1,14 @@
 ---
 description: Add and start a production unit.
-argument-hint: "<name> [--unit-type direct|merge|style]"
+argument-hint: "<name> [remit] [--unit-type direct|merge|style]"
 ---
 
-**Usage:** `/showrunner:add_unit <name> [--unit-type direct|merge|style]`
+**Usage:** `/showrunner:add_unit <name> [remit] [--unit-type direct|merge|style]`
 
 Run this command from the parent showrunner:
 
 ```sh
-"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/add_unit.py" --production <parent> <name>
+"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/add_unit.py" --production <parent> <name> [remit]
 ```
 
 Pass the current production name with `--production`.
@@ -16,10 +16,20 @@ Pass a supplied `--unit-type` to the launcher.
 Select `style` for units in the production document's `Style units` table.
 New units default to `direct`; existing units retain their staff type when the option is absent.
 The launcher refuses an explicit type that conflicts with staff.
-The plan comes from the unit's saved configuration or its row in the production document.
-A missing default reports its source paths.
-Optional `--plan`, `--brief`, `--standby`, or `--permanent` selects the launch mode.
-Pass brief text without rewriting it.
+The optional remit selects the launch mode:
+1. A remit with no spaces that contains `/` or ends in `.md` is a plan file. A missing file is refused.
+2. Other remit text is a brief. Put it in quotes, and pass it without rewriting it.
+3. With no remit, the unit uses its recorded plan: its `.unit.toml`, else its parked configuration, else the Plan cell of its row in the production document's Units table.
+4. With no recorded plan, the unit waits on standby for instructions.
+
+A remit that differs from the recorded plan is refused. The one change allowed is from a brief to a plan file.
+`--resume` and `--attach` take a plan file or the recorded plan, not a brief.
+
+To launch a new unit, or a unit with no `.unit.toml`, as standby or permanent:
+1. Write `standby` or `permanent` in the Plan cell of the unit's row in the Units table.
+2. Commit the production document.
+3. Run the launcher with no remit.
+
 A permanent unit remains after wrap.
 Hana units receive the lowest free BRP port in the configured unit range when no port is recorded.
 Optional `--port` overrides the default for a new configuration.

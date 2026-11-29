@@ -240,7 +240,7 @@ def launch(request: Demotion) -> int:
     _ = unit_config.write(request.worktree, desired)
     target = accounts.account_for_group_launch("unit", resume=True)
     port = ["--port", str(request.port.number)] if isinstance(request.port, unit_config.AppPort) else []
-    return add_unit.main(["--production", request.parent.name, request.child.name, "--plan", str(plan),
+    return add_unit.main(["--production", request.parent.name, request.child.name, str(plan),
                           "--unit-type", request.unit_type,
                           flag, session, "--cwd", str(request.worktree), "--config-dir", str(target.dir), *port])
 

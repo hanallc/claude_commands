@@ -22,8 +22,8 @@ class AddUnitRestoreTests(AddUnitTestCase):
     def test_unit_names_keep_their_exact_staff_spelling(self) -> None:
         def request(name: str) -> tuple[str, str, Path, str]:
             launched = add_unit.launch_request(argparse.Namespace(
-                production=self.production_name, name=name, plan="docs/plans/given.md", brief=None,
-                standby=False, permanent=False, port=None, timeout=90.0, check=False,
+                production=self.production_name, name=name, remit="docs/plans/given.md",
+                port=None, timeout=90.0,
                 resume=None, cwd=None, restart_note=None, session_name=None, host_session=None, probe=False,
             ))
             return launched.unit, launched.branch, launched.worktree, launched.requested_name

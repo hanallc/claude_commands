@@ -33,7 +33,7 @@ Every partial B rule also has a C read in its own family.
 
 ## Style units
 
-Launch each style unit with `production/add_unit.py --unit-type style --plan <unit plan>`.
+Launch each style unit with `production/add_unit.py --unit-type style <unit plan>`.
 Staff selects `/unit:style` for launch, restart, and compaction.
 The director reads `commands/unit/style.md` and the contracts in `docs/direct/style_unit.md`.
 

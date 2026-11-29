@@ -71,7 +71,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(stopped)),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(herdr, "close_agent") as closed):
-            result = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+            result = self.cli("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("StaffUnreadable", result.stderr)
         closed.assert_not_called()
@@ -98,7 +98,7 @@ class AddUnitResumeTests(AddUnitTestCase):
               patch.object(add_unit, "wait_for_remote_control", return_value=running) as waited):
             order.attach_mock(closed, "close")
             order.attach_mock(started, "start")
-            result = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+            result = self.successful("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                                      "--cwd", str(prior))
 
         closed.assert_called_once_with("old-host", "w2:p3")
@@ -121,7 +121,7 @@ class AddUnitResumeTests(AddUnitTestCase):
     def test_resume_writes_trust_for_session_cwd_instead_of_worktree(self) -> None:
         prior = self.root / "untrusted-session"
         prior.mkdir()
-        result = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        result = self.cli("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                           "--cwd", str(prior), "--account", "claude2")
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         with patch.dict(os.environ, self.env):
@@ -138,7 +138,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.write_resume_registry_record(started)
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        result = self.cli("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.cli("alpha", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stderr, f"add_unit: session 62ccbd64-f22e-5647-b20e-7899aa39d766 already runs as pid {os.getpid()}; "
                          + "to make it this unit, run add_unit with --attach 62ccbd64-f22e-5647-b20e-7899aa39d766\n")
@@ -146,7 +146,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual([row for row in self.herdr_calls() if row[2:4] not in (["session", "list"], ["pane", "list"], ["pane", "process-info"])], [])
         self.assertNotIn("alpha-worktree", self.git("branch", "--list"))
         # Brief launches must refuse before their stub is written too.
-        result = self.cli("alpha", "--brief", "Repair the unit", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.cli("alpha", "Repair the unit", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertFalse((self.checkout / "docs/plans/build-followups-alpha.md").exists())
         self.assert_no_launch_change(document, head)
@@ -160,7 +160,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         head = self.git("rev-parse", "HEAD")
         with (patch.object(sessions, "process_start", return_value=None),
               patch.object(session_records, "process_start", return_value=None)):
-            result = self.cli("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+            result = self.cli("alpha", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stderr, "add_unit: cannot tell whether session 62ccbd64-f22e-5647-b20e-7899aa39d766 runs: "
                          + f"process identity unreadable for pid {os.getpid()}\n")
@@ -171,7 +171,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         prior = self.root / "prior-session"
         prior.mkdir()
         self.write_resume_registry_record("a-previous-process-start")
-        result = self.successful("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.successful("alpha", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertIn("alpha started:", result.stdout)
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
@@ -180,6 +180,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(len(starts), 1)
 
     def test_attach_stops_then_launches_once_with_staff_marks_and_finishes(self) -> None:
+        self.record_plan_cell("alpha", "permanent")
         prior, trace = self.prepare_attach()
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
         transcript = Path(self.env["HOME"]) / ".claude/projects/prior" / f"{identity}.jsonl"
@@ -193,7 +194,7 @@ class AddUnitResumeTests(AddUnitTestCase):
                                              "effort": "xhigh"}) + "\n")
 
         with patch.object(add_unit, "stop_for_attach", side_effect=stop):
-            result = self.successful("alpha", "--unit-type", "merge", "--permanent", "--attach",
+            result = self.successful("alpha", "--unit-type", "merge", "--attach",
                                      identity, "--cwd", str(prior))
         self.assertEqual(trace, ["stop", "launch"])
         starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
@@ -216,9 +217,9 @@ class AddUnitResumeTests(AddUnitTestCase):
 
     def test_attach_requires_cwd_supported_mode_and_exclusive_session_flag(self) -> None:
         document, head = self.doc.read_text(), self.git("rev-parse", "HEAD")
-        cases = ((["--permanent", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766"], "--attach and --cwd"),
-                 (["--brief", "repair", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.root)], "--attach requires"),
-                 (["--permanent", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--resume", "other", "--cwd", str(self.root)], "not allowed"))
+        cases = ((["--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766"], "--attach and --cwd"),
+                 (["repair", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.root)], "--attach takes"),
+                 (["--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--resume", "other", "--cwd", str(self.root)], "not allowed"))
         for arguments, message in cases:
             with self.subTest(arguments=arguments):
                 result = self.cli("alpha", *arguments)
@@ -234,7 +235,7 @@ class AddUnitResumeTests(AddUnitTestCase):
                                  (sessions.SessionLivenessUnknown("registry permission denied"), "registry permission denied")):
             with (self.subTest(reason=reason), patch.object(sessions, "session_liveness", return_value=liveness),
                   patch.object(stop_resume, "stop") as shutdown):
-                result = self.cli("alpha", "--standby", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+                result = self.cli("alpha", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
                 self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
                 self.assertIn(reason, result.stderr)
                 shutdown.assert_not_called()
@@ -242,7 +243,7 @@ class AddUnitResumeTests(AddUnitTestCase):
 
     def test_attach_refuses_process_still_registered_after_stop(self) -> None:
         prior, trace = self.prepare_attach(after_stop=(303,))
-        result = self.cli("alpha", "--permanent", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.cli("alpha", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertIn("processes still run after shutdown; pids found: [303]", result.stderr)
         self.assertEqual(trace, ["stop"])
@@ -250,14 +251,14 @@ class AddUnitResumeTests(AddUnitTestCase):
     def test_attach_checks_old_pid_even_after_registry_record_disappears(self) -> None:
         prior, trace = self.prepare_attach()
         with patch.object(sessions, "process_liveness", return_value=sessions.LiveSessionProcess(os.getpid())):
-            result = self.cli("alpha", "--permanent", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+            result = self.cli("alpha", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertIn(f"pids found: [{os.getpid()}]", result.stderr)
         self.assertEqual(trace, ["stop"])
 
     def test_attach_reports_duplicate_processes_after_launch_without_touching_them(self) -> None:
         prior, trace = self.prepare_attach(after_launch=(202, 303))
-        result = self.cli("alpha", "--plan", "docs/plans/given.md", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.cli("alpha", "docs/plans/given.md", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(trace, ["stop", "launch"])
         self.assertIn("ATTACH UNPROVEN", result.stderr)
@@ -269,7 +270,7 @@ class AddUnitResumeTests(AddUnitTestCase):
     def test_a_resume_in_its_row_worktree_off_the_naming_pattern_launches_there(self) -> None:
         """hana's startup-polish row predates the naming rule (2026-10-19); its resume was refused."""
         recorded = self.commit_row_off_the_naming_pattern()
-        result = self.cli("trunk", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        result = self.cli("trunk", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                           "--cwd", str(recorded), "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
         # The fixture marks only alpha, so the launch ends at the mark wait, after the row check.
         self.assertNotIn("Worktree is", result.stderr)
@@ -281,7 +282,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         elsewhere.mkdir()
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        result = self.cli("trunk", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        result = self.cli("trunk", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                           "--cwd", str(elsewhere), "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stderr,
@@ -298,7 +299,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         head = self.git("rev-parse", "HEAD")
 
         with patch.object(add_unit, "ensure_worktree") as worktree_step:
-            result = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+            result = self.cli("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                               "--cwd", str(prior))
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -321,7 +322,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         row = staff.set_worktree(row.id, staff.RemovedWorktree("natedev", self.unit_tree("alpha")), expected=row.worktree)
         before = self.repository_state()
 
-        result = self.cli("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.cli("alpha", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "add_unit: unit alpha is retired; resume that unit, "
@@ -343,7 +344,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         _ = self.prepare_restored_worktree("alpha", worktree, plan=plan)
         document = self.doc.read_bytes()
 
-        _ = self.successful("alpha", "--plan", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(worktree))
+        _ = self.successful("alpha", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(worktree))
 
         starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
         self.assertEqual(len(starts), 1)
@@ -363,7 +364,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         before = self.repository_state()
 
         changed_plan = "docs/as-built/other.md"
-        result = self.cli("alpha", "--plan", changed_plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        result = self.cli("alpha", changed_plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                           "--cwd", str(worktree))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertIn(f"unit alpha Plan is {plan!r}; expected {changed_plan!r}", result.stderr)
@@ -371,7 +372,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual([call for call in self.herdr_calls()
                           if call[2:4] not in (["session", "list"], ["pane", "list"], ["pane", "process-info"])], [])
 
-        _ = self.successful("alpha", "--plan", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        _ = self.successful("alpha", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                             "--cwd", str(worktree))
 
         self.assertEqual(self.repository_state(), before)
@@ -382,7 +383,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         _ = self.prepare_restored_worktree("alpha", worktree)
         before = self.repository_state()
 
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        _ = self.successful("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                             "--cwd", str(worktree))
 
         self.assertEqual(self.repository_state(), before)
@@ -402,9 +403,9 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(output.getvalue(), "alpha started: herdr session attach agents, workspace build-followups, tab alpha\n")
 
     def test_resume_from_a_brief_is_refused(self) -> None:
-        result = self.cli("alpha", "--brief", "Do it.", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.root))
+        result = self.cli("alpha", "Do it.", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.root))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--resume requires --plan, --standby, or --permanent", result.stdout + result.stderr)
+        self.assertIn("--resume takes a plan file or the recorded plan, not a brief", result.stdout + result.stderr)
 
     def test_resume_uses_session_id_cwd_and_promote_prompt(self) -> None:
         self.write_agent_config(director="sonnet:high")
@@ -423,7 +424,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         corrupt = Path(self.env["HERDR_PANE_RECORD_DIR"]) / "unrelated-herdr.json"
         # An unreadable launch record of another pane does not stop the resume.
         write_text_atomic(corrupt, "{broken\n")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", identity,
+        _ = self.successful("alpha", "docs/plans/given.md", "--resume", identity,
                             "--cwd", str(prior), "--unit-type", "style", "--config-dir", str(target))
         corrupt.unlink()
         self.assertEqual(self.opened()[7], str(prior))
@@ -455,7 +456,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         refusal = f"plan {plan} is missing on build-followups"
 
         with self.subTest(plan="untracked but not excluded"):
-            result = self.cli("alpha", "--plan", plan.as_posix())
+            result = self.cli("alpha", plan.as_posix())
             self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
             self.assertIn(refusal, result.stderr)
             self.assertEqual(self.repository_state(), initial)
@@ -464,13 +465,13 @@ class AddUnitResumeTests(AddUnitTestCase):
         _ = exclude.write_text(exclude.read_text() + "\n/docs/style-production/\n", encoding="utf-8")
         _ = source.write_text(header, encoding="utf-8")
         with self.subTest(plan="excluded without Standing header"):
-            result = self.cli("alpha", "--plan", plan.as_posix())
+            result = self.cli("alpha", plan.as_posix())
             self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
             self.assertIn(refusal, result.stderr)
             self.assertEqual(self.repository_state(), initial)
 
         _ = source.write_text(standing, encoding="utf-8")
-        _ = self.successful("alpha", "--plan", plan.as_posix())
+        _ = self.successful("alpha", plan.as_posix())
         worktree = self.unit_tree("alpha")
         copied = worktree / plan
         self.assertEqual(copied.read_text(encoding="utf-8"), standing)
@@ -481,7 +482,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         progress = standing + "\n### Phase 1 — ticket in progress\n"
         _ = copied.write_text(progress, encoding="utf-8")
         _ = source.write_text(standing + "\nShowrunner template changed\n", encoding="utf-8")
-        _ = self.successful("alpha", "--plan", plan.as_posix())
+        _ = self.successful("alpha", plan.as_posix())
         self.assertEqual(copied.read_text(encoding="utf-8"), progress)
 
         with self.subTest(plan="committed only on the unit branch"):
@@ -490,7 +491,7 @@ class AddUnitResumeTests(AddUnitTestCase):
             write_text_atomic(source, header)
             row = unit_membership("build-followups", "alpha")
             with patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()):
-                _ = self.successful("alpha", "--plan", plan.as_posix(), "--resume", row.current_session,
+                _ = self.successful("alpha", plan.as_posix(), "--resume", row.current_session,
                                     "--cwd", str(worktree))
             self.assertEqual(copied.read_text(encoding="utf-8"), progress)
 

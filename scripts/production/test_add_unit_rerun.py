@@ -67,7 +67,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         assert isinstance(request.session, add_unit.ResumedSession)
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
-            checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
+            checked = self.cli("alpha", "docs/plans/given.md", "--resume",
                                request.session.session_id, "--cwd", str(wrong))
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
         self.assertIn("its staff row names", checked.stderr)
@@ -99,7 +99,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertTrue(pending.exists(), "model discovery removed the pending opening")
             self.assertEqual(pending.read_bytes(), before)
             with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped at new backend")) as launch:
-                result = self.cli("alpha", "--plan", "docs/plans/given.md")
+                result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("stopped at new backend", result.stderr)
         launch.assert_called_once()
@@ -113,14 +113,14 @@ class AddUnitRerunTests(AddUnitTestCase):
             raise OSError("stopped after brief commit")
 
         with patch.object(add_unit, "commit_unit", side_effect=interrupted):
-            stopped = self.cli("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+            stopped = self.cli("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         worktree = self.unit_tree("alpha")
         config = unit_config.read(worktree)
         assert isinstance(config, unit_config.UnitConfig)
         assert isinstance(config.plan, unit_config.PlanFile)
         self.assertFalse((worktree / config.plan.path).exists())
-        _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+        _ = self.successful("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual((worktree / config.plan.path).read_bytes(), (self.checkout / config.plan.path).read_bytes())
         self.assertEqual(self.git("-C", str(worktree), "rev-parse", "HEAD"),
                          self.git("rev-parse", "build-followups"))
@@ -128,14 +128,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         before = (self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                   self.git("-C", str(worktree), "rev-parse", "HEAD"))
         starts = sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls())
-        _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+        _ = self.successful("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual((self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                           self.git("-C", str(worktree), "rev-parse", "HEAD")), before)
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls()), starts)
 
     def test_retry_finishes_a_registered_unit_checkout(self) -> None:
-        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        arguments = ("alpha", "docs/plans/given.md")
         with patch.object(worktrees, "ensure_target_link", side_effect=OSError("output setup stopped")):
             stopped = self.cli(*arguments)
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
@@ -158,7 +158,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
     def test_retry_finishes_an_empty_pending_unit_checkout(self) -> None:
         tree = self.unit_tree("alpha")
-        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        arguments = ("alpha", "docs/plans/given.md")
 
         def stop_before_git(request: build_folders.LinkedEditableRepository) -> None:
             self.assertEqual(request.path, tree)
@@ -192,7 +192,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record_path = worktree_records.record_file(tree)
             expected = worktrees.output_record("origin", "alpha", "worktree")
 
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
 
         self.assertEqual(worktree_records.read_record(record_path),
                          replace(legacy, owner="alpha", merge_branch="build-followups", layout=expected))
@@ -206,7 +206,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = publish(worktree, config)
             raise OSError("stopped after config publication")
 
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--port", "8123",
+        arguments = ("alpha", "docs/plans/given.md", "--port", "8123",
                      "--responsibility", "nightly")
         with patch.object(unit_config, "write", side_effect=interrupted):
             stopped = self.cli(*arguments)
@@ -244,7 +244,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_retired_resume_finishes_the_live_sessions_pending_opening(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        arguments = ("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
@@ -282,7 +282,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior),
+        arguments = ("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior),
                      "--autocompact", "200k")
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
@@ -304,7 +304,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_closed_pending_session_does_not_block_a_different_marked_session(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "replacement", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
@@ -312,7 +312,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
         self.assertFalse(any(row[2:4] in (["agent", "start"], ["agent", "prompt"])
@@ -321,13 +321,13 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_other_live_pending_session_is_refused_and_keeps_its_record(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "replacement", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(5678))):
-            refused = self.cli("alpha", "--plan", "docs/plans/given.md")
+            refused = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(refused.returncode, 2, refused.stderr)
         self.assertIn("pending opening does not name the session that carries the unit's session label", refused.stderr)
         self.assertTrue((self.checkout / ".git/add-unit-openings/alpha.json").exists())
@@ -335,7 +335,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_unsubmitted_opening_on_rerun_is_a_refusal_then_can_finish(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
         self.assertNotIn("--session-id", self.agent_arguments())
@@ -344,11 +344,11 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked)):
             with patch.object(herdr.Herdr, "submit_opening_prompt", return_value=herdr.PromptNotSubmitted("pane busy")):
-                refused = self.cli("alpha", "--plan", "docs/plans/given.md")
+                refused = self.cli("alpha", "docs/plans/given.md")
             self.assertEqual(refused.returncode, 2, refused.stderr)
             self.assertIn("add_unit: alpha: opening prompt not submitted: pane busy", refused.stderr)
             self.assertTrue((self.checkout / ".git/add-unit-openings/alpha.json").exists())
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
 
@@ -363,10 +363,10 @@ class AddUnitRerunTests(AddUnitTestCase):
                 write(path, text)
 
         with patch.object(add_unit, "write_text_atomic", side_effect=interrupted_stub):
-            stopped = self.cli("alpha", "--brief", "Keep every source word.")
+            stopped = self.cli("alpha", "Keep every source word.")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         # Locate by its content after the rerun, without relying on the stub naming rule.
-        finished = self.successful("alpha", "--brief", "Keep every source word.")
+        finished = self.successful("alpha", "Keep every source word.")
         self.assertIn("alpha started:", finished.stdout)
         stubs = [path for path in self.plan.parent.glob("*.md") if "Keep every source word." in path.read_text()]
         self.assertEqual(len(stubs), 1)
@@ -376,7 +376,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_started_session_without_opening_gets_its_prompt_on_rerun_without_second_start(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
         self.assertNotIn("--session-id", self.agent_arguments())
@@ -394,7 +394,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(add_unit, "wait_for_remote_control", return_value=marked),
               patch.object(herdr.Herdr, "submit_opening_prompt",
                            submit_prompt)):
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0].text, "/unit:direct docs/plans/given.md")

@@ -4781,7 +4781,7 @@ class StopResumeTests(unittest.TestCase):
         request = add_unit.RequestedUnitLaunch(production=production, branch="fixture-unit", worktree=self.root,
             plan=add_unit.Standby(), port=add_unit.OmittedCell(), timeout=1.0, requested_name="unit", unit="unit",
             session=add_unit.ResumedSession(identity, self.root, add_unit.AttachRunningSession()))
-        arguments = ["--production", "fixture", "unit", "--standby", "--attach", identity, "--cwd", str(self.root)]
+        arguments = ["--production", "fixture", "unit", "--attach", identity, "--cwd", str(self.root)]
         up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
         for move_first in (True, False):
             with self.subTest(move_first=move_first):

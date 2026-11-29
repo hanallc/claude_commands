@@ -89,7 +89,7 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
                   client.empty_shell(shell_pid, old),
                   mock.patch.object(client, "run", side_effect=close),
                   mock.patch.object(herdr, "Herdr", return_value=client)):
-                resumed = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", owner.current_session,
+                resumed = self.cli("alpha", "docs/plans/given.md", "--resume", owner.current_session,
                                    "--cwd", str(old), "--model", "opus")
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / str(shell_pid))
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / "102")

@@ -285,7 +285,6 @@ def restore_line(promotion: Promotion) -> str:
     return "~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py " + shlex.join([
         "--production", promotion.parent.name, promotion.unit,
         "--unit-type", promotion.unit_type,
-        *unit_config.plan_arguments(config.plan),
         "--resume", promotion.claude.session_id, "--cwd", str(promotion.worktree)])
 
 

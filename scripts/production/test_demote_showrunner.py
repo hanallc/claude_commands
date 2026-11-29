@@ -172,7 +172,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def start_unit(self, args: list[str]) -> int:
         self.events.append("start")
-        self.assertEqual(args, ["--production", self.parent_name, self.child_name, "--plan", str(self.plan_relative),
+        self.assertEqual(args, ["--production", self.parent_name, self.child_name, str(self.plan_relative),
                                "--unit-type", self.unit_type,
                                "--resume", self.child.current_session, "--cwd", str(self.child_tree),
                                "--config-dir", str(self.root / "units-account"),
@@ -503,7 +503,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         def launch_with_plan(args: list[str]) -> int:
             self.assertTrue(untracked.is_file())
             self.assertEqual(untracked.read_text(), content)
-            self.assertEqual(args[args.index("--plan") + 1], str(self.plan_relative))
+            self.assertEqual(args[3], str(self.plan_relative))
             return self.start_unit(args)
 
         self.start.side_effect = launch_with_plan

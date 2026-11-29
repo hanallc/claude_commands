@@ -30,7 +30,7 @@ The production document's `Style units` table names each unit, its families and 
 Launch or attach each style unit with this command:
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production <owning production> <unit> --unit-type style --plan <unit plan>
+~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production <owning production> <unit> --unit-type style <unit plan>
 ```
 
 Staff selects `/unit:style` for that unit.

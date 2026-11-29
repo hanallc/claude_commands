@@ -1987,8 +1987,7 @@ def recovery_refusals(unit: RetiredUnitRecovery) -> list[str]:
 
 def recovery_launch_command(unit: RetiredUnitRecovery) -> list[str]:
     arguments = [sys.executable, str(ADD_UNIT), "--production", unit.production.name, unit.name,
-                 "--resume", unit.session_id, "--cwd", str(unit.worktree), "--join-recovery-locks",
-                 *unit_config.plan_arguments(unit.plan)]
+                 "--resume", unit.session_id, "--cwd", str(unit.worktree), "--join-recovery-locks"]
     if isinstance(unit.account, accounts.NamedAccount):
         arguments.extend(["--account", unit.account.label])
     return arguments

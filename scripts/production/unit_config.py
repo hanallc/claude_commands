@@ -47,17 +47,6 @@ class PermanentPlan:
     pass
 
 
-def plan_arguments(plan: PlanFile | StandbyPlan | PermanentPlan) -> list[str]:
-    """The add_unit launch mode for a plan."""
-    match plan:
-        case PlanFile(path):
-            return ["--plan", str(path)]
-        case StandbyPlan():
-            return ["--standby"]
-        case PermanentPlan():
-            return ["--permanent"]
-
-
 @dataclass(frozen=True)
 class AppPort:
     number: int
@@ -70,6 +59,10 @@ class AppPort:
 @dataclass(frozen=True)
 class NoAppPort:
     pass
+
+
+class PlanNotRecorded(ConfigRefused):
+    """Neither the unit's configuration nor the production doc records a plan."""
 
 
 @dataclass(frozen=True)
@@ -137,7 +130,7 @@ def default_plan(worktree: Path, document: Path, unit: str = "") -> PlanFile | S
             return PlanFile(Path(cell_value(field.text)))
         if document.is_relative_to(worktree):
             return PlanFile(document.relative_to(worktree))
-    raise ConfigRefused(f"plan default is missing; looked in {worktree / '.unit.toml'} and {document}")
+    raise PlanNotRecorded(f"plan default is missing; looked in {worktree / '.unit.toml'} and {document}")
 
 
 def parse_port_cell(raw: str) -> AppPort | NoAppPort:

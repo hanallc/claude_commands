@@ -2362,7 +2362,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(code, 0, output)
         self.assertEqual(self.calls[-1], ["add_unit.py", "--production", "alpha", "alpha", "--resume", DIRECTOR,
                                           "--cwd", str(self.worktree), "--join-recovery-locks",
-                                          "--plan", "docs/plans/alpha.md"])
+                                          "docs/plans/alpha.md"])
         self.assertEqual(git(self.worktree, "branch", "--show-current"), "alpha")
         self.assertEqual(git(self.worktree, "rev-parse", "HEAD"), git(self.checkout, "rev-parse", "main"))
         self.assertIn("alpha resumed", output)
@@ -2659,7 +2659,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(code, 0, output)
         self.assertEqual(self.calls, [["add_unit.py", "--production", "alpha", "alpha",
                                       "--resume", DIRECTOR, "--cwd", str(self.worktree), "--join-recovery-locks",
-                                      "--plan", plan]])
+                                      plan]])
 
     def test_a_transcript_under_another_account_resumes(self) -> None:
         # The units account moved since the retire: the transcript is under the other config dir.
