@@ -1330,6 +1330,34 @@ if(example.filterOn){
         steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_make_top_priority_saves_and_shows_its_band_at_once_while_a_send_of_the_card_is_held(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        first = self.add("First item", number=1)
+        _ = self.add("Second item", number=2)
+        initial = list_page.render(self.root / "reviews", include_counts=False, view=studio_page.STUDIO_VIEW).decode()
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(first.number))
+        bands = list_page.current_top_bands(list_page.TopPriority.SHOWN)
+        steps = r'''
+ const shown=()=>[...document.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display!=='none');
+ document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+MORTY+'"]').click();
+ check(shown().length===1 && shown()[0].textContent.includes('No top priority item'), 'The producer starts with no top item.');
+ form.elements.words.value='A held send';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ const top=form.querySelector('[value="top"]');
+ check(top && !top.disabled, 'Make top priority stays usable while the send of its card is held.');
+ submit('top');
+ check(requests.at(-1).get('action')==='top', 'The press posts the top action at once.');
+ finishPost({state:'saved',top_bands_html:BANDS});
+ for(let tries=0;tries<200 && !shown()[0]?.textContent.includes('#1 First item');tries++)
+  await new Promise(resolve=>setTimeout(resolve,10));
+ check(shown().length===1 && shown()[0].textContent.includes('#1 First item'), 'The band shows the new top item at once.');
+ check(pageReads===0, 'The band changes with no page refresh.');
+ check(!form.querySelector('[value="top"]'), 'The pressed button leaves the card.');
+'''.replace('MORTY', json.dumps(MORTY.id)).replace('BANDS', json.dumps(bands).replace('</', '<\\/'))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
     def browser_row_expansion(self, steps: str, view: list_page.ListView = list_page.LIST_VIEW) -> None:
         markup = list_page.render(self.root / "reviews", include_counts=False, view=view).decode()
         probe = r'''<script>

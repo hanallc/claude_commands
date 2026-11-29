@@ -1068,6 +1068,7 @@ class SavedActionState(TypedDict):
     eta_short: NotRequired[str]
     eta_full: NotRequired[str]
     eta_sort: NotRequired[tuple[int, float | str]]
+    top_bands_html: NotRequired[str]
 
 
 def saved_action_state(keeper: str, identity: str, *, status: change_page.DeliveryStatus | None = None,
@@ -1308,6 +1309,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         item = read_edit.item if read_edit is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records, include_detail=True,
                              top_priority=top_priority)
+        if action == "top":
+            # The page shows the new top item band at once, without waiting for a refresh.
+            state["top_bands_html"] = current_top_bands(top_priority)
     except Exception as error:
         print(f"review-links List saved {identity}: {error}", file=sys.stderr)
         return delivery, None
@@ -1812,6 +1816,14 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
+def current_top_bands(shown: TopPriority) -> str:
+    """Render the top item bands from the current records and staff."""
+    members = staff.snapshot()
+    top_items = [entry for entry in records()
+                 if top_priority_mark(shown, members, entry.item) is TopPriorityMark.TOP_ITEM]
+    return top_bands(top_items, datetime.fromtimestamp(time.time(), user_zone()), staff_names.StaffNames(members))
+
+
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
@@ -2246,6 +2258,30 @@ function listRequestSignal(){
 }
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
+}
+// A top press takes no card lock, so it saves at once while another send of the card is held.
+async function pressTop(form,button){
+ if(button.dataset.pressing) return;
+ const notice=form.querySelector('[data-send-status]');
+ const data=new URLSearchParams(new FormData(form));
+ data.set('action','top');data.set('words','');data.set('until','');
+ button.dataset.pressing='true';button.disabled=true;
+ showActionFailure(notice);
+ try{
+  const response=await fetch(actionPath,{method:'POST',body:data});
+  const result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+  const bands=content.querySelector('.list-top-bands');
+  if(bands && typeof result.top_bands_html==='string') bands.outerHTML=result.top_bands_html;
+  button.remove();
+  refreshAfterListSave(true);
+ }catch(error){
+  delete button.dataset.pressing;button.disabled=false;
+  showActionFailure(notice,error.message);
+ }
+}
+function keepTopEnabled(card){
+ for(const button of card.querySelectorAll('button[value="top"]')) button.disabled=Boolean(button.dataset.pressing);
 }
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
@@ -2930,8 +2966,9 @@ function bindFeedbackForm(form){
    event.preventDefault();
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
-   if(!tableView.canSubmit(form,formKey) || current!==tableView.openItem || !content.contains(current) ||
-    cardSubmitBlocked(form,tableView.rowFading(key))) return;
+   if(!tableView.canSubmit(form,formKey) || current!==tableView.openItem || !content.contains(current)) return;
+   if(event.submitter?.value==='top'){void pressTop(form,event.submitter);return;}
+   if(cardSubmitBlocked(form,tableView.rowFading(key))) return;
    if(item!==current){item=current;confirmed=confirmation();}
    const submitter=event.submitter,buttonAction=submitter?.value || 'tell';
    const parkForDelivery=buttonAction==='park-until-delivered',preset=Boolean(submitter?.dataset.laterPreset);
@@ -3008,6 +3045,7 @@ function bindFeedbackForm(form){
    let restoreLink;
    const submission=tableView.preserveRecordRowTop(()=>{
     setCardSubmitting(form,true,recordDetails(item));
+    keepTopEnabled(recordDetails(item));
     showActionFailure(notice);
     if(action==='remove' && schedule?.scope!=='this'){
      item.dataset.state='Closed';
@@ -3194,7 +3232,7 @@ function bindFeedbackForm(form){
     if(hold.restore()) tableView.applyAction();
     if(saved || refused) unconfirmed.delete(attempt);
     tableView.preserveRecordRowTop(()=>{
-     setCardSubmitting(form,false,stale ? form : recordDetails(item));syncTell();
+     setCardSubmitting(form,false,stale ? form : recordDetails(item));keepTopEnabled(recordDetails(item));syncTell();
      if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm);
@@ -3244,7 +3282,7 @@ function bindFeedbackForm(form){
      }
     }
     refreshAfterListSave(stale || Boolean(tableView.deliveryRequest()) ||
-      (saved && (changesParking || action==='remove' || action==='top' || item.dataset.waitingForAnswer!=='true')) ||
+      (saved && (changesParking || action==='remove' || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && !refused && (parkingReceipt || action==='remove')));
    }
   });

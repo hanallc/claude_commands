@@ -7225,6 +7225,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         response = cast(dict[str, str], json.loads(body))
         self.assertEqual(response["state"], "saved")
         self.assertNotIn("Make top priority", response["detail_html"])
+        self.assertIn(f'<b>#{item.number} {item.title}</b>', response["top_bands_html"])
         self.assertIn('<span class="list-top-mark" role="img" aria-label="Top priority"', page)
         self.assertIn(f'<b>#{item.number} {item.title}</b>', page)
 
