@@ -31,16 +31,20 @@ from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib import models_registry
 from scripts.production import showrunners, staff
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.agents import stop_resume
 from scripts.whoami import usage_store
 from scripts.notify.push_texts import RenderedPush, catalog, render_entry
 from scripts.notify.user_action import ActionRequired, NoActionRequired
-from scripts.whoami.test_quota_alert import REGISTRY
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.whoami.quota_alert_test_support import complete_worker_moves, worker_mode_broadcasts
+from scripts.whoami.quota_alert_test_support import REGISTRY, complete_worker_moves, worker_mode_broadcasts
 
 CURRENT_READING_AGE = timedelta()
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(isolated_hard_stop())
 
 
 def registry_view() -> str:

@@ -21,14 +21,19 @@ from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import broadcast, session_staff, showrunners, staff, worker, worker_capacity
+from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker, worker_capacity
 from scripts.production import test_worker as worker_fixture
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
-from scripts.whoami import quota_state
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session, fixture_worker
+from scripts.whoami import quota_alert, quota_state
 
 FAULTS_TO = "fault-reader"
 HEADING = "Codex workers have no capacity. This is the stop report for your Codex workers."
 FAULT_HEADING = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(isolated_hard_stop())
 
 
 class WorkerCapacityTests(StaffTestCase):
@@ -211,6 +216,74 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.stop_row.call_count, 2)
         self.close.assert_not_called()
         self.assertIn("Stopped: implementer.", self.sent[0][2])
+
+    def test_account_cleanup_cancels_only_that_accounts_pass_without_signals(self) -> None:
+        home = self.root / "codex"
+        other = fixture_worker("other", self.parent.id, backend=staff.CodexBackend(Path.home() / ".codex2"))
+        stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
+        same_home = fixture_worker("same-home", self.parent.id, backend=staff.CodexBackend(home))
+        recorded_pass = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
+        for change in ("none", "home", "pass", "unknown backend", "session"):
+            with self.subTest(change=change):
+                self.first = [stopped, self.open_worker(other), self.open_worker(same_home), self.open_worker(self.claude)]
+                self.later = [stopped]
+                self.sent.clear()
+                self.close.reset_mock()
+                self.cancel.reset_mock()
+                fixture_session(self.codex.current_session, staff.CodexBackend(home))
+                new_session = staff.native_id(fixture_runtime_id("cleanup-moved-session"))
+                token = f"cleanup-{change}"
+                self.active.return_value = recorded_pass
+                transcript = home / "sessions" / f"{self.codex.current_session}.jsonl"
+
+                @contextmanager
+                def lock(*args: object, **kwargs: object) -> Generator[object]:
+                    del args, kwargs
+                    if change == "home":
+                        fixture_session(self.codex.current_session, staff.CodexBackend(self.root / "new-home"))
+                    if change == "pass":
+                        self.active.return_value = progress_history.ActiveDispatch("new-pass", ("fixture",))
+                    if change == "session":
+                        fixture_session(new_session, staff.CodexBackend(home))
+                        _ = staff.update_current_session(self.codex.current_session, new_session)
+                    yield self.lock
+
+                with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
+                                                  codex_hard_stop.CLEANUP_REQUEST_ENV: token, "CODEX_HOME": str(home)}),
+                      mock.patch.object(quota_alert, "STATE", self.root / "quota.json"),
+                      mock.patch.object(quota_state, "no_worker_mode", return_value=False),
+                      mock.patch.object(worker_panes, "worker_lock", side_effect=lock),
+                      mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("cleanup cannot kill"))):
+                    target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
+                                                               run=str(self.run_dir), open_pass=recorded_pass.instance_id)
+                    with quota_alert.state_file() as state:
+                        state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
+                            home=str(home), workers=[target], awaiting_exit=[])}
+                    if change == "unknown backend":
+                        transcript.unlink()
+                        self.assertNotIn(self.codex.id, staff.local_snapshot().backends)
+                        self.assertEqual(worker_capacity.main(["stop"]), 1)
+                        with quota_alert.state_file() as state:
+                            self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
+                        self.cancel.assert_not_called()
+                        self.close.assert_not_called()
+                        self.assertIn("the worker's current backend is unknown", self.sent[0][2])
+                        self.sent.clear()
+                        fixture_session(self.codex.current_session, staff.CodexBackend(home))
+                    self.assertEqual(worker_capacity.main(["stop"]), 0)
+                    with quota_alert.state_file() as state:
+                        self.assertTrue(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
+                    self.assertEqual(worker_capacity.main(["stop"]), 0)
+                self.stop_row.assert_not_called()
+                if change in ("none", "unknown backend"):
+                    self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
+                    self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                    self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
+                        HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
+                else:
+                    self.cancel.assert_not_called()
+                    self.close.assert_not_called()
+                    self.assertEqual(self.sent, [])
 
     def test_a_stopped_codex_worker_leaves_the_restart_record_while_its_pane_stays(self) -> None:
         self.assertNotEqual(shutdown_record.record_path(), Path.home() / ".local/state/shutdown/restart.json")
