@@ -1013,6 +1013,8 @@ try {
           assert.equal(editorFits, true, 'The editor from a scrolled AWS column must fit inside the viewport.');
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
           const guestLimits = structuredClone(servedReading.build_limits);
+          guestLimits.mac.facts = 'link 987 ms · load 123.4/12 · battery 100% charged · not in use';
+          guestLimits.mac.waits = wait(Array(128).fill('Mac gate'));
           guestLimits.mac_linux = {state:'', shared:[], waits:{}};
           for (const row of guestLimits.repositories) {
             row.mac_linux = cell(row.name === 'claude_commands' ? {waits:wait(['Guest gate'])} : {});
@@ -1026,6 +1028,18 @@ try {
             const {top, height} = section.getBoundingClientRect();
             const headers = section.querySelectorAll('thead .columns th');
             const row = section.querySelector('tbody tr');
+            function textLines(element) {
+              const nodes = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              const range = document.createRange();
+              const lines = new Set();
+              for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+                range.selectNodeContents(node);
+                for (const rect of range.getClientRects()) {
+                  if (rect.width > 0) lines.add(rect.top);
+                }
+              }
+              return lines.size;
+            }
             return {
               machines:[...section.querySelectorAll('thead .machine')].map(machine => machine.dataset.machine),
               columns:[...headers].slice(6, 9).map(column => column.textContent),
@@ -1035,6 +1049,10 @@ try {
                 return text.getClientRects().length === 1 && column.scrollWidth <= column.clientWidth
                   ? [] : [column.textContent];
               }),
+              wrappedLimits:[...section.querySelectorAll('.limit-edit')]
+                .filter(box => textLines(box) !== 1).map(box => box.textContent),
+              longFacts:[...section.querySelectorAll('.build-limit-facts')]
+                .filter(facts => textLines(facts) > 2).map(facts => facts.textContent),
               editable:!!row.cells[8].querySelector('button'),
               waiting:row.cells[9].textContent,
               fits:scroll.scrollWidth <= scroll.clientWidth,
@@ -1045,7 +1063,7 @@ try {
           const {clip:guestClip, ...guestReading} = guestTable;
           assert.deepEqual(guestReading, {
             machines:['natedev','mac','mac-linux','aws'], columns:['Running','Limit','Waiting'],
-            headingsThatDoNotFit:[], editable:false, waiting:'1', fits:true, dark:true,
+            headingsThatDoNotFit:[], wrappedLimits:[], longFacts:[], editable:false, waiting:'1', fits:true, dark:true,
           });
           const guestShot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:guestClip});
           await writeFile(resolve(folder, 'limits-mac-linux-dark.png'), Buffer.from(guestShot.data, 'base64'));

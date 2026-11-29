@@ -76,16 +76,18 @@ __PAGE_FRAME_STYLE__
 .build-limits-scroll { overflow-x: auto; margin-top: 9px; }
 .build-limits-table { width: 100%; min-width: 1040px; border-collapse: collapse; table-layout: fixed;
   border: 1px solid var(--line); font-size: .875rem; }
-.build-limits-table col.repository { width: 14.5%; }
+.build-limits-table col.repository { width: var(--limit-repository-width, 14.5%); }
 .build-limits-table:has([data-machine="mac-linux"]) { min-width: 1260px;
-  --limit-running-width: 8%; --limit-value-width: 6.875%; --limit-waiting-width: 6.5%; }
+  --limit-repository-width: 11.5%; --limit-cell-padding: 8px;
+  --limit-running-width: 8%; --limit-value-width: 7.625%; --limit-waiting-width: 6.5%; }
 .build-limits-table:has([data-machine="mac-linux"]) :is(.columns th, .group th:not(:first-child)) {
   white-space: nowrap;
 }
 .build-limits-table col.running { width: var(--limit-running-width, 11%); }
 .build-limits-table col.limit { width: var(--limit-value-width, 10.5%); }
 .build-limits-table col.waiting { width: var(--limit-waiting-width, 7%); }
-.build-limits-table :is(th, td) { padding: 6px 12px; text-align: left; vertical-align: middle; overflow-wrap: anywhere; }
+.build-limits-table :is(th, td) { padding: 6px var(--limit-cell-padding, 12px); text-align: left;
+  vertical-align: middle; overflow-wrap: anywhere; }
 .build-limits-table :is(thead, .group) { background: color-mix(in srgb, var(--line) 25%, var(--card)); }
 .build-limits-table thead tr:first-child th { padding-top: 10px; padding-bottom: 4px; vertical-align: top; }
 .build-limits-table thead tr:first-child th:first-child { vertical-align: bottom; padding-bottom: 7px; }
@@ -124,7 +126,7 @@ __PAGE_FRAME_STYLE__
 .build-limit-legend > span { display: inline-flex; gap: 7px; align-items: center; }
 .limit-edit { min-width: 3.4ch; padding: 1px 8px; border: 1px solid color-mix(in srgb, var(--ink-3) 70%, transparent);
   border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-variant-numeric: tabular-nums;
-  text-align: left; }
+  text-align: left; white-space: nowrap; }
 button.limit-edit { cursor: pointer; }
 .limit-edit.none { color: var(--ink-2); }
 button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(--accent); }
