@@ -305,6 +305,28 @@ class GateFixtureSeed:
     checkpoint: str
 
 
+def runtime_linker(snapshot: Path) -> Callable[[str, str], object]:
+    """Copy a seed file, or hard-link a runtime file that no test writes.
+
+    The runtime copy under tools/ has about 1,900 files, and only tools/bin
+    holds fixture tools that tests rewrite. A linked file loses its write
+    bits, so a write to it fails and cannot change the seed.
+    """
+    tools = f"{snapshot / 'tools'}{os.sep}"
+    tool_bin = f"{snapshot / 'tools' / 'bin'}{os.sep}"
+
+    def copy(source: str, destination: str) -> object:
+        if not source.startswith(tools) or source.startswith(tool_bin) or os.path.islink(source):
+            return shutil.copy2(source, destination)
+        mode = os.stat(source).st_mode
+        if mode & 0o222:
+            os.chmod(source, mode & ~0o222)
+        os.link(source, destination)
+        return destination
+
+    return copy
+
+
 class MergeGateFixture(unittest.TestCase):
     suite_mode: ClassVar[gate.SuiteMode] = gate.SuiteMode.GATE
 
@@ -387,7 +409,8 @@ class MergeGateFixture(unittest.TestCase):
         else:
             # Git worktree metadata has absolute paths. Each copy must return
             # to the seed's original path, with its private origin and refs.
-            _ = shutil.copytree(self.fixture_seeds[folders].snapshot, self.fixture_root)
+            snapshot = self.fixture_seeds[folders].snapshot
+            _ = shutil.copytree(snapshot, self.fixture_root, copy_function=runtime_linker(snapshot))
         self.bind_fixture(self.fixture_root)
         pin_gate_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", self.fixture_root.parent)
         pin_gate_root(self.root / "build_folders.conf", self.fixture_root.parent)
