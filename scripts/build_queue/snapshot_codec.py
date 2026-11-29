@@ -358,12 +358,15 @@ def _mac_outage_enum(schema: object) -> TypeGuard[type[Enum]]:
             and schema.__module__ == "scripts.build_queue.placement" and issubclass(schema, Enum))
 
 
+_PLAIN_TYPES: frozenset[type] = frozenset({str, int, float, bool, type(None)})
+
+
 def snapshot_value(value: object) -> object:
     """Convert each shared record once within this encoding."""
     converted: dict[int, object] = {}
 
     def convert(item: object) -> object:
-        if type(item) in (str, int, float, bool, type(None)):
+        if type(item) in _PLAIN_TYPES:
             return item
         identity = id(item)
         if identity in converted:
@@ -372,7 +375,8 @@ def snapshot_value(value: object) -> object:
             result: object = str(item)
         elif isinstance(item, Enum) and _mac_outage_enum(type(item)):
             result = item.name
-        elif is_dataclass(item) and not isinstance(item, type):
+        # The same test as is_dataclass on an instance, with no call.
+        elif hasattr(type(item), "__dataclass_fields__"):
             result = legacy_wait_shape(type(item), legacy_pressure_shape(wire_record(type(item),
                 {"kind": type(item).__name__, **{name: convert(cast(object, getattr(item, name)))
                  for name in record_field_names(type(item))}}, writing=True)))

@@ -1295,7 +1295,7 @@ def check_memory_reading(path: Path) -> None:
     if not record_path:
         return
     live_path = os.path.realpath(path)
-    cgroup = Path(live_path).is_relative_to("/sys/fs/cgroup")
+    cgroup = os.path.join(live_path, "").startswith("/sys/fs/cgroup/")
     if live_path not in ("/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat") and not cgroup:
         return
     try:
