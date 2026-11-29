@@ -214,6 +214,7 @@ class CompleteForYouPayload(TypedDict):
     count: int
     entries: list[ForYouEntry]
     unavailable: NotRequired[list[str]]
+    record_notice: NotRequired[str]
 
 
 class StaleForYouPayload(TypedDict):
@@ -225,6 +226,7 @@ class StaleForYouPayload(TypedDict):
     kept_parts: tuple[for_you.ForYouCountPart, ...]
     entries: list[ForYouEntry]
     unavailable: NotRequired[list[str]]
+    record_notice: NotRequired[str]
 
 
 class PartialForYouPayload(StaleForYouPayload):
@@ -238,6 +240,7 @@ class UnavailableForYouPayload(TypedDict):
 
     available: Literal[False]
     unavailable: NotRequired[list[str]]
+    record_notice: NotRequired[str]
 
 
 type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
@@ -261,10 +264,14 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
 
 
 def for_you_payload() -> ForYouPayload:
-    """Read the shared action sources without changing their stores."""
-    snapshot = for_you.read(include_running_revision=False)
+    """Read the shared action sources and report unreadable records."""
+    from scripts.review_links import review_items, review_save_bug
+
+    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    snapshot = for_you.read(include_running_revision=False, skipped_action=lambda path, error: sources.skipped(path, '', error))
     count = snapshot.open_count
-    unavailable = list(dict.fromkeys(source.label for source in snapshot.unavailable))
+    unavailable = list(dict.fromkeys(source.source if not source.source.startswith("staff work ") else "staff work"
+                                     for source in snapshot.unavailable))
     open_rows = [row for row in snapshot.rows if row.status == "open"]
     entries: list[ForYouEntry] = []
     for row in open_rows[:2]:
@@ -288,6 +295,8 @@ def for_you_payload() -> ForYouPayload:
         payload = {"available": True, "count": count.value, "entries": entries}
     if unavailable:
         payload["unavailable"] = unavailable
+    if notice := page_frame.source_failure_text(sum(bool(source.record_label) for source in snapshot.unavailable)):
+        payload["record_notice"] = notice
     return payload
 
 
@@ -432,7 +441,7 @@ function createForYouNotifier(openCard){
  const countKey='console.for-you.count';
  let count=null,lastEntries=[],state='pending',reading=false,completionPending=false,opener=null,displayed='';
  let fallbackCount=null,fallbackEntries=[];
- let unavailableSources=[],readFailed=false;
+ let sourceNotice='',readFailed=false;
  try{
   const saved=JSON.parse(localStorage.getItem(countKey));
   if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;state='stale';}
@@ -478,7 +487,6 @@ function createForYouNotifier(openCard){
   const heading=panel.querySelector('[data-panel-count]');
   const text=count===null ? '' : String(count);
   if(heading.textContent!==text) heading.textContent=text;
-  const sourceNotice=unavailableSources.length ? 'Unavailable sources · '+unavailableSources.join(', ')+'.' : '';
   showActionFailure(failure,sourceNotice || (state==='stale' ? 'The action count is stale.' : ''));
   retry.hidden=!readFailed && state!=='stale' && !sourceNotice;
   empty.hidden=state!=='quiet';
@@ -510,12 +518,13 @@ function createForYouNotifier(openCard){
  async function refresh(){
   if(reading || document.visibilityState!=='visible') return;
   reading=true;completionPending=false;
-  let sources=[];
+  let sources=[],notice='';
   try{
    const response=await fetch('/console/for-you.json'+(quota ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);
    sources=Array.isArray(value?.unavailable) ? value.unavailable : [];
+   notice=typeof value?.record_notice==='string' ? value.record_notice : sources.length ? 'For you sources are unavailable.' : '';
    if(value?.available===false) fallbackEntries=[];
    if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0 || !Array.isArray(value.entries)) throw Error('Invalid action count.');
    readFailed=false;
@@ -535,7 +544,7 @@ function createForYouNotifier(openCard){
    state=count===null ? 'pending' : 'stale';
   }
   finally{
-   unavailableSources=sources;reading=false;draw();
+   sourceNotice=notice;reading=false;draw();
    if(completionPending) refresh();
   }
  }

@@ -74,7 +74,8 @@ from scripts.review_links import (
 )
 from scripts.review_links import (
     accounts_page, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
-    placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, studio_page, test_review_page,
+    placement_disk, review_actions, review_events, review_later, review_page, review_items, review_save_bug,
+    send_hold, serve, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
 from scripts.lib.process_group import run_process_group
@@ -8632,12 +8633,17 @@ addEventListener('DOMContentLoaded', async () => {
             snapshot = review_page.build_snapshot(case.root)
             repeated = review_page.build_snapshot(case.root)
             legacy_page = change_browser.render(change_page.ReviewBrowser('fixture'), case.status)
-        self.assertIn(b'Unavailable sources', legacy_page)
+        notice = b'1 record could not load. Its owner team has a Bug.'
+        self.assertEqual(legacy_page.count(notice), 1)
+        self.assertNotIn(str(path).encode(), legacy_page)
         morty = the_list.producer_id(staff.snapshot(), 'morty')
         bug, = investigation.records(morty)
         self.assertEqual(bug.kind, investigation.InvestigationKind.BUG)
+        self.assertEqual(bug.title, 'Review record could not load')
+        self.assertIn(f'{path} (C1)', bug.question)
         self.assertIn('The fixture delivery record is unreadable.', bug.question)
         report, = the_list.records(morty)
+        self.assertEqual((report.owner, report.producer), (morty, morty))
         bug_key = review_items.investigation_record_key(bug)
         self.assertEqual(report.reviews, (bug_key,))
         self.assertEqual(log.output, [
@@ -8647,6 +8653,53 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(snapshot.records.keys() - {bug_key}, before.records.keys() - {key})
         self.assertEqual(repeated.records.keys(), snapshot.records.keys())
         self.assertTrue(any('C1' in notice for notice in snapshot.notices), snapshot.notices)
+
+    def test_source_failures_file_one_bug_per_record_for_the_owner_team(self) -> None:
+        case = self.review_fixture()
+        team = case.fixture.showrunner_id
+        unit = case.fixture.unit
+        producer = fixture_member('producer', name='team-producer')
+        morty = the_list.producer_id(staff.snapshot(), 'morty')
+        mapping = conf.path('producer_map')
+        _ = mapping.write_text(f'{team} = {producer.id}\n')
+        sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+        entries = (
+            (record_store.state_root() / unit.id / 'questions' / 'Q10.md', 'Q10'),
+            (case.root / f'question-{unit.id}.md', 'Q11'),
+            (case.fixture.review_list, 'C1'),
+            (case.fixture.review_list, 'C2'),
+        )
+        for path, entry in entries:
+            sources.skipped(path, entry, OSError('The first read failed.'))
+        _ = mapping.write_text(f'{team} = {morty}\n')
+        for error in (ValueError('The second read failed.'), OSError('The third read failed.')):
+            filed_in_new_process: set[review_items.FailedSourceRecord] = set()
+            with patch.object(review_save_bug, '_filed_source_bugs', filed_in_new_process):
+                for path, entry in entries:
+                    sources.skipped(path, entry, error)
+
+        bugs = investigation.records(team)
+        reports = the_list.records(morty)
+        self.assertEqual(len(bugs), len(entries))
+        self.assertEqual(len(reports), len(entries))
+        for (path, entry), bug, report in zip(entries, bugs, reports):
+            self.assertEqual(bug.title, 'Review record could not load')
+            self.assertIn(f'{path} ({entry}): The first read failed.', bug.question)
+            repeat, = [event.words for event in bug.log if 'could not load again' in event.words]
+            self.assertIn(f'{path} ({entry}): The second read failed.', repeat)
+            self.assertEqual((report.owner, report.producer), (team, producer.id))
+            self.assertEqual(report.reviews, (review_items.investigation_record_key(bug),))
+
+    def test_source_failure_submits_once_across_page_renders(self) -> None:
+        case = self.review_fixture()
+        path = case.root / 'unreadable.md'
+        with patch.object(review_submissions, 'submit', wraps=review_submissions.submit) as submit:
+            first = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+            first.skipped(path, 'C1', OSError('The first read failed.'))
+            second = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+            second.skipped(path, 'page-owner/C1', ValueError('The second read failed.'))
+        submit.assert_called_once()
+        self.assertEqual(second.notices, first.notices)
 
     def test_review_snapshot_keeps_a_reply_to_a_question_without_an_id(self) -> None:
         case = self.review_fixture()
@@ -9367,7 +9420,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(payload['available'], True)
         assert payload['available'] is True
         self.assertEqual(payload['count'], 1)
-        self.assertEqual(payload.get('unavailable'), ['action bad.json'])
+        self.assertEqual(payload.get('unavailable'), ['actions'])
+        self.assertEqual(payload.get('record_notice'), '1 record could not load. Its owner team has a Bug.')
+        self.assertNotIn(b'bad.json', response.body)
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
@@ -9599,7 +9654,9 @@ addEventListener('DOMContentLoaded', async () => {
                          keys)
         self.assertIn(b"Rebuild mac", snapshot.body("rebuild/mac"))
         self.assertIn(b"Restore access", snapshot.body(action.key))
-        self.assertIn("staff: Fixture staff failure.", snapshot.action_notices)
+        self.assertEqual(snapshot.action_notices, ("For you sources are unavailable.",))
+        self.assertNotIn(b"Fixture staff failure.", snapshot.page)
+        self.assertNotIn(b"Fixture staff failure.", snapshot.index_response())
 
     def test_mac_status_line_renders_the_cached_reason_from_the_count_route(self) -> None:
         configuration = conf.path("statusline")
@@ -9769,11 +9826,16 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(response.status, 200)
         self.assertIn(open_item.title.encode(), response.body)
         self.assertNotIn(damaged.title.encode(), response.body)
-        self.assertIn(f'Unavailable sources · List record {path.name}'.encode(), response.body)
+        notice = b'1 record could not load. Its owner team has a Bug.'
+        self.assertEqual(response.body.count(b'<span>' + notice + b'</span>'), 1)
+        self.assertNotIn(path.name.encode(), response.body)
+        self.assertNotIn(str(path).encode(), response.body)
         self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
         self.assertEqual(updates.status, 200)
         self.assertIn(b'>page-owner/C1</a>', updates.body)
-        self.assertIn(f'Unavailable sources · List record {path.name}'.encode(), updates.body)
+        self.assertEqual(updates.body.count(notice), 1)
+        self.assertNotIn(path.name.encode(), updates.body)
+        self.assertNotIn(str(path).encode(), updates.body)
         self.assertEqual(repaired.status, 200)
         self.assertIn(damaged.title.encode(), repaired.body)
         self.assertNotIn(b'<p data-list-source-failure', repaired.body)
@@ -9787,7 +9849,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(response.status, 200)
         self.assertIn(b'<b>1</b> change', response.body)
         self.assertIn(b'page-owner', response.body)
-        self.assertIn(bad.name.encode(), response.body)
+        self.assertEqual(response.body.count(b'1 record could not load. Its owner team has a Bug.'), 1)
+        self.assertNotIn(bad.name.encode(), response.body)
         self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
 
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
@@ -10073,6 +10136,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(response.status, 200)
         self.assertIn(counts.encode(), response.body)
         self.assertIn(b"data-list-review-read-error", response.body)
+        self.assertEqual(response.body.count(b"1 record could not load. Its owner team has a Bug."), 1)
+        self.assertNotIn(case.fixture.review_list.name.encode(), response.body)
         self.assertNotIn(b"data-list-review-key=", response.body)
 
     def test_list_serves_linked_items_with_a_producer_directory_document(self) -> None:

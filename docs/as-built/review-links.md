@@ -711,7 +711,7 @@ If the frame shows an error, the console reloads Review at the requested place.
 Rebuild cards show automatic completion and link to the Rebuilds details.
 Review shows source read failures in the For you view.
 The console badge keeps the count and entries from readable sources.
-The panel names the unavailable sources and offers **Retry**.
+The panel shows the number of records that could not load and offers **Retry**.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
@@ -872,11 +872,16 @@ Older Changes and Questions pages clear save notices when the item leaves the pe
 The reply command reads the selected Review record directly.
 An answer to a valid Change row skips a malformed row in the same list and keeps that row.
 Review skips unreadable records and offers **Retry**.
-Each source failure logs once and uses the existing Review save path to file a Bug for morty.
-Every reader names a record by its file and row, so one failure files one Bug.
-If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
-That case can file a duplicate Bug.
-Images and Branches show readable records and name the unavailable source beside **Retry**.
+Review and Images show one line with the number of records that could not load.
+For one record, the notice says “1 record could not load. Its owner team has a Bug.”
+For more records, it says `<n> records could not load. Each owner team has a Bug.`
+The log and the linked Bug keep the path, entry and error.
+The Bug owner is the record owner's showrunner. The List assigns the Bug to that showrunner's producer.
+If the record has no known owner or producer, the List assigns the Bug to morty.
+The store, path and entry identify the Bug.
+Each process caches successful filings and retries failed filings on the next read.
+A later process can add one repeat line to the open Bug.
+Branches shows readable records and names the unavailable source beside **Retry**.
 Branches refuses deletion when any row in the manifest is unreadable.
 The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
@@ -1058,7 +1063,7 @@ The server starts recovery before the snapshot worker.
 The live service requests the initial Review build at startup.
 Creating a console manifest after server construction does not start a Review build.
 The same guard tracks and skips each source or record that fails during a build.
-A notice names each skipped source or record.
+One notice gives the number of skipped records and offers **Retry**.
 An invalid efficiency mark or Later time leaves the other entries available.
 The snapshot converts offset-free times to the user's time zone before it sorts records.
 A card with invalid display data opens with an error.

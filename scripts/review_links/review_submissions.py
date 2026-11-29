@@ -99,6 +99,11 @@ class _AutomaticSaveBugRequest(NewItemRequest):
     """Keep the exact words of a failed Review save in a Bug."""
 
 
+@dataclass(frozen=True)
+class SourceFailureBugRequest(_AutomaticSaveBugRequest):
+    """File a source failure for the team selected by the server."""
+
+
 def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
                          members: staff.StaffSnapshot) -> investigation.Investigation:
     """File or recover the native Bug under the owner lock."""
@@ -828,6 +833,7 @@ def _locked_request(address: SubmissionAddress, members: staff.StaffSnapshot | N
                     for_send: bool = False, page: str = "", draft_fingerprint: str = "",
                     recovered: NativeSubmissionDestination | NoRequestFile = _NO_REQUEST_FILE,
                     search_owner_stores: bool = True,
+                    source_failure_bug: bool = False,
                     list_recipient: staff.StaffId | None = None,
                     page_recipient: new_item_dialog.PageRecipient = new_item_dialog.PageRecipient.PAGE_OWNER
                     ) -> Generator[SubmissionLookup]:
@@ -879,7 +885,9 @@ def _locked_request(address: SubmissionAddress, members: staff.StaffSnapshot | N
                     if not owners.issuperset(required):
                         owners.update(required)
                         continue
-                recipient = _send_recipient(address, page, current, page_recipient)
+                # The unreadable source can be the team's production document.
+                recipient = (_recipient(address.recipient_id, current) if source_failure_bug
+                             else _send_recipient(address, page, current, page_recipient))
                 required = {recipient.id}
             if not owners.issuperset(required):
                 owners.update(required)
@@ -2558,7 +2566,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
         else:
             folder = _request_folder(request_id)
             request_exists = folder.is_dir()
-            if request_exists:
+            source_failure_bug = isinstance(request, SourceFailureBugRequest)
+            if request_exists and not source_failure_bug:
                 # Only a receipt proves the first writer finished publication.
                 receipt = _request_hint(address, receipt_only=True)
                 hint = _request_hint(address) if isinstance(receipt, NoRequestFile) else receipt
@@ -2581,7 +2590,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
                             return _complete_receipt(folder, destination, receipt, found.record,
                                                      retry_uploads=uploads, payload_matches=True)
             locked = _locked_request(address, members, for_send=True, page=request.page,
-                                     page_recipient=request.page_recipient)
+                                     page_recipient=request.page_recipient,
+                                     search_owner_stores=not source_failure_bug, source_failure_bug=source_failure_bug)
 
         with locked as lookup:
             hint, located, current = lookup.hint, lookup.native, lookup.members
@@ -2607,7 +2617,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
                 lookup.bind_draft()
                 completed = _complete_receipt(folder, saved, hint, located.record, edited=edited,
                                               retry_uploads=uploads, payload_matches=saved.payload_hash == payload_hash)
-                return replace(completed, reused=True) if legacy_draft else completed
+                return replace(completed, reused=True) if legacy_draft or isinstance(request, SourceFailureBugRequest) else completed
             if isinstance(capture_target, ScopedSubmissionKey):
                 raise SubmissionConflict("This screenshot belongs to another item.")
             if refusal is not None:

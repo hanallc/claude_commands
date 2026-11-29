@@ -483,8 +483,10 @@ def validate_text(value: object) -> None:
 
 def pack_snapshot(snapshot: ReviewSnapshot, index: str, started: float) -> ReviewSnapshot:
     snapshot = replace(snapshot, render_seconds=time.perf_counter()-started)
+    notice = page_frame.source_failure_text(len(snapshot.notices))
     metadata = (',"version":'+json.dumps(snapshot.version)
-               +',"notices":'+json.dumps(snapshot.notices)+',"actionNotices":'+json.dumps(snapshot.action_notices)
+               +',"notices":'+json.dumps([notice] if notice else [])
+               +',"actionNotices":'+json.dumps(snapshot.action_notices)
                +',"presentation":'+json.dumps({'zone':snapshot.zone.key,'later':dict(snapshot.later),
                                                 'titleLimit':snapshot.title_limit,
                                                 'logMaxHeightRem':snapshot.log_max_height_rem,
@@ -583,7 +585,8 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     log_max_height = record_table.log_max_height_rem(settings)
     index = index_json(entries)
     notices = tuple(sources.notices.values())
-    action_notices = tuple(review_items.utf8_display(f'{failure.label}: {failure.reason}') for failure in actions.unavailable)
+    action_notices = ('For you sources are unavailable.',) if any(
+        not failure.record_label for failure in actions.unavailable) else ()
     retained = repr((records, assets, members.rows, browser, words_rows, refresh_seconds, request_timeout,
                      card_motion, zone.key, notices, action_notices, unavailable_cards, later, title_limit, delivery_window, names.colors,
                      log_max_height, undo_enabled))
@@ -1445,7 +1448,7 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +' aria-pressed="true" hidden>Linked reviews <span aria-hidden="true">×</span></button>'
         +'</div><p data-missing-item role="status" hidden></p><p data-hidden-action-status role="status" hidden></p>'
         +'<p data-review-notice role="status" hidden></p><ul data-review-source-notices'+('' if snapshot.notices else ' hidden')+'>'
-        +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.notices)+'</ul>'
+        +('<li>'+page_frame.source_failure_text(len(snapshot.notices))+'</li>' if snapshot.notices else '')+'</ul>'
         +'<button type="button" data-retry-review-read'+('' if snapshot.notices else ' hidden')+'>Retry</button>'
         +'<ul data-for-you-notices hidden>'
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
@@ -2857,7 +2860,10 @@ const view=createRecordTable({...reviewPlaceOptions,content:()=>content,
   if(missingCard) showActionFailure(content.querySelector('[data-missing-item]'),missingReview);
   loadBodies();
   const actionNotices=content.querySelector('[data-for-you-notices]');
-  actionNotices.hidden=type!=='for-you' || !actionNotices.children.length;
+  const hasFailedRecords=content.querySelector('[data-review-source-notices]')?.hidden===false;
+  actionNotices.hidden=type!=='for-you' || !actionNotices.children.length || hasFailedRecords;
+  const retryRead=content.querySelector('[data-retry-review-read]');
+  if(retryRead) retryRead.hidden=!hasFailedRecords && actionNotices.hidden;
   for(const button of filterControl.buttons(filterRow('show'))){
    if(filterControl.value(button)==='Done') button.hidden=type==='for-you';
   }
@@ -3352,12 +3358,10 @@ function applyReviewIndex(payload){
  }
  content.querySelector('[data-review-index]').textContent=JSON.stringify(payload.index);
  const notices=content.querySelector('[data-review-source-notices]');
- notices.replaceChildren(...(payload.notices || []).map(text=>{
+ notices.replaceChildren(...(payload.notices || []).slice(0,1).map(text=>{
   const line=document.createElement('li');showActionFailure(line,text);return line;
  }));
  notices.hidden=!notices.children.length;
- const retryRead=content.querySelector('[data-retry-review-read]');
- if(retryRead) retryRead.hidden=notices.hidden;
  content.querySelector('[data-for-you-notices]').replaceChildren(...(payload.actionNotices || []).map(text=>{
   const line=document.createElement('li');line.textContent=text;return line;
  }));

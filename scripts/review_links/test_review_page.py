@@ -2703,7 +2703,7 @@ function installCardTransport(view){
             self.assertIn(str(later).encode(), snapshot.page)
             self.assertNotIn(bad_key, snapshot.records)
 
-    def test_snapshot_names_a_skipped_change_list(self) -> None:
+    def test_snapshot_omits_the_path_of_a_skipped_change_from_the_page_and_index(self) -> None:
         path = self.fixture.review_list
         listing = path.read_text()
         row = next(line for line in listing.splitlines() if line.startswith('| C1 |'))
@@ -2713,8 +2713,13 @@ function installCardTransport(view){
         self.assertIn(good, snapshot.records)
         self.assertNotIn('page-owner/C1', snapshot.records)
         self.assertIn('page-owner/C2', snapshot.records)
-        self.assertIn(f'Could not load {path} (C1).'.encode(), snapshot.page)
-        self.assertEqual(snapshot.page.count(str(path).encode()), 1)
+        notice = b'1 record could not load. Its owner team has a Bug.'
+        self.assertEqual(snapshot.page.count(notice), 1)
+        self.assertIn(b'data-retry-review-read>Retry</button>', snapshot.page)
+        self.assertNotIn(str(path).encode(), snapshot.page)
+        index = snapshot.index_response()
+        self.assertEqual(index.count(notice), 1)
+        self.assertNotIn(str(path).encode(), index)
 
     def test_snapshot_serves_the_shell_index_and_one_body_without_store_reads(self) -> None:
         key = self.question('A question with a private body?')
@@ -4918,10 +4923,12 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         assert payload['available'] is True
         self.assertEqual(payload['count'], 1)
         self.assertTrue(payload.get('partial'))
-        self.assertEqual(payload.get('unavailable'), ['action bad.json'])
+        self.assertEqual(payload.get('unavailable'), ['actions'])
+        self.assertEqual(payload.get('record_notice'), '1 record could not load. Its owner team has a Bug.')
+        self.assertNotIn('bad.json', json.dumps(payload))
         self.assertIn(opened.key, snapshot.records)
         self.assertIn(f'Could not load {damaged}.', snapshot.notices)
-        file_bug.assert_called_once()
+        self.assertEqual(file_bug.call_count, 2)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_for_you_notifier_copy_done_and_rebuild_keep_the_review_draft(self) -> None:
@@ -5024,8 +5031,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(cardLink,'the notifier card link');
   check(badge.querySelector('[data-for-you-count]').textContent==='2' && badge.dataset.state==='stale',
         'The badge shows the known count when a source fails.');
-  check(document.querySelector('[data-for-you-failure]').textContent==='Unavailable sources · action bad.json.' &&
-        !document.querySelector('[data-for-you-retry]').hidden,'The panel names the failed source and offers Retry.');
+  check(document.querySelector('[data-for-you-failure]').textContent==='1 record could not load. Its owner team has a Bug.' &&
+        !document.querySelector('[data-for-you-retry]').hidden,'The panel counts the failed records and offers Retry.');
   cardLink().click();
   await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
   check(review()===original,'The notifier keeps the Review document.');

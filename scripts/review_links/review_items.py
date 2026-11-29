@@ -46,8 +46,16 @@ def source_stamp(path: Path) -> record_store.FileStamp:
         return record_store.MISSING_STAMP
 
 
-SourceFailureFiler = Callable[[str, str], None]
-"""File one Bug for a source label and its failure reason."""
+@dataclass(frozen=True)
+class FailedSourceRecord:
+    """Identify one failed record independently of its error."""
+
+    store: Path
+    path: Path
+    entry: str
+
+
+SourceFailureFiler = Callable[[FailedSourceRecord, str], None]
 
 
 class ReviewSourceStamps(list[Path]):
@@ -81,17 +89,18 @@ class ReviewSourceStamps(list[Path]):
         if path not in self.before_read:
             self.append(path)
         # The path names the file, so the last key part names the record in every reader.
-        record = entry.rsplit('/', 1)[-1]
-        label = f'{path} ({record})' if record else str(path)
+        entry = entry.rsplit('/', 1)[-1]
+        label = f'{path} ({entry})' if entry else str(path)
         self.notices[path, entry] = utf8_display(f'Could not load {label}.')
         reason = utf8_display(f'Could not load {label}: {error}')
-        log_source_failure(state_root(), reason)
+        record = FailedSourceRecord(state_root().absolute(), path.absolute(), entry)
+        log_source_failure(record.store, reason)
         if self.failure_filer is None:
             return
         try:
-            self.failure_filer(label, reason)
-        except (OSError, ValueError, RuntimeError) as failure:
-            log_source_failure(state_root(), utf8_display(f'Could not file the Review source Bug: {failure}'))
+            self.failure_filer(record, reason)
+        except (OSError, ValueError, RuntimeError, staff.StaffRefused) as failure:
+            log_source_failure(record.store, utf8_display(f'Could not file the Review source Bug: {failure}'))
 
     @override
     def append(self, path: Path, /) -> None:

@@ -28,6 +28,7 @@ from scripts.production import staff, the_list
 from scripts.review_links import staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, review_link
+from scripts.review_links import review_items, review_save_bug
 
 PAGE_NAME = "images.html"
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
@@ -102,7 +103,7 @@ def shown_files(record: image_store.ImageRecord) -> tuple[tuple[str, str], ...]:
     return ("", record["file"]),
 
 
-def records(root: Path, *, unavailable: set[str] | None = None) -> list[image_store.ImageRecord]:
+def records(root: Path, *, failures: review_items.ReviewSourceStamps | None = None) -> list[image_store.ImageRecord]:
     """Read every registered image, oldest first; an unreadable record prints one line and stays out."""
     folder = images_root(root)
     found: list[image_store.ImageRecord] = []
@@ -110,19 +111,20 @@ def records(root: Path, *, unavailable: set[str] | None = None) -> list[image_st
         entries = sorted(folder.iterdir())
     except FileNotFoundError:
         return found
-    except OSError:
-        if unavailable is None:
+    except OSError as error:
+        if failures is None:
             raise
-        unavailable.add('image records')
+        failures.skipped(folder, '', error)
         return found
     for entry in entries:
         try:
             if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
                 found.append(image_store.read_record(entry))
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
-            print(f"review-links images: {error}", file=sys.stderr)
-            if unavailable is not None:
-                unavailable.add(f'image {entry.name}')
+            if failures is None:
+                print(f"review-links images: {error}", file=sys.stderr)
+            else:
+                failures.skipped(entry / image_store.RECORD, entry.name, error)
     # A new image goes to the end, so the cards above it keep their places.
     return sorted(found, key=lambda record: record["registered_at"])
 
@@ -293,20 +295,19 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + '</article>')
 
 
-def _pending_answer_cards(root: Path, token: str, unavailable: set[str]) -> list[str]:
+def _pending_answer_cards(root: Path, token: str, failures: review_items.ReviewSourceStamps) -> list[str]:
     directory = images_root(root)
     cards: list[str] = []
     try:
         deleted = image_store.deleted_answer_ids(directory)
-    except (OSError, ValueError):
-        unavailable.add('removed image answers')
+    except (OSError, ValueError) as error:
+        failures.skipped(directory, 'removed image answers', error)
         return cards
     for identity in deleted:
         try:
             saved = image_store.read_answers(directory, identity)
         except (OSError, ValueError, RecursionError) as error:
-            print(f"review-links images: {error}", file=sys.stderr)
-            unavailable.add(f'answers for image {identity}')
+            failures.skipped(image_store.answers_path(directory, identity), identity, error)
             continue
         removed = f"Removed picture {identity}"
         heading = saved.get("heading")
@@ -340,8 +341,8 @@ def render(status: change_page.DeliveryStatus) -> bytes:
     waiting: list[str] = []
     cards: list[str] = []
     refresh_needed = False
-    unavailable: set[str] = set()
-    for record in records(root, unavailable=unavailable):
+    failures = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    for record in records(root, failures=failures):
         try:
             review = image_review(status, record)
             if review.visible():
@@ -349,11 +350,12 @@ def render(status: change_page.DeliveryStatus) -> bytes:
             elif review.open_questions:
                 waiting.append(record['id'])
             refresh_needed |= review.refresh()
-        except (OSError, ValueError, TypeError, KeyError, RecursionError):
-            unavailable.add(f'image {record["id"]}')
-    cards.extend(_pending_answer_cards(root, token, unavailable))
-    read_status = ('<p role="status">Unavailable sources · ' + html.escape(', '.join(sorted(unavailable)))
-                   + '. <button type="button" data-retry-image-read>Retry</button></p>') if unavailable else ''
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            failures.skipped(images_root(root) / record['id'] / image_store.RECORD, record['id'], error)
+    cards.extend(_pending_answer_cards(root, token, failures))
+    notice = page_frame.source_failure_text(len(failures.notices))
+    read_status = ('<p role="status">' + notice
+                   + ' <button type="button" data-retry-image-read>Retry</button></p>') if notice else ''
     answer_refresh_seconds = settings.number("page_refresh_seconds")
     refresh_seconds = answer_refresh_seconds if refresh_needed else 0
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")

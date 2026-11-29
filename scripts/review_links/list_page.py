@@ -27,7 +27,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, delivery_state, footer_counts, record_store, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
-from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame
+from scripts.review_links import change_browser, change_page, console, go_ledger, list_draft, new_item_dialog, page_frame
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
 from scripts.review_links import review_save_bug, search_fold, staff_names, studio_page
 from scripts.review_links import question_record
@@ -264,29 +264,44 @@ def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: th
     return TopPriorityMark.TOP_ITEM if producer.top_item == staff.TopItem(item.number) else TopPriorityMark.MAKE_TOP
 
 
-def records(*, include_closed: bool = False, failures: record_store.RecordReadFailures | None = None) -> list[ListRecord]:
+def readable_list_items(keeper: staff.StaffId, failures: review_items.ReviewSourceStamps) -> list[the_list.ListItem]:
+    store = list_draft.list_records(keeper, the_list.ListError)
+
+    def read(identity: str) -> the_list.ListItem | None:
+        try:
+            return the_list.load(keeper, identity)
+        except (OSError, ValueError, RecursionError) as error:
+            failures.skipped(store.folder() / f'{identity}.md', identity, error)
+            return None
+
+    return [item for item in store.records(read, sources=[]) if item is not None]
+
+
+def records(*, include_closed: bool = False, failures: review_items.ReviewSourceStamps | None = None) -> list[ListRecord]:
     """Read the list folders even when a producer has no current staff row."""
     root = record_store.state_root()
     try:
         owners = sorted(root.iterdir())
     except FileNotFoundError:
         return []
-    except OSError:
+    except OSError as error:
         if failures is None:
             raise
-        failures.unavailable.add(root)
+        failures.skipped(root, '', error)
         return []
     found: list[ListRecord] = []
     for owner in owners:
         try:
             if owner.is_dir() and not owner.is_symlink():
                 keeper = staff.StaffId(owner.name)
-                found.extend(ListRecord(keeper, item) for item in
-                             the_list.records(keeper, include_closed=include_closed, sources=failures))
-        except (OSError, ValueError):
+                items = (the_list.records(keeper, include_closed=include_closed) if failures is None
+                         else readable_list_items(keeper, failures))
+                found.extend(ListRecord(keeper, item) for item in items
+                             if include_closed or item.state is not the_list.ItemState.CLOSED)
+        except (OSError, ValueError) as error:
             if failures is None:
                 raise
-            failures.unavailable.add(owner)
+            failures.skipped(owner, '', error)
     return sorted(found, key=lambda entry: the_list.order(entry.item))
 
 
@@ -1177,10 +1192,11 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
     return '<div data-list-review-links>' + links + '</div>'
 
 
-def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
+def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords, *,
+                          failures: review_items.ReviewSourceStamps | None = None) -> str:
     """Render only the linked Review fields for items on the List."""
-    failures = record_store.RecordReadFailures()
-    entries = [entry for entry in records(failures=failures) if entry.item.reviews]
+    list_sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    entries = [entry for entry in records(failures=list_sources) if entry.item.reviews]
     sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
     reviews: ReviewRecords = (linked_reviews(root, members, review_records, (entry.item for entry in entries),
                                              sources=sources) if entries else {})
@@ -1198,7 +1214,11 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
         + review_links(entry.item, reviews, today) + '</template>')
     if sources.notices:
         sections.append('<template data-list-review-read-error></template>')
-    sections.append(list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable)))
+    list_sources.notices.update(sources.notices)
+    if failures is None:
+        sections.append(list_read_notice(len(list_sources.notices)))
+    else:
+        failures.notices.update(list_sources.notices)
     return ''.join(sections)
 
 
@@ -2435,14 +2455,14 @@ def count_link(page: str, place: str, text: str) -> str:
     return f'<a href="{html.escape(path, quote=True)}" target="_top">{text}</a>'
 
 
-def list_read_notice(labels: Iterable[str]) -> str:
-    unavailable = ', '.join(labels)
-    return ('<p data-list-source-failure role="status">Unavailable sources · '
-            + html.escape(unavailable) + '. '
-            + '<button type="button" data-retry-list-read>Retry</button></p>') if unavailable else ''
+def list_read_notice(count: int) -> str:
+    notice = page_frame.source_failure_text(count)
+    return (f'<p data-list-source-failure data-failed-count="{count}" role="status"><span>{notice}</span> '
+            + '<button type="button" data-retry-list-read>Retry</button></p>') if notice else ''
 
 
-def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) -> str:
+def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames, *,
+                 failures: review_items.ReviewSourceStamps | None = None) -> str:
     """Use the status line readers for the counts beside their existing pages."""
     identities = QuestionStaff(members, session_staff.MemberSources(()))
     chips: list[str] = []
@@ -2482,7 +2502,10 @@ def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) ->
                      + '</span>')
     counts = ('<aside class="list-counts" aria-label="Waiting on other pages"><span>Waiting on other pages:</span>'
               + ''.join(chips) + '</aside>') if chips else ''
-    return list_read_notice(str(path) for path in dict.fromkeys(path for path, _ in sources.notices)) + counts
+    if failures is not None:
+        failures.notices.update(sources.notices)
+        return counts
+    return list_read_notice(len(sources.notices)) + counts
 
 
 def staff_chips(members: staff.StaffSnapshot, identities: Iterable[the_list.ItemOwner],
@@ -2628,7 +2651,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     names = staff_names.StaffNames(members)
     items: list[ListRecord] = []
     closed_keys: list[str] = []
-    failures = record_store.RecordReadFailures()
+    failures = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
     for entry in records(include_closed=True, failures=failures):
         if entry.item.state == the_list.ItemState.CLOSED:
             closed_keys.append(entry.key)
@@ -2764,13 +2787,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if include_counts:
         if defer_counts:
             counts_query = COUNTS_AND_LINKS_QUERY if deferred_links else COUNTS_QUERY
-            counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
+            covers_list = ' data-counts-read-list' if deferred_links else ''
+            counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"{covers_list}></div>'
         else:
-            counts = counts_strip(members, names)
-    unavailable = [f'List record {path.name}' for path in sorted(failures.unavailable)]
-    if review_links_unavailable or review_sources.notices:
-        unavailable.append('linked Review records')
-    read_status = list_read_notice(unavailable)
+            counts = counts_strip(members, names, failures=failures)
+    failures.notices.update(review_sources.notices)
+    read_status = list_read_notice(len(failures.notices))
+    hide_link_failure = ' hidden' if read_status or not review_links_unavailable else ''
+    retry_link_failure = 'data-retry-list-read' if review_links_unavailable else 'data-retry-linked-read'
     content = (STYLE + studio_page.STYLE + page_frame.title(studio_page.TITLE, "studio")
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
@@ -2787,8 +2811,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                + '</div>'
                + top_bands(top_items, today, names) + read_status
-               + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
-               + '<button type="button" data-retry-linked-read>Retry</button></p>'
+               + f'<p data-list-linked-read-failure role="status"{hide_link_failure}>Linked Review records are unavailable. '
+               + f'<button type="button" {retry_link_failure}>Retry</button></p>'
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
@@ -2812,7 +2836,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<dialog data-list-review-dialog aria-label="Review card">'
                + '<button class="list-review-close" type="button" data-close autofocus>Close</button></dialog>'
                + record_table.render_inline_detail()
-               + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
+               + SCHEDULE_TEMPLATES + '<script>const listSourceFailure='
+               + json.dumps((page_frame.source_failure_text(1), page_frame.SOURCE_FAILURE_PLURAL))
+               + ';' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
 
@@ -5019,7 +5045,8 @@ async function refreshListCounts(source){
   tableView.preserveRecordRowTop(()=>{
    const updates=fillListCounts(source,markup);
    if(failure)
-    failure.hidden=!rows.length || markup!==undefined && !source.querySelector('[data-list-review-read-error]');
+    failure.hidden=Boolean(content.querySelector('[data-list-source-failure]')) || !rows.length ||
+     markup!==undefined && !source.querySelector('[data-list-review-read-error]');
    updateLinkedRows(rows,updates);
   });
  }catch(_){}finally{
@@ -5029,6 +5056,15 @@ async function refreshListCounts(source){
 }
 function fillListCounts(footer,markup){
  if(markup!==undefined) footer.innerHTML=markup;
+ const initialNotice=content.querySelector(':scope > [data-list-source-failure]');
+ const countsNotice=footer.querySelector('[data-list-source-failure]');
+ if(initialNotice){
+  const initial=Number(initialNotice.dataset.failedCount),deferred=Number(countsNotice?.dataset.failedCount ?? 0);
+  const total=footer.hasAttribute('data-counts-read-list') ? deferred || initial : initial+deferred;
+  initialNotice.querySelector('span').textContent=total===1
+   ? listSourceFailure[0] : listSourceFailure[1].replace('{count}',total);
+  if(countsNotice) countsNotice.hidden=true;
+ }
  for(const retry of footer.querySelectorAll('[data-retry-list-read]'))
   retry.onclick=()=>void refreshListCounts(footer);
  const updates=new Map();

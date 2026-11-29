@@ -35,5 +35,8 @@ The command checks the current state while it holds the source lock.
 Native replies appear with the List report and stay out of Review counts and `/next`.
 
 Studio shows readable List rows when a record fails to load.
-The page names the unavailable source and offers **Retry**.
+The page shows the number of records that could not load and offers **Retry**.
+Each failed record gets one linked Bug assigned to the owner team's producer.
+The configured List keeper stores all Bug rows.
+The List assigns Bugs without a known owner or producer to morty.
 A refresh clears a failed action notice when the saved row changes or leaves the List.

@@ -3364,20 +3364,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         with server.staff_read_scope():
+            failures = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
             try:
                 members = staff.snapshot()
-                content = list_page.counts_strip(members, staff_names.StaffNames(members))
+                content = list_page.counts_strip(members, staff_names.StaffNames(members), failures=failures)
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
                 self.html_response(503, b"")
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(server.root, members, server.list_review_records())
+                    content += list_page.render_review_updates(server.root, members, server.list_review_records(),
+                                                               failures=failures)
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
-            self.html_response(200, content.encode())
+            self.html_response(200, (list_page.list_read_notice(len(failures.notices)) + content).encode())
 
     def list_tag_fields(self, fields: dict[str, list[str]]) -> None:
         """Sign the tag request for an open List item."""

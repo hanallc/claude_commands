@@ -22,6 +22,14 @@ ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
+SOURCE_FAILURE_PLURAL = "{count} records could not load. Each owner team has a Bug."
+
+
+def source_failure_text(count: int) -> str:
+    """Show the number of failed records without exposing their paths."""
+    if count == 1:
+        return "1 record could not load. Its owner team has a Bug."
+    return SOURCE_FAILURE_PLURAL.format(count=count) if count else ""
 
 
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:

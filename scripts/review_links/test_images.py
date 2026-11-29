@@ -288,6 +288,22 @@ class ImagesTests(ImagesFixture):
         self.assertFalse(folder.exists())
         self.assertEqual(images.records(self.root), [])
 
+    def test_images_counts_unreadable_records_without_showing_their_paths(self) -> None:
+        keeper = self.configure_list()
+        kept = self.register('A readable picture')
+        broken = [self.register(title) for title in ('First unreadable picture', 'Second unreadable picture')]
+        for record in broken:
+            path = self.root / image_store.IMAGES_FOLDER / record['id'] / image_store.RECORD
+            _ = path.write_text('{', encoding='utf-8')
+        page = images.render(self.status)
+        self.assertIn(kept['title'].encode(), page)
+        self.assertEqual(page.count(b'2 records could not load. Each owner team has a Bug.'), 1)
+        self.assertIn(b'data-retry-image-read>Retry</button>', page)
+        self.assertNotIn(image_store.RECORD.encode(), page)
+        for record in broken:
+            self.assertNotIn(record['id'].encode(), page)
+        self.assertEqual([item.title for item in the_list.records(keeper.id)], ['Review record could not load'] * 2)
+
     def test_register_refuses_bad_input_and_leaves_no_folder(self) -> None:
         text = self.temporary / "notes.txt"
         _ = text.write_text("not an image")

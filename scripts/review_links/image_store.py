@@ -97,7 +97,7 @@ def new_answers(record: ImageRecord) -> ImageAnswers:
     return answers
 
 
-def _answers_path(directory: Path, identity: str) -> Path:
+def answers_path(directory: Path, identity: str) -> Path:
     if not IDENTITY.fullmatch(identity):
         raise ValueError("Invalid image ID.")
     return directory / f"{_ANSWERS_PREFIX}{identity}.json"
@@ -133,7 +133,7 @@ def _image_heading(title: object, lines: object, identity: str) -> ImageHeading:
 
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
     """Read the saved picture reference and answer attempts."""
-    fields = delivery_state.read_fields(_answers_path(directory, identity))
+    fields = delivery_state.read_fields(answers_path(directory, identity))
     attempts = fields.get("attempts")
     if not isinstance(attempts, dict):
         raise ValueError(f"{identity}: invalid image answer record")
@@ -163,7 +163,7 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
 
 
 def write_answers(directory: Path, answers: ImageAnswers) -> None:
-    atomic_file.write_bytes_atomic(_answers_path(directory, answers["id"]), json.dumps(answers).encode(), mode=0o600)
+    atomic_file.write_bytes_atomic(answers_path(directory, answers["id"]), json.dumps(answers).encode(), mode=0o600)
 
 
 def read_record(folder: Path) -> ImageRecord:
