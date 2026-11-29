@@ -8,7 +8,9 @@ import os
 import shlex
 import signal
 from dataclasses import replace
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from types import FrameType
 import subprocess
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -317,6 +319,22 @@ class MirrorSetupTests(unittest.TestCase):
                 _ = log_backup.command("sh", "-c", f"(sleep 0.5; touch {shlex.quote(str(marker))}) & wait")
             time.sleep(0.7)
             self.assertFalse(marker.exists())
+
+    def test_a_term_after_the_run_is_ignored(self) -> None:
+        handlers: list[str] = []
+        original = signal.signal
+
+        def record(number: int, handler: Callable[[int, FrameType | None], object] | int | None) -> object:
+            handlers.append("ignore" if handler == signal.SIG_IGN else "handler")
+            return original(number, handler)
+
+        before = signal.getsignal(signal.SIGTERM)
+        with (patch.object(log_backup, "run", return_value=0), patch.object(log_backup, "alert_failure") as alert,
+              patch("signal.signal", side_effect=record)):
+            self.assertEqual(log_backup.main(["--hourly"]), 0)
+        alert.assert_not_called()
+        self.assertEqual(handlers, ["handler", "ignore", "handler"])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
     def test_a_term_during_the_failure_alert_keeps_the_alert(self) -> None:
         reached: list[str] = []

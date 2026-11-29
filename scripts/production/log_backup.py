@@ -392,10 +392,11 @@ def main(arguments: list[str]) -> int:
         nonlocal late
         late = True
 
-    # The handler stays through the failure alert, so a TERM cannot end the process before the alert.
     previous = signal.signal(signal.SIGTERM, time_limit)
     try:
         failed = run(arguments)
+        # The run is over: a later TERM changes nothing and cannot end the process before the alert.
+        _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if late:
             print("log_backup: the run passed the notifier time limit", file=sys.stderr)
         if failed or late:
