@@ -40,17 +40,28 @@ def literal_path(node: ast.expr) -> str:
 
 def literal_delivery_calls(source: str) -> list[int]:
     """Report forbidden routing tokens at their source lines, without following values."""
-    tree = ast.parse(source)
     broadcast_names = {"broadcast"}
-    for node in ast.walk(tree):
+    # A broadcast send counts only once every import has named the broadcast module.
+    sends: list[tuple[str, int]] = []
+    hits: set[int] = set()
+    # One pass reads each node's fields once, for its children and for the append check.
+    stack: list[ast.AST] = [ast.parse(source)]
+    while stack:
+        node = stack.pop()
+        fields: list[list[object]] = []
+        for _, field in cast(Iterator[tuple[str, object]], ast.iter_fields(node)):
+            if isinstance(field, ast.AST):
+                stack.append(field)
+            elif isinstance(field, list):
+                items = cast(list[object], field)
+                stack.extend(item for item in items if isinstance(item, ast.AST))
+                fields.append(items)
         if isinstance(node, ast.Import):
             broadcast_names.update(alias.asname or alias.name for alias in node.names
                                    if alias.name.rsplit(".", 1)[-1] == "broadcast")
         elif isinstance(node, ast.ImportFrom):
             broadcast_names.update(alias.asname or alias.name for alias in node.names
                                    if alias.name == "broadcast" or (node.module or "").rsplit(".", 1)[-1] == "broadcast")
-    hits: set[int] = set()
-    for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple, ast.Call)):
             arguments = node.args if isinstance(node, ast.Call) else node.elts
             uses_builder = (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -68,14 +79,11 @@ def literal_delivery_calls(source: str) -> list[int]:
         if isinstance(node, (ast.BinOp, ast.Call)) and literal_path(node).endswith("/pushover.py"):
             hits.add(node.lineno)
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name) and node.func.value.id in broadcast_names
+                and isinstance(node.func.value, ast.Name)
                 and node.func.attr == "send" and node.args and literal_path(node.args[0]) == "user"):
-            hits.add(node.lineno)
+            sends.append((node.func.value.id, node.lineno))
         # Keep separately appended routing tokens visible without tracking list contents.
-        for _, field in cast(Iterator[tuple[str, object]], ast.iter_fields(node)):
-            if not isinstance(field, list):
-                continue
-            statements = cast(list[ast.AST], field)
+        for statements in fields:
             for left, right in zip(statements, statements[1:]):
                 if not isinstance(left, ast.Expr) or not isinstance(right, ast.Expr):
                     continue
@@ -87,6 +95,7 @@ def literal_delivery_calls(source: str) -> list[int]:
                         and len(a.args) == len(b.args) == 1
                         and literal_path(a.args[0]) == "--to" and literal_path(b.args[0]) == "user"):
                     hits.add(a.lineno)
+    hits.update(line for name, line in sends if name in broadcast_names)
     return sorted(hits)
 
 
