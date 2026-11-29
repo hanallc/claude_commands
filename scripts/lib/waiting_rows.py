@@ -23,7 +23,6 @@ from typing import Literal, NotRequired, TypedDict, cast
 from scripts.lib import build_folders, conf, conf_reads, git_index, registry_rows
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.transcripts import config_dirs
-from scripts.production.production_doc import require_no_live_file_conflicts
 
 WAITING_PATHS = ":(glob)config/*.conf"
 REGISTRY_PATH = "config/models.conf"
@@ -717,6 +716,8 @@ def recover_move(checkout: Path, head: str) -> None:
         return
     if head not in (plan["source"], plan["target"]):
         raise OSError("HEAD is outside the pending settings move")
+    # production_doc costs about 40 percent of this file's start, so only a move loads it.
+    from scripts.production.production_doc import require_no_live_file_conflicts
     require_no_live_file_conflicts(checkout, plan["source"])
     if plan["target"] != plan["source"]:
         require_no_live_file_conflicts(checkout, plan["target"])
@@ -838,6 +839,7 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
                replace_registry: bool = False, registry_move: bool = False,
                replay_registry: RegistryReplay = registry_rows.replay_pending) -> WaitingRows:
     """Check the move on a private index before Git changes the checkout."""
+    from scripts.production.production_doc import require_no_live_file_conflicts
     require_no_live_file_conflicts(checkout, move.tip)
     index = index_path(checkout)
     folder = (build_folders.tool_folder("models-ff-index") if registry_move
