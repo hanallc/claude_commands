@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 from typing import cast
 
+from scripts.build_queue import placement
 from scripts.direct import verify_ssh_targets_test_support as support
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.build_queue.admission_test_support import caller_provider_controls
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class VerifySshRetryTests(VerifySshTargetsFixture):
@@ -72,12 +75,43 @@ class VerifySshRetryTests(VerifySshTargetsFixture):
 
     def test_permanent_mac_refusal_keeps_other_ssh_retry_candidates(self) -> None:
         self.configure_two_macs("mac,natedev,mac2")
+        self.read_mac_before_mac2()
         self.release_memory_after_hook()
         result = self.verify("test", "sample", "--no-cache", extra={"TEST_SSH_MODES": '{"mac":"no-tests"}'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([event["target"] for event in self.ssh_events()], ["mac", "mac2"])
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.routing_record()["target"], "mac2")
+
+    def read_mac_before_mac2(self) -> None:
+        """Publish the first mac reading before the first mac2 reading.
+
+        Each target has its own reading thread. Placement takes the first allowed target and does not wait
+        for an unread one, so a mac2 reading that comes first takes the step from mac.
+        """
+        server = self.admission.server
+        probe = server.host_probe
+        late: list[str] = []
+
+        def mac_read() -> bool:
+            worker = server.host_targets.get(("mac", "mac"))
+            if worker is None:
+                return False
+            with worker.lock:
+                return bool(worker.observations)
+
+        def ordered(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target == "mac2" and not late:
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while not mac_read():
+                    if time.monotonic() > deadline:
+                        late.append("the mac reading did not come before the mac2 reading")
+                        break
+                    time.sleep(0.01)
+            return probe(key)
+
+        server.host_probe = ordered
+        self.addCleanup(lambda: self.assertEqual(late, []))
 
     def configure_two_macs(self, order: str) -> None:
         self.configure(order)
