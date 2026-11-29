@@ -36,7 +36,7 @@ from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
-from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
+from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_hold import owning_session as session_owner
 from scripts.mac_test import claim_state
@@ -276,16 +276,17 @@ exec(compile(Path(__file__).read_text(), __file__, "exec"), globals())
 
 
 def forked_cli(main: Callable[[], int], arguments: list[str], environment: Mapping[str, str], cwd: Path, *,
-               combined_output: bool, timeout: float) -> subprocess.CompletedProcess[str]:
+               combined_output: bool, timeout: float, admission: AdmissionFixture) -> subprocess.CompletedProcess[str]:
     """Run the launcher as `lib/py offload.py` would, in a forked child without its cold imports.
 
     The child has its own pid and exits, so a claim it holds outlives its launcher.
+    The fork happens in a turn of the private admission loop, so the loop thread holds no lock at the fork.
     """
     startup = str(SCRIPT.resolve().parents[1] / "lib/python_startup")
     child_environment = {**environment, "PYTHONPATH": startup + (
         ":" + environment["PYTHONPATH"] if "PYTHONPATH" in environment else "")}
     return forked_main(main, [str(SCRIPT), *arguments], child_environment, cwd,
-                       timeout=timeout, combined_output=combined_output)
+                       timeout=timeout, combined_output=combined_output, fork_guard=admission.loop_turn())
 
 
 class OffloadCommandFixture(unittest.TestCase):
@@ -581,7 +582,8 @@ class OffloadCommandFixture(unittest.TestCase):
         main = assigned_adapter_main if assigned_adapter else offload.main
         if subprocess_cli:
             return forked_cli(main, arguments[2:], self.environment, self.root,
-                              combined_output=not separate_stderr, timeout=timeout)
+                              combined_output=not separate_stderr, timeout=timeout,
+                              admission=caller_admission(self, self.root, self.environment))
         return invoke_cli(offload, main, arguments[2:], self.environment, self.root,
                           combined_output=not separate_stderr,
                           environment_lock=caller_admission(self, self.root, self.environment).loop_access)
@@ -650,7 +652,8 @@ raise SystemExit(offload.main())
         return forked_cli(clocked, ["run", "--repo-root", str(self.repository), "--package", "hana",
                                     "--call-id", "call-17", "--result", str(self.result_path), "--"],
                           self.environment, Path(__file__).resolve().parents[2],
-                          combined_output=not separate_stderr, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                          combined_output=not separate_stderr, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+                          admission=caller_admission(self, self.root, self.environment))
 
     def start_command(
         self,
