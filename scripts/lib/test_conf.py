@@ -711,6 +711,68 @@ conf_reads.record('disabled')
         # Git reads the checkout, the history, and each of the three revisions.
         self.assertEqual(history_reads.call_count, 5)
 
+    @contextmanager
+    def checkout_check_sees_only(self, *folders: Path) -> Generator[None]:
+        """Hide each `.git` from the conf checkout check, except a `.git` in the given folders."""
+        lexists = os.path.lexists
+        bounds = [bound for folder in folders for bound in (folder, folder.resolve())]
+
+        def visible(path: str | os.PathLike[str]) -> bool:
+            return any(Path(path).is_relative_to(bound) for bound in bounds) and lexists(path)
+
+        with mock.patch.object(os.path, "lexists", side_effect=visible):
+            yield
+
+    def recovers_amount_from_history(self, environment: dict[str, str]) -> None:
+        with (mock.patch.dict(os.environ, environment), self.checkout_check_sees_only(),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(conf.read("example").whole("amount"), 3)
+
+    def test_history_recovery_starts_no_git_outside_every_checkout(self) -> None:
+        self.write("other=0\n")
+        # The ceiling stops git where the check stops, as for a gate folder outside every checkout.
+        outside = {**os.environ, "GIT_CEILING_DIRECTORIES": str(self.root.resolve().parent)}
+        found = subprocess.run(["git", "-C", str(self.directory), "rev-parse", "--show-toplevel"], env=outside,
+                               capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertNotEqual(found.returncode, 0, found.stdout)
+        git = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(conf, "_git"))
+        with (mock.patch.object(conf, "_git", wraps=git) as history_reads, self.checkout_check_sees_only(self.root),
+              redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable)):
+            _ = conf.read("example").whole("amount")
+        history_reads.assert_not_called()
+
+    def test_history_recovery_finds_a_linked_worktree_through_its_git_file(self) -> None:
+        main, linked = self.root / "main", self.root / "linked"
+        _ = self.git("init", "-q", str(main))
+        _ = self.git("-C", str(main), "config", "user.name", "Configuration test")
+        _ = self.git("-C", str(main), "config", "user.email", "conf@example.invalid")
+        _ = self.git("-C", str(main), "commit", "-q", "--allow-empty", "-m", "start")
+        _ = self.git("-C", str(main), "worktree", "add", "-q", str(linked))
+        self.assertTrue((linked / ".git").is_file())
+        source = linked / "config" / "example.conf"
+        source.parent.mkdir()
+        _ = source.write_text("# whole: ..\namount=3\n", encoding="utf-8")
+        _ = self.git("-C", str(linked), "add", "config/example.conf")
+        _ = self.git("-C", str(linked), "commit", "-q", "-m", "configuration revision")
+        _ = source.write_text("other=0\n", encoding="utf-8")
+        self.assertEqual(Path(self.git("-C", str(source.parent), "rev-parse", "--show-toplevel")), linked.resolve())
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(source.parent)}), self.checkout_check_sees_only(self.root),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(conf.read("example").whole("amount"), 3)
+
+    def test_history_recovery_asks_git_when_git_dir_names_the_checkout(self) -> None:
+        self.history()
+        _ = self.git("config", "core.worktree", str(self.root))
+        self.commit("# whole: ..\namount=3\n")
+        self.write("other=0\n")
+        self.recovers_amount_from_history({"GIT_DIR": str(self.root / ".git")})
+
+    def test_history_recovery_asks_git_when_git_work_tree_is_set(self) -> None:
+        self.history()
+        self.commit("# whole: ..\namount=3\n")
+        self.write("other=0\n")
+        self.recovers_amount_from_history({"GIT_WORK_TREE": str(self.root)})
+
     def test_missing_current_key_recovers_from_history_and_host_override_is_validated(self) -> None:
         self.history()
         self.commit("# whole: ..\namount=3\n# whole: 1..9\namount.testhost=7\n")
