@@ -20,6 +20,7 @@ from typing import cast
 from unittest import mock
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -153,6 +154,9 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         write_text_atomic(root / "staff.json", json.dumps({"schema": 2, "rows": [row.to_json()]}))
         environment = {
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
+            # The startup hook gives the hook starts the dataclass code cache, as scripts/lib/py does.
+            # This environment inherits no PYTHONPATH, so the hook path is the only entry.
+            "PYTHONPATH": startup_pythonpath(""),
             "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(root / "state"), 
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
