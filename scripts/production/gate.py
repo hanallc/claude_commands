@@ -651,33 +651,94 @@ def swapped_kib(pid: int) -> int:
     return 0
 
 
+def _children_by_scan() -> dict[int, set[int]]:
+    """Map each process to its children from the parent field of every process on the host."""
+    children: dict[int, set[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            parent = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(parent, set()).add(int(entry.name))
+    return children
+
+
+@cache
+def _children_files_exist() -> bool:
+    """Return true when the kernel has /proc/<pid>/task/<tid>/children files."""
+    return Path(f"/proc/self/task/{threading.get_native_id()}/children").exists()
+
+
+def _children_by_walk(roots: set[int]) -> dict[int, set[int]]:
+    """Map each process under the roots to its children from the children file of each of its threads.
+
+    The walk reads only the tree of the roots, not every process on the host.
+    A process or thread that exits during the walk has no children.
+    """
+    children: dict[int, set[int]] = {}
+    frontier = list(roots)
+    while frontier:
+        pid = frontier.pop()
+        if pid in children:
+            continue
+        found: set[int] = set()
+        try:
+            tasks = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            tasks = []
+        for task in tasks:
+            try:
+                found.update(int(child) for child in Path(f"/proc/{pid}/task/{task}/children").read_text().split())
+            except (OSError, ValueError):
+                continue
+        children[pid] = found
+        frontier.extend(found)
+    return children
+
+
+def process_tree(roots: set[int]) -> dict[int, set[int]]:
+    """Return each root with all of its descendants.
+
+    The tree comes from the children files; without them, from the parent field of every process.
+    """
+    children = _children_by_walk(roots) if _children_files_exist() else _children_by_scan()
+    trees: dict[int, set[int]] = {}
+    for root in roots:
+        owned = {root}
+        frontier = [root]
+        while frontier:
+            for child in children.get(frontier.pop(), ()):
+                if child not in owned:
+                    owned.add(child)
+                    frontier.append(child)
+        trees[root] = owned
+    return trees
+
+
+def resident_pages(pid: int) -> int:
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[21])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def process_memory_mib(roots: set[int]) -> dict[int, float]:
     """Sum resident and swapped memory of our child roots and descendants, never other jobs.
 
     Swap counts: a job that leaks under memory pressure keeps its old pages swapped out, so its
     RSS alone stays low while it grows (2026-10-18: 10 GiB resident of 28 GiB held).
     """
-    parents: dict[int, int] = {}
-    resident: dict[int, int] = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal():
-            continue
-        try:
-            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            pid = int(entry.name)
-            parents[pid] = int(fields[1])
-            resident[pid] = int(fields[21])
-        except (OSError, ValueError, IndexError):
-            continue
+    page_kib = os.sysconf("SC_PAGE_SIZE") / 1024
+    pages: dict[int, int] = {}
+    swapped: dict[int, int] = {}
     totals: dict[int, float] = {}
-    for root in roots:
-        owned = {root}
-        frontier = {root}
-        while frontier:
-            frontier = {pid for pid, parent in parents.items() if parent in frontier and pid not in owned}
-            owned.update(frontier)
-        pages = sum(resident.get(pid, 0) for pid in owned)
-        totals[root] = (pages * os.sysconf("SC_PAGE_SIZE") / 1024 + sum(swapped_kib(pid) for pid in owned)) / 1024
+    for root, owned in process_tree(roots).items():
+        for pid in owned - pages.keys():
+            pages[pid] = resident_pages(pid)
+            swapped[pid] = swapped_kib(pid)
+        totals[root] = sum(pages[pid] * page_kib + swapped[pid] for pid in owned) / 1024
     return totals
 
 
