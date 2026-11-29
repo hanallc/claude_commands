@@ -161,7 +161,7 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(frame()===card && card.contentDocument.querySelector('dialog[open] iframe')?.contentDocument===review,
         'The notice keeps the open Review card.');
   check(notice.querySelector('a[aria-expanded="true"]')===null,'The notice selects no link over a Review card.');
-  card.contentDocument.querySelector('dialog[aria-label="Review card"][open] [data-close]').click();
+  review.defaultView.frameElement.closest('dialog').querySelector('[data-close]').click();
   await until(()=>!frame(),'Close did not close the Review card.');
   links()[0].click();
   await until(()=>overlay()?.querySelector('[data-number="504"]'),'List 504 did not reopen.');
@@ -269,6 +269,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
     _ = write_config_fixture(configuration / "change_review.conf")
     _ = write_config_fixture(configuration / "review_links.conf",
         "code_check_seconds=5\ntailscale_check_seconds=60\nsnapshot_sweep_seconds=3600\n"
+        + "undo_seconds_choices=5,10,20,30\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
         "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"

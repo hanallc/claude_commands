@@ -7790,7 +7790,7 @@ window.fetch=(url,options)=>{
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].state, "sent")
         body = list_page.render(root, include_counts=False).decode()
-        self.assertIn("Words for dwight", without_role_colors(body))
+        self.assertIn("Feedback sent to dwight", without_role_colors(body))
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
         item = self.add("Read the waiting result", the_list.ItemState.WAITING_FOR_NATE, number=107)
@@ -7804,7 +7804,7 @@ window.fetch=(url,options)=>{
         moved = the_list.move_open_producer(MORTY.id, item.id, DWIGHT.id, MORTY.id, source="morty")
         self.assertEqual(moved.producer, MORTY.id)
         log = list_page.render(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
-        self.assertIn("Words for dwight", without_role_colors(log.split("</ol>", 1)[0]))
+        self.assertIn("Feedback for dwight", without_role_colors(log.split("</ol>", 1)[0]))
         with patch.object(change_page, "send_to_staff") as send:
             list_page.recover_pending(self.root / "reviews")
         self.assertEqual(send.call_count, 1)
@@ -7823,15 +7823,13 @@ window.fetch=(url,options)=>{
         feedback = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[fields["request"]]
         self.assertEqual((feedback.state, feedback.alerted_to), ("alerted", "morty"))
         markup = without_role_colors(list_page.render(self.root / "reviews", include_counts=False).decode())
-        self.assertIn("Words for dwight", markup)
-        self.assertNotIn("Feedback could not reach", markup)
+        self.assertIn("Feedback could not reach dwight", markup)
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             list_page.recover_pending(self.root / "reviews")
             list_page.recover_pending(self.root / "reviews")
-        send.assert_called_once_with(DWIGHT.id, change_page.SENDER, feedback.words, key=change_page.review_delivery_key(
-            the_list.folder(MORTY.id) / (item.id + ".md"), item.id, fields["request"]))
+        send.assert_not_called()
         saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].state, "sent")
+        self.assertEqual(the_list.feedback_requests(saved)[fields["request"]], feedback)
 
     def test_unassigned_studio_notice_alerts_the_saved_recipients_team(self) -> None:
         item = self.add("Read the unassigned item", owner=the_list.UnassignedOwner.NATE)
@@ -10007,10 +10005,10 @@ window.fetch=async(_path,options={})=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_preserves_the_open_row_when_the_page_fits(self) -> None:
         root = self.root / "reviews"
-        for number in range(1, 6):
+        for number in range(1, 9):
             _ = self.add(f"List item {number}", number=number)
         before = list_page.render(root, include_counts=False).decode()
-        for number in range(2, 6):
+        for number in range(2, 9):
             _ = the_list.close(MORTY.id, f"L{number}", "The work has finished.", source="nate")
         after = list_page.render(root, include_counts=False).decode()
         steps = r"""
@@ -10038,7 +10036,7 @@ window.fetch=async(_path,options={})=>{
  check(scroller.scrollHeight===scroller.clientHeight,'The scroll removes all space below the list.');
 """
         self.browser_action_sequence(steps.replace("AFTER_PAGE", json.dumps(after).replace("</", r"<\/")),
-                                     reduced_motion=True, add_item=False, markup=before, window_size=(1280, 1320))
+                                     reduced_motion=True, add_item=False, markup=before, window_size=(1280, 1600))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_scroll_input_removes_the_top_space_on_a_short_page(self) -> None:
@@ -10094,7 +10092,7 @@ window.fetch=async(_path,options={})=>{
         for key, markup in (("BEFORE_PAGE", before), ("AFTER_PAGE", after)):
             steps = steps.replace(key, json.dumps(markup).replace("</", r"<\/"))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=before,
-                                     open_number=2, window_size=(1280, 1400))
+                                     open_number=2, window_size=(1280, 1700))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_save_keeps_the_open_row_in_place_during_the_animation(self) -> None:
