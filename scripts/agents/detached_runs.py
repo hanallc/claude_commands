@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -59,6 +60,7 @@ from scripts.buildlog import treekey
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
 from scripts.message import send_budget
@@ -374,12 +376,157 @@ def _scope_stop_graces() -> tuple[float, float]:
     return float(settings.text("stop_grace_seconds")), float(settings.text("kill_grace_seconds"))
 
 
+class BuildsSliceStopRefused(process_stop.SliceStopFailed):
+    """The freezer or the member check could not authorize the Builds stop."""
+
+
+class BuildsSliceProcessSurvived(process_stop.SliceStopFailed):
+    """A process outside the checked set kept the run slice populated."""
+
+
+def command_requires_own_stop(arguments: Sequence[str]) -> bool:
+    """Protect gates and the copies that require their own cleanup."""
+    command = parse_command_program(arguments)
+    if isinstance(command, OtherCommand):
+        return False
+    name, words = command
+    return name == "gate.py" or (name == "copies.py" and bool(words) and words[0] in {"run", "gate-step"})
+
+
+def _slice_member_pids(directory: int) -> set[int]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with os.fdopen(os.open("cgroup.procs", flags, dir_fd=directory), "rb") as stream:
+        pids = {int(pid) for pid in stream.read().split()}
+    with os.scandir(directory) as entries:
+        children = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+    for name in children:
+        child = os.open(name, flags | os.O_DIRECTORY, dir_fd=directory)
+        try:
+            pids.update(_slice_member_pids(child))
+        finally:
+            os.close(child)
+    return pids
+
+
+def _write_slice_control(descriptor: int, value: bytes) -> None:
+    _ = os.lseek(descriptor, 0, os.SEEK_SET)
+    if os.write(descriptor, value) != len(value):
+        raise OSError("the cgroup control write was incomplete")
+
+
+def _frozen_slice_events(events: int, deadline: float) -> None:
+    changes = select.poll()
+    changes.register(events, select.POLLPRI | select.POLLERR)
+    while True:
+        if b"frozen 1" in os.pread(events, 4096, 0).splitlines():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BuildsSliceStopRefused("The run slice did not freeze.")
+        _ = changes.poll(math.ceil(remaining * 1000))
+
+
+def _signal_frozen_builds_slice(
+    directory: int, number: signal.Signals, grace: float,
+) -> set[int]:
+    with contextlib.ExitStack() as descriptors:
+        flags = os.O_NOFOLLOW
+        try:
+            freezer = os.open("cgroup.freeze", os.O_WRONLY | flags, dir_fd=directory)
+            _ = descriptors.callback(os.close, freezer)
+            events = os.open("cgroup.events", os.O_RDONLY | flags, dir_fd=directory)
+            _ = descriptors.callback(os.close, events)
+        except OSError as error:
+            raise BuildsSliceStopRefused(f"Cannot freeze the run slice: {error}") from error
+        try:
+            _write_slice_control(freezer, b"1\n")
+            _frozen_slice_events(events, time.monotonic() + grace)
+            pids = _slice_member_pids(directory)
+            members: dict[int, int] = {}
+            for pid in pids:
+                started = process_start.proc_table_start(pid, process_stop.PROC)
+                if isinstance(started, (process_start.Gone, process_start.Zombie)):
+                    continue
+                if not isinstance(started, process_start.Started):
+                    raise BuildsSliceStopRefused(f"Cannot verify run slice PID {pid}.")
+                process = process_stop.ProcessLifetime(pid, started.start)
+                members[pid] = descriptors.enter_context(process_stop.pin_process(process))
+                arguments = live_process_arguments(process_stop.PROC / str(pid), process.start)
+                if not isinstance(arguments, list) or not arguments or command_requires_own_stop(arguments):
+                    raise BuildsSliceStopRefused(f"Run slice PID {pid} requires its own stop path.")
+            if members.keys() - _slice_member_pids(directory):
+                raise BuildsSliceStopRefused("A checked process left the run slice.")
+            if b"frozen 1" not in os.pread(events, 4096, 0).splitlines():
+                raise BuildsSliceStopRefused("The run slice did not stay frozen.")
+        except (OSError, ValueError) as error:
+            if isinstance(error, BuildsSliceStopRefused):
+                raise
+            raise BuildsSliceStopRefused(f"Cannot verify the frozen run slice: {error}") from error
+        else:
+            for descriptor in members.values():
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(descriptor, number)
+        finally:
+            _write_slice_control(freezer, b"0\n")
+        return set(members)
+
+
+def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    """Stop a Builds run through its verified slice and refuse protected work."""
+    if process_stop.slice_has_ended(run_slice):
+        return
+    path = process_stop.CGROUP_ROOT / Path(run_slice["path"]).relative_to("/")
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = os.fstat(directory)
+        if (identity.st_dev, identity.st_ino) != (run_slice["device"], run_slice["inode"]):
+            raise process_stop.SliceStopFailed("the run slice identity changed")
+        _ = _signal_frozen_builds_slice(directory, signal.SIGTERM, grace)
+        if process_stop.slice_ends_by(run_slice, time.monotonic() + grace):
+            return
+        checked = _signal_frozen_builds_slice(directory, signal.SIGKILL, kill_grace)
+        if process_stop.slice_ends_by(run_slice, time.monotonic() + kill_grace):
+            return
+        if late_members := _slice_member_pids(directory) - checked:
+            raise BuildsSliceProcessSurvived(f"Still running after Kill: pid {min(late_members)}")
+        raise process_stop.SliceStopFailed("the slice remains populated after KILL")
+    finally:
+        os.close(directory)
+
+
+BUILDS_STOP_REASON_PREFIX = 'nate killed your run "'
+BUILDS_SLICE_STOP_REFUSAL = "Kill is not available for this run yet"
+
+
+def _is_builds_stop(record: RunRecord) -> bool:
+    # Acknowledge can remove the notice ID while a committed stop still needs recovery.
+    return (bool(record.get("stop_notice_id"))
+            or record.get("stop_reason", "").startswith(BUILDS_STOP_REASON_PREFIX)
+            or record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL)
+
+
+def _refuse_builds_slice_stop(path: Path) -> None:
+    with record_lock(path):
+        record = _read_record(path)
+        if record["status"] == "running" and _is_builds_stop(record):
+            # The record reader requires the flag while a hold request is pending.
+            if not record.get("pending_hold_stop_requests"):
+                _ = record.pop("stop_pass_requested", None)
+            _ = record.pop("stop_reason", None)
+            # Supervisor cleanup must keep the member check after notice acknowledgment.
+            record["scope_error"] = BUILDS_SLICE_STOP_REFUSAL
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+
+
 def _finish_slice_stop(
     path: Path, run_slice: process_stop.RunSliceIdentity, *, ended: bool,
     grace: float, kill_grace: float, cleanup: bool = False, commit_synced: bool = False,
 ) -> None:
     """Confirm the end of an authorized stop under the stop lock."""
     if not ended:
+        record = _read_record(path)
+        if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
+            raise BuildsSliceStopRefused(BUILDS_SLICE_STOP_REFUSAL)
         if cleanup:
             with record_lock(path):
                 record = _read_record(path)
@@ -388,7 +535,14 @@ def _finish_slice_stop(
                     write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         elif not commit_synced:
             atomic_file.sync_folder(path.parent)
-        process_stop.stop_slice(run_slice, grace, kill_grace)
+        if _is_builds_stop(record):
+            try:
+                stop_builds_slice(run_slice, grace, kill_grace)
+            except (BuildsSliceStopRefused, BuildsSliceProcessSurvived):
+                _refuse_builds_slice_stop(path)
+                raise
+        else:
+            process_stop.stop_slice(run_slice, grace, kill_grace)
     _confirm_slice_end(path, run_slice)
 
 
@@ -400,9 +554,13 @@ def _confirm_slice_end(path: Path, run_slice: process_stop.RunSliceIdentity) -> 
             raise process_stop.SliceStopFailed("the saved run slice changed during the stop")
         cleanup_pending = record.pop("slice_cleanup_pending", False)
         pending_requests = record.pop("pending_hold_stop_requests", [])
+        builds_refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+        if builds_refused:
+            del record["scope_error"]
+            _ = record.pop("stop_pass_requested", None)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
-        if cleanup_pending or pending_requests:
+        if cleanup_pending or pending_requests or builds_refused:
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
@@ -413,12 +571,15 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
         record = _read_record(path)
         if record.get("command_slice") != run_slice or record["status"] != "running":
             return
-        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
-        if not (record.get("stop_pass_requested") or cleanup):
+        if process_stop.slice_has_ended(run_slice):
+            _confirm_slice_end(path, run_slice)
             return
-        grace, kill_grace = _scope_stop_graces()
-        ended = process_stop.slice_has_ended(run_slice)
-        _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
+        if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
+            return
+        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
+        if record.get("stop_pass_requested") or cleanup:
+            grace, kill_grace = _scope_stop_graces()
+            _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
 
 
 def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float) -> bool:
@@ -447,13 +608,22 @@ def _stop_slice_command(
             record = _read_record_if_present(path)
             if record is None or record.get("command_slice") != run_slice or record["status"] != "running" or not check():
                 return False
-            recovered_commit = bool(record.get("stop_pass_requested"))
+            refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+            if refused and (not stop_notice_id or record.get("stop_notice_id")):
+                return False
+            recovered_commit = bool(record.get("stop_pass_requested")) and not refused
+            if stop_notice_id and recovered_commit and record.get("stop_notice_id") != stop_notice_id:
+                return False
+            if not recovered_commit and record.get("stop_notice_id"):
+                return False
             pending_requests = record.get("pending_hold_stop_requests", [])
             new_hold_request = (bool(hold_request_id) and hold_request_id not in pending_requests
                                 and hold_request_id not in record.get("hold_stop_requests", []))
             if ended and (not recovered_commit or new_hold_request):
                 return False
             if not recovered_commit:
+                if refused:
+                    del record["scope_error"]
                 record.update(stop_reason=reason, stop_pass_requested=True)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
@@ -830,7 +1000,9 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
             continue
         supervisor_alive = _supervisor_alive(path, raw)
         if (run_slice := raw.get("command_slice")) and (
-                raw.get("stop_pass_requested") or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
+                raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
+                or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+                or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
             try:
                 _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
             except OSError as error:
