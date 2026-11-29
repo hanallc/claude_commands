@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import subprocess
 from threading import Event
+import time
 from typing import cast, override
 from unittest import mock
 import unittest
@@ -454,6 +455,26 @@ class LedgerTests(CostFixture):
         del row['at']
         _ = self.book.path.write_text(json.dumps(document))
         self.assertEqual(self.book.read_snapshot().gate_quota_refusals, [])
+
+    def test_quota_refusal_requires_a_finite_send_after_the_latest_refusal(self) -> None:
+        pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
+        for case, refusal_times, sent_at in (
+            ('older write', (102, 100), self.start + 101),
+            ('NaN', (102,), float('nan')),
+            ('positive infinity', (102,), float('inf')),
+            ('negative infinity', (102,), float('-inf')),
+        ):
+            with self.subTest(case=case):
+                with self.book.transaction() as evidence:
+                    evidence.gate_reservations.append(ledger.GateReservation(
+                        case, self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                        instance_type='m7a.8xlarge', region=pool.region))
+                for seconds in refusal_times:
+                    self.book.record_gate_quota_refusal(pool, self.start + seconds)
+                with mock.patch.object(time, 'time', return_value=self.start + 103):
+                    self.book.resolve_gate(case, ledger.GateRunning('fixture'), launch_sent_at=sent_at)
+                refusal, = self.book.read_snapshot().gate_quota_refusals
+                self.assertEqual((refusal.pool, refusal.at), (pool, self.start + 102))
 
     def observe(self, at: int, state: ledger.InstanceState) -> None:
         self.book.observe(ledger.InstanceObservation(at, state, "fake DescribeInstances"))
