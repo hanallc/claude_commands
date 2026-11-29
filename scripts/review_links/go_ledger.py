@@ -12,7 +12,7 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.production import staff, the_list
@@ -41,6 +41,7 @@ class GoRecord(TypedDict):
     used: bool
     sent: dict[str, bool]
     reported: dict[str, bool]
+    tracks_request: NotRequired[Literal[True]]
 
 
 class GoCheckAnswer(TypedDict):
@@ -98,8 +99,11 @@ def _read(path: Path) -> GoRecord:
     value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     states = [fields.get(name) for name in ("sent", "reported")]
-    if (fields.keys() != GoRecord.__annotations__.keys() or not isinstance(fields["used"], bool)
-            or not all(isinstance(text, str) for name, text in fields.items() if name not in ("used", "sent", "reported"))
+    if (fields.keys() - {"tracks_request"} != GoRecord.__annotations__.keys() - {"tracks_request"}
+            or not isinstance(fields["used"], bool)
+            or ("tracks_request" in fields and fields["tracks_request"] is not True)
+            or not all(isinstance(text, str) for name, text in fields.items()
+                       if name not in ("used", "sent", "reported", "tracks_request"))
             or not all(isinstance(state, dict) and all(isinstance(name, str) and isinstance(done, bool)
                                                        for name, done in cast(dict[object, object], state).items())
                        for state in states)):
@@ -148,6 +152,8 @@ def record(root: Path, *, ask: the_list.Ask, item: str, recipients: Iterable[sta
     entry: GoRecord = {"go_id": secrets.token_hex(16), "ask": ask.ask_id, "item": item, "target": ask.target,
                        "what": ask.what, "time": moment.isoformat(), "client": client, "page": page, "used": False,
                        "sent": dict.fromkeys(recipients, False), "reported": dict.fromkeys(recipients, False)}
+    if ask.kind is the_list.AskKind.GO:
+        entry["tracks_request"] = True
     path = _path(root, entry["go_id"])
     with locked(root):
         if not atomic_file.create_text_atomic(path, json.dumps(entry, ensure_ascii=False)):
@@ -191,17 +197,30 @@ def check(root: Path, go_id: str, caller: str) -> GoCheckAnswer:
             entry = _read(path)
         except (FileNotFoundError, ValueError):
             return {"ok": False, "text": "no Go has this id."}
-        if closed_ask(entry) is None:
+        found = closed_ask(entry)
+        if found is None:
             return {"ok": False, "text": "the List has no closed ask for this Go."}
         if entry["target"] != caller:
             return {"ok": False, "text": "this Go is for another session."}
         if entry["used"]:
             return {"ok": False, "text": "this Go was already used."}
+        if entry.get("tracks_request"):
+            keeper, item, ask = found
+            if ask.state in (the_list.GoState.RUNNING, the_list.GoState.DONE, the_list.GoState.REFUSED):
+                return {"ok": False, "text": "this Go was already used."}
+            try:
+                _ = the_list.start_go(keeper, item.id, ask.ask_id, go_id, caller=staff.StaffId(caller))
+            except (OSError, ValueError) as error:
+                return {"ok": False, "text": str(error)}
         entry["used"] = True
         try:
             atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
         except atomic_file.AtomicDurabilityUnconfirmed:
             pass  # atomic_file raises this only after os.replace, so the used mark is on disk.
+        except OSError:
+            if not entry.get("tracks_request"):
+                raise
+            # The List's running state already prevents a second use.
         return {"ok": True, "text": entry["what"]}
 
 

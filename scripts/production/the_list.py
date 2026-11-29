@@ -26,11 +26,12 @@ from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
 from functools import cache
 from heapq import merge
+from importlib import import_module
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, Literal, TypedDict, cast
+from typing import IO, ClassVar, Literal, TypedDict, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import remote, worker_lifecycle
@@ -249,6 +250,88 @@ class AskKind(StrEnum):
 
 
 ASK_ID = re.compile(r"A[1-9][0-9]*")
+GO_UNDO_WINDOW = timedelta(seconds=10)
+
+
+class GoState(StrEnum):
+    OPEN = "open"
+    GIVEN = "given"
+    RUNNING = "running"
+    DONE = "done"
+    REFUSED = "refused"
+    CLOSED_IN_TAB = "closed_in_tab"
+    CLOSED_NO = "closed_no"
+    WITHDRAWN = "withdrawn"
+
+
+class NoGoDetails(Enum):
+    APPROVAL = "approval ask"
+    LEGACY = "Go ask without team details"
+
+
+@dataclass(frozen=True)
+class GoRequestDetails:
+    team: staff.StaffId
+    stops: str
+    command: str = ""
+
+
+@dataclass(frozen=True)
+class AskOpen:
+    state: ClassVar[GoState] = GoState.OPEN
+
+
+@dataclass(frozen=True)
+class AskGiven:
+    closed: datetime
+    go_id: str
+    state: ClassVar[GoState] = GoState.GIVEN
+
+
+@dataclass(frozen=True)
+class GoRunning:
+    closed: datetime
+    go_id: str
+    state: ClassVar[GoState] = GoState.RUNNING
+
+
+@dataclass(frozen=True)
+class GoResult:
+    closed: datetime
+    go_id: str
+    result: str
+    result_at: datetime
+
+
+@dataclass(frozen=True)
+class GoDone(GoResult):
+    state: ClassVar[GoState] = GoState.DONE
+
+
+@dataclass(frozen=True)
+class GoRefused(GoResult):
+    state: ClassVar[GoState] = GoState.REFUSED
+
+
+@dataclass(frozen=True)
+class GoClosedInTab:
+    closed: datetime
+    state: ClassVar[GoState] = GoState.CLOSED_IN_TAB
+
+
+@dataclass(frozen=True)
+class GoClosedNo:
+    closed: datetime
+    state: ClassVar[GoState] = GoState.CLOSED_NO
+
+
+@dataclass(frozen=True)
+class AskWithdrawnState:
+    closed: datetime
+    state: ClassVar[GoState] = GoState.WITHDRAWN
+
+
+type AskStatus = AskOpen | AskGiven | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
 
 
 @dataclass(frozen=True)
@@ -262,13 +345,48 @@ class Ask:
     target: staff.StaffId
     config: bool
     opened: datetime
-    closed: Timestamp = NoTimestamp.UNSET
-    go_id: str = ""
-    withdrawn: bool = False
+    details: GoRequestDetails | NoGoDetails
+    status: AskStatus = AskOpen()
+
+    @property
+    def state(self) -> GoState:
+        return self.status.state
+
+    @property
+    def team(self) -> staff.StaffId | NoGoDetails:
+        return self.details.team if isinstance(self.details, GoRequestDetails) else self.details
+
+    @property
+    def stops(self) -> str:
+        return self.details.stops if isinstance(self.details, GoRequestDetails) else ""
+
+    @property
+    def command(self) -> str:
+        return self.details.command if isinstance(self.details, GoRequestDetails) else ""
+
+    @property
+    def closed(self) -> Timestamp:
+        return NoTimestamp.UNSET if isinstance(self.status, AskOpen) else self.status.closed
+
+    @property
+    def go_id(self) -> str:
+        return self.status.go_id if isinstance(self.status, (AskGiven, GoRunning, GoResult)) else ""
+
+    @property
+    def result(self) -> str:
+        return self.status.result if isinstance(self.status, GoResult) else ""
+
+    @property
+    def result_at(self) -> Timestamp:
+        return self.status.result_at if isinstance(self.status, GoResult) else NoTimestamp.UNSET
+
+    @property
+    def withdrawn(self) -> bool:
+        return isinstance(self.status, AskWithdrawnState)
 
     @property
     def is_open(self) -> bool:
-        return not isinstance(self.closed, datetime)
+        return isinstance(self.status, AskOpen)
 
 
 PAGE_SOURCE = "nate via List"
@@ -801,6 +919,11 @@ class GoGiven:
 
 
 @dataclass(frozen=True)
+class GoStateChanged:
+    ask: Ask
+
+
+@dataclass(frozen=True)
 class GoNotDelivered:
     """Show nate that the Go message did not reach one recipient."""
 
@@ -810,7 +933,8 @@ class GoNotDelivered:
 
 PageActivity = PageFeedback | PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 ListEvent = (FieldChange | QuestionAnswered | QuestionClosed | MarkedRead | Reopened | Unparked
-             | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened | AskWithdrawn | GoGiven | GoNotDelivered | PageActivity)
+             | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened | AskWithdrawn | GoGiven | GoStateChanged
+             | GoNotDelivered | PageActivity)
 LogContent = str | ListEvent
 
 
@@ -1344,10 +1468,24 @@ def _validate_ask(ask: Ask) -> None:
     _ = staff_id(ask.target, "ask target")
     for moment in (ask.opened, ask.closed):
         _validate_time(moment)
-    if ask.withdrawn and ask.is_open:
-        raise ListError("a withdrawn ask needs a close time")
-    if bool(ask.go_id) != (not ask.is_open and not ask.withdrawn) or any(char.isspace() for char in ask.go_id):
-        raise ListError("only a closed ask with a Go has a go id, without spaces")
+    if isinstance(ask.status, (AskGiven, GoRunning, GoResult)):
+        if not ask.go_id or any(char.isspace() for char in ask.go_id):
+            raise ListError("a grant needs a go id without spaces")
+    if ask.kind is AskKind.APPROVAL:
+        if ask.details is not NoGoDetails.APPROVAL or not isinstance(ask.status, (AskOpen, AskGiven, AskWithdrawnState)):
+            raise ListError("an approval cannot have Go request fields")
+    elif isinstance(ask.details, GoRequestDetails):
+        _ = staff_id(ask.details.team, "Go team")
+        _line(ask.details.stops, "Go stops")
+        if len(ask.details.command) > 200:
+            raise ListError("Go command must have at most 200 characters")
+        if ask.details.command:
+            _line(ask.details.command, "Go command")
+    elif ask.details is not NoGoDetails.LEGACY:
+        raise ListError("invalid Go request details")
+    if isinstance(ask.status, GoResult):
+        _line(ask.status.result, "Go result")
+        _validate_time(ask.status.result_at)
 
 
 def _validate_asks(asks: tuple[Ask, ...]) -> None:
@@ -1364,6 +1502,12 @@ def _stored_ask(ask: Ask) -> dict[str, object]:
     }
     if ask.withdrawn:
         fields["withdrawn"] = True
+    if ask.kind is AskKind.GO:
+        fields["state"] = ask.state.value
+        if isinstance(ask.details, GoRequestDetails):
+            fields.update(team=ask.details.team, stops=ask.details.stops, command=ask.details.command)
+        if isinstance(ask.status, GoResult):
+            fields.update(result=ask.status.result, result_at=ask.status.result_at.isoformat())
     return fields
 
 
@@ -1373,19 +1517,62 @@ _ASK_FIELDS: frozenset[str] = frozenset(("ask_id", "kind", "what", "why", "targe
 def _read_ask(value: object) -> Ask:
     fields = _json_fields(value)
     withdrawn = fields.get("withdrawn") is True
-    expected = _ASK_FIELDS | {"withdrawn"} if withdrawn else _ASK_FIELDS
-    if fields.keys() != expected:
+    expected = set(_ASK_FIELDS)
+    if withdrawn:
+        expected.add("withdrawn")
+    explicit_state = "state" in fields
+    if explicit_state:
+        expected.add("state")
+    if not expected <= fields.keys():
         raise ListError("invalid List ask")
-    texts = {name: fields[name] for name in _ASK_FIELDS if name != "config"}
-    if not all(isinstance(text, str) for text in texts.values()) or not isinstance(fields["config"], bool):
+    text = {name: _field_text(fields[name], name) for name in _ASK_FIELDS if name != "config"}
+    if not isinstance(fields["config"], bool) or text["kind"] not in AskKind:
         raise ListError("invalid List ask")
-    text = cast(dict[str, str], texts)
-    if text["kind"] not in AskKind:
-        raise ListError("invalid List ask kind")
-    ask = Ask(text["ask_id"], AskKind(text["kind"]), text["what"], text["why"], staff.StaffId(text["target"]),
-              fields["config"], _required_time(text["opened"]), time_value(text["closed"]), text["go_id"], withdrawn)
+    kind = AskKind(text["kind"])
+    if explicit_state and kind is not AskKind.GO:
+        raise ListError("an approval cannot have Go request fields")
+    details: GoRequestDetails | NoGoDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
+    if explicit_state and {"team", "stops", "command"} & fields.keys():
+        expected.update(("team", "stops"))
+        if "command" in fields:
+            expected.add("command")
+        details = GoRequestDetails(staff.StaffId(_field_text(fields.get("team"), "team")),
+                                   _field_text(fields.get("stops"), "stops"),
+                                   _field_text(fields.get("command", ""), "command"))
+    state = (GoState(_field_text(fields["state"], "state")) if explicit_state else
+             GoState.WITHDRAWN if withdrawn else GoState.GIVEN if text["closed"] else GoState.OPEN)
+    if state in (GoState.DONE, GoState.REFUSED):
+        expected.update(("result", "result_at"))
+    if (fields.keys() != expected or (withdrawn and state is not GoState.WITHDRAWN)
+            or bool(text["closed"]) != (state is not GoState.OPEN)
+            or bool(text["go_id"]) != (state in (GoState.GIVEN, GoState.RUNNING, GoState.DONE, GoState.REFUSED))):
+        raise ListError("invalid List ask")
+    status = _read_ask_status(state, text, fields)
+    ask = Ask(text["ask_id"], kind, text["what"], text["why"], staff.StaffId(text["target"]),
+              fields["config"], _required_time(text["opened"]), details, status)
     _validate_ask(ask)
     return ask
+
+
+def _read_ask_status(state: GoState, text: dict[str, str], fields: dict[str, object]) -> AskStatus:
+    if state is GoState.OPEN:
+        return AskOpen()
+    closed = _required_time(text["closed"])
+    match state:
+        case GoState.GIVEN:
+            return AskGiven(closed, text["go_id"])
+        case GoState.RUNNING:
+            return GoRunning(closed, text["go_id"])
+        case GoState.DONE | GoState.REFUSED:
+            result = GoDone if state is GoState.DONE else GoRefused
+            return result(closed, text["go_id"], _field_text(fields["result"], "result"),
+                          _required_time(_field_text(fields["result_at"], "result_at")))
+        case GoState.CLOSED_IN_TAB:
+            return GoClosedInTab(closed)
+        case GoState.CLOSED_NO:
+            return GoClosedNo(closed)
+        case GoState.WITHDRAWN:
+            return AskWithdrawnState(closed)
 
 
 def _read_asks(text: str) -> tuple[Ask, ...]:
@@ -1725,6 +1912,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
         return {"action": "Ask withdrawn", "ask": _stored_ask(content.ask), "reason": content.reason}
     if isinstance(content, GoGiven):
         return {"action": "Go given", "ask": _stored_ask(content.ask)}
+    if isinstance(content, GoStateChanged):
+        return {"action": "Go state changed", "ask": _stored_ask(content.ask)}
     if isinstance(content, GoNotDelivered):
         return {"action": "Go not delivered", "ask": _stored_ask(content.ask), "recipient": content.recipient}
     if isinstance(content, PageFeedback):
@@ -1821,6 +2010,11 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 if not ask.go_id:
                     raise ListError("a Go needs a closed ask with a go id")
                 content = GoGiven(ask)
+            case {"action": "Go state changed", "ask": value} if len(fields) == 2:
+                ask = _read_ask(value)
+                if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
+                    raise ListError("invalid Go state change")
+                content = GoStateChanged(ask)
             case {"action": "Go not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")
@@ -2276,7 +2470,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         if isinstance(request, PageRequest):
             changed = _save_page_request(store, keeper, changed, request)
         else:
-            _save(store, changed, previous_producer=item.producer)
+            _save_ask_changes(store, item, changed)
         return SavedEdit(item, changed)
 
 
@@ -3390,18 +3584,48 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
     return _change(keeper, identity, edit, MarkedRead(), source, unread=False, page_action=page_request)
 
 
+def _save_ask_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem) -> None:
+    """Publish Go changes in order while the caller holds the item lock."""
+    if before.asks == after.asks:
+        _save(store, after, previous_producer=before.producer)
+        return
+    previous = {ask.ask_id: ask.state for ask in before.asks}
+    changed = tuple(ask for ask in after.asks if ask.kind is AskKind.GO and previous.get(ask.ask_id) != ask.state)
+    try:
+        _save(store, after, previous_producer=before.producer)
+    except AtomicDurabilityUnconfirmed:
+        if not changed:
+            raise
+        try:
+            published = load(store.owner, after.id)
+        except (OSError, ValueError) as error:
+            raise SavedReadFailed(f"the Go change could not be read again: {error}") from error
+        if published.asks != after.asks:
+            raise
+    if changed:
+        notify = cast(Callable[[str, Ask], None], import_module("scripts.production.go_notice").changed)
+        for ask in changed:
+            notify(f"{after.id}/{ask.ask_id}", ask)
+
+
 def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staff.StaffId, what: str, why: str,
-            config: bool, requester: staff.StaffId, source: str) -> Ask:
+            config: bool, requester: staff.StaffId, source: str,
+            details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY) -> Ask:
     """Open an ask for nate; the open ask makes the item unread."""
     _line(what, "--what")
     _line(why, "--why")
     _ = staff_id(target, "target")
+    if kind is AskKind.APPROVAL:
+        if isinstance(details, GoRequestDetails):
+            raise ListError("an approval cannot have Go request fields")
+        details = NoGoDetails.APPROVAL
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
-        if requester not in (keeper, item.producer):
+        team_owner = isinstance(details, GoRequestDetails) and requester == item.owner == details.team
+        if requester not in (keeper, item.producer) and not team_owner:
             raise ListError("only the item's producer or morty can open an ask")
-        ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment)
+        ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     return _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
 
@@ -3417,7 +3641,7 @@ def withdraw_ask(keeper: staff.StaffId, identity: str, ask_id: str, reason: str,
             raise ListError("only the item's producer or morty can withdraw an ask")
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError(f"{identity} has no open ask {ask_id}")
-        return replace(item, asks=tuple(replace(ask, closed=moment, withdrawn=True) if ask.ask_id == ask_id else ask
+        return replace(item, asks=tuple(replace(ask, status=AskWithdrawnState(moment)) if ask.ask_id == ask_id else ask
                                         for ask in item.asks))
 
     def event(changed: ListItem) -> AskWithdrawn:
@@ -3425,9 +3649,15 @@ def withdraw_ask(keeper: staff.StaffId, identity: str, ask_id: str, reason: str,
 
     _ = _change(keeper, identity, edit, event, caller.name)
 
-def _close_asks(item: ListItem, ask_ids: set[str], moment: datetime, reference: str) -> ListItem:
-    return replace(item, asks=tuple(replace(ask, closed=moment, go_id=reference) if ask.ask_id in ask_ids else ask
-                                    for ask in item.asks))
+def _item_ask(item: ListItem, ask_id: str) -> Ask:
+    for ask in item.asks:
+        if ask.ask_id == ask_id:
+            return ask
+    raise ListError(f"{item.id} has no ask {ask_id}")
+
+
+def _replace_ask(item: ListItem, changed: Ask) -> ListItem:
+    return replace(item, asks=tuple(changed if ask.ask_id == changed.ask_id else ask for ask in item.asks))
 
 
 def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, source: str) -> ListEdit:
@@ -3440,16 +3670,17 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         _open(item)
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError("This ask is no longer open.")
-        closed = _close_asks(item, {ask_id}, moment, go_id)
+        ask = _item_ask(item, ask_id)
+        closed = _replace_ask(item, replace(ask, status=AskGiven(moment, go_id)))
         return replace(closed, state=ItemState.WORKING) if _waits_for_nate(closed, moment) else closed
 
     def event(changed: ListItem) -> GoGiven:
-        return GoGiven(next(ask for ask in changed.asks if ask.ask_id == ask_id))
+        return GoGiven(_item_ask(changed, ask_id))
 
     def stays_unread(changed: ListItem) -> bool:
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
         return bool(answerable_asks(changed, staff.snapshot())) or any(
-            not isinstance(change.what, (AskOpened, GoGiven)) for change in _unread_changes(changed))
+            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in _unread_changes(changed))
 
     def working(item: ListItem, changed: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         if changed.state == item.state:
@@ -3475,6 +3706,87 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         if not any(ask.ask_id == ask_id and ask.go_id == go_id and not ask.is_open for ask in published.asks):
             raise
         return SavedEdit(before[0] if before else published, published)
+
+
+def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *, expected: GoState,
+               transition: Callable[[Ask, datetime], AskStatus]) -> Ask:
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        ask = _item_ask(item, ask_id)
+        if ask.kind is not AskKind.GO:
+            raise ListError(f"{ask_id} is an approval ask")
+        if ask.state is not expected:
+            raise ListError(f"{ask_id} is {ask.state}; this change requires {expected}")
+        return _replace_ask(item, replace(ask, status=transition(ask, moment)))
+
+    def event(item: ListItem) -> GoStateChanged:
+        return GoStateChanged(_item_ask(item, ask_id))
+
+    def unread(item: ListItem) -> bool:
+        return _item_ask(item, ask_id).is_open or isinstance(item.unread_since, datetime)
+
+    saved = _change(keeper, identity, edit, event, source, unread=unread)
+    return _item_ask(saved.item, ask_id)
+
+
+def undo_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, source: str) -> Ask:
+    """Reopen the ask that holds this grant before it starts."""
+    def reopen(ask: Ask, moment: datetime) -> AskOpen:
+        if not isinstance(ask.status, AskGiven) or ask.status.go_id != go_id:
+            raise ListError("the Go id does not match the current grant")
+        if moment >= ask.status.closed + GO_UNDO_WINDOW:
+            raise ListError("the Go Undo period has ended")
+        return AskOpen()
+    return _change_go(keeper, identity, ask_id, source, expected=GoState.GIVEN, transition=reopen)
+
+
+def start_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, caller: staff.StaffId) -> Ask:
+    """Consume the grant for one step after the Go check verifies the ledger."""
+    def start(ask: Ask, moment: datetime) -> GoRunning:
+        if ask.target != caller or not isinstance(ask.status, AskGiven) or ask.status.go_id != go_id:
+            raise ListError("the Go id does not match the target's current grant")
+        if isinstance(ask.details, GoRequestDetails) and moment < ask.status.closed + GO_UNDO_WINDOW:
+            raise ListError("the Go Undo period is still open; try again after 10 seconds")
+        return GoRunning(ask.status.closed, go_id)
+    return _change_go(keeper, identity, ask_id, str(caller), expected=GoState.GIVEN, transition=start)
+
+
+class GoResultState(StrEnum):
+    DONE = "done"
+    REFUSED = "refused"
+
+
+def save_go_result(keeper: staff.StaffId, identity: str, ask_id: str, *, state: GoResultState, result: str,
+                   caller: staff.StaffRow) -> Ask:
+    """Save one result from the team or the target of the running Go."""
+    _line(result, "Go result")
+
+    def finish(ask: Ask, moment: datetime) -> GoDone | GoRefused:
+        _require_go_team(ask, caller)
+        if not isinstance(ask.status, GoRunning):
+            raise ListError("the Go must be running")
+        outcome = GoDone if state is GoResultState.DONE else GoRefused
+        return outcome(ask.status.closed, ask.status.go_id, result, moment)
+
+    return _change_go(keeper, identity, ask_id, caller.name, expected=GoState.RUNNING, transition=finish)
+
+
+def _require_go_team(ask: Ask, caller: staff.StaffRow) -> None:
+    if caller.id not in (ask.target, ask.team):
+        raise ListError("only the Go team or target can change this request")
+
+
+def close_go_in_tab(keeper: staff.StaffId, identity: str, ask_id: str, *, caller: staff.StaffRow) -> Ask:
+    """Close an open request after nate gives the Go in the team tab."""
+    def close(ask: Ask, moment: datetime) -> GoClosedInTab:
+        _require_go_team(ask, caller)
+        return GoClosedInTab(moment)
+    return _change_go(keeper, identity, ask_id, caller.name, expected=GoState.OPEN, transition=close)
+
+
+def close_go_no(keeper: staff.StaffId, identity: str, ask_id: str, *, source: str) -> Ask:
+    """Close an open request when nate presses No."""
+    return _change_go(keeper, identity, ask_id, source, expected=GoState.OPEN,
+                      transition=lambda _ask, moment: GoClosedNo(moment))
 
 
 def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recipient: staff.StaffId) -> ListItem:
@@ -3604,7 +3916,9 @@ def _page_requests(item: ListItem) -> dict[str, PageActivity]:
 
 def feedback_requests(item: ListItem) -> dict[str, PageFeedback]:
     """Read the latest delivery state for each request from the item log."""
-    return {request: saved for request, saved in _page_requests(item).items() if isinstance(saved, PageFeedback)}
+    grants = {ask.go_id for ask in item.asks if ask.go_id}
+    return {request: saved for request, saved in _page_requests(item).items() if isinstance(saved, PageFeedback)
+            and (saved.state != "pending" or (go_id := next_step_go_id(request)) is None or go_id in grants)}
 
 
 def has_park_receipt(item: ListItem, request: str) -> bool:
@@ -3854,13 +4168,16 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         if item.eta is EtaStatus.WAITING_FOR_NATE and not keeps_delivery:
             changes["eta"] = EtaStatus.NO_TIME_YET
         picture = re.compile(r"(?<![a-z0-9])" + re.escape(image_id) + r"(?![a-z0-9])", re.IGNORECASE)
-        asks = {ask.ask_id for ask in open_asks(item) if picture.search(ask.what) or picture.search(ask.why)}
-        changed = _close_asks(_clear_unread(item), asks, moment, key)
+        closed_go = GoClosedInTab(moment) if approved else GoClosedNo(moment)
+        asks = tuple(replace(ask, status=closed_go if isinstance(ask.details, GoRequestDetails) else AskGiven(moment, key))
+                     if ask.is_open and (picture.search(ask.what) or picture.search(ask.why)) else ask
+                     for ask in item.asks)
+        changed = replace(_clear_unread(item), asks=asks)
         log = (*item.log, ItemChange(moment, FieldChange("Updated", {**changes}), _IMAGE_ANSWER_SOURCE))
         if item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
         answer = _ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
-        _save(store, replace(changed, **changes, updated=moment, log=(*log, answer)))
+        _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
         return answer.producer
 
 
@@ -4266,6 +4583,16 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = ask.add_argument("--what", required=True, help="the one change that nate approves")
     _ = ask.add_argument("--why", required=True, help="why the session needs nate's word")
     _ = ask.add_argument("--config", action="store_true", help="the change is a settings.json, CLAUDE.md or config change")
+    _ = ask.add_argument("--team", help="the staff ID of the team that needs the Go")
+    _ = ask.add_argument("--stops", help="what waits for the Go")
+    _ = ask.add_argument("--command", dest="go_command", help="the refused command and reason on one line")
+    for name in ("go-result", "go-close-in-tab"):
+        go = commands.add_parser(name)
+        _ = go.add_argument("id", help="the List item ID, such as L1")
+        _ = go.add_argument("ask", help="the ask ID, such as A1")
+        if name == "go-result":
+            _ = go.add_argument("--state", required=True, choices=list(GoResultState))
+            _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
@@ -4315,6 +4642,34 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     return parser
 
 
+def _cli_go_details(args: argparse.Namespace, kind: AskKind, record: staff.StaffSnapshot) -> GoRequestDetails | NoGoDetails:
+    team, stops = cast(str | None, args.team), cast(str | None, args.stops)
+    command = cast(str | None, args.go_command)
+    if team is None and stops is None and command is None:
+        return NoGoDetails.LEGACY if kind is AskKind.GO else NoGoDetails.APPROVAL
+    if kind is AskKind.APPROVAL:
+        raise ListError("an approval cannot use --team, --stops or --command")
+    if team is None or stops is None:
+        raise ListError("use --team and --stops together for a Go request")
+    team_id = staff_id(team, "Go team")
+    if record.by_id(team_id) is None:
+        raise ListError("--team must name a staff id")
+    return GoRequestDetails(team_id, stops, command or "")
+
+
+def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper: staff.StaffId, caller: staff.StaffRow,
+                  kind: AskKind, details: GoRequestDetails | NoGoDetails) -> None:
+    identity = _cli_item_id(cast(str, args.id))
+    target = staff.StaffId(cast(str, args.target))
+    if record.by_id(target) is None:
+        raise ListError("--target must name a staff id")
+    what, why = cast(str, args.what), cast(str, args.why)
+    console_text.require((what, why), "list field", refusal=ListError)
+    opened = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
+                     requester=caller.id, source=caller.name, details=details)
+    print(f"{identity} {opened.ask_id}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
@@ -4341,6 +4696,23 @@ def main(argv: list[str] | None = None) -> int:
             confirm_scheduled(keeper, identity, caller, run_key=cast(str, args.run))
             print(f"confirmed {identity}")
             return 0
+        if name in ("go-result", "go-close-in-tab"):
+            identity, ask_id = _cli_item_id(cast(str, args.id)), cast(str, args.ask)
+            keeper = producer_id(record, "morty")
+            if name == "go-result":
+                saved = save_go_result(keeper, identity, ask_id, state=GoResultState(cast(str, args.state)),
+                                       result=cast(str, args.result), caller=caller)
+            else:
+                saved = close_go_in_tab(keeper, identity, ask_id, caller=caller)
+            print(f"{identity} {ask_id} {saved.state}")
+            return 0
+        if name == "ask":
+            kind = AskKind(cast(str, args.kind))
+            details = _cli_go_details(args, kind, record)
+            if caller.kind != "producer" and not isinstance(details, GoRequestDetails):
+                raise ListError("the current session must be a producer")
+            _cli_open_ask(args, record, producer_id(record, "morty"), caller, kind, details)
+            return 0
         if caller.kind != "producer":
             raise ListError("the current session must be a producer")
         if name == "answer":
@@ -4357,23 +4729,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         morty = producer_id(record, "morty")
         keeper = morty
-        if name in ("ask", "withdraw-ask"):
-            identity = cast(str, args.id)
-            identity = f"L{identity}" if identity.isascii() and identity.isdecimal() else identity
-            if name == "withdraw-ask":
-                ask_id = cast(str, args.ask)
-                withdraw_ask(keeper, identity, ask_id, cast(str, args.reason), caller=caller)
-                print(f"withdrew {identity} {ask_id}")
-                return 0
-            target = staff.StaffId(cast(str, args.target))
-            if record.by_id(target) is None:
-                raise ListError("--target must name a staff id")
-            what, why = cast(str, args.what), cast(str, args.why)
-            console_text.require((what, why), "list field", refusal=ListError)
-            opened = add_ask(keeper, identity, kind=AskKind(cast(str, args.kind)), target=target,
-                             what=what, why=why, config=cast(bool, args.config),
-                             requester=caller.id, source=caller.name)
-            print(f"{identity} {opened.ask_id}")
+        if name == "withdraw-ask":
+            identity, ask_id = _cli_item_id(cast(str, args.id)), cast(str, args.ask)
+            withdraw_ask(keeper, identity, ask_id, cast(str, args.reason), caller=caller)
+            print(f"withdrew {identity} {ask_id}")
             return 0
         # Only morty updates every field of every item, in each keeper's folder.
         assigned_to = AllItems.INCLUDED if caller.id == morty else caller.id
