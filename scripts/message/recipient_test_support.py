@@ -21,39 +21,29 @@ staff.initial_snapshot = staff.snapshot
 staff.local_snapshot = staff.snapshot
 """
 # Each call runs the script as __main__ in a fork of one interpreter that has already imported its modules.
-BATCH_RUNNER = STAFF_SETUP + """import importlib, io, os, traceback
+BATCH_RUNNER = STAFF_SETUP + """import importlib, io, os
+from pathlib import Path
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 script = sys.argv[1]
 runpy.run_path(script, run_name='staff_child_batch')
 for name in json.loads(sys.argv[2]):
     importlib.import_module(name)
+
+
+def run_script():
+    runpy.run_path(script, run_name='__main__')
+
+
+def empty_input():
+    sys.stdin = io.StringIO()
+
+
 results = []
 for arguments in json.load(sys.stdin):
-    reader, writer = os.pipe()
-    child = os.fork()
-    if child == 0:
-        os.close(reader)
-        output, errors = io.StringIO(), io.StringIO()
-        sys.stdin, sys.stdout, sys.stderr = io.StringIO(), output, errors
-        sys.argv = [script, *arguments]
-        code = 0
-        try:
-            runpy.run_path(script, run_name='__main__')
-        except SystemExit as stop:
-            if stop.code is None or isinstance(stop.code, int):
-                code = stop.code or 0
-            else:
-                print(stop.code, file=errors)
-                code = 1
-        except BaseException:
-            traceback.print_exc()
-            code = 1
-        with os.fdopen(writer, 'w') as pipe:
-            json.dump([code, output.getvalue(), errors.getvalue()], pipe)
-        os._exit(0)
-    os.close(writer)
-    with os.fdopen(reader) as pipe:
-        results.append(json.load(pipe))
-    os.waitpid(child, 0)
+    result = forked_main(run_script, [script, *arguments], dict(os.environ), Path.cwd(),
+                         timeout=TEST_HANG_GUARD_SECS, prepare=empty_input)
+    results.append([result.returncode, result.stdout, result.stderr])
 print(json.dumps(results))
 """
 
