@@ -29,6 +29,7 @@ from scripts.build_queue import queue_place as queue, admission_client as client
 from scripts.build_queue.admission_test_support import AdmissionFixture, FakeClock
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib import release_waiter
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue import admission_records as records, program_start, queue_snapshot, step_estimator
@@ -272,6 +273,8 @@ class QueuePlaceFixture(ExitStack):
             "BUILDLOG_SCOPE": "0", "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "UNIT_SESSION_DIR": "", "UNIT_RUN_DIR": "", "CLAUDE_CODE_SESSION_ID": "queue-place-test",
             "QUEUE_TEST_LIFELINE": str(self.lifeline_read),
+            # The startup hook gives the bare interpreter starts the dataclass code cache, as scripts/lib/py does.
+            "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", "")),
         }))
         self.admission: AdmissionFixture = self.enter_context(AdmissionFixture(root=self.root, skip_idle_spacing=True))
         self.admission.clock.epoch = time.time()
