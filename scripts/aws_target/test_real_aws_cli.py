@@ -878,6 +878,71 @@ class RealAwsCliTests(unittest.TestCase):
                 # On Linux a host runs the commands; elsewhere each command is a new process.
                 self.assertEqual(len(hosts.hosts), int(sys.platform == 'linux'))
 
+    def driver_binary(self) -> str:
+        binary = shutil.which('aws')
+        if binary is None or not CliDriver.available(binary):
+            self.skipTest('The aws binary is absent or is not a wrapped Python program')
+        return binary
+
+    def test_cli_driver_gives_the_exit_and_errors_of_a_new_cli_process(self) -> None:
+        binary = self.driver_binary()
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            environment = fake_environment(root, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+            _ = (root / 'aws-credentials').write_text(
+                f'[fixture]\naws_access_key_id = {environment["AWS_ACCESS_KEY_ID"]}\n'
+                + f'aws_secret_access_key = {environment["AWS_SECRET_ACCESS_KEY"]}\n')
+            driver = CliDriver(binary, root)
+            self.addCleanup(driver.close)
+            commands = (['aws', '--profile', 'fixture', 'configure', 'list'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'describe-instances', '--cli-error-format', 'legacy'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'run-instances', '--no-such-option'])
+            exits: list[int] = []
+            for arguments in commands:
+                with self.subTest(arguments=arguments):
+                    real = run_command(arguments, environment)
+                    exits.append(real.returncode)
+                    self.assertEqual(driver.run(arguments[1:], environment), CliReply(real.returncode, real.stderr))
+            # The last command is the parse error case.
+            self.assertEqual(exits[-1], 252)
+
+    def test_cli_driver_call_sees_only_its_own_data_path_model(self) -> None:
+        binary = self.driver_binary()
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            driver = CliDriver(binary, root)
+            self.addCleanup(driver.close)
+
+            def call(name: str, member: str, option: str) -> CliReply | CliTimedOut:
+                """Run one call with a model that adds member; check it against a new CLI process."""
+                work = root / name
+                model = work / MODEL
+                model.parent.mkdir(parents=True)
+                _ = model.write_text(json.dumps({'merge': {'shapes': {
+                    'SimulatePrincipalPolicyRequest': {'members': {member: {'shape': 'FixtureListType'}}},
+                    'FixtureListType': {'type': 'list', 'member': {'shape': 'FixtureIdentifier'}},
+                    'FixtureIdentifier': {'type': 'structure', 'members': {'PolicyArn': {'shape': 'arnType'}}},
+                }}}))
+                environment = fake_environment(work, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+                environment['AWS_DATA_PATH'] = str(work)
+                arguments = ['aws', '--region', 'us-east-1', 'iam', 'simulate-principal-policy',
+                             '--policy-source-arn', 'arn:fixture:iam::user/fixture', '--action-names', 'sts:GetCallerIdentity',
+                             option, 'PolicyArn=arn:fixture:iam::policy/fixture']
+                reply = driver.run(arguments[1:], environment)
+                real = run_command(arguments, environment)
+                self.assertEqual(reply, CliReply(real.returncode, real.stderr))
+                return reply
+
+            first = call('first', 'PolicyExclusionList', '--policy-exclusion-list')
+            # The second model has no PolicyExclusionList, so the option of the first model is unknown.
+            second = call('second', 'PolicyIgnoreList', '--policy-exclusion-list')
+            third = call('third', 'PolicyIgnoreList', '--policy-ignore-list')
+            replies = [reply for reply in (first, second, third) if isinstance(reply, CliReply)]
+            self.assertEqual([reply.returncode == 252 for reply in replies], [False, True, False])
+            self.assertIn('--policy-exclusion-list', replies[1].stderr)
+
     def test_fixture_commands_pass_the_real_aws_cli_parser(self) -> None:
         binary = shutil.which('aws')
         if binary is None:
