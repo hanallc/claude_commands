@@ -13,14 +13,14 @@ import time
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest import mock
-from collections.abc import Generator, Sequence, Mapping
+from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from types import SimpleNamespace
 
 
 from scripts.lib.helper_tree_test_support import copy_helpers
 
-from scripts.production import staff, unit_config, fake_unit_host
+from scripts.production import staff, fake_unit_host
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, StaffTestCase, isolated_source_readers
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
@@ -30,14 +30,10 @@ from scripts.agents import pane_record, remote
 from scripts.message import sessions
 from scripts.message import sessions as stop_sessions
 from scripts.direct.recorder_state import STATE_FILENAME
-from scripts.production import merge_checkpoint
-from scripts.production.production_doc import Production, production_field, read_production
 from scripts.agents import shutdown
 from scripts.production import showrunners
 from scripts.production import tidy_wrapped
 from scripts.production import unit_move
-from scripts.production import unit_names
-from scripts.production import unit_lookup
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
@@ -393,10 +389,6 @@ OLD = "old"
 
 NEW = "new"
 
-# The staff fixture suppresses live discovery. These lifecycle fixtures provide
-# their own fake host and session records, which the original readers must see.
-FIXTURE_SOCKET_FOR = showrunners.socket_for
-FIXTURE_LABELED_SESSIONS = unit_lookup.labeled_sessions
 
 FAIL_GIT_MOVE_INDEX = '''import runpy, subprocess, sys
 from pathlib import Path
@@ -458,58 +450,6 @@ def run_rename(arguments: list[str], environment: dict[str, str], cwd: Path,
             return shutdown.main(arguments)
 
         return invoke_cli(shutdown, main, arguments, environment, cwd)
-
-
-EMPTY_LOCATIONS: Mapping[tuple[str, str], Path] = {}
-
-
-def bind_staff_fixture(case: StaffTestCase, environment: dict[str, str], members: dict[str, tuple[str, ...]],
-                       *, locations: Mapping[tuple[str, str], Path] = EMPTY_LOCATIONS,
-                       plans: Mapping[tuple[str, str], Path] = EMPTY_LOCATIONS) -> None:
-    """Bind legacy source fixtures to the one staff fixture and seed their members."""
-    case.staff_file = case.root / "state/staff/staff.json"
-    environment.update(STAFF_FILE=str(case.staff_file), STAFF_TEST_OWNER_FILE=str(case.staff_file))
-    _ = case.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
-    _ = case.enterContext(isolated_source_readers())
-    for name, attribute, reader in (
-        ("scripts.production.showrunners", "socket_for", FIXTURE_SOCKET_FOR),
-        ("unit_lookup", "labeled_sessions", FIXTURE_LABELED_SESSIONS),
-        ("scripts.production.unit_lookup", "labeled_sessions", FIXTURE_LABELED_SESSIONS),
-    ):
-        module = sys.modules.get(name)
-        if module is not None:
-            _ = case.enterContext(cast(AbstractContextManager[object], mock.patch.object(module, attribute, reader)))
-    if members:
-        state = Path(environment["SHOWRUNNER_STATE_DIR"])
-        with mock.patch.object(tidy_wrapped, "STATE_DIR", state), unit_move.production_lock():
-            pass
-    productions: dict[str, Production] = {}
-    for production_name in members:
-        candidates = [path for path in sorted(case.root.rglob(f"{production_name}-production.md"))
-                      if path.is_relative_to(Path(production_field(
-                          path.read_text().splitlines(), "Showrunner checkout")).expanduser().resolve())]
-        case.assertEqual(len(candidates), 1, f"{production_name}: expected one production document")
-        _ = fixture_member("showrunner", name=production_name,
-                           doc=staff.LiveDoc(remote.local_machine(), candidates[0]))
-        production = read_production(production_name)
-        productions[production_name] = production
-        with merge_checkpoint.merge_lock(production.checkout, production_name):
-            pass
-    with staff.operation():
-        for production_name, units in members.items():
-            production = productions[production_name]
-            row = fixture_member("showrunner", name=production_name,
-                                 doc=staff.LiveDoc(remote.local_machine(), production.doc))
-            for unit in units:
-                name = unit_names.name(unit)
-                tree = locations[(production_name, unit)]
-                _ = fixture_member("unit", name=name, parent=row.id,
-                                   worktree=staff.PresentWorktree(remote.local_machine(), tree))
-                if not tree.is_dir():
-                    continue
-                plan = plans.get((production_name, unit))
-                mode = unit_config.StandbyPlan() if plan is None else unit_config.PlanFile(plan)
-                _ = unit_config.write(tree, unit_config.UnitConfig(mode, unit_config.NoAppPort(), ()))
 
 
 class ProductionRenameFixture(StaffTestCase):
