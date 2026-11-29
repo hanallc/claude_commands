@@ -1290,11 +1290,30 @@ class LiveMemoryReading(RuntimeError):
     """A test tried to read the host's memory state."""
 
 
+def _resolved_path(path: Path) -> str:
+    """Give the os.path.realpath answer; on Linux, one kernel lookup for an existing path.
+
+    os.path.realpath reads each parent of the path, so a deep scope tree costs time squared.
+    """
+    if sys.platform == "linux":
+        try:
+            descriptor = os.open(path, os.O_PATH)
+        except OSError:
+            return os.path.realpath(path)
+        try:
+            return os.readlink(f"/proc/self/fd/{descriptor}")
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    return os.path.realpath(path)
+
+
 def check_memory_reading(path: Path) -> None:
     record_path = os.environ.get("BUILDLOG_LIVE_MEMORY_TRIPWIRE", "")
     if not record_path:
         return
-    live_path = os.path.realpath(path)
+    live_path = _resolved_path(path)
     # realpath gives a clean absolute path, so a text compare gives the result of Path.is_relative_to.
     cgroup = live_path == "/sys/fs/cgroup" or live_path.startswith("/sys/fs/cgroup/")
     if live_path not in ("/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat") and not cgroup:

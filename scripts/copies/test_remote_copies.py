@@ -28,7 +28,7 @@ from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport, warm_claim_servers
+from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lib import conf, file_lock, scratch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.atomic_file import write_text_atomic
@@ -62,6 +62,7 @@ class RemoteCopiesTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, copies_environment(self.root)))
         private = private_copy_config(self.root)
         self.enterContext(mock.patch.dict(os.environ, private.environment))
+        self.enterContext(own_cgroup_process_scan())
         self.source = ImmutableGitSeed.create(self.root, "main", "Copy Tests", "copy@example.invalid",
                                              {"Cargo.toml": "[workspace]\n", "source.txt": "committed\n", "stable.txt": "stable\n"}).checkout
         self.mirror = self.root / "mirrors/repository"

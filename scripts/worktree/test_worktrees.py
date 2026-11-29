@@ -22,12 +22,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import traceback
 from typing import Callable, ClassVar, NamedTuple, TypedDict, cast, override
 import unittest
 from collections.abc import Generator
-from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -35,6 +34,7 @@ from uuid import uuid4
 
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.git_test_support import write_fixture_git_config
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog.store import host_name
@@ -223,69 +223,14 @@ def forked_migration(arguments: list[str], folder: Path, environment: dict[str, 
                      timeout: float) -> subprocess.CompletedProcess[str]:
     """Run MIGRATE_WORKTREES in a forked child instead of a new interpreter.
 
-    The child has its own pid, only the standard streams, the fixture environment and folder,
-    and the argv and process folder that MIGRATE_WORKTREES gives. Locks and process checks see
-    a separate process, as with `python -c`; the child does not import the modules again.
+    The child gets the argv and process folder that MIGRATE_WORKTREES gives.
     """
     proc, tail = arguments[4], arguments[5:]
-    output_read, output_write = os.pipe()
-    errors_read, errors_write = os.pipe()
-    _ = sys.stdout.flush()
-    _ = sys.stderr.flush()
-    pid = os.fork()
-    if pid == 0:
-        code = 1
-        try:
-            _ = os.dup2(output_write, 1)
-            _ = os.dup2(errors_write, 2)
-            os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-            # A new interpreter starts with the default handlers, not the handlers of the test runner.
-            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2):
-                _ = signal.signal(number, signal.SIG_DFL)
-            _ = signal.signal(signal.SIGINT, signal.default_int_handler)
-            sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
-            sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
-            os.environ.clear()
-            os.environ.update(environment)
-            os.chdir(folder)
-            sys.argv = ["-c", *tail]
-            tmp_sweep.PROC_DIR = proc
-            code = worktrees.main()
-        except SystemExit as stop:
-            if isinstance(stop.code, int) or stop.code is None:
-                code = stop.code or 0
-            else:
-                print(stop.code, file=sys.stderr)
-        except BaseException:
-            traceback.print_exc()
-        finally:
-            with suppress(OSError, ValueError):
-                _ = sys.stdout.flush()
-                _ = sys.stderr.flush()
-            os._exit(code)
-    os.close(output_write)
-    os.close(errors_write)
-    read = {output_read: bytearray(), errors_read: bytearray()}
-    open_streams = set(read)
-    deadline = time.monotonic() + timeout
-    try:
-        while open_streams:
-            ready = select(list(open_streams), [], [], max(0.0, deadline - time.monotonic()))[0]
-            if not ready:
-                os.kill(pid, signal.SIGKILL)
-                raise subprocess.TimeoutExpired(arguments, timeout)
-            for stream in ready:
-                block = os.read(stream, 65536)
-                read[stream] += block
-                if not block:
-                    open_streams.remove(stream)
-    finally:
-        for stream in read:
-            os.close(stream)
-        _, status = os.waitpid(pid, 0)
-    output, errors = (read[stream].decode().replace("\r\n", "\n").replace("\r", "\n")
-                      for stream in (output_read, errors_read))
-    return subprocess.CompletedProcess(arguments, os.waitstatus_to_exitcode(status), output, errors)
+
+    def prepare() -> None:
+        tmp_sweep.PROC_DIR = proc
+
+    return forked_main(worktrees.main, ["-c", *tail], environment, folder, timeout=timeout, prepare=prepare)
 
 
 class WorktreeLifecycleTests(unittest.TestCase):

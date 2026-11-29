@@ -27,30 +27,11 @@ from weakref import ref
 from scripts.buildlog import index as buildlog_index
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
+from scripts.production import source_facts
+from scripts.production.extraction_worker_test_support import (
+    block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
+)
 from scripts.test_times.gate_record_test_support import gate_run
-
-
-def block_extraction_worker(connection: Connection) -> None:
-    with connection:
-        _ = cast(object, connection.recv())
-        connection.send(os.getpid())
-        signal.pause()
-
-
-def kill_extraction_worker_for_new_test(connection: Connection, *, partial_result: bool) -> None:
-    with connection:
-        sources = cast(list[affected.IndexedSource], connection.recv())
-        if any(path == "scripts/checks/test_new.py" for _, path, _ in sources):
-            if partial_result:
-                # Write a frame header and one byte before the worker dies.
-                _ = os.write(connection.fileno(), b"\x00\x00\x00\x08\x00")
-            os.kill(os.getpid(), signal.SIGKILL)
-        connection.send(affected.extract_slice_results(sources))
-
-
-def fail_extraction_worker(connection: Connection) -> None:
-    with mock.patch.object(affected, "extract_facts", side_effect=ValueError("unsupported operand type")):
-        affected.extract_slice(connection)
 
 
 class AffectedModulesTests(unittest.TestCase):
@@ -220,7 +201,7 @@ class AffectedModulesTests(unittest.TestCase):
                 self.assertEqual(tuple(module.name for module in self.selection().modules), expected)
 
     def test_extraction_preserves_import_order_and_lexical_scan_scope(self) -> None:
-        facts = affected.extract_facts("""
+        facts = source_facts.extract_facts("""
 if enabled:
     import deep as renamed
 import shallow
@@ -241,12 +222,12 @@ shutil.copytree(factory() / "config", destination)
 """, "fixture.py")
         self.assertEqual(facts.imports, ((0, "shallow", ()), (0, "scripts.lib", ("conf",)), (0, "deep", ())))
         self.assertEqual(facts.config_reads, frozenset({"*", "nested_setting"}))
-        root = affected.ScanPath(affected.SourceFileRoot(), ("..",))
-        parameter = affected.ScanPath(affected.ParameterRoot("root"))
+        root = source_facts.ScanPath(source_facts.SourceFileRoot(), ("..",))
+        parameter = source_facts.ScanPath(source_facts.ParameterRoot("root"))
         self.assertEqual(tuple((scope.name, scope.parameters, scope.scans) for scope in facts.scan_scopes), (
             ("", (), ()),
-            ("scan", ("root",), (affected.ScanPattern(parameter, "*", True),)),
-            ("scan.child", (), (affected.ScanPattern(root, "child", False),)),
+            ("scan", ("root",), (source_facts.ScanPattern(parameter, "*", True),)),
+            ("scan.child", (), (source_facts.ScanPattern(root, "child", False),)),
         ))
 
     def test_deep_defaults_keep_facts_and_select_the_config_reader(self) -> None:
@@ -255,13 +236,13 @@ shutil.copytree(factory() / "config", destination)
                     + '    return value\n')
         path = "scripts/checks/test_reader.py"
         shallow = template.format(negations="not ")
-        expected = affected.extract_facts(shallow, path)
+        expected = source_facts.extract_facts(shallow, path)
         self.assertEqual(expected.config_reads, frozenset({"deep_setting"}))
         self.add_test("checks/test_reader.py", shallow)
         for depth in (988, 1800):
             with self.subTest(depth=depth):
                 source = template.format(negations="not " * depth)
-                self.assertEqual(affected.extract_facts(source, path), expected)
+                self.assertEqual(source_facts.extract_facts(source, path), expected)
                 self.write(path, source)
                 self.write("config/deep_setting.conf", "value=before\n")
                 self.certify()
@@ -281,11 +262,11 @@ shutil.copytree(factory() / "config", destination)
             return tree
 
         with mock.patch.object(ast, "parse", new=parse):
-            _ = affected.extract_facts('read("settings")', "fixture.py")
+            _ = source_facts.extract_facts('read("settings")', "fixture.py")
             self.assertIsNone(functions[0]())
 
     def test_copytree_config_detection_applies_to_the_source(self) -> None:
-        facts = affected.extract_facts('shutil.copytree(source, destination / "config")', "fixture.py")
+        facts = source_facts.extract_facts('shutil.copytree(source, destination / "config")', "fixture.py")
         self.assertEqual(facts.config_reads, frozenset())
 
     def test_scan_graph_reuses_shared_acyclic_calls(self) -> None:
@@ -293,7 +274,7 @@ shutil.copytree(factory() / "config", destination)
         helper = "scripts/lib/audit.py"
         leaf = "scripts/lib/leaf.py"
         facts = {
-            caller: affected.extract_facts("""
+            caller: source_facts.extract_facts("""
 from pathlib import Path
 from scripts.lib import audit
 ROOT = Path(__file__).parent
@@ -326,7 +307,7 @@ def from_b():
 
 FILES = audit.collect(ROOT)
 """, caller),
-            helper: affected.extract_facts("""
+            helper: source_facts.extract_facts("""
 from pathlib import Path
 from scripts.lib import leaf
 
@@ -336,7 +317,7 @@ def collect(folder):
 
 FILES = collect(Path(__file__).parent)
 """, helper),
-            leaf: affected.extract_facts('def deep(folder):\n    return folder.glob("*.deep")\n', leaf),
+            leaf: source_facts.extract_facts('def deep(folder):\n    return folder.glob("*.deep")\n', leaf),
         }
         normalize = posixpath.normpath
         marker_calls: list[str] = []
@@ -349,12 +330,12 @@ FILES = collect(Path(__file__).parent)
         with mock.patch.object(posixpath, "normpath", count_marker_paths):
             scans = affected.repository_scan_graph(self.repo, facts, {})
         self.assertEqual(scans, {
-            caller: frozenset(affected.RepositoryScan(folder, pattern, False) for folder, pattern in (
+            caller: frozenset(source_facts.RepositoryScan(folder, pattern, False) for folder, pattern in (
                 ("scripts/checks/marker", "*.txt"), ("scripts/checks/other/marker", "*.txt"),
                 ("scripts/checks", "*.remote"), ("scripts/checks", "*.a"), ("scripts/checks", "*.b"),
                 ("scripts/checks/a", "*.b"), ("scripts/checks/b", "*.a"),
             )),
-            helper: frozenset(affected.RepositoryScan("scripts/lib", pattern, False) for pattern in ("*.remote", "*.deep")),
+            helper: frozenset(source_facts.RepositoryScan("scripts/lib", pattern, False) for pattern in ("*.remote", "*.deep")),
             leaf: frozenset(),
         })
         self.assertEqual(len(marker_calls), 2)
@@ -765,7 +746,7 @@ FILES = collect(Path(__file__).parent)
                 self.assertEqual(len(compared), len(set(compared)))
 
     def test_cached_scopes_share_identical_binding_tuples(self) -> None:
-        facts = affected.extract_facts("""
+        facts = source_facts.extract_facts("""
 ROOT = Path(__file__).parent
 
 def left():
@@ -855,7 +836,7 @@ def shadow(root):
         cache.parent.mkdir()
         old_format = affected.CACHE_FORMAT_VERSION - 1
         old = cache.with_name(f"affected-module-facts-{old_format}-{affected.EXTRACTOR_VERSION}.sqlite")
-        facts = {"example": affected.extract_facts("VALUE = 1\n", "example.py")}
+        facts = {"example": source_facts.extract_facts("VALUE = 1\n", "example.py")}
         self.assertTrue(affected.write_fact_cache(old, facts, None, set(facts)))
         with closing(sqlite3.connect(old)) as database, database:
             _ = database.execute("UPDATE cache_version SET format = ?", (old_format,))
@@ -974,8 +955,8 @@ def shadow(root):
         graph_for_files = affected.graph_for_files
 
         def interleave(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                       cached: dict[str, affected.SourceFacts], *, worktree: bool,
-                       run: affected.SelectionRun | None = None, processes: int = 1) -> affected.SourceGraph:
+                       cached: dict[str, source_facts.SourceFacts], *, worktree: bool,
+                       run: affected.SelectionRun | None = None, processes: int = 1) -> source_facts.SourceGraph:
             with (mock.patch.object(affected, "graph_for_files", graph_for_files),
                   mock.patch.object(ast, "parse", wraps=ast.parse) as parse,
                   mock.patch.object(affected, "write_fact_cache", wraps=affected.write_fact_cache) as write,
@@ -1046,7 +1027,7 @@ def shadow(root):
         self.assertEqual([[index for index, _, _ in batch] for batch in slices], [[0, 2], [3, 5], [1, 4]])
         self.assertEqual([sum(len(text) for _, _, text in batch) for batch in slices], [150, 150, 150])
 
-        expected = [(path, affected.extract_facts(text, path)) for path, text in sources]
+        expected = [(path, source_facts.extract_facts(text, path)) for path, text in sources]
         events: list[str] = []
         start = SpawnProcess.start
         send = Connection.send
@@ -1055,7 +1036,7 @@ def shadow(root):
             start(worker)
             events.append("start")
 
-        def record_send(connection: Connection, batch: list[affected.IndexedSource]) -> None:
+        def record_send(connection: Connection, batch: list[source_facts.IndexedSource]) -> None:
             send(connection, batch)
             events.append("send")
 
@@ -1194,7 +1175,7 @@ def shadow(root):
         self.certify()
         self.add_test("checks/test_new.py", "NEW = True\n")
         _ = self.commit()
-        with mock.patch.object(affected, "extract_facts", wraps=affected.extract_facts) as serial_extract:
+        with mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as serial_extract:
             serial = affected.select_affected(self.repo, self.base, self.modules, set())
         assert isinstance(serial, affected.AffectedSelection) and isinstance(serial.run, affected.SelectionRun)
         serial_sources = [(cast(str, call.args[1]), cast(str, call.args[0])) for call in serial_extract.call_args_list]
@@ -1207,7 +1188,7 @@ def shadow(root):
             target = partial(kill_extraction_worker_for_new_test, partial_result=partial_result)
             with (self.subTest(partial_result=partial_result),
                   mock.patch.object(affected, "extract_slice", target),
-                  mock.patch.object(affected, "extract_facts", wraps=affected.extract_facts) as retry):
+                  mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as retry):
                 pooled = affected.select_affected(self.repo, self.base, self.modules, set())
             self.assertEqual(pooled, serial)
             assert isinstance(pooled.run, affected.SelectionRun)
@@ -1218,16 +1199,16 @@ def shadow(root):
     def test_pooled_extraction_retries_only_the_slice_with_a_send_error(self) -> None:
         sources = {f"scripts/source_{index}.py": f"import module_{index}\n#".ljust(length, "x")
                    for index, length in enumerate((100, 90, 60, 50))}
-        expected = [affected.extract_facts(text, path) for path, text in sources.items()]
+        expected = [source_facts.extract_facts(text, path) for path, text in sources.items()]
         send = Connection.send
 
-        def fail_send(connection: Connection, batch: list[affected.IndexedSource]) -> None:
+        def fail_send(connection: Connection, batch: list[source_facts.IndexedSource]) -> None:
             if any(index == 0 for index, _, _ in batch):
                 raise BrokenPipeError("worker closed the pipe")
             send(connection, batch)
 
         with (mock.patch.object(Connection, "send", autospec=True, side_effect=fail_send),
-              mock.patch.object(affected, "extract_facts", wraps=affected.extract_facts) as retry):
+              mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as retry):
             read_facts = affected.pooled_fact_reader(list(sources), sources.__getitem__, 2, None)
             results = [read_facts(path) for path in sources]
         self.assertEqual(results, expected)
@@ -1345,7 +1326,7 @@ def shadow(root):
         run = affected.SelectionRun(lock=affected.FactCacheLock.TAKEN)
         cache_path = self.cache_file()
         cache_path.parent.mkdir()
-        facts = {"example": affected.extract_facts("VALUE = 1\n", "example.py")}
+        facts = {"example": source_facts.extract_facts("VALUE = 1\n", "example.py")}
         cache = affected.FactCache(facts, cache_path, run=run)
 
         class FailingCleanup(tempfile.TemporaryDirectory[str]):
@@ -1740,8 +1721,8 @@ def shadow(root):
         graph_for_files = affected.graph_for_files
 
         def without_base_imports(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                                 cached: dict[str, affected.SourceFacts], *, worktree: bool,
-                                 run: affected.SelectionRun | None = None, processes: int = 1) -> affected.SourceGraph:
+                                 cached: dict[str, source_facts.SourceFacts], *, worktree: bool,
+                                 run: affected.SelectionRun | None = None, processes: int = 1) -> source_facts.SourceGraph:
             graph = graph_for_files(repo, paths, blobs, dirty, cached, worktree=worktree, run=run, processes=processes)
             return graph if worktree else replace(graph, imports={})
 
@@ -1825,9 +1806,9 @@ def shadow(root):
             "scripts/component/roots/__init__.py": "from pathlib import Path\n"
             + "ROOT = Path(__file__).parents[3] / 'assets'\n",
         }
-        facts = {path: affected.extract_facts(text, path) for path, text in sources.items()}
+        facts = {path: source_facts.extract_facts(text, path) for path, text in sources.items()}
         scans = affected.repository_scan_graph(self.repo, facts, {})
-        self.assertEqual(scans[reader], frozenset({affected.RepositoryScan("assets/nested", "*.txt", False)}))
+        self.assertEqual(scans[reader], frozenset({source_facts.RepositoryScan("assets/nested", "*.txt", False)}))
 
     def test_cached_duplicate_scope_names_keep_every_scan_root(self) -> None:
         self.write("assets/subject.md", "before\n")
@@ -1845,7 +1826,7 @@ def shadow(root):
         assert cache is not None
         blob = self.git("rev-parse", "HEAD:scripts/checks/test_reader.py")
         facts = cache[blob]
-        cache[blob] = replace(facts, scan_scopes=(*facts.scan_scopes, affected.ScanScope("", (), (), (), ())))
+        cache[blob] = replace(facts, scan_scopes=(*facts.scan_scopes, source_facts.ScanScope("", (), (), (), ())))
         self.assertTrue(affected.write_fact_cache(cache_path, cache, None, set(cache)))
         with mock.patch.object(ast, "parse", side_effect=AssertionError("warm cache parsed source")):
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())

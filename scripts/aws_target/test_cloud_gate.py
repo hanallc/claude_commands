@@ -32,7 +32,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger, s3_presign
+from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import read_settings
@@ -242,7 +242,7 @@ def aws_gate_assignment(attempt: str = 'attempt') -> gate.AwsGateAssignment:
 
 
 def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger,
-                           command: Sequence[str]) -> tuple[placement.PlacementAssignment, ledger.GateDispatchBinding, Path]:
+                           command: Sequence[str]) -> tuple[placement.PlacementAssignment, gate_dispatch.GateDispatchBinding, Path]:
     """Grant a real queue assignment with private AWS evidence."""
     start = process_start(os.getpid())
     assert isinstance(start, Started)
@@ -256,7 +256,7 @@ def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger,
     assignment = assignment_for(fixture, request)
     assert isinstance(request.local, wire.LocalAdmissionContext)
     sidecar = Path(request.local.sidecar)
-    binding = ledger.GateDispatchBinding.read(ledger.gate_dispatch_binding_path(sidecar))
+    binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(sidecar))
     assert binding.directory == book.directory
     return assignment, binding, sidecar
 
@@ -269,12 +269,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     request: dict[str, object] = {}
     deployment: dict[str, object] = {}
 
-    def write_scaler_binding(self, assignment: placement.PlacementAssignment) -> tuple[ledger.GateDispatchBinding, Path]:
+    def write_scaler_binding(self, assignment: placement.PlacementAssignment) -> tuple[gate_dispatch.GateDispatchBinding, Path]:
         claim = placement.assigned_claim_reference(assignment)
         sidecar = self.root / 'gate-progress'
-        binding = ledger.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
             self.state, conf.path('build_targets'), self.settings)
-        binding.publish(ledger.gate_dispatch_binding_path(sidecar))
+        binding.publish(gate_dispatch.gate_dispatch_binding_path(sidecar))
         return binding, sidecar
 
     def test_scaler_assignment_consumes_once_and_retains_pending_launch(self) -> None:
@@ -290,7 +290,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
             def consume(message: wire.ConsumePermission) -> wire.FirstAuthorization | wire.DispatchStatus:
                 self.assertEqual(message.claim, claim)
-                saved = ledger.GateDispatchJournal(binding.journal).read()
+                saved = gate_dispatch.GateDispatchJournal(binding.journal).read()
                 self.assertEqual((saved.binding, saved.holder), (binding, message.holder))
                 reply, = fixture.server.handle_request(message)
                 assert isinstance(reply, (wire.FirstAuthorization, wire.DispatchStatus)), reply
@@ -329,7 +329,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual((sent.assignment, sent.claim), (assignment, claim))
             self.assertIsInstance(sent.path, placement.DispatchPathPending)
             self.assertEqual(sent.outcome, placement.AttemptDeclined('The launch reply is unavailable'))
-            journal = ledger.GateDispatchJournal(binding.journal)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
             holder = consume_request.holder
             assert isinstance(holder, placement.ClaimHolderIdentity)
             self.assertIsInstance(journal.settle(claim, holder), placement.DispatchPathPending)
@@ -409,7 +409,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                  assignment=assignment)
         booked, = self.book.gate_claim_reservations(binding.claim.claim_id)
         self.assertIsInstance(booked.state, ledger.GateAbsent)
-        self.assertEqual(ledger.GateDispatchJournal(binding.journal).read().state, 'no launch')
+        self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, 'no launch')
 
     def test_scaler_permission_refusal_does_not_launch_and_closes_the_booking(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -422,7 +422,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             _ = cloud_gate.route(self.root, mode=gate.SuiteMode.GATE, full=False, module_time_limit_s=30,
                                  assignment=assignment)
         start_launch.assert_not_called()
-        self.assertEqual(ledger.GateDispatchJournal(binding.journal).read().state, 'no launch')
+        self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, 'no launch')
         self.assertEqual(self.book.gate_claim_reservations(binding.claim.claim_id), ())
 
     def test_stop_cleanup_terminates_an_instance_found_by_client_token(self) -> None:
@@ -1873,8 +1873,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = write_config_fixture(registry, 'targets=claude-aws\nkind.claude-aws=scaler\n'
             + 'settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n')
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
-        binding = ledger.GateDispatchBinding(claim, self.root / 'journal.json', self.book.directory, registry, self.settings)
-        dispatch = ledger.GateDispatchRecord(binding, placement.ClaimHolderIdentity('host', 1, '1'))
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'journal.json', self.book.directory, registry, self.settings)
+        dispatch = gate_dispatch.GateDispatchRecord(binding, placement.ClaimHolderIdentity('host', 1, '1'))
         for switch in ('enabled', 'enabled.claude-aws'):
             with self.subTest(switch=switch):
                 folder = self.root / switch
@@ -1906,8 +1906,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             + 'settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n')
         self.configure_gate('enabled=on\n')
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
-        journal = ledger.GateDispatchJournal(self.root / 'journal.json')
-        binding = ledger.GateDispatchBinding(claim, journal.path, self.book.directory, registry, self.settings)
+        journal = gate_dispatch.GateDispatchJournal(self.root / 'journal.json')
+        binding = gate_dispatch.GateDispatchBinding(claim, journal.path, self.book.directory, registry, self.settings)
         holder = placement.ClaimHolderIdentity('host', 1, '1')
         journal.begin(binding, holder)
         journal.register(claim, holder, self.folder)
@@ -3933,14 +3933,14 @@ class GateDispatchJournalTests(unittest.TestCase):
         assignment = aws_gate_assignment().assignment
         claim = placement.assigned_claim_reference(assignment)
         root = Path('/fixture')
-        binding = ledger.GateDispatchBinding(claim, root / 'journal.json', root / 'aws',
+        binding = gate_dispatch.GateDispatchBinding(claim, root / 'journal.json', root / 'aws',
                                              root / 'build_targets.conf', root / 'aws_target.conf')
         dispatch = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('fixture', 1, '1'))
         pending = placement.DispatchPathPending('The worker\n\tstill holds the lock')
         declined = cloud_gate.CloudDeclined('No worker verdict')
 
         with (mock.patch.object(cloud_gate, 'begin_assigned_gate', return_value=dispatch),
-              mock.patch.object(ledger.GateDispatchJournal, 'settle', return_value=pending) as settle,
+              mock.patch.object(gate_dispatch.GateDispatchJournal, 'settle', return_value=pending) as settle,
               mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(assignment, claim)),
               mock.patch.object(admission_client, 'report_execution') as report,
               mock.patch.object(cloud_gate, 'run') as run):
@@ -3980,8 +3980,8 @@ class GateDispatchJournalTests(unittest.TestCase):
                     execution_identity.SourceKeyKnown('tree'), placement.SubmittingOwner('host', 1, '1'),
                     NoOwningSession(), 1)
                 claim = placement.assigned_claim_reference(assignment)
-                binding = ledger.GateDispatchBinding(claim, root / 'journal.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
-                binding.publish(ledger.gate_dispatch_binding_path(sidecar))
+                binding = gate_dispatch.GateDispatchBinding(claim, root / 'journal.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
+                binding.publish(gate_dispatch.gate_dispatch_binding_path(sidecar))
                 reports: list[wire.ExecutionReport] = []
 
                 def no_result(_repo: Path, *, dispatch: cloud_gate.AssignedCloudGate, **_options: object
@@ -4016,7 +4016,7 @@ class GateDispatchJournalTests(unittest.TestCase):
 
     def dispatch_fixture(self, root: Path) -> cloud_gate.AssignedCloudGate:
         claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
-        binding = ledger.GateDispatchBinding(claim, root / 'queue' / 'claim.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
+        binding = gate_dispatch.GateDispatchBinding(claim, root / 'queue' / 'claim.json', root / 'aws', root / 'build_targets.conf', root / 'aws_target.conf')
         dispatch = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('host', 1, '1'))
         dispatch.journal.begin(binding, dispatch.holder)
         return dispatch
@@ -4090,7 +4090,7 @@ class GateDispatchJournalTests(unittest.TestCase):
             self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
             self.assertEqual(dispatch.journal.read().state, 'prelaunch')
 
-            with mock.patch.object(ledger, 'sync_folder', side_effect=OSError('fixture ledger sync failed')) as sync:
+            with mock.patch.object(gate_dispatch, 'sync_folder', side_effect=OSError('fixture ledger sync failed')) as sync:
                 self.assertIsInstance(dispatch.journal.settle(dispatch.binding.claim, dispatch.holder),
                                       placement.DispatchPathPending)
                 sync.assert_called_once_with(book.directory)
@@ -4105,7 +4105,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                 self.assertIsInstance(journal.settle(dispatch.binding.claim, dispatch.holder), placement.DispatchPathPending)
             self.assertEqual(journal.read().state, 'no launch')
 
-            with mock.patch.object(ledger, 'sync_folder', wraps=atomic_file.sync_folder) as sync:
+            with mock.patch.object(gate_dispatch, 'sync_folder', wraps=atomic_file.sync_folder) as sync:
                 self.assertEqual(journal.settle(dispatch.binding.claim, dispatch.holder), 'no launch')
                 sync.assert_called_once_with(journal.path.parent)
 
@@ -4113,10 +4113,10 @@ class GateDispatchJournalTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             book = ledger.CostLedger(root / 'aws')
-            journal = ledger.GateDispatchJournal(root / 'queue' / 'claim.json')
+            journal = gate_dispatch.GateDispatchJournal(root / 'queue' / 'claim.json')
             claim = placement.ProviderClaimReference('scaler', 'aws', WHOLE_MAC, 'claim', 'episode', 'attempt')
             holder = placement.ClaimHolderIdentity('host', 1, '1')
-            journal.begin(ledger.GateDispatchBinding(claim, journal.path, book.directory, root / 'build_targets.conf', root / 'aws_target.conf'), holder)
+            journal.begin(gate_dispatch.GateDispatchBinding(claim, journal.path, book.directory, root / 'build_targets.conf', root / 'aws_target.conf'), holder)
             folder = root / 'worker'
             journal.register(claim, holder, folder)
             self.assertEqual(journal.read().state, 'prelaunch')
@@ -4226,7 +4226,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                     else:
                         notice.assert_not_called()
                     self.assertEqual(gate.checked_git(repo, 'rev-parse', 'HEAD'), base)
-                    journal = ledger.GateDispatchJournal(binding.journal).read()
+                    journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                     booked, = book.gate_claim_reservations(binding.claim.claim_id)
                     assert isinstance(booked.owner, ledger.GateWorkerOwner)
                     self.assertEqual(journal.folders, (Path(booked.owner.folder),))
@@ -4295,7 +4295,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
 
         def dispatch_for(attempt: str) -> cloud_gate.AssignedCloudGate:
             claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, attempt, 'episode', attempt)
-            binding = ledger.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state, self.root / 'build_targets.conf', self.settings)
+            binding = gate_dispatch.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state, self.root / 'build_targets.conf', self.settings)
             dispatch = cloud_gate.AssignedCloudGate(binding, holder)
             dispatch.journal.begin(binding, holder)
             return dispatch
@@ -4339,7 +4339,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
 
         def begin(attempt: str) -> cloud_gate.AssignedCloudGate:
             claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, attempt, 'episode', attempt)
-            binding = ledger.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state,
+            binding = gate_dispatch.GateDispatchBinding(claim, self.root / f'{attempt}.json', self.state,
                                                 self.root / 'build_targets.conf', self.settings)
             dispatch = cloud_gate.AssignedCloudGate(binding, holder)
             dispatch.journal.begin(binding, holder)
@@ -5933,12 +5933,12 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(request.owner.pid, os.getpid())
                 self.assertEqual(request.run, wire.RunIdentity(request.owner.pid, request.owner.start_time))
 
-    def route_binding(self, assignment: placement.PlacementAssignment) -> tuple[ledger.GateDispatchBinding, Path]:
+    def route_binding(self, assignment: placement.PlacementAssignment) -> tuple[gate_dispatch.GateDispatchBinding, Path]:
         claim = placement.assigned_claim_reference(assignment)
         sidecar = self.root / f'progress-{claim.claim_id}'
-        binding = ledger.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'queue' / f'{claim.claim_id}.json',
             self.state, conf.path('build_targets'), self.settings)
-        binding.publish(ledger.gate_dispatch_binding_path(sidecar))
+        binding.publish(gate_dispatch.gate_dispatch_binding_path(sidecar))
         return binding, sidecar
 
     def test_cloud_refusal_uses_the_assigned_slot_and_closes_the_booking(self) -> None:
@@ -5952,7 +5952,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
             'targets=aws\nkind.aws=scaler\nenabled.aws=on\nsettings.aws=cloud_gate.conf\n')
         binding, sidecar = self.route_binding(assignment)
         claim = binding.claim
-        journal = ledger.GateDispatchJournal(binding.journal)
+        journal = gate_dispatch.GateDispatchJournal(binding.journal)
         book = ledger.CostLedger(binding.directory)
         book.record_inventory(ledger.ResourceInventory(int(time.time()), (), 'fixture', builder_removed=True))
         fake = FakeGateAws()
@@ -6037,7 +6037,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
                 self.assertIsInstance(sent.path, placement.DispatchPathSettled)
                 self.assertIsInstance(sent.evidence, execution_identity.ExecutionNotStarted)
                 self.assertEqual(sent.outcome, placement.PrelaunchRefused(f'AWS gate took no run. {reason}'))
-                journal = ledger.GateDispatchJournal(binding.journal).read()
+                journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                 self.assertEqual(journal.state, 'no launch')
                 self.assertEqual(journal.folders, ())
                 book = ledger.CostLedger(binding.directory)

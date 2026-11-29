@@ -395,7 +395,8 @@ def snapshot_value(value: object) -> object:
             result = str(item)
         elif isinstance(item, Enum) and _mac_outage_enum(kind):
             result = item.name
-        elif is_dataclass(item) and not isinstance(item, type):
+        # The same test as is_dataclass on an instance, with no call.
+        elif hasattr(kind, "__dataclass_fields__"):
             result = legacy_wait_shape(kind, legacy_pressure_shape(wire_record(kind,
                 {"kind": kind.__name__, **{name: convert(field) for name, field
                  in zip(record_field_names(kind), _field_values(kind)(item))}}, writing=True)))

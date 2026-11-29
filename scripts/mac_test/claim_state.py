@@ -30,7 +30,9 @@ from scripts.direct.runner_result import (
 from scripts.lib import process_start as process_identity
 from scripts.lib import conf
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.mac_test.mirror_root import MacMirrorRoot
+from scripts.mac_test.mirror_root import (
+    MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
+)
 
 if TYPE_CHECKING:
     from scripts.buildlog.repository import MacSourceRepository
@@ -362,13 +364,6 @@ ClaimScope = RepositoryScope | WholeMacScope
 
 
 WHOLE_MAC = WholeMacScope()
-
-
-class ResolveMacRepository:
-    """Read the repository at the claim caller boundary."""
-
-
-RESOLVE_MAC_REPOSITORY = ResolveMacRepository()
 
 
 class MacRepositoryRecord(TypedDict):

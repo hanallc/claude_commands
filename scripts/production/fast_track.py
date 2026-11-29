@@ -33,7 +33,7 @@ from uuid import uuid4
 from scripts.lib import process_group
 
 from scripts.lib import build_folders, conf
-from scripts.build_queue.admission_records import CopyError
+from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
