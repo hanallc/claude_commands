@@ -3,19 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast, override
+from typing import cast
 import unittest
 
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 
 
 class VerifyLintLocalWritesTests(VerifyStepRoutesFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        self.fixture.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture.root.parent / "bytecode")
-        _ = self.fixture.environment.pop("PYTHONDONTWRITEBYTECODE", None)
-
     def hold_before_repair(self, tool: str) -> Path:
         self.fixture.environment["TEST_REQUIRE_CLIPPY_FIX"] = "1" if tool == "clippy" else "0"
         self.fixture.environment["TEST_REQUIRE_MEND_FIX"] = "1" if tool == "mend" else "0"
