@@ -77,6 +77,9 @@ const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
+const newItemProof = previousPage === '--new-item-focus';
+const swapFocusProof = previousPage === '--swap-focus';
+const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const standingProof = previousPage === '--standing-orders';
@@ -87,7 +90,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof;
+  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -752,6 +755,51 @@ try {
           const shots = approvedAwsCostShot ? await captureApprovedAwsCosts(evaluate, call)
             : await captureAwsCosts(evaluate, call, base.report.aws_costs.today);
           console.log(JSON.stringify({shots,output:folder}));
+          break browserProof;
+        }
+        if (newItemProof) {
+          await checkNewItem(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
+          break browserProof;
+        }
+        if (swapFocusProof) {
+          await navigate('memory_live.html', false);
+          const focus = await evaluate(`(() => {
+            document.querySelector('#pill').click();
+            const dialog = document.querySelector('#builds-swap-dialog');
+            const selector = '.pool-toggle[data-owner-key="pool:outside"]';
+            const button = dialog.querySelector(selector);
+            button.focus();
+            const before = dialog.matches(':modal') && document.activeElement === button;
+            render({...latest, read_at:latest.read_at + 1});
+            return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
+          })()`);
+          assert.deepEqual(focus, {before:true, replaced:true, restored:true});
+          console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
+          break browserProof;
+        }
+        if (parentSpaceProof) {
+          await navigate('memory_live.html');
+          const states = await evaluate(`(async () => {
+            const checked = [];
+            for (const tag of ['select', 'button']) {
+              const control = document.createElement(tag);
+              document.body.append(control);
+              await new Promise(resolve => {
+                window.addEventListener('message', () => {
+                  checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
+                  resolve();
+                }, {once:true});
+                parent.postMessage('console-space', location.origin);
+                control.focus();
+              });
+              control.remove();
+              if (paused) setPaused(false);
+            }
+            return checked;
+          })()`);
+          assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
+          console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
           break browserProof;
         }
         if (killProof) {
@@ -1553,6 +1601,7 @@ try {
             'mac':['#machine-apple', null],
             'mac-linux':['#machine-apple', '🐧'],
             'aws':['#machine-cloud', '🐧'],
+            'claude-aws':['#machine-cloud', '🐧'],
             'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
           };
@@ -1923,6 +1972,40 @@ try {
           chrome.kill('SIGTERM');
         }
         await exited;
+      }
+
+      async function checkNewItem(navigate, evaluate, call) {
+        const openDraft = async () => {
+          await navigate('memory_live.html', false);
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('.row-add').click();
+            const dialog = document.querySelector('#review-new-item');
+            window.draft = dialog.querySelector('textarea');
+            draft.focus();
+            return dialog.matches(':modal') && document.activeElement === draft;
+          })()`), true, 'The New item textarea must have focus before the update.');
+          await call('Input.insertText', {text:'Hello world'});
+          await evaluate('draft.setSelectionRange(5, 5)');
+        };
+        const draftState = () => evaluate(`({
+          focus:document.activeElement === draft ? 'textarea' : document.activeElement.id,
+          caret:draft.selectionStart, end:draft.selectionEnd,
+          text:draft.value
+        })`);
+        const expected = {focus:'textarea',caret:5,end:5,text:'Hello world'};
+        await openDraft();
+        assert.deepEqual(await draftState(), expected);
+        await evaluate('render({...latest, read_at:latest.read_at+1})');
+        const queue = await draftState();
+        await evaluate("draft.focus(); renderReport({kind:'IndexUnavailable', reason:'Proof report update'})");
+        const report = await draftState();
+        await call('Input.dispatchKeyEvent', {type:'keyDown', code:'Space', key:' ', text:' ', windowsVirtualKeyCode:32});
+        await call('Input.dispatchKeyEvent', {type:'keyUp', code:'Space', key:' ', windowsVirtualKeyCode:32});
+        const space = {...await draftState(), paused:await evaluate('paused')};
+        assert.deepEqual({queue,report,space}, {
+          queue:expected, report:expected,
+          space:{focus:'textarea',caret:6,end:6,text:'Hello  world',paused:false},
+        });
       }
 
       async function checkQueueDrag(navigate, evaluate, call) {
