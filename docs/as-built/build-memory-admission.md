@@ -335,6 +335,8 @@ If a queue read fails, the page keeps the guest row from the last successful rea
 The key stays the same when the queue confirms the attempt, so the tooltip stays open.
 A run that the queue assigned to a scaler target, such as `claude-aws`, shows in Running too.
 Its row has `scaler_run` with the target name and the state `running`.
+While the scaler assignment is current, the queue keeps the natedev fallback place of the run until the remote start hold ends.
+The view leaves that place out of Waiting, so the run shows one time, in Running.
 The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
 The tooltip shows `Runs on` and `Named targets`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
