@@ -1508,6 +1508,8 @@ sys.exit(1)
 
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_slice_stop_waits_for_nested_step_scopes(self) -> None:
+        # -I ignores PYTHONPYCACHEPREFIX; the option keeps the compiled imports of this run for each launch.
+        pycache = ("-X", f"pycache_prefix={sys.pycache_prefix}") if sys.pycache_prefix else ()
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
                         "natural", "cleanup interrupted", "unreadable", "missing", "replaced"):
             with self.subTest(outcome=outcome), contextlib.ExitStack() as descriptors:
@@ -1541,7 +1543,7 @@ sys.exit(1)
                                    "from scripts.lib import process_stop", f"process_stop.PROC = Path({str(proc)!r})",
                                    f"process_stop.CGROUP_ROOT = Path({str(cgroups)!r})", "os.getpid = lambda: 701", ""))
                 launch = subprocess.run(
-                    [sys.executable, "-IS", "-c", setup + detached_runs.SCOPE_SCRIPT, str(root), slice_name,
+                    [sys.executable, "-IS", *pycache, "-c", setup + detached_runs.SCOPE_SCRIPT, str(root), slice_name,
                      command_scope.name, sys.executable, "-c", "import os; print(os.environ['DETACHED_RUN_SLICE'])"],
                     env={**os.environ, "UNIT_DETACHED_RECORD": str(path)}, check=False, capture_output=True, timeout=2)
                 self.assertEqual(launch.returncode, 0, launch.stderr)
