@@ -1,5 +1,6 @@
 """Test the shared wall-clock escape hatch without sleeping."""
 
+from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import redirect_stderr
 import io
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from typing import cast, override
@@ -22,6 +24,13 @@ HAS_PROC = Path("/proc/uptime").is_file()
 def write_process_stat(entry: Path, parent: int, group: int, started_ticks: int) -> None:
     fields = ["S", str(parent), str(group), *(["0"] * 16), str(started_ticks)]
     _ = (entry / "stat").write_text(f"{entry.name} (fixture) {' '.join(fields)}\n", encoding="ascii")
+
+
+def write_pipe_descriptor(entry: Path, channel: str, pipe: str, access: int) -> None:
+    (entry / "fd").mkdir()
+    (entry / "fdinfo").mkdir()
+    (entry / "fd" / channel).symlink_to(pipe)
+    _ = (entry / "fdinfo" / channel).write_text(f"flags:\t{access:o}\n", encoding="ascii")
 
 
 class HangGuardTests(unittest.TestCase):
@@ -42,27 +51,24 @@ class HangGuardTests(unittest.TestCase):
 
     def test_synchronous_io_has_a_named_escape_and_restores_the_handler(self) -> None:
         handler = signal.getsignal(signal.SIGALRM)
-        written = io.StringIO()
-        with redirect_stderr(written), \
-             self.assertRaisesRegex(test_hang_guard.FixtureHang, "provider refusal RPC.*synchronous fixture"):
+        with self.assertRaisesRegex(test_hang_guard.FixtureHang, "provider refusal RPC.*synchronous fixture") as failure:
             with test_hang_guard.LauncherHangGuard("provider refusal RPC").protect():
                 signal.raise_signal(signal.SIGALRM)
+        diagnostic = "\n".join(failure.exception.__notes__)
         if HAS_PROC:
-            self.assertIn("provider refusal RPC: process tree", written.getvalue())
+            self.assertIn("provider refusal RPC: process tree", diagnostic)
         else:
-            self.assertIn("provider refusal RPC: no /proc on this machine, so no process tree", written.getvalue())
+            self.assertIn("provider refusal RPC: no /proc on this machine, so no process tree", diagnostic)
         self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
     def test_synchronous_alarm_reports_missing_proc(self) -> None:
-        written = io.StringIO()
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(test_hang_guard, "PROC_ROOT", Path(directory) / "missing"), \
-             redirect_stderr(written), \
-             self.assertRaisesRegex(test_hang_guard.FixtureHang, "missing proc.*synchronous fixture"):
+             self.assertRaisesRegex(test_hang_guard.FixtureHang, "missing proc.*synchronous fixture") as failure:
             with test_hang_guard.LauncherHangGuard("missing proc").protect():
                 signal.raise_signal(signal.SIGALRM)
-        self.assertEqual(written.getvalue(), "missing proc: no /proc on this machine, so no process tree\n")
+        self.assertEqual(failure.exception.__notes__, ["missing proc: no /proc on this machine, so no process tree"])
 
     def test_a_broken_diagnostic_pipe_preserves_the_alarm(self) -> None:
         class BrokenStderr(io.StringIO):
@@ -76,6 +82,39 @@ class HangGuardTests(unittest.TestCase):
              self.assertRaisesRegex(test_hang_guard.FixtureHang, "broken pipe.*synchronous fixture"):
             with test_hang_guard.LauncherHangGuard("broken pipe").protect():
                 signal.raise_signal(signal.SIGALRM)
+
+    def test_a_failed_process_scan_preserves_the_alarm(self) -> None:
+        with patch.object(Path, "is_file", side_effect=PermissionError), \
+             self.assertRaisesRegex(test_hang_guard.FixtureHang, "scan failed.*synchronous fixture"):
+            with test_hang_guard.LauncherHangGuard("scan failed").protect():
+                signal.raise_signal(signal.SIGALRM)
+
+    def test_a_full_stderr_pipe_does_not_hold_the_alarm(self) -> None:
+        child = """
+import signal
+from scripts.lib.test_hang_guard import FixtureHang, LauncherHangGuard
+
+try:
+    with LauncherHangGuard("full pipe").protect():
+        signal.raise_signal(signal.SIGALRM)
+except FixtureHang as error:
+    print(error)
+    print(*error.__notes__)
+"""
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb"), os.fdopen(write_fd, "wb") as stderr:
+            os.set_blocking(write_fd, False)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    _ = os.write(write_fd, b"x" * 4096)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    _ = os.write(write_fd, b"x")
+            os.set_blocking(write_fd, True)
+            result = subprocess.run([sys.executable, "-c", child], stderr=stderr, stdout=subprocess.PIPE,
+                                    text=True, timeout=10, check=True)
+        self.assertIn("full pipe: synchronous fixture hang guard expired", result.stdout)
+        self.assertIn("process tree", result.stdout)
 
     def test_a_task_timeout_is_preserved(self) -> None:
         result: Future[None] = Future()
@@ -108,21 +147,21 @@ class HangGuardTests(unittest.TestCase):
         assert leader.stdin is not None and leader.stdout is not None
         orphan = int(cast(str, leader.stdout.readline()))
         self.assertEqual(leader.stdout.readline(), "ready\n")
-        unrelated: subprocess.Popen[str] = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, process_group=0)
-        self.addCleanup(process_group.stop_process_group, unrelated)
-        assert unrelated.stdin is not None and unrelated.stdout is not None
-        unrelated_orphan = int(cast(str, unrelated.stdout.readline()))
-        self.assertEqual(unrelated.stdout.readline(), "ready\n")
-        unrelated.stdout.close()
-        unrelated.stdin.close()
-        _ = unrelated.wait(timeout=10)
+        read_fd, write_fd = os.pipe()
+        _ = self.enterContext(os.fdopen(write_fd, "wb"))
+        with os.fdopen(read_fd, "rb") as lifetime:
+            unrelated = subprocess.run(
+                ["sh", "-c", 'exec 3<&0; (cat <&3 >/dev/null & echo "$!"); echo ready'],
+                stdin=lifetime, stdout=subprocess.PIPE, text=True, process_group=0, timeout=10, check=True)
+        unrelated_pid, ready = unrelated.stdout.splitlines(keepends=True)
+        unrelated_orphan = int(unrelated_pid)
+        self.assertEqual(ready, "ready\n")
 
         for attached in (True, False):
             with self.subTest(leader_attached=attached):
                 if not attached:
                     leader.stdin.close()
-                    _ = leader.wait(timeout=10)
+                    process_group.wait_for_group_leader_exit(leader, timeout=10)
                 status = Path(f"/proc/{orphan}/status").read_text(encoding="ascii")
                 parent = next(line.split()[1] for line in status.splitlines() if line.startswith("PPid:"))
                 written = io.StringIO()
@@ -134,7 +173,9 @@ class HangGuardTests(unittest.TestCase):
                 if attached:
                     self.assertIn(leader_row, tree)
                 else:
-                    self.assertNotIn(leader_row, tree)
+                    self.assertNotIn(leader_row, "\n".join(line for line in tree.splitlines()
+                                                           if not line.startswith(leader_row + "Z ")))
+                    self.assertIn(leader_row + "Z ", tree)
                 orphans = [line.split() for line in outside.splitlines()]
                 self.assertEqual([row[2] for row in orphans], [str(leader.pid)])
                 self.assertNotEqual(orphans[0][1], str(leader.pid))
@@ -145,6 +186,7 @@ class HangGuardTests(unittest.TestCase):
     def test_process_tree_reads_details_only_for_owned_processes(self) -> None:
         read_bytes = Path.read_bytes
         read_text = Path.read_text
+        iterdir = Path.iterdir
         with tempfile.TemporaryDirectory() as directory:
             proc = Path(directory)
             root = proc / str(os.getpid())
@@ -156,6 +198,11 @@ class HangGuardTests(unittest.TestCase):
             write_process_stat(foreign, 1, int(foreign.name), 100)
             _ = (root / "cmdline").write_bytes(b"owned\0command")
             _ = (root / "io").write_text("syscw: 17\n", encoding="ascii")
+            write_pipe_descriptor(root, "3", "pipe:[42]", os.O_RDONLY)
+
+            def check_directory(path: Path) -> Iterator[Path]:
+                self.assertNotEqual(path.resolve(), foreign / "fd")
+                return iterdir(path)
 
             def check_bytes(path: Path) -> bytes:
                 self.assertNotEqual(path.resolve(), foreign / "cmdline")
@@ -167,11 +214,32 @@ class HangGuardTests(unittest.TestCase):
 
             written = io.StringIO()
             with patch.object(test_hang_guard, "PROC_ROOT", proc), patch.object(Path, "read_bytes", check_bytes), \
-                 patch.object(Path, "read_text", check_text), redirect_stderr(written):
+                 patch.object(Path, "read_text", check_text), patch.object(Path, "iterdir", check_directory), \
+                 redirect_stderr(written):
                 test_hang_guard.write_process_tree("fixture")
 
             self.assertIn(" 17 owned command\n", written.getvalue())
             self.assertEqual(len(written.getvalue().splitlines()), 2)
+
+    @unittest.skipUnless(HAS_PROC, "the process tree pins /proc directories")
+    def test_an_inherited_pipe_does_not_admit_its_writer_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            root = proc / str(os.getpid())
+            writer = proc / str(os.getpid() + 1)
+            _ = (proc / "uptime").write_text("120.0 0.0\n", encoding="ascii")
+            root.mkdir()
+            writer.mkdir()
+            write_process_stat(root, os.getppid(), os.getpgrp(), 100)
+            write_process_stat(writer, 1, int(writer.name), 100)
+            write_pipe_descriptor(root, "0", "pipe:[42]", os.O_RDONLY)
+            write_pipe_descriptor(writer, "1", "pipe:[42]", os.O_WRONLY)
+            _ = (writer / "cmdline").write_bytes(b"outside writer")
+
+            written = io.StringIO()
+            with patch.object(test_hang_guard, "PROC_ROOT", proc), redirect_stderr(written):
+                test_hang_guard.write_process_tree("fixture")
+            self.assertNotIn("outside writer", written.getvalue())
 
     @unittest.skipUnless(HAS_PROC, "the process tree pins /proc directories")
     def test_process_tree_discards_a_pid_reused_during_detail_reads(self) -> None:

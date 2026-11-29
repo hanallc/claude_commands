@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from typing import IO
 
 STOP_WAIT_SECONDS = 10
+LEADER_CHECK_SECONDS = 0.01
 
 
 def check_process_group(pid: object) -> int:
@@ -49,7 +52,7 @@ def run_process_group(command: Sequence[str], *, timeout: float,
         # No context manager: its exit waits for the leader with no time limit.
         process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
         try:
-            _ = process.wait(timeout=timeout)
+            wait_for_group_leader_exit(process, timeout)
             timed_out = False
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -61,16 +64,45 @@ def run_process_group(command: Sequence[str], *, timeout: float,
     return result
 
 
+def wait_for_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[bytes], timeout: float) -> None:
+    """Wait for the leader to exit and leave it available for group cleanup."""
+    if not hasattr(os, "waitid") and sys.platform == "darwin":
+        with closing(select.kqueue()) as queue:
+            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+                                 flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+            with suppress(ProcessLookupError):
+                if not queue.control([event], 1, timeout):
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+        return
+    deadline = time.monotonic() + timeout
+    flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+    while True:
+        status = os.waitid(os.P_PID, process.pid, flags)
+        if status is not None and status.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(LEADER_CHECK_SECONDS, remaining))
+
+
+def _signal_unreaped_leader(process: subprocess.Popen[str] | subprocess.Popen[bytes], signum: int) -> None:
+    if process.returncode is not None:
+        raise ChildProcessError
+    if hasattr(os, "waitid"):
+        _ = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    with suppress(ProcessLookupError):
+        send_process_group(process.pid, signum)
+
+
 def stop_process_group(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
-    """Stop the group that a `start_new_session` child leads, then close its pipes."""
+    """Stop a private group, reap its leader, and close its pipes. The caller owns reaping."""
     try:
-        with suppress(ProcessLookupError):
-            send_process_group(process.pid, signal.SIGTERM)
-        with suppress(subprocess.TimeoutExpired):
-            _ = process.wait(timeout=STOP_WAIT_SECONDS)
-        # The leader can exit before its child processes.
-        with suppress(ProcessLookupError):
-            send_process_group(process.pid, signal.SIGKILL)
+        with suppress(ChildProcessError):
+            _signal_unreaped_leader(process, signal.SIGTERM)
+            with suppress(subprocess.TimeoutExpired):
+                wait_for_group_leader_exit(process, STOP_WAIT_SECONDS)
+            _signal_unreaped_leader(process, signal.SIGKILL)
         with suppress(subprocess.TimeoutExpired):
             _ = process.wait(timeout=STOP_WAIT_SECONDS)
     finally:

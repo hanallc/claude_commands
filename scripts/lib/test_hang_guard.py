@@ -89,52 +89,6 @@ def _open_process(entry: Path, owner: ProcessStat) -> Generator[Path]:
         os.close(descriptor)
 
 
-def _pipe_descriptors(entry: Path) -> Generator[tuple[Path, str]]:
-    try:
-        for descriptor in (entry / "fd").iterdir():
-            try:
-                pipe = os.readlink(descriptor)
-            except OSError:
-                continue
-            if pipe.startswith("pipe:["):
-                yield descriptor, pipe
-    except OSError:
-        return
-
-
-def _pipe_has_access(descriptor: Path, pipe: str, *access_modes: int) -> bool:
-    try:
-        info = (descriptor.parent.parent / "fdinfo" / descriptor.name).read_text(encoding="ascii")
-        for line in info.splitlines():
-            key, _, value = line.partition(":")
-            if key == "flags":
-                return (int(value, 8) & os.O_ACCMODE in access_modes and os.readlink(descriptor) == pipe)
-    except (OSError, ValueError):
-        pass
-    return False
-
-
-def _read_end_pipes(proc: Path, tree: dict[int, int], processes: dict[int, ProcessStat]) -> set[str]:
-    pipes: set[str] = set()
-    for pid in tree:
-        try:
-            with _open_process(proc / str(pid), processes[pid]) as entry:
-                read_ends = {pipe for fd, pipe in _pipe_descriptors(entry) if _pipe_has_access(fd, pipe, os.O_RDONLY)}
-        except (OSError, ValueError, IndexError):
-            continue
-        pipes.update(read_ends)
-    return pipes
-
-
-def _keeps_pipe_open(entry: Path, owner: ProcessStat, read_ends: set[str]) -> bool:
-    try:
-        with _open_process(entry, owner) as pinned:
-            return any(pipe in read_ends and _pipe_has_access(fd, pipe, os.O_WRONLY, os.O_RDWR)
-                       for fd, pipe in _pipe_descriptors(pinned))
-    except (OSError, ValueError, IndexError):
-        return False
-
-
 def _process_row(proc: Path, owner: ProcessStat, uptime: float, ticks: int) -> ProcessRow:
     with _open_process(proc / str(owner.pid), owner) as entry:
         command = (entry / "cmdline").read_bytes()
@@ -162,41 +116,44 @@ def _tree_depths(processes: dict[int, ProcessStat], root: int) -> dict[int, int]
     return tree
 
 
-def write_process_tree(name: str) -> None:
-    """Write process details for the test tree and its groups before a hang fails the test."""
+def _process_tree(name: str) -> str:
     proc = PROC_ROOT
     if not (proc / "uptime").is_file():
-        print(f"{name}: no /proc on this machine, so no process tree", file=sys.stderr, flush=True)
-        return
+        return f"{name}: no /proc on this machine, so no process tree"
     ticks = os.sysconf("SC_CLK_TCK")
     uptime = float((proc / "uptime").read_text(encoding="ascii").split()[0])
     processes = _process_stats(proc)
     tree = _tree_depths(processes, os.getpid())
-    # The test process shares its group with the runner, so only the groups of its descendants count.
-    test_group = os.getpgrp()
-    groups = {processes[pid].group for pid in tree} - {test_group}
-    read_ends = _read_end_pipes(proc, tree, processes)
-    if read_ends:
-        # A reparented process can keep a test pipe open after its whole group leaves the tree.
-        for pid, owner in processes.items():
-            if (pid not in tree and owner.group != test_group and owner.group not in groups
-                    and _keeps_pipe_open(proc / str(pid), owner, read_ends)):
-                groups.add(owner.group)
-    lines = [f"{name}: process tree before the hang fails the test (pid parent pgid state age_s cpu_s syscw command)"]
+    # A descendant must lead the group. The test can share its own group with the runner.
+    groups = {pid for pid in tree if pid == processes[pid].group} - {os.getpgrp()}
+    lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s syscw command)"]
     outside: list[str] = []
-    for pid in (*tree, *sorted(pid for pid, owner in processes.items() if pid not in tree and owner.group in groups)):
+    for pid, depth in tree.items():
         try:
             row = _process_row(proc, processes[pid], uptime, ticks)
         except (OSError, ValueError, IndexError):
             continue
-        if pid in tree:
-            lines.append(f"{'  ' * tree[pid]}{row.line()}")
-        else:
-            outside.append(row.line())
+        lines.append(f"{'  ' * depth}{row.line()}")
+    for pid in sorted(processes.keys() - tree.keys()):
+        owner = processes[pid]
+        if owner.group not in groups:
+            continue
+        leader = processes[owner.group]
+        try:
+            with _open_process(proc / str(leader.pid), leader):
+                row = _process_row(proc, owner, uptime, ticks)
+        except (OSError, ValueError, IndexError):
+            continue
+        outside.append(row.line())
     if outside:
         lines.append(f"{name}: processes outside the tree in a group of the tree")
         lines.extend(outside)
-    print("\n".join(lines), file=sys.stderr, flush=True)
+    return "\n".join(lines)
+
+
+def write_process_tree(name: str) -> None:
+    """Write process details for the test tree and the groups its descendants lead."""
+    print(_process_tree(name), file=sys.stderr, flush=True)
 
 
 class FixtureHang(BaseException):
@@ -244,10 +201,12 @@ class LauncherHangGuard:
             # escape that boundary so recovery cannot silently consume it.
             site = (f" at {_frame.f_code.co_filename}:{_frame.f_lineno} ({_frame.f_code.co_name})"
                     if _frame is not None else "")
+            failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
+            # The traceback reports the diagnostic. The handler does not write to stderr.
             try:
-                write_process_tree(self.name)
+                failure.add_note(_process_tree(self.name))
             finally:
-                raise FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}") from None
+                raise failure from None
 
         handler = signal.signal(signal.SIGALRM, expired)
         previous = signal.setitimer(signal.ITIMER_REAL, self.remaining())
