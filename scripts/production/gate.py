@@ -1312,7 +1312,13 @@ def compile_bytecode(repo: Path) -> None:
     The gate interpreter runs each module, so the files match its cache tag.
     Each file checks the hash of its source at import, so a changed source compiles again.
     A file that does not compile stays out, and its import reports the error.
+    A Git checkout that does not ignore __pycache__ gets no files, so the gate sees no change to its tree.
     """
+    probe = f"scripts/__pycache__/probe.{sys.implementation.cache_tag}.pyc"
+    ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--no-index", probe],
+                             stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    if ignored.returncode == 1:
+        return
     previous = sys.pycache_prefix
     sys.pycache_prefix = None
     try:

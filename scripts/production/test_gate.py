@@ -99,6 +99,18 @@ class GateBytecodeTests(unittest.TestCase):
             self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
             self.assertEqual(list(repo.rglob("*.pyc")), [compiled])
 
+    def test_compile_writes_nothing_in_a_git_checkout_that_does_not_ignore_bytecode(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "scripts/lib").mkdir(parents=True)
+            _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
+            _ = (repo / ".gitignore").write_text("__pycache__/\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual([path.name for path in repo.rglob("*.pyc")], [f"helper.{sys.implementation.cache_tag}.pyc"])
+
 
 class DirectGatePlacementTests(unittest.TestCase):
     def checkout(self, folder: str) -> Path:
