@@ -9,6 +9,7 @@ import unittest
 
 from scripts.lib.py_floor_test_support import floor
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
+from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
 from scripts.lib.test_process_group import group_signal_findings, scans_group_signals
 from scripts.lib.test_transcript_reader_guard import (ALLOW_LIST, DirectTranscriptEnumeration, direct_enumerations,
                                                       guard_failures)
@@ -20,12 +21,23 @@ def reads_transcripts(path: Path, relative: str) -> bool:
             and relative != "scripts/lib/transcripts.py")
 
 
+def hang_guard_findings(relative: str, source: str, tree: ast.Module | None) -> list[str]:
+    """Scan the floor tree; a file above the floor is parsed again at the interpreter's own version."""
+    if tree is None:
+        try:
+            tree = ast.parse(source, filename=relative)
+        except SyntaxError as error:
+            return [f"{relative}: {error}"]
+    return file_violations(Path(relative), tree)
+
+
 class SourceScanTests(unittest.TestCase):
     """Each scan keeps its own test; the pass in setUpClass gives each one its results."""
 
     floor_failures: ClassVar[list[str]] = []
     group_signals: ClassVar[list[str]] = []
     launches: ClassVar[list[UnguardedLaunch]] = []
+    hang_guard_copies: ClassVar[list[str]] = []
     transcript_readers: ClassVar[list[DirectTranscriptEnumeration]] = []
     transcript_files: ClassVar[int] = 0
     transcript_seconds: ClassVar[float] = 0.0
@@ -36,6 +48,7 @@ class SourceScanTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         version = floor()
         cls.floor_failures, cls.group_signals, cls.launches, cls.transcript_readers = [], [], [], []
+        cls.hang_guard_copies = []
         cls.transcript_files, cls.transcript_seconds = 0, 0.0
         for path in sorted(scripts.rglob("*")):
             if not path.is_file():
@@ -51,6 +64,8 @@ class SourceScanTests(unittest.TestCase):
                     tree = ast.parse(source, filename=str(path), feature_version=version)
                 except SyntaxError as error:
                     cls.floor_failures.append(f"{relative}: {error}")
+                if names_a_hang_guard(source):
+                    cls.hang_guard_copies.extend(hang_guard_findings(relative, source, tree))
             if group:
                 cls.group_signals.extend(group_signal_findings(path, path.relative_to(scripts), source, tree))
             if launch:
@@ -67,6 +82,9 @@ class SourceScanTests(unittest.TestCase):
 
     def test_scripts_route_every_group_signal_through_the_shared_check(self) -> None:
         self.assertEqual(self.group_signals, [])
+
+    def test_repository_uses_one_hang_guard(self) -> None:
+        self.assertEqual(self.hang_guard_copies, [])
 
     def test_repository_launches_go_through_nix_env(self) -> None:
         self.assertEqual(self.launches, [])
