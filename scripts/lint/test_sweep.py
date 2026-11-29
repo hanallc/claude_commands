@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pty
+import resource
 import select
 import shlex
 import shutil
@@ -8097,6 +8098,23 @@ class MacCullTests(SweepCase):
         retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks) * 512
         self.assertIn(f"over budget: {retained_bytes} bytes, budget 0 bytes", output.getvalue())
 
+    def test_post_run_trim_opens_each_directory_of_a_large_group_once(self) -> None:
+        tree, payload = self.output("sample", time.time() - 2 * DAY)
+        parts = [write(tree / "deps" / f"{payload.name}.part{index}") for index in range(80)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        # About 40 free descriptors: one chain of directories per entry needs about 400 for this group.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/dev/fd")) + 40, hard))
+        try:
+            output = io.StringIO()
+            with mock.patch.object(sweep, "mac_output_in_use", return_value=False), redirect_stdout(output):
+                status = self.trim(tree, 0)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(status, 1, output.getvalue())
+        self.assertIn("over budget", output.getvalue())
+        self.assertFalse(payload.exists())
+        self.assertFalse(any(part.exists() for part in parts))
+
     def trim(self, tree: Path, budget: int) -> int:
         checkout = tree.parents[1]
         with (floor_claims.mirror_lock_path(checkout).open("a+") as owner,
@@ -8782,12 +8800,16 @@ class BudgetTests(unittest.TestCase):
         _ = budget_path.write_text("# range: 0..\nsweep_budget_gib=17\n")
         target = root / "target"
         target.mkdir()
-        repository = Path(__file__).resolve().parents[2] / "config" / "lint.conf"
+        repository = root / "repository" / "lint.conf"
+        repository.parent.mkdir()
+        _ = repository.write_text("# range: 32..32\nsweep_doc_index_mib=32\n"
+                                  + "# whole: 1..\nsweep_max_tree_depth=3\n")
         doc_budget = int(conf.read(repository).number("sweep_doc_index_mib") * MIB)
         environment = {key: value for key, value in os.environ.items() if key != "CONF_DIR"}
         environment.update({sweep.BUDGET_ENV: "", sweep.DOC_INDEX_ENV: ""})
         with (mock.patch.dict(os.environ, environment, clear=True),
               mock.patch.object(conf, "directory", return_value=root),
+              mock.patch.object(conf, "_repository_path", return_value=repository),
               mock.patch.object(sweep, "process_uses", return_value={}),
               mock.patch.object(sweep, "_build_trees", return_value=[]),
               mock.patch.object(sweep, "prune_doc_index", return_value=0) as prune,

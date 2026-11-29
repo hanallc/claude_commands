@@ -15,6 +15,7 @@ import math
 import multiprocessing
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -31,7 +32,7 @@ from importlib import import_module
 from pathlib import Path
 from threading import Event, current_thread
 from types import SimpleNamespace
-from typing import IO, Literal, cast, override
+from typing import IO, Literal, cast, final, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -54,6 +55,7 @@ from scripts.message import roster, send, send_later, sessions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
@@ -69,9 +71,27 @@ DEAD_PID = 2 ** 22 + 12345
 PASS_COMPLETION_ID = "pass-1-2"
 
 
+_SOURCE_SCANS: dict[Path, dict[str, detached_runs.CompletionSourceLoader]] = {}
+
+
+@final
+class SharedCompletionSources(detached_runs.CompletionSources):
+    """Scan the source tree one time per module run; each supervisor still skips modules that are already imported."""
+
+    def __init__(self, root: Path) -> None:
+        scan = _SOURCE_SCANS.get(root)
+        if scan is None:
+            super().__init__(root)
+            _SOURCE_SCANS[root] = dict(self.modules)
+        else:
+            self.modules = {module: loader for module, loader in scan.items() if module not in sys.modules}
+
+
 def setUpModule() -> None:
     install_signal_pid_guard()
     install_guard_test_budget()
+    _ = unittest.enterModuleContext(patch.object(detached_runs, "CompletionSources", SharedCompletionSources))
+    _ = unittest.enterModuleContext(fsync_skipped())
 
 
 def private_supervisor(test: unittest.TestCase, path: Path) -> int:
@@ -1673,6 +1693,40 @@ sys.exit(1)
                     send_term.assert_called_once_with(ANY, signal.SIGTERM)
                 killed = outcome in ("KILL", "scan error", "resume", "still populated")
                 self.assertEqual(kill.read_text(), "1\n" if killed else "0\n")
+
+    # On 2026-11-29 natedev held 4862 empty run slices: no end path stopped the slice unit.
+    @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
+    def test_each_end_path_releases_the_empty_run_slice(self) -> None:
+        for end in ("pass", "failure", "stop", "lost client"):
+            with self.subTest(end=end):
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                path, cgroups, events = self.record_populated_slice()
+                saved_slice = worker_lifecycle.read_json_object(path)["command_slice"]
+                released: list[tuple[object, object, str]] = []
+
+                def release(run_slice: process_stop.RunSliceIdentity) -> None:
+                    released.append((run_slice, worker_lifecycle.read_json_object(path)["status"], events.read_text()))
+
+                def end_slice(_slice: process_stop.RunSliceIdentity, _grace: float, _kill_grace: float) -> None:
+                    _ = events.write_text("populated 0\n")
+
+                with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(detached_run_process, "supervises", return_value=False),
+                      patch.object(process_stop, "stop_slice", side_effect=end_slice),
+                      patch.object(process_stop, "release_slice", side_effect=release)):
+                    if end == "stop":
+                        self.assertTrue(detached_runs.stop_command(path, "fixture stop"))
+                        self.assertEqual(released, [])
+                        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+                    else:
+                        _ = events.write_text("populated 0\n")
+                        if end == "lost client":
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+                        else:
+                            with patch.object(detached_runs, "_run", return_value=0 if end == "pass" else 1):
+                                self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
+                self.sent.clear()
 
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])

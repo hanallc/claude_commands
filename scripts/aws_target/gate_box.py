@@ -320,6 +320,12 @@ try:
     memory_thread = threading.Thread(target=monitor_memory, args=(memory_stop,), daemon=True)
     cancellation.start_masked_thread(memory_thread)
     stage('tests start')
+    # The gate runs in this process, so its pid is the pid of the Builds page row.
+    try:
+        with (root / 'boot.log').open('a') as output:
+            output.write(f'gate_pid={os.getpid()}\n')
+    except OSError:
+        pass
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
         result['gate_started_at'] = time.time()
@@ -640,6 +646,10 @@ def log_upload(*, retry: bool = True) -> str:
 }} | safe_gate_record | gate_curl 'PUT log' --config "$box_dir/log.curl" {retries}--max-time 30 -X PUT --data-binary @- -o /dev/null || :'''
 
 
+# The box memory use in bytes, as the guest measures it: MemTotal minus MemAvailable.
+MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {printf "%.0f", (total-available)*1024}'
+
+
 def log_push_loop(links: dict[str, str], interval_s: float) -> str:
     lock_start = ('if [ -e "$box_dir/measure" ]; then continue; fi\n        (\n        flock -x 9\n'
                   + '        if [ -e "$box_dir/measure" ]; then exit 0; fi\n'
@@ -653,7 +663,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {lock_start}        set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
-        printf '%s loadavg=%s %s processes=%s cpu_busy_percent=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$busy" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
+        printf '%s loadavg=%s %s processes=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
         {log_upload()}
         {lock_end}
     done

@@ -78,11 +78,11 @@ from pathlib import Path
 with open(Path(sys.argv[1]).resolve().parents[2] / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
 
-from scripts.direct import progress_history, recorder_state
+from scripts.direct import pass_record, recorder_state
 from scripts.production import staff
 
 try:
-    progress_history.require_ordinary_review_run(Path(sys.argv[2]))
+    pass_record.require_ordinary_review_run(Path(sys.argv[2]))
 except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffUnreadable, staff.StaffRefused) as error:
     raise SystemExit(f"review.sh: {error}. Use assign.sh --role review --style-since.") from error
 PYOWNER

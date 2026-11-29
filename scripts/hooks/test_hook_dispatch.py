@@ -23,6 +23,9 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 
 HOOKS = Path(__file__).resolve().parent
 DISPATCH = HOOKS / "hook_dispatch.py"
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="hook-dispatch-bytecode-")
 ROOT = HOOKS.parents[1]
 # The synchronous hooks: order, matcher, timeout.
 LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
@@ -151,7 +154,7 @@ class IsolatedHookTests(unittest.TestCase):
             "STAFF_FILE": str(self.root / "staff.json"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": BYTECODE.name,
         })
 
     def run_python(self, arguments: list[str], payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
@@ -1043,6 +1046,10 @@ class CopyGuardDispatchTests(IsolatedHookTests):
                 })
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("copies.py run", result.stderr)
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":

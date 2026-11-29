@@ -159,7 +159,9 @@ They do not consume memory room, CI room, head protection, start spacing, or pro
 Local waits and cloud waits have separate admission orders.
 Cloud gates wait in arrival order when all cloud slots are in use.
 The wait text includes the used slots and the slot limit.
-`cloud_gate_slots=9` sets the limit in `config/build_admission.conf`.
+`cloud_gate_slots=16` sets the limit in `config/build_admission.conf`.
+The used slots count cloud reservations and current scaler assignments.
+The view publishes that count as `cloud_slots_used`, and the AWS limit of the Builds page shows it.
 The service reads the limit through its configuration check before each pass.
 The pass uses the checked values if the file changes during that pass.
 The next check handles an unusable cloud setting like other unusable settings.

@@ -14,7 +14,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records as records
 from scripts.build_queue import admission_service as service, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     ManualEvidenceWorker, PlacementFixture, assignment_for, authorize_mac, local_cargo_request, mac_outage_report,
     placement_request, publish_candidate,
 )
