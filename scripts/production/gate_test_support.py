@@ -21,6 +21,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -348,26 +349,42 @@ class GateFixtureSeed:
     checkpoint: str
 
 
-def runtime_linker(snapshot: Path) -> Callable[[str, str], object]:
-    """Copy a seed file, or hard-link a runtime file that no test writes.
+# Resolve the tools before a fixture replaces PATH.
+CP = shutil.which("cp") or "cp"
+RM = shutil.which("rm") or "rm"
 
-    The runtime copy under tools/ has about 1,900 files, and only tools/bin
-    holds fixture tools that tests rewrite. A linked file loses its write
-    bits, so a write to it fails and cannot change the seed.
+
+def seal_runtime(snapshot: Path) -> None:
+    """Clear the write bits of each seed runtime file that a case links."""
+    tool_bin = snapshot / "tools" / "bin"
+    for folder, folders, files in os.walk(snapshot / "tools"):
+        if Path(folder) == tool_bin:
+            folders.clear()
+            continue
+        for name in files:
+            path = os.path.join(folder, name)
+            mode = os.lstat(path).st_mode
+            if not stat.S_ISLNK(mode) and mode & 0o222:
+                os.chmod(path, mode & ~0o222)
+
+
+def restore_seed(snapshot: Path, root: Path) -> None:
+    """Copy a seed, and hard-link its runtime with one cp call.
+
+    The runtime copy under tools/ has about 2,500 entries, and only tools/bin
+    holds fixture tools that tests rewrite. A linked file has no write bits
+    (seal_runtime), so a write to it fails and cannot change the seed.
     """
-    tools = f"{snapshot / 'tools'}{os.sep}"
-    tool_bin = f"{snapshot / 'tools' / 'bin'}{os.sep}"
+    seed = os.fspath(snapshot)
+    _ = shutil.copytree(snapshot, root, ignore=lambda folder, _names: ["tools"] if folder == seed else [])
+    _ = subprocess.run([CP, "-al", "--", str(snapshot / "tools"), str(root / "tools")], check=True)
+    remove_tree(root / "tools" / "bin")
+    _ = shutil.copytree(snapshot / "tools" / "bin", root / "tools" / "bin")
 
-    def copy(source: str, destination: str) -> object:
-        if not source.startswith(tools) or source.startswith(tool_bin) or os.path.islink(source):
-            return shutil.copy2(source, destination)
-        mode = os.stat(source).st_mode
-        if mode & 0o222:
-            os.chmod(source, mode & ~0o222)
-        os.link(source, destination)
-        return destination
 
-    return copy
+def remove_tree(path: Path) -> None:
+    """Remove a case tree with one rm call; Python removal costs about 0.08 CPU s a case."""
+    _ = subprocess.run([RM, "-rf", "--", str(path)], check=True)
 
 
 class MergeGateFixture(unittest.TestCase):
@@ -431,7 +448,7 @@ class MergeGateFixture(unittest.TestCase):
         from scripts.message import session_send
 
         _ = self.enterContext(LauncherHangGuard(self.id()).protect())
-        self.addCleanup(shutil.rmtree, self.fixture_root)
+        self.addCleanup(remove_tree, self.fixture_root)
         self.restore_fixture(suites_for_case(self))
         _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", self.bin / "send.py"))
         self.admission = caller_admission(self, self.root, self.environment)
@@ -443,19 +460,19 @@ class MergeGateFixture(unittest.TestCase):
         if restart_admission:
             self.admission.close()
         if self.fixture_root.exists():
-            shutil.rmtree(self.fixture_root)
+            remove_tree(self.fixture_root)
         self.suites = folders
         if folders not in self.fixture_seeds:
             self.fixture_root.mkdir()
             self.build_fixture(self.fixture_root)
             snapshot = self.fixture_snapshot / str(len(self.fixture_seeds))
             _ = shutil.copytree(self.fixture_root, snapshot)
+            seal_runtime(snapshot)
             self.fixture_seeds[folders] = GateFixtureSeed(snapshot, self.base, self.checkpoint)
         else:
             # Git worktree metadata has absolute paths. Each copy must return
             # to the seed's original path, with its private origin and refs.
-            snapshot = self.fixture_seeds[folders].snapshot
-            _ = shutil.copytree(snapshot, self.fixture_root, copy_function=runtime_linker(snapshot))
+            restore_seed(self.fixture_seeds[folders].snapshot, self.fixture_root)
         self.bind_fixture(self.fixture_root)
         pin_gate_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", self.fixture_root.parent)
         pin_gate_root(self.root / "build_folders.conf", self.fixture_root.parent)
