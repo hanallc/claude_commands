@@ -173,8 +173,11 @@ def run_events_path(session_dir: Path) -> Path:
 
 
 def resolve_plan_path(working_dir: Path, value: str) -> Path:
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     path = Path(value).expanduser()
-    return path.resolve() if path.is_absolute() else (working_dir / path).resolve()
+    candidate = path if path.is_absolute() else (working_dir / path).absolute()
+    return resolve_saved_path(candidate).resolve()
 
 
 def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> session_staff.MemberFound | session_staff.NoSuchMember:
@@ -270,7 +273,7 @@ def run_starts() -> list[tuple[Path, dict[str, object]]]:
 def plan_runs(plan_path: Path, *,
               record: staff.StaffSnapshot | None = None) -> list[Path]:
     """Return this plan's durable run files, oldest first."""
-    target = plan_path.expanduser().resolve()
+    target = resolve_plan_path(Path.cwd(), str(plan_path))
     starts = run_starts()
     if record is None:
         record = (staff_record() if any(event.get(unit_runs.OWNER_FIELD) or event.get("main_agent") or event.get("owner_session") for _, event in starts)

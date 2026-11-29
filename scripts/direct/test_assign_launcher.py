@@ -871,6 +871,23 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual((self.session_dir / "phases/7/worktree").read_text().strip(), str(other))
         self.assertEqual(directories, [str(other)])
 
+    def test_assignment_translates_the_saved_checkout_and_prompt_paths(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.project.with_name("former")
+        old_prompt = old / "prompt.md"
+        paths = {old: self.project, old_prompt: self.prompt}
+        arguments = ["--role", "review", "--operation", "astra-review", "--new-worker", "reviewer",
+                     "--session-dir", str(self.session_dir), "--cwd", str(old), "--prompt", str(old_prompt)]
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=paths.__getitem__),
+              patch.object(assign, "require_live_director"),
+              patch.object(assign, "execute_astra_review",
+                           return_value=worker.DispatchSubmission.SUBMITTED) as execute):
+            result = invoke_cli(assign, assign.main, arguments, dict(os.environ), self.project)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.args[1:3], (self.project.resolve(), self.prompt.resolve()))
+
     def test_herdr_assignments_in_open_phases_use_distinct_berth_sessions(self) -> None:
         key = phase_reservation.SESSION_ENVIRONMENT
         director = self.native.fixture.parent.current_session

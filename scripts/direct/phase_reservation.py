@@ -476,7 +476,11 @@ def phase_worktree_override(directory: Path) -> Path | None:
         checkout = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
     except FileNotFoundError:
         return None
-    return Path(checkout) if checkout else None
+    if not checkout:
+        return None
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    return resolve_saved_path(Path(checkout))
 
 
 def phase_worktree(directory: Path) -> KnownPhaseWorktree:

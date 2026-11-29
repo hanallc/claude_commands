@@ -274,6 +274,8 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
                                   plugins: Sequence[str], *, remote_control: bool, fork: bool = False,
                                   compact_window: Sequence[str] = ()) -> list[str]:
     """Build the common Claude arguments for resume and fork."""
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     arguments = ["--resume", session]
     if fork:
         arguments.append("--fork-session")
@@ -284,7 +286,7 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
     arguments.extend(settings.arguments())
     arguments.extend(compact_window)
     for directory in plugins:
-        arguments.extend(("--plugin-dir", directory))
+        arguments.extend(("--plugin-dir", str(resolve_saved_path(Path(directory)))))
     arguments.extend(("--settings", '{"disableAgentView": true}'))
     return arguments
 

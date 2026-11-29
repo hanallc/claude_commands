@@ -5,11 +5,15 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import socket
 import subprocess
 import shutil
 import tempfile
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,7 +23,12 @@ from unittest import mock
 from scripts.lib import conf
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
-from scripts.production import showrunners
+from scripts.direct import progress_history
+from scripts.herdr import herdr
+from scripts.herdr import worker_panes
+from scripts.production import codex_hard_stop, showrunners, staff
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
+from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -32,10 +41,242 @@ from scripts.notify.push_texts import RenderedPush
 from scripts.notify.user_action import NoActionRequired
 from scripts.whoami.quota_alert_test_support import Notes, REAL_RECIPIENTS, REAL_TELL_USER, REGISTRY as REGISTRY, running
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 
 setUpModule = support.setUpModule
+
+
+class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
+    def test_weekly_zero_with_credits_off_reads_only_the_empty_process_table(self) -> None:
+        _ = self.note(1, "off")
+        read_table = codex_hard_stop._stop_account  # pyright: ignore[reportPrivateUsage]
+
+        def read_private_table(home: codex_hard_stop.AccountDirectory, root: Path,
+                               signal_matches: Callable[[tuple[codex_hard_stop.CodexTreeProcess, ...]],
+                                                        codex_hard_stop.HardStopReport],
+                               before_signal: codex_hard_stop.PrepareAccountCleanup | codex_hard_stop.StopWithoutCleanup,
+                               ) -> codex_hard_stop.HardStopReport:
+            self.assertNotEqual(root.resolve(), Path("/proc"))
+            self.assertEqual(list(root.iterdir()), [])
+            return read_table(home, root, signal_matches, before_signal)
+
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(codex_hard_stop, "_stop_account", side_effect=read_private_table) as read):
+            _ = self.alert()
+
+        read.assert_called_once()
+
+    def test_weekly_zero_stop_rechecks_time_and_usage_after_the_state_lock(self) -> None:
+        _ = self.note(1, "off")
+        state_file = quota_alert.state_file
+        reset = self.readings(self.now).checked_homes[0].report.weekly_reset
+        assert reset is not None
+        for change in ("weekly reset", "recovered usage"):
+            with self.subTest(change=change):
+                quota_alert.STATE.unlink(missing_ok=True)
+                usage_store.store_file().unlink(missing_ok=True)
+                clock = reset - timedelta(seconds=2)
+                readings = self.readings(clock)
+
+                @contextmanager
+                def lock_state(*, stop_on_mode_entry: bool = True) -> Generator[quota_alert.State]:
+                    nonlocal clock
+                    with state_file(stop_on_mode_entry=stop_on_mode_entry) as state:
+                        if not stop_on_mode_entry:
+                            clock += timedelta(seconds=2 if change == "weekly reset" else 1)
+                            if change == "recovered usage":
+                                recovered = self.readings(clock, left=50).checked_homes[0].report
+                                usage_store.save([recovered], clock)
+                        yield state
+
+                with (mock.patch.object(quota_alert, "_utc_now", side_effect=lambda: clock),
+                      mock.patch.object(quota_alert, "state_file", side_effect=lock_state),
+                      mock.patch.object(codex_hard_stop, "stop_live", wraps=codex_hard_stop.stop_live) as stop):
+                    _ = quota_alert.alert([], codex_readings=readings)
+
+                stop.assert_not_called()
+
+    def test_exhausted_accounts_retry_stops_and_record_each_new_cleanup(self) -> None:
+        proc = self.enterContext(isolated_hard_stop())
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": "",
+        })))
+        _ = self.enterContext(mock.patch.object(worker_panes, "parent_run_roots", return_value=()))
+        account_home = self.root / ".codex1"
+        parent = fixture_member("showrunner", name="cleanup-parent")
+        worker = fixture_worker("cleanup-worker", parent.id, backend=staff.CodexBackend(account_home))
+        _ = fixture_worker("other-worker", parent.id, backend=staff.CodexBackend(self.root / ".codex"))
+        run = worker_panes.worker_run(worker)
+        target = codex_hard_stop.WorkerCleanupTarget(worker=worker.id, session=worker.current_session,
+                                                   run=str(run), open_pass="active-pass")
+        scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
+        launch = self.broadcasts.record_command
+        for left, credits, spare, queued, stops, moves_started, exit_delayed, cleanup_failed in (
+            (1, "off", 0, False, 0, 0, False, ""),
+            (0, "on", 0, False, 0, 0, False, ""),
+            (0, "off", 50, False, 1, 1, False, ""),
+            (0, "off", 50, True, 1, 0, False, ""),
+            (0, "off", 0, False, 1, 0, False, ""),
+            (0, "off", 0, False, 1, 0, True, ""),
+            (0, "off", 0, False, 1, 0, False, "exhausted"),
+            (0, "off", 0, False, 1, 0, False, "recovered"),
+            (0, "off", 0, False, 1, 0, False, "another kill"),
+            (0, "off", 0, False, 1, 0, False, "busy worker"),
+            (0, "off", 0, False, 1, 0, False, "interrupted"),
+            (0, "off", 0, False, 1, 0, False, "unreadable transcript"),
+            (0, "off", 0, False, 1, 0, False, "unreadable pass"),
+            (0, "off", 0, False, 1, 0, False, "peer still live"),
+        ):
+            with self.subTest(left=left, credits=credits, spare=spare, queued=queued,
+                              exit_delayed=exit_delayed, cleanup_failed=cleanup_failed):
+                quota_alert.STATE.unlink(missing_ok=True)
+                usage_store.store_file().unlink(missing_ok=True)
+                next_moves.next_moves_file().unlink(missing_ok=True)
+                self.swap.reset_mock()
+                self.broadcasts.stops.clear()
+                self.broadcasts.account_cleanups.clear()
+                _ = self.note(1, credits, left=left)
+                if queued:
+                    _ = next_moves.add_next_move("workers", 1, "codex1")
+                attempts: list[Path] = []
+                launches: list[int] = []
+                process = ProcessLifetime(34001, "34001")
+                peer_process = ProcessLifetime(34002, "34002")
+                peer = fixture_worker("cleanup-peer", parent.id, backend=staff.CodexBackend(account_home)
+                                      ) if cleanup_failed == "peer still live" else worker
+                peer_target = codex_hard_stop.WorkerCleanupTarget(worker=peer.id, session=peer.current_session,
+                                                                 run=str(run), open_pass="active-pass")
+                recovered_target = codex_hard_stop.WorkerCleanupTarget(worker=worker.id, session=worker.current_session,
+                                                                      run=str(run))
+                transcript = account_home / "sessions" / f"{worker.current_session}.jsonl"
+                if cleanup_failed == "unreadable transcript":
+                    transcript.unlink()
+                    self.assertNotIn(worker.id, staff.local_snapshot().backends)
+                if exit_delayed or cleanup_failed in ("interrupted", "peer still live"):
+                    _ = write_process(proc, process.pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(account_home))
+                if cleanup_failed == "peer still live":
+                    _ = write_process(proc, peer_process.pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(account_home))
+                scheduled: list[tuple[str, list[codex_hard_stop.WorkerCleanupTarget]]] = []
+
+                def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+                    self.assertEqual(kind, "codex")
+                    owner = peer if pid == peer_process.pid else worker
+                    return herdr.NativeAgentProcess(herdr.PaneSessionReport(owner.current_session), str(pid), {})
+
+                def active_dispatch(_worker: str, _run: Path) -> (
+                        progress_history.ActiveDispatch | progress_history.ActiveDispatchUnavailable | progress_history.NoActiveDispatch):
+                    if cleanup_failed == "unreadable pass":
+                        if minute == 0:
+                            return progress_history.ActiveDispatchUnavailable("fixture cannot read the active pass")
+                        return progress_history.NoActiveDispatch()
+                    return progress_history.ActiveDispatch("active-pass", ("fixture",))
+
+                def stop_live(home: Path, *, before_signal: codex_hard_stop.PrepareAccountCleanup) -> codex_hard_stop.HardStopReport:
+                    attempts.append(home)
+                    attempt = len(attempts)
+                    if attempt == 1 or attempt == 2 and (not cleanup_failed and not exit_delayed or cleanup_failed == "another kill"):
+                        selected = (process, peer_process) if cleanup_failed == "peer still live" else (process,)
+                        before_signal(tuple(codex_hard_stop.CodexTreeProcess(
+                            codex_hard_stop.AccountProcess(item, "/opt/codex", ("/opt/codex",)), item, 0)
+                            for item in selected))
+                        self.assertIsInstance(worker_panes.check_worker_lock(worker), worker_panes.Kept)
+                        saved = cast(quota_alert.StoredState, json.loads(quota_alert.STATE.read_text()))
+                        requests = list(saved.get("weekly_zero_stop_cleanups", {}).values())
+                        request = next(item for item in reversed(requests) if target in item["workers"]
+                                       or ("unresolved" in item and item["unresolved"]["worker"] == worker.id))
+                        self.assertEqual(request["home"], str(home))
+                        self.assertEqual(request["awaiting_exit"], [{"pid": process.pid, "start": process.start}])
+                        if cleanup_failed == "unreadable pass":
+                            self.assertEqual(request["workers"], [])
+                            assert "unresolved" in request
+                            self.assertEqual(request["unresolved"]["reason"], "fixture cannot read the active pass")
+                        else:
+                            self.assertEqual(request["workers"], [target])
+                        if cleanup_failed == "unreadable transcript":
+                            assert "unresolved" in request
+                            self.assertEqual(request["unresolved"]["session"], worker.current_session)
+                        if cleanup_failed == "peer still live":
+                            peer_request = next(item for item in requests if peer_target in item["workers"])
+                            self.assertEqual(peer_request["workers"], [peer_target])
+                            self.assertEqual(peer_request["awaiting_exit"], [{"pid": peer_process.pid, "start": peer_process.start}])
+                        if cleanup_failed in ("interrupted", "peer still live"):
+                            shutil.rmtree(proc / str(process.pid))
+                            raise KeyboardInterrupt
+                    if attempt == 1 and exit_delayed:
+                        return codex_hard_stop.HardStopReport((process.pid,), (
+                            codex_hard_stop.ProcessStopFailure(process.pid, "exit not confirmed after SIGKILL"),
+                        ), (process,))
+                    if attempt == 1 and not cleanup_failed:
+                        return codex_hard_stop.HardStopReport((), (
+                            codex_hard_stop.ProcessStopFailure(process.pid, "fixture could not signal process"),))
+                    if attempt == 1 or attempt == 2 and (not cleanup_failed and not exit_delayed or cleanup_failed == "another kill"):
+                        return codex_hard_stop.HardStopReport((process.pid,), ())
+                    return codex_hard_stop.HardStopReport((), ())
+
+                def launch_cleanup(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    if scope in arguments:
+                        launches.append(len(attempts))
+                    return launch(arguments, **options)
+
+                with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+                      mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
+                      mock.patch.object(herdr, "native_process", side_effect=native_process),
+                      mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
+                      mock.patch.object(self.broadcasts, "record_command", side_effect=launch_cleanup) as launched):
+                    for minute in ((0, 2, 4) if cleanup_failed else (0, 2)):
+                        remaining = 100 if minute and cleanup_failed in ("recovered", "peer still live") else left
+                        with (worker_panes.worker_id_lock(worker.id) if cleanup_failed == "busy worker" else nullcontext(),
+                              self.assertRaises(KeyboardInterrupt)
+                              if minute == 0 and cleanup_failed in ("interrupted", "peer still live") else nullcontext()):
+                            _ = self.alert(self.now + timedelta(minutes=minute), left=remaining, spare_left=spare)
+                        with quota_alert.state_file() as state:
+                            records = state.get("weekly_zero_stop_cleanups", {})
+                            for _, token in self.broadcasts.account_cleanups:
+                                scheduled.append((token, records[token]["workers"]))
+                        self.broadcasts.finish_account_cleanups(1 if minute == 0 and cleanup_failed in ("recovered", "exhausted") else 0)
+                        if minute == 0 and exit_delayed:
+                            shutil.rmtree(proc / str(process.pid))
+                        if minute == 0 and cleanup_failed == "unreadable transcript":
+                            fixture_session(worker.current_session, staff.CodexBackend(account_home))
+                        if minute == 2 and cleanup_failed == "peer still live":
+                            self.assertEqual([workers for _, workers in scheduled], [[target]])
+                            shutil.rmtree(proc / str(peer_process.pid))
+                    if stops:
+                        _ = self.note(1, "on")
+                        _ = self.alert(self.now + timedelta(minutes=6))
+                        _ = self.note(1, "off", left=100)
+                        _ = self.alert(self.now + timedelta(minutes=8), left=100)
+                account_options = [argument for call in launched.call_args_list for argument in cast(list[str], call.args[0])
+                                   if argument.startswith(f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}=")]
+                expected_attempts = {"": 2 * stops, "exhausted": 3, "recovered": 1, "another kill": 3,
+                                     "busy worker": 3, "interrupted": 3, "unreadable transcript": 3,
+                                     "unreadable pass": 3, "peer still live": 1}
+                expected_launches = {"": [2] * stops, "exhausted": [1, 2], "recovered": [1, 1],
+                                     "another kill": [1, 2], "busy worker": [1], "interrupted": [2],
+                                     "unreadable transcript": [2], "unreadable pass": [2], "peer still live": [1, 1]}
+                self.assertEqual(attempts, [account_home] * expected_attempts[cleanup_failed])
+                self.assertEqual(launches, expected_launches[cleanup_failed])
+                self.assertEqual(account_options, [scope] * len(launches))
+                self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]] * len(launches))
+                self.assertEqual(self.swap.call_count, moves_started)
+                if cleanup_failed == "another kill":
+                    self.assertEqual([workers for _, workers in scheduled], [[target], [target]])
+                    self.assertNotEqual(scheduled[0][0], scheduled[1][0])
+                elif cleanup_failed in ("recovered", "exhausted"):
+                    self.assertEqual(scheduled[0], scheduled[1])
+                elif cleanup_failed == "peer still live":
+                    self.assertEqual([workers for _, workers in scheduled], [[target], [peer_target]])
+                elif cleanup_failed == "unreadable pass":
+                    self.assertEqual([workers for _, workers in scheduled], [[recovered_target]])
+                elif cleanup_failed:
+                    self.assertEqual([workers for _, workers in scheduled], [[target]])
+                if moves_started:
+                    self.assertEqual(self.swap.call_args.kwargs["worker_moves"], "detach")
+                if queued:
+                    self.assertEqual(len(next_moves.read_next_moves()), 1)
+                    self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
 
 
 class RecipientFailureTests(unittest.TestCase):
