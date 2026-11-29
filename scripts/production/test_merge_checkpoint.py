@@ -128,6 +128,10 @@ class CheckpointTestFolderTests(unittest.TestCase):
 
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
+    @property
+    def gate_checkout(self) -> Path:
+        return self.root / "workspaces/origin/example/gate"
+
     def test_successful_push_lists_landed_worktrees_and_keeps_dirty_worktrees(self) -> None:
         checkout = Path(__file__).resolve().parents[2]
         records = self.root / "worktree-records"
@@ -617,7 +621,7 @@ if "-E" not in args:
             "long diagnostic": ("rustfmt", "error: " + "unexpected closing delimiter in this block; " * 12
                                 + f"\n --> {rust_file}:2:5"),
             "rustfmt missing module": ("rustfmt", "Error writing files: failed to resolve mod `alpha`: "
-                                       + f"{self.checkout / rust_file} does not exist"),
+                                       + f"{self.gate_checkout / rust_file} does not exist"),
             "cargo-mend warning": ("cargo-mend", f"warning: unused variable\n --> {rust_file}:2:5"),
             "git fatal": ("direct push to production", "fatal: the remote end hung up unexpectedly"),
             "branch moved": ("direct push to production", "merge branch moved during validation"),
@@ -740,16 +744,15 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                     if failure == "validation rollback":
                         self.assertIn("rollback failed", result.process.stdout)
                         self.assertIn("not uptodate", result.process.stdout)
-                        self.assertEqual((self.checkout / rust_file).read_text(), "partial formatter edit\n")
-                        self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, "HEAD"), "")
+                        self.assertEqual((self.gate_checkout / rust_file).read_text(), "partial formatter edit\n")
+                        self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, "gate/example-1"), "")
                 if failure == "final-fetch":
                     self.assertIn("test: ok", result.process.stdout)
                     self.assertIn("fixture final fetch failed", result.process.stdout)
                     tested_tip = (self.state / "tested-tip").read_text()
                     self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, tested_tip), "")
                     self.assertEqual(self.git("merge-base", "--is-ancestor", main, tested_tip), "")
-                if failure != "validation rollback":
-                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                self.assertEqual(self.git("rev-parse", "HEAD"), before)
                 self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")
                 self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
                 self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
@@ -1096,13 +1099,13 @@ raise SystemExit(1)
         tested: list[str] = []
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(options["cwd"], self.checkout)
+            self.assertEqual(options["cwd"], self.gate_checkout)
             self.assertNotIn("env", options)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
             self.assertEqual(command[:2], ["env", "HERDR_BIN=/nonexistent/herdr"])
-            self.assertEqual(command[4:8], ["run", "--repo", str(self.checkout), "--commit"])
-            tip = self.git("rev-parse", "HEAD")
+            self.assertEqual(command[4:8], ["run", "--repo", str(self.gate_checkout), "--commit"])
+            tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
             self.assertEqual(command[8:15], [tip, "--", "python3", "scripts/production/gate.py",
                                             "--checkout", "{tree}", "--tests-only"])
             _ = self.git("merge-base", "--is-ancestor", main, tip)
@@ -1136,8 +1139,8 @@ raise SystemExit(1)
             return subprocess.CompletedProcess(command, 0, "", "")
 
         def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-            if checkout == self.checkout and args[:2] == ("push", "origin"):
-                _ = self.git("commit", "--allow-empty", "-m", "Operator commit before push")
+            if checkout == self.gate_checkout and args[:2] == ("push", "origin"):
+                _ = self.git("commit", "--allow-empty", "-m", "Operator commit before push", cwd=checkout)
             return original_git(checkout, *args)
 
         with (mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)),
@@ -1146,8 +1149,9 @@ raise SystemExit(1)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tip, = tested
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), tip)
-        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit before push")
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(self.git("rev-parse", "HEAD^", cwd=self.gate_checkout), tip)
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.gate_checkout), "Operator commit before push")
 
     def test_base_check_keeps_an_operator_commit_when_the_gate_finishes(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
@@ -1161,7 +1165,7 @@ raise SystemExit(1)
             tested.append(tip)
             if "--module" in command:
                 _ = self.git("merge-base", "--is-ancestor", main, tip)
-                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during base check")
+                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during base check", cwd=self.gate_checkout)
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
 
@@ -1169,8 +1173,8 @@ raise SystemExit(1)
             result = self.run_checkpoint(checkpoint)
         self.assertEqual(result.process.returncode, 77, result.process.stdout + result.process.stderr)
         self.assertEqual(len(tested), 3)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), tested[-1])
-        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during base check")
+        self.assertEqual(self.git("rev-parse", "HEAD^", cwd=self.gate_checkout), tested[-1])
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.gate_checkout), "Operator commit during base check")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
 
     def assert_moved_merge_tip_cancels_publication(self, *, move_during_retest: bool, retest_status: int = 0) -> None:
@@ -1183,14 +1187,14 @@ raise SystemExit(1)
         tested: list[str] = []
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(options["cwd"], self.checkout)
-            tip = self.git("rev-parse", "HEAD")
+            self.assertEqual(options["cwd"], self.gate_checkout)
+            tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
             self.assertIn(tip, command)
             tested.append(tip)
             if move_during_retest and len(tested) == 1:
                 _ = self.git("update-ref", "refs/heads/main", new_main, cwd=self.origin)
             else:
-                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during tests")
+                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during tests", cwd=self.gate_checkout)
                 return subprocess.CompletedProcess(command, retest_status, "", "")
             return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -1199,8 +1203,9 @@ raise SystemExit(1)
         self.assertEqual(result.process.returncode, 77, result.process.stdout + result.process.stderr)
         self.assertIn("publication cancelled because the tree changed", result.process.stdout)
         self.assertEqual(len(tested), 2 if move_during_retest else 1)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), tested[-1])
-        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during tests")
+        self.assertEqual(self.git("rev-parse", "HEAD^", cwd=self.gate_checkout), tested[-1])
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.gate_checkout), "Operator commit during tests")
+        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
 
     def test_copied_gate_cancels_publication_when_the_merge_tip_moves(self) -> None:
@@ -1260,7 +1265,8 @@ else:
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
-        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit")
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.gate_checkout), "Operator commit")
         self.assertIn(f"validated and pushed {tip}", result.stdout)
         self.assertEqual((self.state / "notified-tip").read_text(), tip)
         self.assertEqual(self.events("validate_and_push.sh")[-1],

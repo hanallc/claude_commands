@@ -291,11 +291,18 @@ Each local Promote checkout must exist before the command pushes.
 - **Held simplify items.** The checkpoint notice carries each held item and its ledger reference.
   The [simplify lens](simplify-lens.md#findings-and-decisions) defines which items require user questions and which items the director settles.
 - **Merge tests** are the backticked spans before the first unquoted `(`. A missing field is refused. An empty field means no commands. The nightly run checks types.
+- **Gate worktree.** Each production keeps one worktree for checkpoint merges, formatter commits, tests, and rollback.
+  Each run starts the next numbered `gate/<production>-<n>` branch at the fetched origin merge branch.
+  The run keeps the previous gate branches.
+  It cleans the gate worktree before the first merge.
+  After a successful push, it fast-forwards a clean showrunner checkout on the merge branch.
+  If the checkout cannot fast-forward or has an open Git operation, the run reports the reason and leaves it in place.
+  A red or stopped run leaves the showrunner checkout and the origin merge branch unchanged.
 - **Steps:**
   1. *ancestry*: the checkpoint exists on an origin branch. Git ancestry identifies a checkpoint that already reached the merge branch. An already merged hash skips steps 2–7.
      For a shrink or as-built checkpoint, the test merge uses the pending commit's first parent as its base.
      Ancestry skips the commit if a clean test merge leaves the fetched `origin/main` tree unchanged.
-  2. *scope*: nothing staged in the merge checkout. Code paths have no responsibility filter.
+  2. *scope*: nothing staged in the gate worktree. Code paths have no responsibility filter.
      `_unit_paths` excludes unchanged paths that an origin merge base contains.
      A path absent from that base remains in scope, including a deleted plan.
      The report gives both path counts.
@@ -312,7 +319,7 @@ Each local Promote checkout must exist before the command pushes.
      It selects every changed path from the tip before the checkpoint merge through the prepared tip.
      `ValidateAndPush` runs `validate_and_push.sh --quick --validate-only` before the merge tests.
      If validation makes fixes, the merge tests use the fixed commit and include its changed paths.
-     An unpublished handoff runs the tests again on resume.
+     A new run repeats the merge and tests for an unpublished handoff.
      Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
@@ -320,7 +327,7 @@ Each local Promote checkout must exist before the command pushes.
      The copy uses the local commit before the push.
      AWS receives the commit in a Git bundle.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
-     Before publication, check that the merge checkout and branch still point to the tested tip.
+     Before publication, check that HEAD is on the gate branch and both refs point to the tested SHA.
      A moved tip cancels publication with status 77 and keeps the local changes.
      The push uses the tested commit ID as the source.
      A failed validation can roll back formatter commits from this run.
@@ -337,7 +344,7 @@ Each local Promote checkout must exist before the command pushes.
      Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      Otherwise, restore the tip before the checkpoint merge while origin still has its old tip.
-     This removes the checkpoint merge and the main merges from this run, while preserving earlier unpublished work.
+     This restores the gate branch and leaves the showrunner checkout in place.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
      A module green on its rerun alone is not a red name. The rerun's names replace the first run's names when it names any.
   8. *base check*: merge the same `origin/main` into the restored tip, and run each red command there once.
