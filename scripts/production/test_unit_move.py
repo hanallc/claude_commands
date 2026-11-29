@@ -13,16 +13,17 @@ import subprocess
 import sys
 import time
 import unittest
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, nullcontext, redirect_stderr
+from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
 from dataclasses import replace
+from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast, override
+from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.message import sessions
-from scripts.production import session_staff, staff, unit_move
+from scripts.production import production_admission, production_doc, session_staff, staff, unit_move
 from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.rename_unit_test_support import FolderRenameFixture, FolderSessionFixture
@@ -140,6 +141,15 @@ class UnitFolderMoveTests(FolderRenameFixture):
         _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "build_folders.conf",
             f"roots.workspace={root}\nroots.build={build}\nroots.build.natedev={build}\n")
         return build_folders.worktree_path(build_folders.repo_word(self.source), self.old_name, "edit")
+
+    def test_managed_unit_move_leaves_no_old_path(self) -> None:
+        destination = self.managed_destination()
+        backend = FolderSessionFixture(self.owner, live=False)
+        with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}), backend.installed():
+            result = self.move_folder(destination)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(os.path.lexists(self.source))
+            self.assertEqual(worktrees.moved_launch_folder(self.source / "docs"), destination / "docs")
 
     def test_move_folder_records_the_destination_branch(self) -> None:
         destination = self.managed_destination()
@@ -1149,6 +1159,231 @@ class UnitFolderMoveTests(FolderRenameFixture):
         self.test_move_reads_only_members_and_defers_their_current_sessions()
 
 
+
+
+@final
+class ShowrunnerFolderMoveTests(FolderRenameFixture):
+    timer_state = "ENABLED=1\nNEXT_DUE=300\nLAST_SENT=10\nLAST_RESTART=0\nLAST_TARGET=\n"
+    paused_timer_state = timer_state.replace("ENABLED=1", "ENABLED=0") + "PAUSED=1\n"
+    doc_relative = Path("docs/fixture-production.md")
+    log_relative = Path("logs/production.log")
+    old_checkout = Path()
+    new_checkout = Path()
+    doc = Path()
+    document = ""
+    account = Path()
+    transcript_folder = Path()
+    update_timer = Path()
+    other_timer = Path()
+    paused_timer = Path()
+    unowned_timer = Path()
+    state_file = Path()
+    state_link = Path()
+    live = True
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.events: list[str] = []
+        self.starts: list[tuple[staff.StaffId, Path, str | accounts.AccountSelection]] = []
+
+    @cached_property
+    def showrunner(self) -> staff.StaffRow:
+        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc))
+        runner = staff.update_current_session(runner.current_session,
+                                              staff.native_id("3be190e3-c8c5-4807-859c-8a7832dd80a9"))
+        return staff.set_home(runner.id, staff.SessionHome(self.account))
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.old_checkout = self.home / "rust/cargo-liner-runner"
+        _ = self.git("worktree", "add", "-b", "fixture-runner", str(self.old_checkout), "main")
+        layout = Path(self.env["CONF_DIR"]) / "build_folders.conf"
+        workspace = self.home / "worktrees"
+        build = self.root / "build"
+        _ = write_config_fixture(layout, f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n")
+        self.new_checkout = build_folders.worktree_path(build_folders.repo_word(self.old_checkout), "runner", "worktree")
+        self.doc = self.old_checkout / self.doc_relative
+        self.doc.parent.mkdir()
+        self.document = (
+            f"# Fixture production\n- **Showrunner checkout:** `{self.old_checkout}`\n"
+            f"- **Log:** `{self.log_relative}`\n- **Merge branch:** `fixture-runner`\n"
+        )
+        _ = self.doc.write_text(self.document)
+        log = self.old_checkout / self.log_relative
+        log.parent.mkdir()
+        _ = log.write_text("Keep the production log.\n")
+        self.account = self.home / ".claude2"
+        self.transcript_folder = self.account / "projects" / unit_move.project_folder(str(self.old_checkout))
+        self.transcript_folder.mkdir(parents=True)
+        _ = (self.transcript_folder / f"{self.showrunner.current_session}.jsonl").write_text("{}\n")
+        timer_root = Path(os.environ["NOTIFIER_STATE_DIR"])
+        self.update_timer = timer_root / f"showrunner-{self.showrunner.id}"
+        self.other_timer = timer_root / f"bevy-upgrade-{self.showrunner.id}"
+        self.paused_timer = timer_root / "fixture-timer"
+        self.unowned_timer = timer_root / "shared-timer"
+        for timer, configuration, state in (
+            (self.update_timer, f"TARGET=session:{self.showrunner.id}\nCHECK=check '{self.doc}'\n", self.timer_state),
+            (self.other_timer, f"RUN=check '{self.old_checkout}/action'\n", self.timer_state),
+            (self.paused_timer, f"TARGET=session:{self.showrunner.current_session}\n", self.paused_timer_state),
+            (self.unowned_timer, "RUN=shared-check\n", self.timer_state),
+        ):
+            timer.mkdir(parents=True)
+            _ = (timer / "conf").write_text(configuration)
+            _ = (timer / "state").write_text(state)
+            (timer / "lock").touch()
+        state = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / self.showrunner.id / "session"
+        state.mkdir(parents=True)
+        self.state_file = state / "paths.json"
+        _ = self.state_file.write_text(json.dumps({"checkout": str(self.old_checkout),
+                                                   "other": str(self.old_checkout) + "-other"}))
+        self.state_link = state / "log"
+        self.state_link.symlink_to(log)
+
+    def move_showrunner(self) -> subprocess.CompletedProcess[str]:
+        arguments = ["move-folder", "--unit", str(self.showrunner.id), "--to", str(self.new_checkout)]
+        return invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, dict(os.environ), self.checkout)
+
+    @contextmanager
+    def native_session(self, *, fail_at_destination: bool = False) -> Generator[None]:
+        def observe(rows: Iterable[staff.StaffRow], _record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            return [row for row in rows if self.live and row.id == self.showrunner.id]
+
+        def stop(row: staff.StaffRow, _client: herdr.Herdr) -> bool:
+            self.events.append("stop")
+            self.assertEqual(row.current_session, self.showrunner.current_session)
+            self.live = False
+            return True
+
+        def start(row: staff.StaffRow, record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  target_account: str | accounts.AccountSelection = "") -> str:
+            self.assertFalse(self.live)
+            _, folder = shutdown_record.row_folder(row, record)
+            self.starts.append((row.current_session, folder, target_account))
+            if fail_at_destination and folder == self.new_checkout:
+                raise OSError("fixture resume failure")
+            self.events.append("resume")
+            self.live = True
+            return "w1:p1"
+
+        with (mock.patch.object(restart, "live_members", side_effect=observe),
+              mock.patch.object(restart, "stop_row", side_effect=stop),
+              mock.patch.object(restart, "start_row", side_effect=start),
+              mock.patch.object(unit_move, "processes_inside", return_value=[])):
+            yield
+
+    def test_showrunner_move_stops_the_session_and_timers_before_git(self) -> None:
+        relocate = unit_move.relocate_linked_checkout
+
+        def check_stopped(old: Path, new: Path) -> Path:
+            self.assertFalse(self.live)
+            for timer in (self.update_timer, self.other_timer):
+                self.assertIn("ENABLED=0\n", (timer / "state").read_text())
+            self.assertEqual((self.unowned_timer / "state").read_text(), self.timer_state)
+            self.events.append("move")
+            return relocate(old, new)
+
+        with self.native_session(), mock.patch.object(unit_move, "relocate_linked_checkout", side_effect=check_stopped):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events, ["stop", "move", "resume"])
+        self.assertEqual((self.update_timer / "state").read_text(), self.timer_state)
+        self.assertEqual((self.other_timer / "state").read_text(), self.timer_state)
+        self.assertEqual((self.paused_timer / "state").read_text(), self.paused_timer_state)
+
+    def test_showrunner_move_updates_the_doc_timer_and_state_paths(self) -> None:
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        doc = self.new_checkout / self.doc_relative
+        self.assertEqual(self.git("rev-parse", "--show-toplevel", cwd=doc.parent), str(self.new_checkout))
+        self.assertEqual(staff.by_id(self.showrunner.id), replace(self.showrunner,
+            doc=staff.LiveDoc(remote.local_machine(), doc)))
+        self.assertEqual(session_staff.production_session_directory(doc, doc.parent), self.new_checkout)
+        production = production_doc.read_new_production(doc, self.showrunner.name)
+        self.assertEqual(production.log, self.new_checkout / self.log_relative)
+        self.assertEqual(production.log.read_text(), "Keep the production log.\n")
+        self.assertIn(str(doc), (self.update_timer / "conf").read_text())
+        self.assertIn(str(self.new_checkout / "action"), (self.other_timer / "conf").read_text())
+        self.assertEqual(json.loads(self.state_file.read_text()), {
+            "checkout": str(self.new_checkout), "other": str(self.old_checkout) + "-other",
+        })
+        self.assertEqual(self.state_link.readlink(), self.new_checkout / self.log_relative)
+
+    def test_showrunner_move_resumes_the_same_session_on_the_same_account(self) -> None:
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.starts, [(self.showrunner.current_session, self.new_checkout,
+                                        accounts.NamedAccount("claude2", self.account))])
+        alias = self.transcript_folder.with_name(unit_move.project_folder(str(self.new_checkout)))
+        self.assertEqual(alias.resolve(), self.transcript_folder)
+
+    def test_showrunner_move_refuses_a_run_inside_the_checkout_before_changes(self) -> None:
+        run = self.old_checkout / "run"
+        run.mkdir()
+        _ = staff.set_run(self.showrunner.id, staff.OpenRun(run))
+        before = file_versions(self.root)
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(str(run), result.stderr)
+        self.assertEqual(self.events, [])
+        self.assertEqual(file_versions(self.root), before)
+        self.assertFalse(os.path.lexists(self.new_checkout))
+
+    def test_showrunner_move_rolls_back_after_a_resume_failure(self) -> None:
+        receipt = production_admission.admission_folder() / f"{self.showrunner.id}.json"
+        receipt.parent.mkdir(parents=True)
+        original_receipt = json.dumps({"document": str(self.doc), "machine": remote.local_machine(),
+                                       "basis": "rollout inventory"})
+        _ = receipt.write_text(original_receipt)
+        paths = (self.doc, self.state_file, *(timer / name for timer in (self.update_timer, self.other_timer)
+                                              for name in ("conf", "state")))
+        before = {path: path.read_bytes() for path in paths}
+        with self.native_session(fail_at_destination=True):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("fixture resume failure", result.stderr)
+        self.assertNotIn("rollback incomplete", result.stderr)
+        self.assertFalse(os.path.lexists(self.new_checkout))
+        self.assertEqual(self.git("rev-parse", "--show-toplevel", cwd=self.old_checkout), str(self.old_checkout))
+        self.assertEqual(staff.by_id(self.showrunner.id), self.showrunner)
+        self.assertEqual(receipt.read_text(), original_receipt)
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+        self.assertEqual(self.state_link.readlink(), self.old_checkout / self.log_relative)
+        self.assertFalse(os.path.lexists(self.transcript_folder.with_name(unit_move.project_folder(str(self.new_checkout)))))
+        self.assertEqual(self.starts, [
+            (self.showrunner.current_session, folder, accounts.NamedAccount("claude2", self.account))
+            for folder in (self.new_checkout, self.old_checkout)
+        ])
+        for path in (self.old_checkout, self.doc, self.state_file, self.update_timer / "state"):
+            self.assertIn(f"{path}\n", result.stdout)
+        self.assertTrue(self.live)
+
+    def test_showrunner_move_refuses_an_enrolled_document_before_changes(self) -> None:
+        enrolled = self.checkout / self.doc_relative
+        enrolled.parent.mkdir()
+        _ = enrolled.write_text(self.document + f"- **Repository:** `{self.checkout}`\n"
+                                + f"- **Merge checkout:** `{self.checkout}`\n")
+        _ = staff.set_doc(self.showrunner.id, staff.LiveDoc(remote.local_machine(), enrolled),
+                          expected=self.showrunner.doc)
+        before = file_versions(self.root)
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.splitlines(), [
+            "unit_move: runner: move-folder cannot move an enrolled showrunner's main checkout",
+        ])
+        self.assertEqual(self.events, [])
+        self.assertEqual(file_versions(self.root), before)
+
+    def test_showrunner_move_leaves_no_old_path(self) -> None:
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.new_checkout / ".git").is_file())
+        self.assertFalse(os.path.lexists(self.old_checkout))
 
 
 class FolderBranchRecoveryTests(FolderRenameFixture):

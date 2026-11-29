@@ -87,6 +87,27 @@ An explicit `unit_move.py move-folder` command keeps its stop, move, and resume 
 The command refuses `--to-doc` for a unit.
 See `unit-rename.md` for the live rename behavior.
 
+## Showrunner folder move
+
+Use `unit_move.py move-folder --unit <staff id> --to <path>` for a linked showrunner checkout.
+The destination is `~/worktrees/<repo>/<name>/worktree`.
+The command refuses an enrolled showrunner because it launches from the main checkout.
+The command also refuses run paths inside the old checkout.
+
+1. Stop the native session through the shared restart code.
+2. Disable the showrunner's timers for the move.
+3. Move the linked checkout with Git.
+4. Update the production document, timer configuration, and paths in the showrunner's state folder.
+5. Publish the new document path through `staff.set_doc`.
+6. Resume the same native session on the same account.
+7. Restore the prior timer state.
+
+The moved document supplies the checkout and log paths.
+The shared restart code reads the launch folder from that document.
+The old checkout path is absent after a successful move.
+On failure, the command restores the checkout and records and resumes the session in the old folder.
+The command reports the records it restores.
+
 ## Workers
 
 A worker rename retains its staff ID, current conversation, parent, and backend.
@@ -97,7 +118,7 @@ An unavailable display produces one anomaly line after the staff rename.
 ## Scope and tests
 
 Timers and stores retain their staff IDs during a rename.
-The command edits no document fields, plan headers, prose, marks, or history.
+A rename preserves document text, plan headers, prose, marks, and history.
 Membership comes from staff parent relationships.
 Folder-only moves use `unit_move.py move-folder --unit <staff id> --to <path>`.
 

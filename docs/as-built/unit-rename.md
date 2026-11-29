@@ -94,12 +94,15 @@ Git command limits come from `config/production.conf` at use.
 A finished rerun prints one `unchanged` line.
 
 Use `unit_move.py move-folder --unit <staff id> --to <path>` to move only the folder.
-An explicit folder move retains its stop, move, and resume behavior, including when a rename remains pending.
-The command refuses an existing destination or a concurrent row operation.
-An open phase does not prevent a folder move.
-Staff remains the folder source for runs, panes, recovery, and resume.
-Claude transcripts and Codex threads retain their native ids and existing transcript locations.
-The shared restart path can resume a previously live unit without an older launch record.
+The command stops the live unit, moves the worktree, updates staff, and resumes the same session.
+The command refuses an existing destination, a pending rename, or a concurrent row operation.
+An open phase can continue after the move if its run records are outside the checkout.
+The command removes the compatibility link at the old checkout path.
+Staff supplies the new folder for runs, panes, recovery, and resume.
+The managed move record supplies the new path for a saved launch folder.
+Claude transcripts and Codex threads keep their native IDs.
+The shared restart path can resume a live unit without an older launch record.
+See `production-rename.md` for a showrunner folder move.
 
 ## Tests
 
