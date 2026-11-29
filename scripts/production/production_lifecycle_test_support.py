@@ -27,6 +27,7 @@ from scripts.production import tidy_wrapped
 from scripts.production.cli_fixture import invoke_cli
 from scripts.direct import phase_table
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 
 SCRIPT = Path(__file__).with_name("production_lifecycle.py")
@@ -202,7 +203,10 @@ class LifecycleFixture(unittest.TestCase):
                     "PHASE_TABLE_VAULT": str(self.phase_table_vault),
                     "SHOWRUNNER_STATE_DIR": str(self.state / "showrunner"),
                     "SHOWRUNNERS_SESSIONS": session_records_test_support.__file__,
-                    "SHOWRUNNERS_SEND": str(self.root / "send.py"), "TEST_SENT": str(self.state / "sent.jsonl")}
+                    "SHOWRUNNERS_SEND": str(self.root / "send.py"), "TEST_SENT": str(self.state / "sent.jsonl"),
+                    # The startup hook gives the CLI starts the dataclass code cache, as scripts/lib/py does.
+                    # The env had no PYTHONPATH, so the hook comes with no inherited paths.
+                    "PYTHONPATH": startup_pythonpath("")}
         self.env.update(fake_unit_host.environment(self.root))
         self.env.update(config_environment(self.root / "config"))
         self.write(self.root / "send.py", SEND)
