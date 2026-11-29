@@ -28,6 +28,28 @@ def climb(used: Sequence[float], *, start: datetime = START) -> list[Reading]:
 
 
 class RunOutTests(unittest.TestCase):
+    def test_zero_credits_have_their_own_state_with_or_without_a_rate(self) -> None:
+        readings = [run_out.CreditReading(START + timedelta(minutes=minute), 120 - minute)
+                    for minute in range(0, 61, 10)]
+        now = START + timedelta(hours=1)
+        rate = run_out.hourly_credit_rate(readings, now, lookback=timedelta(hours=1))
+        self.assertIsInstance(rate, run_out.CreditUsageRate)
+        for available_rate in (rate, run_out.NoUsageRate()):
+            self.assertEqual(run_out.credit_run_out(available_rate, 0, now), run_out.RunOutWithoutTime.CREDITS_EMPTY)
+
+    def test_credit_run_out_uses_valid_spans_in_the_last_hour(self) -> None:
+        now = START + timedelta(hours=1)
+        readings = [run_out.CreditReading(START + timedelta(minutes=minute), balance)
+                    for minute, balance in ((-5, 550), (5, 450), (15, 400), (25, 500),
+                                            (45, 380), (55, 330), (60, 310), (65, 100))]
+        rate = run_out.hourly_credit_rate(readings, now, lookback=timedelta(hours=1))
+        assert isinstance(rate, run_out.CreditUsageRate)
+        self.assertEqual(rate.credits_per_hour, 340)
+        self.assertEqual(run_out.credit_run_out(rate, 340, now), run_out.RunOutAt(now + timedelta(hours=1)))
+        for short in (readings[1:], readings[:4]):
+            self.assertEqual(run_out.hourly_credit_rate(short, now, lookback=timedelta(hours=1)),
+                             run_out.NoUsageRate())
+
     def credit_history(self, values: Sequence[tuple[int, float]]) -> Path:
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "readings.jsonl"
         _ = path.write_text("".join(json.dumps({"account": "codex1", "at":

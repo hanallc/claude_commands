@@ -108,7 +108,14 @@ def resolve_codex_readings(value: CodexAlertPassReadings | ReadCurrentCodexReadi
     return codex_alert_pass(home, asyncio.run(collect()), now)
 
 
-def selected_codex_report(readings: CodexAlertPassReadings, now: datetime) -> Report:
+@dataclass(frozen=True)
+class NoSelectedCodexReading:
+    @property
+    def report(self) -> Report:
+        return Report("Codex", problem="the selected account's current reading is unknown")
+
+
+def _selected_codex_reading(readings: CodexAlertPassReadings, now: datetime) -> CodexHomeReading | NoSelectedCodexReading:
     identity = readings.selected_account
     if isinstance(identity, agent_accounts.KnownCodexAccount) and not isinstance(readings.workers, NoWorkersHome):
         max_age = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
@@ -116,8 +123,12 @@ def selected_codex_report(readings: CodexAlertPassReadings, now: datetime) -> Re
             if (checked.home == readings.workers.home and checked.home == identity.home
                     and checked.report.email and checked.report.email.casefold() == identity.login.casefold()
                     and timedelta(0) <= now - checked.observed_at <= max_age):
-                return checked.report
-    return Report("Codex", problem="the selected account's current reading is unknown")
+                return checked
+    return NoSelectedCodexReading()
+
+
+def selected_codex_report(readings: CodexAlertPassReadings, now: datetime) -> Report:
+    return _selected_codex_reading(readings, now).report
 
 
 def codex_swap_line(readings: CodexAlertPassReadings, now: datetime) -> str:
@@ -1899,14 +1910,6 @@ def _credits_destination(chosen: accounts.PickedAccount | accounts.NoAccountWith
     return f"When they run out, Codex work moves to Claude, the other coding assistant, until {reset_display(chosen.earliest_reset)}."
 
 
-def _credits_run_out(balance: float, usage: run_out.CreditsUsed, now: datetime) -> datetime:
-    seconds = (usage.observed_to - usage.observed_from).total_seconds()
-    duration = balance / usage.used * seconds
-    latest = datetime.max.replace(tzinfo=timezone.utc)
-    until = now + timedelta(seconds=min(duration, (latest - now).total_seconds() - 86400))
-    return until.astimezone(user_zone())
-
-
 @dataclass(frozen=True)
 class WorkersMovedWithoutNotice:
     """The workers moved to room before they used paid credits."""
@@ -2023,34 +2026,41 @@ def _paid_credits_notice(label: str, report: Report,
     })
 
 
-def _credits_forecast_notice(label: str, report: Report, now: datetime) -> ZeroEpisodeNotice:
-    from scripts.whoami import run_out
-
-    balance_text = report.credit_balance
+def _credits_forecast_notice(label: str, reading: CodexHomeReading, now: datetime) -> ZeroEpisodeNotice:
+    balance_text = reading.report.credit_balance
     try:
         balance = float(balance_text or "")
     except ValueError:
         balance = math.nan
+    current = (run_out.UnlimitedCreditBalance() if balance_text == "unlimited" else
+               run_out.CreditReading(reading.observed_at, balance) if math.isfinite(balance) and balance >= 0 else
+               run_out.CreditBalanceUnavailable())
+    observed = run_out.read_credit_readings(run_out.READINGS_LOG).get(note_file.canonical_label(label), [])
+    lookback = timedelta(minutes=conf.read("accounts").whole("rate.lookback_minutes"))
+    empty = run_out.credit_forecast(observed, current, now, lookback=lookback).empty
     destination = "" if balance_text == "unlimited" else _credits_destination(_zero_destination(label, now), now)
     horizon = "run-out unknown"
-    if balance_text == "unlimited":
+    if empty is run_out.RunOutWithoutTime.UNLIMITED_CREDITS:
         horizon = "have no limit"
         forecast = "Paid credits have no limit."
-    elif not math.isfinite(balance) or balance < 0:
+    elif empty is run_out.RunOutWithoutTime.NO_CREDIT_BALANCE:
         forecast = "No credit balance; the run-out time is unknown."
+    elif empty is run_out.RunOutWithoutTime.CREDITS_EMPTY:
+        horizon = "credits empty"
+        forecast = "The paid credits are used up."
+    elif isinstance(empty, run_out.RunOutAt):
+        until = empty.at.astimezone(user_zone())
+        time = until.strftime("%a %H:%M")
+        horizon = f"until {time} {until:%Z}"
+        forecast = f"{balance:,.0f} credits left; they run out about {time}."
     else:
-        usage = run_out.credits_used(run_out.read_credit_readings(run_out.READINGS_LOG), label,
-                                     since=now - timedelta(hours=1), until=now)
-        if isinstance(usage, (run_out.NoCreditReading, run_out.UsageUnknown)):
-            forecast = f"{balance:,.0f} credits left; the run-out time is unknown."
-        elif usage.used == 0:
-            horizon = "use is zero"
-            forecast = f"{balance:,.0f} credits left; none used in the last hour."
-        else:
-            until = _credits_run_out(balance, usage, now)
-            time = until.strftime("%a %H:%M")
-            horizon = f"until {time} {until:%Z}"
-            forecast = f"{balance:,.0f} credits left; they run out about {time}."
+        forecast = f"{balance:,.0f} credits left; the run-out time is unknown."
+        if empty is run_out.RunOutWithoutTime.NO_USAGE_RATE and isinstance(current, run_out.CreditReading):
+            usage = run_out.credits_used({label: [*observed, current]}, label,
+                                         since=now - timedelta(hours=1), until=now)
+            if isinstance(usage, run_out.CreditsUsed) and usage.used == 0:
+                horizon = "use is zero"
+                forecast = f"{balance:,.0f} credits left; none used in the last hour."
     return ZeroEpisodeNotice(id="quota.codex_credits_forecast", values={"account": label, "horizon": horizon, "forecast": forecast, "destination": destination})
 
 
@@ -2087,7 +2097,8 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, now: dat
     del config
 
     identity = readings.selected_account
-    report = selected_codex_report(readings, now)
+    selected = _selected_codex_reading(readings, now)
+    report = selected.report
     stamp = now.isoformat(timespec="seconds")
     pushes: list[tuple[QuotaNote, Literal["phone", "forecast_phone"], str]] = []
     log: list[str] = []
@@ -2173,8 +2184,9 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, now: dat
             if notice["id"] != "quota.codex_refused" or (
                     not workers_queued and isinstance(accounts.pick("codex", now), accounts.NoAccountWithRoom)):
                 pushes.append((QuotaNote(label, render(notice["id"], **notice["values"])), "phone", episode["since"]))
-        if at_zero and episode["credits"] == "on" and now - datetime.fromisoformat(episode["forecast_at"]) >= timedelta(hours=1):
-            notice = _credits_forecast_notice(label, report, now)
+        if (at_zero and isinstance(selected, CodexHomeReading) and episode["credits"] == "on"
+                and now - datetime.fromisoformat(episode["forecast_at"]) >= timedelta(hours=1)):
+            notice = _credits_forecast_notice(label, selected, now)
             current = _current_notice(label, notice, credit_accounts, workers_queued=workers_queued)
             rendered = render(current["id"], **current["values"])
             log.append(f"quota credits forecast {label}: {rendered.title}\n{rendered.body}")
