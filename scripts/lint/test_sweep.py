@@ -293,8 +293,9 @@ class SweepCase(unittest.TestCase):
         host = conf.local_host_key_name()
         _ = write_config_fixture(conf.path("build_folders"), f"removal.path_templates.{host}={root}/<repo>/<unit>/<short> {root}/<repo>/ci/<number>\n")
 
-    def output_fixture(self) -> Path:
-        return Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.output_root))).resolve()
+    def output_fixture(self, scope: ExitStack | None = None) -> Path:
+        enter = self.enterContext if scope is None else scope.enter_context
+        return Path(enter(tempfile.TemporaryDirectory(dir=self.output_root))).resolve()
 
     def target(self) -> Target:
         return Target(self.output_fixture())
@@ -3943,9 +3944,11 @@ class FloorTests(SweepCase):
         self.assert_manual_review(mapping.build_directory)
 
 
-    def base(self) -> Path:
-        base = self.output_fixture()
-        self.enterContext(mock.patch.dict(os.environ, {
+    def base(self, scope: ExitStack | None = None) -> Path:
+        """Make a sweep fixture folder. A scope removes it and its patches when the scope ends."""
+        enter = self.enterContext if scope is None else scope.enter_context
+        base = self.output_fixture(scope)
+        enter(mock.patch.dict(os.environ, {
             **{key: value for key, value in copies_environment(base).items() if key != "HOME"},
             tmp_sweep.STATE_ENV: str(base),
             "BUILDLOG_DIR": str(base / "buildlog"),
@@ -3953,19 +3956,19 @@ class FloorTests(SweepCase):
         }))
         self.declare_output_root(base)
         create_step_index(build_index.index_path())
-        _ = self.enterContext(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
-        _ = self.enterContext(mock.patch.object(sessions, "live_sessions", return_value=[]))
-        _ = self.enterContext(mock.patch.object(sweep, "process_uses", return_value={}))
+        _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
+        _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
+        _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))
         _ = write_config_fixture(conf.path("lint"),
                                  FLOOR_TEST_SETTINGS + f"sweep_ci_targets={base / 'ci-1'} {base / 'ci-2'}\n"
                                  + f"sweep_floor_roots={base}\nsweep_phone_floor_gib=0\n")
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_floor_alert", side_effect=AssertionError("unexpected floor alert send")))
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_phone_push", side_effect=AssertionError("unexpected phone push send")))
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_holder_message", side_effect=AssertionError("unexpected session message send")))
-        _ = self.enterContext(mock.patch.object(sweep, "holder_sessions", return_value={}))
+        _ = enter(mock.patch.object(sweep, "holder_sessions", return_value={}))
         return base
 
     def test_base_blocks_real_phone_sends(self) -> None:
@@ -4579,10 +4582,11 @@ class FloorTests(SweepCase):
         self.assertIn("Not swept: CI's targets (0.0 GiB).", cast(str, send.call_args.args[0]))
 
     @contextmanager
-    def crossing_delivery(self, replies: dict[str, list[int]]) -> Generator[CrossingDelivery]:
+    def crossing_delivery(self, replies: dict[str, list[int]],
+                          scope: ExitStack | None = None) -> Generator[CrossingDelivery]:
         send_floor_alert = fixture_send_floor_alert
         send_holder_message = fixture_send_holder_message
-        base = self.base()
+        base = self.base(scope)
         _ = write_config_fixture(conf.path("lint"), "sweep_phone_floor_gib=150\n")
         delivery = CrossingDelivery(base)
         delivered: set[str] = set()
@@ -5064,7 +5068,9 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                                ("Mac", "recorded checkout target root"), ("natedev", "recorded checkout target root"),
                                ("Mac", "git checkout target root"), ("natedev", "git checkout target root"),
                                ("Mac", "recorded git checkout target root"), ("natedev", "recorded git checkout target root")):
-            with self.subTest(machine=machine, links=links), self.crossing_delivery({}) as delivery:
+            # Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill /dev/shm.
+            with (self.subTest(machine=machine, links=links), ExitStack() as subtest,
+                  self.crossing_delivery({}, subtest) as delivery):
                 # The fixture paths are under TMPDIR, so their length varies. This test checks the choice
                 # text, not the length fit, so neither limit may drop a folder line.
                 _ = write_config_fixture(conf.path("lint"), "sweep_message_limit=100000\nsweep_push_text_limit=100000\n")
