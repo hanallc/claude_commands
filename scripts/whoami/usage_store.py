@@ -23,6 +23,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
 from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
+from scripts.whoami.agent_accounts import ClaudeCreditsCanPay
 from scripts.whoami.note_file import canonical_label
 
 
@@ -44,6 +45,7 @@ class StoredCredits(TypedDict):
 
 class StoredClaudeCredits(TypedDict):
     provider_use: ClaudeProviderCreditUse
+    credits_can_pay: ClaudeCreditsCanPay
     at: str
     balance_usd: NotRequired[float]
     spent_usd: NotRequired[float]
@@ -323,7 +325,7 @@ def _credits(value: object) -> StoredCredits | None:
 
 
 def _store_claude_credits(credits: ClaudeCreditUsage, at: str) -> StoredClaudeCredits:
-    stored = StoredClaudeCredits(provider_use=credits.provider_use, at=at)
+    stored = StoredClaudeCredits(provider_use=credits.provider_use, credits_can_pay=credits.credits_can_pay, at=at)
     if not isinstance(credits.balance_usd, ClaudeCreditAmountUnavailable):
         stored["balance_usd"] = credits.balance_usd
     if not isinstance(credits.spent_usd, ClaudeCreditAmountUnavailable):
@@ -335,7 +337,8 @@ def _store_claude_credits(credits: ClaudeCreditUsage, at: str) -> StoredClaudeCr
 
 def stored_claude_credit_usage(held: StoredClaudeCredits) -> ClaudeCreditUsage:
     return ClaudeCreditUsage(held["provider_use"], claude_usd_number(held.get("balance_usd")),
-                             claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")))
+                             claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")),
+                             credits_can_pay=held["credits_can_pay"])
 
 
 def _claude_credits(value: object) -> StoredClaudeCredits | None:
@@ -350,7 +353,8 @@ def _claude_credits(value: object) -> StoredClaudeCredits | None:
     except ValueError:
         provider_use = ClaudeProviderCreditUse.UNKNOWN
     return _store_claude_credits(ClaudeCreditUsage(provider_use, claude_usd_number(held.get("balance_usd")),
-        claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd"))), at)
+        claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")),
+        credits_can_pay=ClaudeCreditsCanPay.decode(held.get("credits_can_pay"))), at)
 
 
 def _merge_claude_credits(usage: StoredUsage, report: Report, at: datetime) -> bool:

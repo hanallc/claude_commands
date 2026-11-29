@@ -97,11 +97,13 @@ def sort_reading() -> accounts.StatusReading:
         replace(status_row("claude2"), roles=("producers", "showrunners"), weekly_left_percent=10,
                 role_counts=(accounts.RoleSessionCounts(2, 2, 0, 1), accounts.RoleSessionCounts(2, 2, 1, 10)),
                 resets_at=AT + timedelta(days=9), selected_roles=("showrunners",),
-                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, 1200.2)),
+                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                               balance_usd=1200.2, spent_usd=40.0)),
         replace(status_row("claude1"), roles=("workers", "units"), weekly_left_percent=10,
                 role_counts=(accounts.RoleSessionCounts(1, 10, 0, 5), accounts.RoleSessionCounts(2, 1, 12, 0)),
                 resets_at=AT + timedelta(days=9, hours=1), selected_roles=("units",),
-                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, 1200.1)),
+                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                               spent_usd=1200.1)),
         replace(status_row("claude3"), roles=(), role_counts=(), weekly_left_percent=accounts.StatusUnavailable("fixture"),
                 resets_at=accounts.StatusUnavailable(), credits=accounts.StatusUnavailable()),
         replace(status_row("codex1"), tool="codex", roles=("producers",), weekly_left_percent=0,
@@ -1513,26 +1515,33 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
             self.assertLess(order.index(labels.index(enabled)), order.index(labels.index(disabled)))
 
-    def test_claude_credit_cells_use_the_stored_balance_or_spend(self) -> None:
+    def test_claude_credit_cells_show_the_provider_state_amounts_and_read_time(self) -> None:
         make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
         login = "fixture@example.invalid"
         status = accounts.AccountStatus("~/.claude1", self.review_root / ".claude1", True, True, True,
                                         "claude1", login, "", (), (), accounts.McpServerDifferences())
+        zone = ZoneInfo("America/New_York")
+        now = AT + timedelta(minutes=1)
         for case in CLAUDE_CREDIT_CASES:
             with self.subTest(case=case.name):
                 credits = agent_accounts.claude_credit_usage(case.response)
                 weekly = agent_accounts.Quota("Weekly", 100, AT + timedelta(days=1))
                 usage_store.save([agent_accounts.Report("Claude", email=login, quotas=[weekly], claude_credits=credits)], AT)
                 recorded = usage_store.load()[usage_store.key("Claude", login)]
-                row = make_row(status, recorded, AT, ())
+                row = make_row(status, recorded, now, ())
                 self.assertEqual(row.claude_credit_use, agent_accounts.CreditsOn())
-                markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+                markup = accounts_page.board(accounts.StatusReading((row,), (), (), zone, now))
                 line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
-                cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
-                self.assertEqual(cells[12], case.cell)
+                cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
+                self.assertEqual(cells[12], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
                 self.assertIn("The weekly quota is used up.", cells[6])
-                stale = make_row(status, recorded, AT + timedelta(minutes=11), ())
+                later = AT + timedelta(minutes=11)
+                stale = make_row(status, recorded, later, ())
                 self.assertEqual(stale.claude_credits, agent_accounts.NoClaudeCreditReading())
+                markup = accounts_page.board(accounts.StatusReading((stale,), (), (), zone, later))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
+                self.assertEqual(cells[12], '<td class="right">—</td>')
 
     def test_the_credit_switch_shows_pending_success_and_failure(self) -> None:
         reading = sort_reading()

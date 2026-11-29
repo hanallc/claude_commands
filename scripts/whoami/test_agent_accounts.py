@@ -260,6 +260,13 @@ class SharedUsageReadTests(unittest.TestCase):
                 assert "claude_credits" in stored
                 self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), case.credit_usage)
 
+    def test_unrecognized_credit_payment_values_are_unknown(self) -> None:
+        values: tuple[object, ...] = (None, 0, 1, "YES", "false", "", [], {})
+        for value in values:
+            with self.subTest(value=value):
+                usage = agent_accounts.claude_credit_usage({"extra_usage": {"is_enabled": True, "credits_can_pay": value}})
+                self.assertEqual(usage, agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED))
+
     def test_claude_credit_amounts_refuse_bad_values(self) -> None:
         for invalid in (True, -1, "100", float("inf"), float("nan"), 10 ** 999,
                         {"amount_minor": 100, "currency": "USD", "exponent": True},

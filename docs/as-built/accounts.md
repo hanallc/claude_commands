@@ -777,9 +777,16 @@ The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 The default `all` enables every Claude account.
 If you turn off one account while `all` is set, the save lists the remaining enabled accounts.
 Use `none` for an empty list.
-The Credits column shows Claude's reported USD balance.
-If Claude reports credit use on and supplies no balance, the column shows spend against the reported limit.
-The column shows a dash when no such reading is available.
+The Credits column shows Claude's reported credit use and USD amounts.
+It shows `off` if Claude reports that credit use is off.
+It shows `on · cannot pay` if credit use is on and Claude reports that credits cannot pay.
+When Claude reports spend, the column shows `on · $<spent> spent`.
+When Claude reports a balance, the column adds `$<balance> left` after `on`.
+When Claude reports a limit, the column adds `of $<limit>` after the spend.
+When Claude supplies neither a balance nor spend, the column shows `on` for enabled credit use.
+It shows a dash if credit use is unknown or no credit reading is available.
+The cell title gives the weekly usage check time in the user's time zone.
+The Credits column sorts by balance when available, then uses spend for accounts without a balance.
 Select the switch or press Space or Enter when it has focus to change credit use.
 The switch shows the requested state while the save runs.
 If a save fails, the switch shows the live state when the server can read it.

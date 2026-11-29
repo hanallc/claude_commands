@@ -607,14 +607,23 @@ def _credit_switch(label: str, on: bool) -> str:
 
 
 def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
-    if isinstance(credits, agent_accounts.ClaudeCreditUsage):
-        if not isinstance(credits.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable):
-            return f"${credits.balance_usd:,.2f}"
-        if (credits.provider_use is agent_accounts.ClaudeProviderCreditUse.ENABLED
-                and not isinstance(credits.spent_usd, agent_accounts.ClaudeCreditAmountUnavailable)
-                and not isinstance(credits.limit_usd, agent_accounts.ClaudeCreditAmountUnavailable)):
-            return f"${credits.spent_usd:,.2f} / ${credits.limit_usd:,.2f}"
-    return "—"
+    if isinstance(credits, agent_accounts.NoClaudeCreditReading):
+        return "—"
+    if credits.provider_use is agent_accounts.ClaudeProviderCreditUse.DISABLED:
+        return "off"
+    if credits.provider_use is agent_accounts.ClaudeProviderCreditUse.UNKNOWN:
+        return "—"
+    if credits.credits_can_pay is agent_accounts.ClaudeCreditsCanPay.NO:
+        return "on · cannot pay"
+    parts = ["on"]
+    if not isinstance(credits.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+        parts.append(f"${credits.balance_usd:,.2f} left")
+    if not isinstance(credits.spent_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+        spent = f"${credits.spent_usd:,.2f} spent"
+        if not isinstance(credits.limit_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+            spent += f" of ${credits.limit_usd:,.2f}"
+        parts.append(spent)
+    return " · ".join(parts)
 
 
 def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zone: tzinfo) -> str:
@@ -725,22 +734,32 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         empty_text = _empty_cell(empty, reading.zone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
-        credit_balance = row.credits
+        credit_sort = row.credits
         credit_use = row.use_credits
+        credit_title = ""
         if row.tool == "claude":
             claude_credits = row.claude_credits
             credit_use = isinstance(row.claude_credit_use, agent_accounts.CreditsOn)
-            credit_balance = (claude_credits.balance_usd if isinstance(claude_credits, agent_accounts.ClaudeCreditUsage)
-                              and not isinstance(claude_credits.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable)
-                              else accounts.StatusUnavailable())
+            credits = _claude_credit_cell(claude_credits)
+            credit_sort = accounts.StatusUnavailable()
+            if isinstance(claude_credits, agent_accounts.ClaudeCreditUsage):
+                amount = claude_credits.balance_usd
+                if isinstance(amount, agent_accounts.ClaudeCreditAmountUnavailable):
+                    amount = claude_credits.spent_usd
+                if not isinstance(amount, agent_accounts.ClaudeCreditAmountUnavailable):
+                    credit_sort = amount
+                if isinstance(row.read_at, datetime):
+                    credit_title = "Read " + row.read_at.astimezone(reading.zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
+        else:
+            credits = _spans(cells["credits"])
         account_values: SortValues = {
             "account": label.casefold(),
             "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
             "Fable left": fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
-            "credits": float("inf") if credit_balance == "unlimited" else
-            credit_balance if isinstance(credit_balance, (int, float)) else None,
+            "credits": float("inf") if credit_sort == "unlimited" else
+            credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
         }
         if row.tool == "claude":
@@ -756,11 +775,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         )
         enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
-        credits = _claude_credit_cell(row.claude_credits) if row.tool == "claude" else _spans(cells["credits"])
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
         account_end = (_cell(reset_text, "right")
-                       + _cell(reset_count_text, "right") + _cell(credits, "right")
+                       + _cell(reset_count_text, "right") + _cell(credits, "right", title=credit_title)
                        + _cell(enabled))
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]

@@ -123,6 +123,22 @@ class ClaudeProviderCreditUse(StrEnum):
     UNKNOWN = "unknown"
 
 
+class ClaudeCreditsCanPay(StrEnum):
+    """Whether Claude reports that credits can pay for usage."""
+
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def decode(cls, value: object) -> ClaudeCreditsCanPay:
+        if value is True or (isinstance(value, str) and value == cls.YES):
+            return cls.YES
+        if value is False or (isinstance(value, str) and value == cls.NO):
+            return cls.NO
+        return cls.UNKNOWN
+
+
 class ClaudeCreditAmountUnavailable(Enum):
     UNAVAILABLE = "unavailable"
 
@@ -138,6 +154,7 @@ class ClaudeCreditUsage:
     balance_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
     spent_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
     limit_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+    credits_can_pay: ClaudeCreditsCanPay = field(default=ClaudeCreditsCanPay.UNKNOWN, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -919,7 +936,8 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage | NoCl
         used = _claude_usd_minor(extra.get("used_credits"), extra_currency, places)
     if isinstance(limit, ClaudeCreditAmountUnavailable):
         limit = _claude_usd_minor(extra.get("monthly_limit"), extra_currency, places)
-    return ClaudeCreditUsage(provider_use, balance, used, limit)
+    return ClaudeCreditUsage(provider_use, balance, used, limit,
+                             credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
 
 
 def _checked_claude_usage_reset(value: object) -> datetime | None:
