@@ -57,6 +57,12 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
         + '# whole: 1..\ntop_runs=5\n')
 
 
+def boot_session(script: str) -> str:
+    """Return the root session that the boot script runs in the tool shell."""
+    words = shlex.split(script[script.index("nix --extra-experimental-features 'nix-command flakes' shell"):])
+    return words[words.index('-ec') + 1]
+
+
 @final
 class GuestTests(unittest.TestCase):
     @override
@@ -91,7 +97,7 @@ class GuestTests(unittest.TestCase):
         links: dict[str, str] = dict.fromkeys(('source', 'guest', 'log', 'result', 'ready-cold', 'ready-warm'), 'https://fixture.invalid/object')
         links['step'] = 'size'
         data = trial.user_data(links, 'f' * 40, 30, 30, 600)
-        return shlex.split(data[data.index('nix --extra-experimental-features'):])[-1]
+        return boot_session(data)
 
     def test_tests_use_an_unprivileged_user_after_root_setup(self) -> None:
         session = self.tool_session()
@@ -124,6 +130,12 @@ class GuestTests(unittest.TestCase):
             python.chmod(0o700)
             script = shlex.split(self.tool_session().rsplit('bash -c ', 1)[1])[0]
             script = script.replace('. /etc/profile', '. ' + shlex.quote(str(profile)))
+            # On the box the system profile holds the pinned tools. An empty folder stands for it here.
+            system_profile = root / 'system-profile'
+            system_profile.mkdir()
+            path_line = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+            self.assertIn(path_line, script)
+            script = script.replace(path_line, f'export PATH="{system_profile}:$tool_path:$PATH"')
             result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True,
                 timeout=TEST_HANG_GUARD_SECS,
                 env={**os.environ, 'HOME': str(root), 'PATH': str(root) + os.pathsep + os.environ['PATH'],
@@ -1020,10 +1032,13 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
             git.chmod(0o755)
         _ = (box / 'guest.py').write_text(gate_box.GUEST)
         trace = self.root / 'trace.jsonl'
+        # Each module run of a checkout reads the bytecode of the first run; only the first run compiles.
+        environment = {name: value for name, value in os.environ.items() if name != 'PYTHONDONTWRITEBYTECODE'}
         # The guest selects the candidate checkout after it clones the source.
         result = subprocess.run([sys.executable, '-E', str(box / 'guest.py')], capture_output=True, text=True,
             timeout=guest_deadline_s + guest_delivery_margin_s,
-            env={**os.environ, 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
+            env={**environment, 'PYTHONPYCACHEPREFIX': str(self.root / 'bytecode'),
+                 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
                  'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': str(box)})
         self.assertEqual(result.returncode, 0, result.stderr)
         if missing_package:

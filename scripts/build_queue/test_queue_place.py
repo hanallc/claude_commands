@@ -421,7 +421,7 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertFalse(place.exists())
 
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             fixture.configure(waiting_pass_seconds=1)
@@ -485,9 +485,12 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertEqual(sample.anon_bytes(builds), 8192 + step_anon)
 
     def test_fixture_removes_child_folders_after_exit_term_int_and_kill(self) -> None:
+        # A holder still alive at half the hang guard writes the stacks of all its threads to stderr.
         source = """
+import faulthandler
 from pathlib import Path
 import sys
+faulthandler.dump_traceback_later(float(sys.argv[2]))
 from scripts.build_queue.queue_place import queue_place
 with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     print(place.sidecar.parent, flush=True)
@@ -498,7 +501,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 caller = Path(directory)
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
                     with QueuePlaceFixture() as fixture:
-                        child = subprocess.Popen([sys.executable, "-c", source, str(fixture.root)],
+                        child = subprocess.Popen([sys.executable, "-c", source, str(fixture.root),
+                                                  str(TEST_HANG_GUARD_SECS / 2)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                         assert child.stdout is not None
                         self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -185,12 +186,14 @@ class TreeWatchTests(TreeWatchFixture):
         fault = self.root / "git-read-fault"
         observed = self.root / "git-read-failed"
         wrapper = self.root / "tools/git"
-        _ = wrapper.write_text(f"#!{sys.executable}\n" +
-            "import os, sys\nfrom pathlib import Path\n" +
-            f"fault = Path({str(fault)!r})\nobserved = Path({str(observed)!r})\n" +
-            "if 'ls-tree' in sys.argv and fault.exists():\n" +
-            "    observed.touch()\n    raise SystemExit(128)\n" +
-            f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n")
+        # A shell wrapper avoids one Python start for each Git call.
+        _ = wrapper.write_text("#!/bin/sh\n" +
+            f"if [ -e {shlex.quote(str(fault))} ]; then\n" +
+            "  for argument in \"$@\"; do\n" +
+            "    if [ \"$argument\" = ls-tree ]; then\n" +
+            f"      : > {shlex.quote(str(observed))}\n      exit 128\n" +
+            "    fi\n  done\nfi\n" +
+            f"exec {shlex.quote(git)} \"$@\"\n")
         wrapper.chmod(0o755)
         # Workspace mode used to turn a failed ls-tree into an empty key.
         process, fired, before = self.start_watcher(os.getpid(), "--workspace")

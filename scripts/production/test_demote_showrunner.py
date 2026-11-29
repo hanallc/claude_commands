@@ -78,6 +78,8 @@ class DemoteShowrunnerTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
         }, clear=True)))

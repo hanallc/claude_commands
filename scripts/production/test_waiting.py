@@ -47,6 +47,7 @@ from scripts.production.fake_showrunner import write_timer
 from scripts.production import update_registration
 from scripts.production import waiting
 from scripts.production.cli_fixture import invoke_cli, production_paths
+from scripts.herdr import fake_herdr, herdr
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production import fake_unit_host
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -121,6 +122,24 @@ class LiteralScratchCommandTests(unittest.TestCase):
         for command in shell:
             with self.subTest(command=command):
                 self.assertFalse(waiting.command_words_need_no_shell_processing(command))
+
+
+REAL_HERDR_RUN_PROGRAM = herdr.run_program
+
+
+def in_process_fake_herdr(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOUT_SECONDS, *,
+                          environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the fake Herdr in this process; keep herdr's real environment filter and reply handling."""
+    if Path(argv[0]) != Path(os.environ["HERDR_BIN"]):
+        return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
+
+    def execute(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        arguments = command[1:]
+        return invoke_cli(fake_herdr, lambda: fake_herdr.main(arguments), arguments,
+                          cast(dict[str, str], options["env"]), Path.cwd())
+
+    with mock.patch.object(subprocess, "run", execute):
+        return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
 
 
 @final
@@ -227,6 +246,7 @@ class WaitingTests(unittest.TestCase):
             "FAKE_HERDR_LOG": str(self.root / "herdr.jsonl"),
             "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json"),
             "SHOWRUNNERS_CONFIG": str(self.root / "showrunners.json")}))
+        _ = self.enterContext(mock.patch.object(herdr, "run_program", in_process_fake_herdr))
         self.host_pids = {}
         fake_unit_host.write(os.environ, [
             labeled_host(unit, f"w{index}:p1", unit, production_name="showrunner-example")

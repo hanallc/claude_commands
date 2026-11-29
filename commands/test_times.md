@@ -39,6 +39,9 @@ The recorder retains failures, retries, SLOW results and tests above `nextest_sl
 Run `python3 ~/.claude/scripts/test_times/module_cost.py --tree <path> <folder>/<file> [<folder>/<file> ...]` for module costs.
 It reports CPU seconds, process starts, successful execs, wall seconds and test status.
 It runs each module once for time and once under `strace` for counts.
+First it compiles the tree's scripts/ once into the `__pycache__` folders beside the sources, as the gate does.
+Test processes read that bytecode and the compiled standard library, and write none.
+Use `--no-bytecode` to measure as the gate did before 2026-11-28: each process compiles each import that has no bytecode in the tree.
 
 Use `--tests N` to show the N tests or fixtures with the most CPU in each module.
 These rows come from the time run.

@@ -1065,7 +1065,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     cloud_slots = saved.cloud_slots
     cloud_used = cloud_waiting = 0
     cloud_origin_missing = False
-    if isinstance(reading, wire.CloudQueueRead) and reading.cloud:
+    if isinstance(reading, wire.CloudQueueRead):
         cloud_slots = reading.cloud_slots
         for cloud in reading.cloud:
             if isinstance(cloud.wait, wire.CloudSlotWait):
@@ -1088,6 +1088,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             if label:
                 cell.other.append(label)
             cell.note = PAGE_WORDS["uses_cloud"]
+        # The service count also holds runs on a scaler target, which have no cloud row.
+        cloud_used = max(cloud_used, reading.cloud_slots_used)
 
     # Every Hana target uses the same AWS lifecycle controller.
     hana = () if isinstance(saved.hana, ReadingState) else tuple(dict.fromkeys(saved.hana))

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import subprocess
 import sys
 import time
 from typing import TypeGuard, TypedDict, cast
@@ -18,7 +19,8 @@ from scripts.lib import atomic_file, process_start
 
 
 PROC = Path("/proc")
-CGROUP_ROOT = Path("/sys/fs/cgroup")
+SYSTEM_CGROUP_ROOT = Path("/sys/fs/cgroup")
+CGROUP_ROOT = SYSTEM_CGROUP_ROOT
 
 
 @dataclass(frozen=True)
@@ -339,6 +341,31 @@ def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> 
             raise SliceStopFailed(f"cgroup.kill failed: {error}") from error
         if not _slice_ends_on(run_slice, events, time.monotonic() + kill_grace):
             raise SliceStopFailed("the slice remains populated after KILL")
+
+
+def release_slice(run_slice: RunSliceIdentity) -> None:
+    """Stop the unit of an empty run slice, so that systemd removes it.
+
+    systemd keeps an implicit slice unit active after its last scope ends.
+    On 2026-11-29 natedev held 4862 empty run slices.
+    A slice that still holds a process keeps its unit.
+    """
+    if sys.platform != "linux" or os.stat(SYSTEM_CGROUP_ROOT).st_dev != run_slice["device"]:
+        # systemd has a unit only for a slice in the system cgroup tree.
+        return
+    try:
+        with _slice_events(run_slice) as (_, events):
+            if not _slice_is_empty(run_slice, events):
+                return
+    except _SliceRemoved:
+        return
+    try:
+        stopped = subprocess.run(["systemctl", "--user", "--no-block", "stop", "--", run_slice["unit"]],
+                                 capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise SliceStopFailed(f"cannot stop the slice unit: {error}") from error
+    if stopped.returncode != 0:
+        raise SliceStopFailed(f"systemctl stop exited {stopped.returncode}: {stopped.stderr.strip()}")
 
 
 def stop_group(leader: ProcessLifetime, number: int) -> None:

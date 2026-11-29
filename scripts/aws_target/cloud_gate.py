@@ -28,13 +28,14 @@ import time
 from typing import BinaryIO, Literal, cast, final
 from uuid import uuid4
 
-from scripts.aws_target import admin_secrets, gate_box, gate_source, key_refusal, ledger, run_cost, s3_presign
+from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, fetch_account_charges
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
-from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile, queue_place, snapshot_codec
+from scripts.build_queue import (admission_client, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile,
+    queue_place, remote_use, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
 from scripts.lib import cancellation, git_index
@@ -69,12 +70,12 @@ UNASSIGNED_CLOUD_GATE = UnassignedCloudGate()
 @dataclass(frozen=True)
 class AssignedCloudGate:
     """The queue has granted this gate a cloud slot."""
-    binding: ledger.GateDispatchBinding
+    binding: gate_dispatch.GateDispatchBinding
     holder: placement.ClaimHolderIdentity
 
     @property
-    def journal(self) -> ledger.GateDispatchJournal:
-        return ledger.GateDispatchJournal(self.binding.journal)
+    def journal(self) -> gate_dispatch.GateDispatchJournal:
+        return gate_dispatch.GateDispatchJournal(self.binding.journal)
 
 
 @dataclass
@@ -384,6 +385,14 @@ def log_cloud_progress(text: str, size_vcpus: int, updated_at: float) -> cloud_p
     return cloud_progress.CloudProgress(state, size_vcpus, len(failed), updated_at, stage=stage)
 
 
+def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported]:
+    """Read the newest box memory use in bytes and the gate pid on the box from the pushed log."""
+    used: list[str] = re.findall(r' cpu_busy_percent=\S+ memory_used_bytes=(\d+)$', text, re.MULTILINE)
+    pid: list[str] = re.findall(r'^gate_pid=(\d+)$', text, re.MULTILINE)
+    return (int(used[-1]) if used else remote_use.UnknownUse(),
+            int(pid[-1]) if pid else remote_use.PidNotReported())
+
+
 @dataclass(frozen=True)
 class GateTermination:
     attempt: str
@@ -588,7 +597,7 @@ class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
     def __init__(self, api: AwsCli, book: ledger.CostLedger, settings_path: Path, sidecar: Path, *,
                  clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep,
-                 dispatch: ledger.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> None:
+                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> None:
         self.api = api
         self.box_region = api.region
         self.box_zone: str = ''
@@ -614,6 +623,16 @@ class GateWorker:
             progress_profile.publish_counter(self.sidecar, counter)
         cloud_progress.publish(self.sidecar, replace(log_cloud_progress(text, self.size_vcpus, self.clock()),
             region=self.box_region, zone=self.box_zone))
+        self.publish_use(text)
+
+    def publish_use(self, log: str = '') -> None:
+        """Give the Builds page row the box vCPU count, memory use, gate pid and AWS region, as a natedev row has its own.
+
+        The memory use and the pid come from the pushed box log; before the first push they are unknown.
+        """
+        vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
+        used, pid = log_box_use(log)
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())
@@ -907,7 +926,7 @@ class GateWorker:
         switch = aws_switch(settings())
         if not isinstance(switch, AwsOn):
             return CloudDeclined(cloud_gate_off_reason(switch))
-        if isinstance(self.dispatch, ledger.GateDispatchRecord):
+        if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord):
             from scripts.build_targets.gate_targets import configured_scaler_gate
 
             binding = self.dispatch.binding
@@ -1071,6 +1090,7 @@ class GateWorker:
                         if retry == 0:
                             cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
                                 'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
+                            self.publish_use()
                         with self._launch_access(request, deployment):
                             permission = self.launch_switch(request)
                             if isinstance(permission, CloudDeclined):
@@ -1184,7 +1204,7 @@ class GateWorker:
         interruption_confirmed = False
         result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED
         try:
-            if isinstance(self.dispatch, ledger.GateDispatchRecord) and not (folder / 'launch.json').exists():
+            if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord) and not (folder / 'launch.json').exists():
                 switch = self.launch_switch(request)
                 if isinstance(switch, CloudDeclined):
                     return {'status': 'fallback', 'reason': switch.reason}
@@ -1195,7 +1215,7 @@ class GateWorker:
             if previous is not None and isinstance(previous.state, (ledger.GateAbsent, ledger.GateTerminated)):
                 return {'status': 'fallback', 'reason': 'The saved attempt has ended'}
             claim = request.get('placement_claim')
-            if isinstance(self.dispatch, ledger.GateDispatchRecord) and claim != self.dispatch.binding.claim.claim_id:
+            if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord) and claim != self.dispatch.binding.claim.claim_id:
                 return {'status': 'fallback', 'reason': 'The worker request names a different placement claim'}
             if claim is not None and previous is not None and previous.placement_claim != claim:
                 return {'status': 'fallback', 'reason': 'The worker has no matching placement booking'}
@@ -1230,6 +1250,7 @@ class GateWorker:
                 self.size_vcpus = int(ledger.text(arguments, 'InstanceType').split('.')[1].removesuffix('xlarge')) * 4
                 cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
                     stage='launch', region=self.box_region, zone=self.box_zone))
+                self.publish_use()
                 limit = float(str(read(folder / 'launch.json').get('gate_time_limit_s', 0)))
                 if not limit and request.get('task') != 'paired':
                     print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
@@ -1622,6 +1643,20 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
     return sorted(modules, key=lambda name: Path(name).parts)
 
 
+def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
+    """Give the Builds page row a module count from the start, as a natedev run has.
+
+    A retry keeps the count that the earlier box published. A failed write does not stop the run.
+    """
+    modules = request.get('modules')
+    if not isinstance(modules, list) or not modules or not isinstance(progress_profile.read_counter(sidecar), progress_profile.NoCounter):
+        return
+    try:
+        progress_profile.publish_counter(sidecar, progress_profile.ProgressCounter('modules', 0, len(cast(list[str], modules))))
+    except OSError as error:
+        print('Cloud gate module count was not written: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
+
+
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
                     selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
@@ -1728,10 +1763,10 @@ def reconcile_expired(episode: str, attempt: int) -> None:
         print(f'The cloud gate reconcile did not start: {detail}', file=sys.stderr, flush=True)
 
 
-def reconcile_dispatch(binding: ledger.GateDispatchBinding) -> None:
+def reconcile_dispatch(binding: gate_dispatch.GateDispatchBinding) -> None:
     """Start reconciliation for expired bookings in the queue's journal."""
     try:
-        record = ledger.GateDispatchJournal(binding.journal).read()
+        record = gate_dispatch.GateDispatchJournal(binding.journal).read()
         if record.binding != binding or record.state != 'prelaunch':
             return
         attempts = {folder.name for folder in record.folders}
@@ -1859,9 +1894,9 @@ def cloud_attempt_slot(repo: Path, sidecar: Path, attempt: CloudAttempt,
     return cloud_reservation(repo, sidecar, attempt.mode, gate_job=gate_job)
 
 
-def reconcile_previous_dispatch(binding: ledger.GateDispatchBinding, service: Callable[[Sequence[str]], int]) -> bool:
+def reconcile_previous_dispatch(binding: gate_dispatch.GateDispatchBinding, service: Callable[[Sequence[str]], int]) -> bool:
     """Use the saved journal to reconcile an ended caller's bookings."""
-    journal = ledger.GateDispatchJournal(binding.journal)
+    journal = gate_dispatch.GateDispatchJournal(binding.journal)
     record = journal.read()
     if record.binding != binding:
         raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
@@ -1898,7 +1933,7 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
         if access is LockResult.BUSY:
             return False
         try:
-            prior = ledger.GateDispatchBinding.read(path)
+            prior = gate_dispatch.GateDispatchBinding.read(path)
         except FileNotFoundError:
             pass
         else:
@@ -2062,6 +2097,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['retry_launch'] = retry_launch
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
+                    publish_first_counter(reservation.sidecar, request)
                     save(folder / 'request.json', request)
                     save(saved_deployment, attempt_deployment)
                     if isinstance(dispatch, AssignedCloudGate):
@@ -2212,7 +2248,7 @@ def main() -> int:
     if sidecar is None and not reconcile:
         parser.error('--worker and --cleanup require --sidecar')
 
-    def gate_worker(dispatch: ledger.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> GateWorker:
+    def gate_worker(dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> GateWorker:
         configuration = conf.read(settings_path)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'), settings().number('api_timeout_s'))
         # The reconcile step publishes no progress, so it has no sidecar.
@@ -2230,7 +2266,7 @@ def main() -> int:
         journal_path = cast(Path | None, args.placement_journal)
         if journal_path is None:
             return execute_gate_worker(folder, gate_worker)
-        journal = ledger.GateDispatchJournal(journal_path)
+        journal = gate_dispatch.GateDispatchJournal(journal_path)
         with journal.lock():
             dispatch = journal.read()
             if (dispatch.state != "prelaunch" or folder not in dispatch.folders
@@ -2263,7 +2299,7 @@ def begin_assigned_gate(assignment: placement.PlacementAssignment) -> AssignedCl
     if not sidecar:
         raise gate.AwsGateTookNoRun('The AWS gate placement has no sidecar')
     try:
-        binding = ledger.GateDispatchBinding.read(ledger.gate_dispatch_binding_path(Path(sidecar)))
+        binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(Path(sidecar)))
         if binding.claim != placement.assigned_claim_reference(assignment):
             raise ValueError('The AWS binding names a different claim')
         dispatch = AssignedCloudGate(binding, holder)
