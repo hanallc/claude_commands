@@ -2261,6 +2261,20 @@ window.fetch = (path, options) => {
         with self.assertRaises(record_store.SubmissionError):
             new_item_dialog.require_reply_token(restored, "b" * 43)
 
+    def test_a_submission_without_a_token_field_reads_and_matches_no_token(self) -> None:
+        details = new_item_dialog.ReviewSubmission("fixture", "b" * 64, new_item_dialog.NoEvidence(), (),
+                                                  reply_tokens.digest("a" * 43))
+        fields = new_item_dialog.stored_submission(details)
+        del fields["reply_token_sha256"]
+        restored = new_item_dialog.read_submission(fields)
+        self.assertEqual(restored.request_id, "fixture")
+        self.assertFalse(reply_tokens.matches_reference(restored.reply_token_sha256, "a" * 43))
+        with self.assertRaises(record_store.SubmissionError):
+            new_item_dialog.require_reply_token(restored, "a" * 43)
+        fields["reply_token_sha256"] = "not a hash"
+        with self.assertRaisesRegex(record_store.SubmissionError, "Invalid reply token hash"):
+            _ = new_item_dialog.read_submission(fields)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_token_refresh_clears_a_retired_recipient(self) -> None:
         fixture = self.check_recipient_draft("refresh")
