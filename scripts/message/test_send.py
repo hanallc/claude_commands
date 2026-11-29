@@ -8759,12 +8759,14 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_send_config(self.root / "config/send.conf", "")
         binaries = self.root / "bin"
         binaries.mkdir()
-        # The process table is empty; on macOS, sessions.process_start reads the real start through lstart.
-        live_ps = shutil.which("ps")
-        assert live_ps is not None
+        # The fake ps prints an empty process table.
+        # On macOS, the start of one process comes from /bin/ps, because process_start reads it with ps.
         ps = binaries / "ps"
         _ = ps.write_text("\n".join((
-            "#!/bin/sh", f'case " $* " in *" lstart= "*) exec {shlex.quote(live_ps)} "$@";; esac', "exit 0", "")))
+            "#!/bin/sh",
+            *(('[ "$#:$1 $3 $4 $5 $6" = "6:-p -o lstart= -o stat=" ] && exec /bin/ps "$@"',
+               '[ "$#:$1 $2 $3" = "4:-o lstart= -p" ] && exec /bin/ps "$@"') if sys.platform == "darwin" else ()),
+            "exit 0", "")))
         ps.chmod(0o755)
         for command in ("ssh", "codex", "claude"):
             blocked = binaries / command
