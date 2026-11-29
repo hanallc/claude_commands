@@ -48,6 +48,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.production import showrunners, staff, session_staff
 from scripts.production import unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
+from scripts.production.stall_watch_config import watch_config as watch_config
 from scripts.whoami import account, usage_store
 
 from scripts.hooks import context_usage  # noqa: E402
@@ -651,18 +652,6 @@ def watched_staff_unit(production_name: str, unit: str, row: staff.StaffRow) -> 
 
 def prompt_alert_seconds() -> float:
     return tunables.read("production").number("prompt_alert_seconds")
-
-
-def watch_config(*, status_defaults: bool = False) -> dict[str, str]:
-    """Read the current watch settings and recover missing status patterns when requested."""
-    settings = tunables.read("stall_watch")
-    fields = settings.values()
-    if status_defaults:
-        for key in ("paused_status_pattern", "external_wait_pattern", "external_owner_pattern",
-                    "holding_party_pattern", "login_limit_pattern"):
-            if key not in fields:
-                fields[key] = settings.text(key)
-    return fields
 
 
 def name_spans(text: str, name: str) -> list[tuple[int, int]]:

@@ -1,7 +1,7 @@
 """Run the remote copy commands against private local hosts."""
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from importlib import import_module
 import os
@@ -16,10 +16,13 @@ from types import SimpleNamespace
 from typing import cast, final
 from unittest import mock
 
+from scripts.copies import copies
+from scripts.lib import process_group
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lib.test_hang_guard import FixtureHang, LauncherHangGuard
 from scripts.mac_test import floor_claims
 
 
@@ -104,6 +107,67 @@ def warm_claim_servers() -> Generator[None]:
         yield
 
 
+@final
+class _ProcListing:
+    """Give the /proc scan only the listed processes, in the form of os.scandir."""
+
+    def __init__(self, entries: list[os.DirEntry[str]]) -> None:
+        self._entries = iter(entries)
+
+    def __enter__(self) -> Iterator[os.DirEntry[str]]:
+        return self._entries
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+
+@final
+class _OwnProcOs:
+    """Read each os name at call time, so a test patch of os still reaches tmp_sweep."""
+
+    def __init__(self, scandir: Callable[[str], _ProcListing | Iterator[os.DirEntry[str]]]) -> None:
+        self.scandir = scandir
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(os, name))
+
+
+def _cgroup_folder() -> Path:
+    """Return the cgroup v2 folder of this process, or fail the fixture."""
+    for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines():
+        hierarchy, _, path = line.partition("::")
+        if hierarchy == "0":
+            return Path("/sys/fs/cgroup") / path.lstrip("/")
+    raise RuntimeError("own_cgroup_process_scan: /proc/self/cgroup has no cgroup v2 line")
+
+
+@contextmanager
+def own_cgroup_process_scan() -> Generator[None]:
+    """Let a mirror process scan read only the processes of this test's cgroup tree.
+
+    The private mirrors are under the test root, so only test processes can use them.
+    Each start, fork and session of a test stays in its cgroup tree.
+    The real tmp_sweep scan reads each listed process; it does not read the rest of the machine.
+    """
+    if sys.platform != "linux":
+        yield
+        return
+    from scripts.lint import tmp_sweep
+
+    folder = _cgroup_folder()
+    scandir = os.scandir
+
+    def listing(path: str) -> _ProcListing | Iterator[os.DirEntry[str]]:
+        if path != "/proc":
+            return scandir(path)
+        members = {pid for procs in folder.rglob("cgroup.procs") for pid in procs.read_text(encoding="ascii").split()}
+        with scandir(path) as entries:
+            return _ProcListing([entry for entry in entries if not entry.name.isdigit() or entry.name in members])
+
+    with mock.patch.object(tmp_sweep, "os", _OwnProcOs(listing)):
+        yield
+
+
 @contextmanager
 def local_remote_transport(root: Path) -> Generator[None]:
     repository = Path(__file__).resolve().parents[2]
@@ -126,4 +190,24 @@ os.execve('/bin/bash', ['bash', '-c', sys.argv[-1]], environment)
         "MAC_TEST_STATE_DIR": str(root / "local-claims"),
         "REMOTE_CLAIM_STATE": str(root / "remote-claims"),
     }):
+        yield
+
+
+@contextmanager
+def local_mirror_removal_transport(root: Path) -> Generator[None]:
+    """Wait for the fixture's mirror removal command to exit."""
+    run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+    def run_local(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if not command or command[0] != "ssh" or shlex.split(command[-1])[2:3] != ["mirror-remove"]:
+            return run(command, **options)
+        guard = LauncherHangGuard("local mirror removal")
+        try:
+            return process_group.run_process_group(command, timeout=guard.remaining())
+        except subprocess.TimeoutExpired as error:
+            raise FixtureHang(f"{guard.name}: command did not exit within {error.timeout:g} seconds") from error
+
+    transport = SimpleNamespace(**vars(subprocess))
+    transport.run = run_local
+    with local_remote_transport(root), mock.patch.object(copies, "subprocess", transport):
         yield

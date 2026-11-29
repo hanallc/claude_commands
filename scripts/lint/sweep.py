@@ -57,6 +57,7 @@ from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, removal_guard
+from scripts.lib.display_text import display_field
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
 from scripts.lib.cargo_target_config import (
     NoCargoManifest,
@@ -2286,7 +2287,10 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
         elif not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
-        print(f"kept {checked.path}: {removal_guard.single_line(error)}")
+        if isinstance(lease, LeasedCargoGroup):
+            print(display_field(f"{error} (kept {checked.path})"))
+        else:
+            print(f"kept {checked.path}: {removal_guard.single_line(error)}")
         failures = 1
     return ConfirmedDeletion(freed, failures, removed, device_bytes)
 
@@ -4391,9 +4395,34 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
     return outputs
 
 
+class MacOutputDirectories:
+    """Open each directory below one Mac root once, for every entry that one removal checks."""
+
+    def __init__(self, root: Path, opened: ExitStack) -> None:
+        self.root: Path = root
+        self.opened: ExitStack = opened
+        self.descriptors: dict[tuple[str, ...], int] = {}
+
+    def open(self, components: tuple[str, ...]) -> int:
+        """Give the descriptor of the root, or of the directory these components name below it."""
+        if (descriptor := self.descriptors.get(components)) is not None:
+            return descriptor
+        if components:
+            descriptor = os.open(components[-1], removal_guard.DIRECTORY_FLAGS, dir_fd=self.open(components[:-1]))
+        else:
+            descriptor = os.open(self.root, removal_guard.DIRECTORY_FLAGS)
+        _ = self.opened.callback(os.close, descriptor)
+        self.descriptors[components] = descriptor
+        return descriptor
+
+
 @contextmanager
-def check_mac_output_entry(output: MacBuildOutput, path: Path) -> Generator[removal_guard.CheckedEntry]:
-    """Pin the approved root and each directory to the selected output entry."""
+def check_mac_output_entry(output: MacBuildOutput, path: Path, directories: MacOutputDirectories | None = None,
+                           ) -> Generator[removal_guard.CheckedEntry]:
+    """Pin the approved root and each directory to the selected output entry.
+
+    Shared directories open each directory once, so a large group stays under the Mac limit of 256 open files.
+    """
     home = Path.home().resolve(strict=True)
     root = output.root
     if (not path.is_relative_to(output.path) or not output.path.is_relative_to(root)
@@ -4406,16 +4435,15 @@ def check_mac_output_entry(output: MacBuildOutput, path: Path) -> Generator[remo
         raise removal_guard.ChangedEntry("the output belongs to a source folder")
     components = path.relative_to(root).parts
     with ExitStack() as opened:
-        parent = os.open(root, removal_guard.DIRECTORY_FLAGS)
-        _ = opened.callback(os.close, parent)
+        directories = directories or MacOutputDirectories(root, opened)
+        parent = directories.open(())
         root_identity = removal_guard.identity(os.fstat(parent))
         if root_identity[0] != home.stat().st_dev:
             raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(root))
         mount = removal_guard.mount_id(parent)
         ancestors: list[tuple[int, str, removal_guard.Identity]] = []
-        for component in components[:-1]:
-            child = os.open(component, removal_guard.DIRECTORY_FLAGS, dir_fd=parent)
-            _ = opened.callback(os.close, child)
+        for depth, component in enumerate(components[:-1], start=1):
+            child = directories.open(components[:depth])
             identity = removal_guard.identity(os.fstat(child))
             if identity[0] != root_identity[0] or removal_guard.mount_id(child) != mount:
                 raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
@@ -4535,10 +4563,11 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
     """Verify every entry in the group before the shared guard removes any entry."""
     removed = freed = failures = 0
     with ExitStack() as opened:
-        target = opened.enter_context(check_mac_output_entry(output, output.path))
+        directories = MacOutputDirectories(output.root, opened)
+        target = opened.enter_context(check_mac_output_entry(output, output.path, directories))
         if removal_guard.identity(target.info) != observed.identity:
             raise removal_guard.ChangedEntry("the target changed after the scan")
-        checked = [opened.enter_context(check_mac_output_entry(output, path)) for path in paths]
+        checked = [opened.enter_context(check_mac_output_entry(output, path, directories)) for path in paths]
         for entry in checked:
             _ = removal_guard.fingerprint(entry.path, entry)
         target.recheck()
@@ -4624,7 +4653,8 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
             continue
         result = remove_group(output, outputs[output], group, paths)
         if result is MacOutputRemoval.REPOSITORY_BUSY:
-            break
+            print(display_field(f"{result.value} (kept {output.path})"))
+            return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
         if isinstance(result, MacOutputRemoval):
             continue
         freed += result.bytes
@@ -4633,7 +4663,7 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
         if result.failures:
             break
         left -= freed_by(group, scans[output], remaining[output]).bytes
-    if left > budget and not reached_floor:
+    if left > budget and not reached_floor and not failures:
         print(f"lint sweep: over budget: {left} bytes, budget {budget} bytes")
     return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
 
@@ -4649,19 +4679,28 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
             return 0
         marker = checkout / floor_claims.MIRROR_MARK
         if not marker.is_file() or marker.is_symlink():
+            print(display_field(f"missing or invalid mirror mark (kept {target})"))
             return 1
-        with build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE):
+        with ExitStack() as mirror_lease:
+            try:
+                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE))
+            except BlockingIOError:
+                print(display_field(f"repository lease is busy (kept {target})"))
+                return 1
             output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
             outputs = {output: observe_mac_output(output)}
             with mac_output_locks(outputs) as locks:
                 if isinstance(locks, MacOutputRemoval):
-                    print(f"kept {target}: output locks are busy")
+                    print(display_field(f"output locks are busy (kept {target})"))
                     return 1
                 result = trim_mac_outputs(outputs, budget, recent_minutes, lint_settings=lint_settings,
                                           stop=lambda: False)
         return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
-    except (OSError, ValueError, conf.Unusable, removal_guard.Refused) as error:
-        print(f"kept {target}: {removal_guard.single_line(error)}")
+    except conf.Unusable as error:
+        print(display_field(f"cannot read Mac trim settings: {error} (kept {target})"))
+        return 1
+    except (OSError, ValueError, removal_guard.Refused) as error:
+        print(display_field(f"{error} (kept {target})"))
         return 1
 
 

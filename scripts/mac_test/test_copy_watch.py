@@ -34,10 +34,11 @@ from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
 from scripts.build_queue import admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue.test_placement import placement_request
+from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_environment
 
 
 SCRIPT = Path(__file__).with_name("copy_watch.py")
@@ -433,7 +434,8 @@ class CopyWatchProcessTests(unittest.TestCase):
             "worktree": str(self.repository),
             "since": datetime.now(timezone.utc).isoformat(),
         }
-        self.environment = {
+        # The startup hook gives the watcher, step and runner starts the dataclass code cache, as scripts/lib/py does.
+        self.environment = startup_environment({
             **os.environ,
             "TEST_ROOT": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.state),
@@ -444,7 +446,7 @@ class CopyWatchProcessTests(unittest.TestCase):
             "TEST_HANG_GUARD_SECS": str(test_hang_guard.TEST_HANG_GUARD_SECS),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "TEST_REAL_RECORD": str(SCRIPT.parents[1] / "buildlog/record.py"),
-        }
+        })
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
 

@@ -42,6 +42,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -54,6 +55,12 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
     _ = write_config_fixture(root / 'test_times.conf',
         f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\ntop_runs=5\n'
         + 'module_cost.max_output_replay_bytes=1048576\n')
+
+
+def boot_session(script: str) -> str:
+    """Return the root session that the boot script runs in the tool shell."""
+    words = shlex.split(script[script.index("nix --extra-experimental-features 'nix-command flakes' shell"):])
+    return words[words.index('-ec') + 1]
 
 
 @final
@@ -90,7 +97,7 @@ class GuestTests(unittest.TestCase):
         links: dict[str, str] = dict.fromkeys(('source', 'guest', 'log', 'result', 'ready-cold', 'ready-warm'), 'https://fixture.invalid/object')
         links['step'] = 'size'
         data = trial.user_data(links, 'f' * 40, 30, 30, 600)
-        return shlex.split(data[data.index('nix --extra-experimental-features'):])[-1]
+        return boot_session(data)
 
     def test_tests_use_an_unprivileged_user_after_root_setup(self) -> None:
         session = self.tool_session()
@@ -123,6 +130,12 @@ class GuestTests(unittest.TestCase):
             python.chmod(0o700)
             script = shlex.split(self.tool_session().rsplit('bash -c ', 1)[1])[0]
             script = script.replace('. /etc/profile', '. ' + shlex.quote(str(profile)))
+            # On the box the system profile holds the pinned tools. An empty folder stands for it here.
+            system_profile = root / 'system-profile'
+            system_profile.mkdir()
+            path_line = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+            self.assertIn(path_line, script)
+            script = script.replace(path_line, f'export PATH="{system_profile}:$tool_path:$PATH"')
             result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True,
                 timeout=TEST_HANG_GUARD_SECS,
                 env={**os.environ, 'HOME': str(root), 'PATH': str(root) + os.pathsep + os.environ['PATH'],
@@ -853,7 +866,8 @@ else:
             reply = subprocess.run([sys.executable, '-c', script, str(self.repo), self.base, self.changed,
                                     str(self.state), str(self.settings), str(pids), str(int(interrupt))],
                                    capture_output=True, text=True,
-                                   env={**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH']},
+                                   # The startup hook gives the child the dataclass code cache, as scripts/lib/py does.
+                                   env=startup_environment({**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH']}),
                                    timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(reply.returncode, 0, reply.stderr)
             if not interrupt:
@@ -1019,10 +1033,13 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
             git.chmod(0o755)
         _ = (box / 'guest.py').write_text(gate_box.GUEST)
         trace = self.root / 'trace.jsonl'
+        # Each module run of a checkout reads the bytecode of the first run; only the first run compiles.
+        environment = {name: value for name, value in os.environ.items() if name != 'PYTHONDONTWRITEBYTECODE'}
         # The guest selects the candidate checkout after it clones the source.
         result = subprocess.run([sys.executable, '-E', str(box / 'guest.py')], capture_output=True, text=True,
             timeout=guest_deadline_s + guest_delivery_margin_s,
-            env={**os.environ, 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
+            env={**environment, 'PYTHONPYCACHEPREFIX': str(self.root / 'bytecode'),
+                 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
                  'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': str(box)})
         self.assertEqual(result.returncode, 0, result.stderr)
         if missing_package:
@@ -1371,6 +1388,7 @@ with mock.patch.object(aws_trial.subprocess, 'call', side_effect=lambda command:
     stop.assert_called_once_with(['systemctl', '--user', 'stop', 'fixture-unit'], check=False)
 '''
             reply = subprocess.run([sys.executable, '-c', script, str(number)], capture_output=True, text=True,
+                                   env=startup_environment(),
                                    timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(reply.returncode, 0, reply.stderr)
 

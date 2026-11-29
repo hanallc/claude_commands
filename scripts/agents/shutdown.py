@@ -24,7 +24,7 @@ def _usage() -> str:
   agents resume NAME [--retired] [--why TEXT] [--to ACCOUNT]
   agents resume PRODUCER --resend-opening-prompt
   agents resume --production SHOWRUNNER
-  agents clone NAME --as NEW
+  agents clone NAME NEW_NAME
   agents retire NAME [--to PRODUCER]
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]
@@ -67,7 +67,7 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, session_move, unit_runs, build_folders, waiting_rows
+from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import sessions, session_send, send_budget, send_result
@@ -765,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = command.add_argument("--account", dest="account")
     command = commands.add_parser("clone")
     _ = command.add_argument("session", metavar="NAME")
-    _ = command.add_argument("--as", dest="new", required=True, metavar="NEW")
+    _ = command.add_argument("new", metavar="NEW_NAME")
     command = commands.add_parser("remove-stray")
     _ = command.add_argument("producer", metavar="NAME")
     _ = command.add_argument("session", metavar="SESSION")
@@ -2349,6 +2349,9 @@ def _rename_move_doc(request: RenamePlan, move: DocBranchMove) -> bool:
         if move.tracked:
             _ = unit_move.git(move.checkout, "mv", "--", source, destination)
         else:
+            # The session move module loads the disk page; load it only for an untracked rename.
+            from scripts.lib import session_move
+
             with ExitStack() as folders:
                 source_fd = os.open(move.source.parent, session_move.DIRECTORY_OPEN)
                 _ = folders.callback(os.close, source_fd)

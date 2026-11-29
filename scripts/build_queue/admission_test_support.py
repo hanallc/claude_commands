@@ -1180,7 +1180,7 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
         block = mac_test.blocking_claim_block(paths, key.session)
         if not isinstance(block, mac_test.NoMacBlock):
             eligibility = placement.TemporaryExclusion("blocked")
-        scope = claim_state.target_claim_scope(paths, key.repository)
+        scope = claim_state.target_claim_scope(paths, key.repository) if claims else None
     generation = ""
     controller = paths.directory / "controller.json"
     if controller.exists():

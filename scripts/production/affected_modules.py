@@ -4,18 +4,21 @@ No source is imported or evaluated. Callers own certification and execution.
 """
 from __future__ import annotations
 
-import ast
 from collections import defaultdict
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 import fcntl
 from functools import cache
 from hashlib import sha256
+from heapq import heapreplace
 from importlib.metadata import packages_distributions
 from io import BytesIO
 from itertools import chain
+from multiprocessing import get_context
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
 from pathlib import Path, PurePosixPath
 import json
 import os
@@ -29,7 +32,7 @@ import tempfile
 from time import monotonic
 from typing import cast
 
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -37,6 +40,12 @@ from scripts.test_times.gate_record import (
     RecursiveDirectory, WholeRepository, module_read_record,
 )
 from scripts.production.gate_modules import is_test_module
+from scripts.production.source_facts import (
+    AbsolutePathRoot, ExtractionResult, ImportedRoot, IndexedSource, InvalidPython,
+    OutsideRepository, ParameterRoot, RepositoryScan, ScanCall, ScanPath, ScanPattern,
+    ScanScope, SourceBindings, SourceFacts, SourceFileRoot, SourceGraph, UnrootedPath,
+    ValidPython, extract_facts, extract_slice, path_tokens,
+)
 from scripts.style.git_process import GitBlob, parse_status_z, parse_tree_listing, read_batch_blob
 
 
@@ -121,348 +130,6 @@ def git_output(repo: Path, *arguments: str) -> str:
 CACHE_FORMAT_VERSION = 4
 EXTRACTOR_VERSION = 11
 FACT_CACHE_NAME = f"affected-module-facts-{CACHE_FORMAT_VERSION}-{EXTRACTOR_VERSION}.sqlite"
-PATH_TOKEN = re.compile(r"[A-Za-z0-9_.\-/]+")
-
-
-@dataclass(frozen=True)
-class ValidPython:
-    pass
-
-
-@dataclass(frozen=True)
-class InvalidPython:
-    message: str
-
-
-@dataclass(frozen=True)
-class SourceFileRoot:
-    pass
-
-
-@dataclass(frozen=True)
-class AbsolutePathRoot:
-    path: str
-
-
-@dataclass(frozen=True)
-class ParameterRoot:
-    name: str
-
-
-@dataclass(frozen=True)
-class ImportedRoot:
-    target: str
-
-
-@dataclass(frozen=True)
-class UnrootedPath:
-    pass
-
-
-@dataclass(frozen=True)
-class OutsideRepository:
-    pass
-
-
-@dataclass(frozen=True)
-class ScanPath:
-    root: SourceFileRoot | AbsolutePathRoot | ParameterRoot | ImportedRoot
-    parts: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ScanPattern:
-    directory: ScanPath | UnrootedPath
-    pattern: str
-    recursive: bool
-
-
-@dataclass(frozen=True)
-class ScanCall:
-    target: str
-    arguments: tuple[ScanPath | UnrootedPath, ...]
-    keywords: tuple[tuple[str, ScanPath | UnrootedPath], ...]
-
-
-type SourceBindings = tuple[tuple[str, ScanPath | UnrootedPath], ...]
-
-
-@dataclass(frozen=True)
-class ScanScope:
-    name: str
-    parameters: tuple[str, ...]
-    bindings: SourceBindings
-    scans: tuple[ScanPattern, ...]
-    calls: tuple[ScanCall, ...]
-
-
-@dataclass(frozen=True, order=True)
-class RepositoryScan:
-    directory: str
-    pattern: str
-    recursive: bool
-
-
-@dataclass(frozen=True)
-class SourceFacts:
-    # Relative imports retain their level until resolved from the current path.
-    imports: tuple[tuple[int, str, tuple[str, ...]], ...]
-    tokens: frozenset[str]
-    config_reads: frozenset[str]
-    syntax: ValidPython | InvalidPython = ValidPython()
-    scan_scopes: tuple[ScanScope, ...] = ()
-
-
-@dataclass(frozen=True)
-class SourceGraph:
-    imports: dict[str, set[str]]
-    tokens: dict[str, frozenset[str]]
-    config_reads: dict[str, frozenset[str]]
-    repository_scans: dict[str, frozenset[RepositoryScan]]
-
-
-def path_tokens(text: str) -> frozenset[str]:
-    return frozenset(match.group().removeprefix("./") for match in PATH_TOKEN.finditer(text))
-
-
-def scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
-    """Visit one lexical scope without entering a nested scope."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-        return
-    yield node
-    for child in ast.iter_child_nodes(node):
-        yield from scope_nodes(child)
-
-
-def scan_path(node: ast.AST, bindings: dict[str, ScanPath | UnrootedPath],
-              aliases: dict[str, str]) -> ScanPath | UnrootedPath:
-    """Retain a source path without reading or executing source."""
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        name = ast.unparse(node)
-        if name in bindings:
-            return bindings[name]
-    if isinstance(node, ast.Name) and node.id == "__file__":
-        return ScanPath(SourceFileRoot())
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str) and PurePosixPath(node.right.value).is_absolute():
-            return ScanPath(AbsolutePathRoot(node.right.value))
-        left = scan_path(node.left, bindings, aliases)
-        if isinstance(left, ScanPath) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
-            suffix = PurePosixPath(node.right.value)
-            return ScanPath(left.root, (*left.parts, *suffix.parts))
-    if isinstance(node, ast.Attribute) and node.attr == "parent":
-        parent = scan_path(node.value, bindings, aliases)
-        if isinstance(parent, ScanPath):
-            return ScanPath(parent.root, (*parent.parts, ".."))
-    if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
-            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int) and node.slice.value >= 0):
-        parent = scan_path(node.value.value, bindings, aliases)
-        if isinstance(parent, ScanPath):
-            return ScanPath(parent.root, parent.parts + ("..",) * (node.slice.value + 1))
-    if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"resolve", "absolute", "expanduser"}:
-            return scan_path(node.func.value, bindings, aliases)
-        if ast.unparse(node.func).rsplit(".", 1)[-1] in {"Path", "PurePath", "PurePosixPath"} and node.args:
-            first = node.args[0]
-            if isinstance(first, ast.Constant) and isinstance(first.value, str) and PurePosixPath(first.value).is_absolute():
-                result = ScanPath(AbsolutePathRoot(first.value))
-            else:
-                result = scan_path(first, bindings, aliases)
-            for argument in node.args[1:]:
-                if not isinstance(result, ScanPath) or not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
-                    return UnrootedPath()
-                suffix = PurePosixPath(argument.value)
-                if suffix.is_absolute():
-                    result = ScanPath(AbsolutePathRoot(argument.value))
-                else:
-                    result = ScanPath(result.root, (*result.parts, *suffix.parts))
-            return result
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        name = ast.unparse(node)
-        for alias, target in aliases.items():
-            if name == alias or name.startswith(alias + "."):
-                return ScanPath(ImportedRoot(target + name.removeprefix(alias)))
-    return UnrootedPath()
-
-
-type ScanNode = ast.Import | ast.ImportFrom | ast.Assign | ast.AnnAssign | ast.Call
-type ScopeDefinition = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
-
-
-def source_scan_scopes(definitions: dict[str, tuple[ScopeDefinition, list[ScanNode]]],
-                       ls_files_calls: set[ast.Call]) -> tuple[ScanScope, ...]:
-    """Resolve each scope after the walk records all definitions."""
-    scopes: list[ScanScope] = []
-    environments: dict[str, tuple[dict[str, ScanPath | UnrootedPath], dict[str, str]]] = {}
-    for name, (definition, nodes) in definitions.items():
-        parent = name.rpartition(".")[0]
-        inherited, imported = environments.get(parent, ({}, {}))
-        bindings = dict(inherited)
-        aliases = dict(imported)
-        parameters: tuple[str, ...] = ()
-        if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            parameters = tuple(argument.arg for argument in (*definition.args.posonlyargs, *definition.args.args,
-                                                             *definition.args.kwonlyargs))
-            if parameters and parameters[0] in {"self", "cls"}:
-                parameters = parameters[1:]
-            bindings.update((parameter, ScanPath(ParameterRoot(parameter))) for parameter in parameters)
-        scans: list[ScanPattern] = []
-        calls: list[ScanCall] = []
-        for node in nodes:
-            if isinstance(node, ast.Import):
-                aliases.update((alias.asname or alias.name, alias.name) for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                module = "." * node.level + (node.module or "")
-                aliases.update((alias.asname or alias.name, module + ("." if node.module else "") + alias.name)
-                               for alias in node.names)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                value = scan_path(node.value, bindings, aliases)
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                bindings.update((ast.unparse(target), value) for target in targets
-                                if isinstance(target, (ast.Name, ast.Attribute)))
-            elif isinstance(node, ast.Call):
-                target = ast.unparse(node.func)
-                if target.startswith(("self.", "cls.")):
-                    target = parent + "." + target.split(".", 1)[1]
-                for alias, imported_name in aliases.items():
-                    if target == alias or target.startswith(alias + "."):
-                        target = imported_name + target.removeprefix(alias)
-                        break
-                for prefix in (name, parent):
-                    if f"{prefix}.{target}".lstrip(".") in definitions:
-                        target = f"{prefix}.{target}".lstrip(".")
-                        break
-                arguments = tuple(scan_path(argument, bindings, aliases) for argument in node.args)
-                keywords = tuple((keyword.arg, scan_path(keyword.value, bindings, aliases))
-                                 for keyword in node.keywords if keyword.arg is not None)
-                if target in definitions or any(isinstance(value, ScanPath) for value in (*arguments, *(item[1] for item in keywords))):
-                    calls.append(ScanCall(target, arguments, keywords))
-                if isinstance(node.func, ast.Attribute) and node.func.attr in {"glob", "rglob"}:
-                    directory = scan_path(node.func.value, bindings, aliases)
-                    pattern = node.args[0] if node.args else ast.Constant("*")
-                    if isinstance(pattern, ast.Constant) and isinstance(pattern.value, str):
-                        scans.append(ScanPattern(directory, pattern.value, node.func.attr == "rglob"))
-                    else:
-                        scans.append(ScanPattern(directory, "*", True))
-                elif target.endswith(".walk") and arguments:
-                    scans.append(ScanPattern(arguments[0], "*", True))
-                elif node in ls_files_calls:
-                    directories = [value for key, value in keywords if key == "cwd"] or list(arguments)
-                    if directories:
-                        scans.append(ScanPattern(directories[0], "*", True))
-        environments[name] = bindings, aliases
-        scopes.append(ScanScope(name, parameters, tuple(bindings.items()), tuple(scans), tuple(calls)))
-    return tuple(scopes)
-
-
-class _SourceFactWalk:
-    def __init__(self, tree: ast.Module, config_reads: set[str]) -> None:
-        self.definitions: dict[str, tuple[ScopeDefinition, list[ScanNode]]] = {"": (tree, [])}
-        self.imports_by_depth: dict[int, list[ast.Import | ast.ImportFrom]] = defaultdict(list)
-        self.config_calls: list[tuple[ast.expr, str]] = []
-        self.ls_files_calls: set[ast.Call] = set()
-        self.walk(tree, config_reads)
-
-    def walk(self, tree: ast.Module, config_reads: set[str]) -> None:
-        stack: list[tuple[ast.AST, int, str, list[ScanNode] | None, bool] | None] = [
-            (tree, 0, "", self.definitions[""][1], False)
-        ]
-        active_calls: list[ast.Call] = []
-        while stack:
-            entry = stack.pop()
-            if entry is None:
-                _ = active_calls.pop()
-                continue
-            node, depth, name, scope, in_copy_source = entry
-            child_depth = depth + 1
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                name = f"{name}.{node.name}".lstrip(".")
-                body: list[ScanNode] = []
-                self.definitions[name] = node, body
-                # Scans use only the body. Imports and definitions can also occur in other fields.
-                fields = list(cast(Iterator[tuple[str, object]], ast.iter_fields(node)))
-                for field, value in reversed(fields):
-                    children = cast(list[object], value) if isinstance(value, list) else [value]
-                    child_scope = body if field == "body" else None
-                    for child in reversed(children):
-                        if isinstance(child, ast.AST):
-                            stack.append((child, child_depth, name, child_scope, in_copy_source))
-                continue
-
-            if isinstance(node, ast.Lambda):
-                scope = None
-            copy_source: ast.expr | None = None
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                self.imports_by_depth[depth].append(node)
-                if scope is not None:
-                    scope.append(node)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                if scope is not None:
-                    scope.append(node)
-            elif isinstance(node, ast.Call):
-                if scope is not None:
-                    scope.append(node)
-                active_calls.append(node)
-                # Pop the active call after its children.
-                stack.append(None)
-                if node.args:
-                    first = node.args[0]
-                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                        self.config_calls.append((node.func, first.value))
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == "copytree":
-                        copy_source = first
-            elif isinstance(node, ast.Constant):
-                if node.value == "ls-files":
-                    self.ls_files_calls.update(active_calls)
-                if in_copy_source and node.value == "config":
-                    config_reads.add("*")
-                continue
-            elif isinstance(node, ast.JoinedStr) and any(
-                    isinstance(part, ast.Constant) and isinstance(part.value, str) and part.value.endswith(".conf")
-                    for part in node.values):
-                config_reads.add("*")
-
-            for child in reversed(list(ast.iter_child_nodes(node))):
-                stack.append((child, child_depth, name, scope, in_copy_source or child is copy_source))
-
-
-def extract_facts(text: str, path: str) -> SourceFacts:
-    tokens = path_tokens(text)
-    config_reads = {Path(token).name.removesuffix(".conf") for token in tokens if token.endswith(".conf")}
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError as error:
-        return SourceFacts((), tokens, frozenset(config_reads), InvalidPython(error.msg))
-    walk = _SourceFactWalk(tree, config_reads)
-    imports: list[tuple[int, str, tuple[str, ...]]] = []
-    conf_modules: set[str] = set()
-    conf_functions: set[str] = set()
-    # Group the imports by depth to preserve breadth-first order.
-    for node in chain.from_iterable(walk.imports_by_depth[depth] for depth in sorted(walk.imports_by_depth)):
-        if isinstance(node, ast.Import):
-            imports.extend((0, alias.name, ()) for alias in node.names)
-            conf_modules.update(alias.asname or alias.name for alias in node.names
-                                if alias.name in {"conf", "scripts.lib.conf"})
-        else:
-            imports.append((node.level, node.module or "", tuple(alias.name for alias in node.names)))
-            if not node.level and node.module == "scripts.lib":
-                conf_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "conf")
-            elif not node.level and node.module == "scripts.lib.conf":
-                conf_functions.update(alias.asname or alias.name for alias in node.names)
-    for function, first in walk.config_calls:
-        reader = isinstance(function, ast.Name) and function.id in conf_functions
-        if isinstance(function, ast.Attribute):
-            parts: list[str] = []
-            module = function.value
-            while isinstance(module, ast.Attribute):
-                parts.append(module.attr)
-                module = module.value
-            if isinstance(module, ast.Name):
-                reader = ".".join((module.id, *reversed(parts))) in conf_modules
-        if reader:
-            config_reads.add(Path(first).name.removesuffix(".conf"))
-    return SourceFacts(tuple(imports), tokens, frozenset(config_reads),
-                       scan_scopes=source_scan_scopes(walk.definitions, walk.ls_files_calls))
 
 
 def indexed_files(repo: Path) -> tuple[set[str], dict[str, str]]:
@@ -1072,8 +739,131 @@ def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_module
     return graph
 
 
+def pool_fact_paths(sources: list[str], blobs: dict[str, str], dirty: set[str],
+                    cached: dict[str, SourceFacts]) -> list[str]:
+    """Keep the first path for each uncached blob and every dirty path."""
+    seen: set[str] = set()
+    missing: list[str] = []
+    for path in sources:
+        blob = blobs.get(path) if path not in dirty else None
+        if blob is not None:
+            if blob in cached or blob in seen:
+                continue
+            seen.add(blob)
+        missing.append(path)
+    return missing
+
+
+@contextmanager
+def extraction_time(run: SelectionRun | None) -> Generator[None]:
+    started = monotonic()
+    try:
+        yield
+    finally:
+        if run is not None:
+            run.extraction_s += monotonic() - started
+
+
+def extraction_slices(sources: list[tuple[str, str]], processes: int) -> list[list[IndexedSource]]:
+    slices: list[list[IndexedSource]] = [[] for _ in range(processes)]
+    loads = [(0, 0, index) for index in range(processes)]
+    indexed = [(index, path, text) for index, (path, text) in enumerate(sources)]
+    for item in sorted(indexed, key=lambda source: len(source[2]), reverse=True):
+        length, count, index = loads[0]
+        slices[index].append(item)
+        _ = heapreplace(loads, (length + len(item[2]), count + 1, index))
+    return slices
+
+
+def extract_slices(sources: list[tuple[str, str]], processes: int) -> dict[str, ExtractionResult]:
+    context = get_context("spawn")
+    workers: list[BaseProcess] = []
+    pending: dict[Connection, list[IndexedSource]] = {}
+    results: dict[int, ExtractionResult] = {}
+    joined = False
+    with ExitStack() as pipes:
+        try:
+            try:
+                for batch in extraction_slices(sources, processes):
+                    with cancellation.defer_cleanup_signals():
+                        parent, child = cast(tuple[Connection, Connection], context.Pipe())
+                        with child:
+                            _ = pipes.enter_context(parent)
+                            worker = context.Process(target=extract_slice, args=(child,))
+                            worker.start()
+                            workers.append(worker)
+                        pending[parent] = batch
+            except OSError:
+                return {}
+
+            for connection, batch in list(pending.items()):
+                try:
+                    connection.send(batch)
+                except OSError:
+                    connection.close()
+                    del pending[connection]
+
+            while pending:
+                for connection in cast(list[Connection], wait(pending)):
+                    batch = pending.pop(connection)
+                    with connection:
+                        try:
+                            extracted = cast(list[tuple[int, ExtractionResult]], connection.recv())
+                        except (EOFError, OSError):
+                            # Each pipe has one writer. A short result affects only this slice.
+                            continue
+                    if len(extracted) == len(batch):
+                        results.update(extracted)
+            for worker in workers:
+                worker.join()
+            joined = True
+        finally:
+            with cancellation.defer_cleanup_signals():
+                if not joined:
+                    for worker in workers:
+                        worker.kill()
+                    for worker in workers:
+                        worker.join()
+                for worker in workers:
+                    worker.close()
+    return {path: results[index] for index, (path, _) in enumerate(sources) if index in results}
+
+
+def pooled_fact_reader(paths: list[str], read_source: Callable[[str], str], processes: int,
+                       run: SelectionRun | None) -> Callable[[str], SourceFacts]:
+    prepared: dict[str, str | OSError | UnicodeError] = {}
+    sources: list[tuple[str, str]] = []
+    with extraction_time(run):
+        for path in paths:
+            try:
+                source = read_source(path)
+            except (OSError, UnicodeError) as error:
+                prepared[path] = error
+                break
+            prepared[path] = source
+            sources.append((path, source))
+        results = extract_slices(sources, processes) if len(sources) >= processes * 2 else {}
+
+    def read_facts(path: str) -> SourceFacts:
+        source = prepared[path]
+        if not isinstance(source, str):
+            raise source
+        if run is not None:
+            run.extracted_files += 1
+        result = results.pop(path, None)
+        if isinstance(result, Exception):
+            raise result
+        if result is not None:
+            return result
+        with extraction_time(run):
+            return extract_facts(source, path)
+
+    return read_facts
+
+
 def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                    cached: dict[str, SourceFacts], *, worktree: bool, run: SelectionRun | None = None
+                    cached: dict[str, SourceFacts], *, worktree: bool, run: SelectionRun | None = None,
+                    processes: int = 1,
                     ) -> SourceGraph:
     bare_modules: dict[str, set[str]] = defaultdict(set)
     for path in paths:
@@ -1084,34 +874,42 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
     if not worktree:
         missing = {blobs[path] for path in sources if path in blobs and blobs[path] not in cached}
         if missing:
+            with extraction_time(run):
+                try:
+                    texts = blob_texts(repo, missing)
+                except (GraphError, OSError, ValueError):
+                    if run is not None:
+                        run.cache_misses += len(missing)
+                    raise
+
+    def read_source(path: str) -> str:
+        return (repo / path).read_text(encoding="utf-8") if worktree else texts[blobs[path]]
+
+    def read_facts(path: str) -> SourceFacts:
+        with extraction_time(run):
+            text = read_source(path)
             if run is not None:
-                run.cache_misses += len(missing)
-            started = monotonic()
-            try:
-                texts = blob_texts(repo, missing)
-            finally:
-                if run is not None:
-                    run.extraction_s += monotonic() - started
+                run.extracted_files += 1
+            return extract_facts(text, path)
+
     external = set(sys.stdlib_module_names) | set(packages_distributions())
     graph: dict[str, set[str]] = {}
     tokens: dict[str, frozenset[str]] = {}
     config_reads: dict[str, frozenset[str]] = {}
     scan_facts: dict[str, SourceFacts] = {}
+    facts_for_path = read_facts
+    minimum_pool_misses = processes * 2
+    if processes > 1 and len(sources) >= minimum_pool_misses:
+        missing_paths = pool_fact_paths(sources, blobs, dirty, cached)
+        if len(missing_paths) >= minimum_pool_misses:
+            facts_for_path = pooled_fact_reader(missing_paths, read_source, processes, run)
     for path in sources:
         blob = blobs.get(path) if path not in dirty else None
         facts = cached.get(blob) if blob is not None else None
         if facts is None:
-            if worktree and run is not None:
+            if run is not None:
                 run.cache_misses += 1
-            started = monotonic()
-            try:
-                text = (repo / path).read_text(encoding="utf-8") if worktree else texts[blobs[path]]
-                if run is not None:
-                    run.extracted_files += 1
-                facts = extract_facts(text, path)
-            finally:
-                if run is not None:
-                    run.extraction_s += monotonic() - started
+            facts = facts_for_path(path)
             if blob is not None:
                 cached[blob] = facts
         elif run is not None:
@@ -1393,9 +1191,10 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
         base, committed_changes = min(differences, key=lambda item: len(item[1]))
         changed = committed_changes | dirty
         paths, blobs = worktree_files(repo, dirty)
+        processes = settings.value("affected.extract.processes", conf.positive_whole)
         with fact_cache(state_dir, run) as cached:
             with run.graph_build():
-                graph = graph_for_files(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run)
+                graph = graph_for_files(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
             configs = {Path(path).name.removesuffix(".conf") for path in config_paths}
             recorded = latest_module_reads() if changed else {}
@@ -1417,7 +1216,8 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             old_graph: dict[str, set[str]] = {}
             if removed:
                 with run.graph_build():
-                    old_graph = graph_for_files(repo, base_paths, base_blobs, set(), cached.facts, worktree=False, run=run).imports
+                    old_graph = graph_for_files(repo, base_paths, base_blobs, set(), cached.facts,
+                                                worktree=False, run=run, processes=processes).imports
             cached.retain(source_blobs(paths | dirty, blobs) | source_blobs(base_paths, base_blobs))
         folder_stems: dict[str, set[str]] = defaultdict(set)
         for source in python:

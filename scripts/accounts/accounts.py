@@ -8,7 +8,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import asyncio
 import ctypes
 import errno
 import fcntl
@@ -1353,6 +1352,7 @@ def _prepare_codex_home(label: str) -> agent_accounts.CodexHomePreparation:
         + f"then indexing must finish; limit {agent_accounts.CODEX_HOME_PREPARATION_SECONDS / 60:g} minutes.",
         flush=True,
     )
+    import asyncio  # Only a live Codex read needs it; a launch starts faster without it.
     return asyncio.run(agent_accounts.prepare_codex_home(destination))
 
 
@@ -4317,6 +4317,7 @@ def codex_statuses(workers_home: Path) -> list[CodexStatus]:
 
 
 def _codex_live(home: Path) -> agent_accounts.Report:
+    import asyncio  # Only a live Codex read needs it; a launch starts faster without it.
     return asyncio.run(agent_accounts.codex_live(home))
 
 

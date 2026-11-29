@@ -123,7 +123,7 @@ Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume
   Unreadable records retain their error for the caller.
   The stall watch uses the current director's held runs, as described under Calibration and gotchas.
 
-- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--resume`, `--cwd`, and `--plan`. The showrunner first uses `--check`, then closes the old session and runs the launch.
+- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--attach`, `--cwd`, and `--plan`. add_unit stops the old session, then runs the launch.
 
 ### Shared runtime configuration
 
@@ -704,17 +704,22 @@ Herdr upkeep checks the List on natedev after it restores the shared server.
 The job uses its existing lock and interval.
 It reads the next check time from each item header.
 It loads the item when a run, notice, or confirmation deadline is due.
-If the scan reaches its time limit, the next check starts after the last item it inspected.
+The next scan gives a deferred item an earlier turn.
+If no deferred item has priority, a scan that reaches its time limit resumes after the last item it inspected.
 Delivery has separate time limits for a notice, an item, and the whole check.
+The first send attempt for each item can use less than the notice time limit.
+The List checks the time left for a later notice before preparation and before launch.
+If the time is shorter than the notice time limit, the notice stays ready for the next pass.
 The watchdog keeps the sender group's deadline after upkeep or the sender exits.
 It stays active until the sender group exits or the deadline expires.
 The List reports a group timeout separately from the sender's result.
 
 On the first check at or after the start, the List saves the run and sets the item to Working.
-The owner receives the instruction. The producer receives a copy.
+The owner receives the instruction. The producer receives a copy in the same pass or a later pass.
 The List opens the capture files before it saves the notice as sending.
 If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.
+If the deadline prevents the sender from starting, the List restores the notice to ready.
 If the List cannot confirm acceptance, it records one uncertainty entry.
 The List calls `send.py` at most once per notice.
 The List starts runs due within two upkeep intervals in order of their saved start times.
@@ -1421,7 +1426,7 @@ Copied pane marks do not select rows.
 
 - Git and the unit records supply merged state. Unit renames do not require a commit subject reader. The checkpoint command still writes merge subjects for people.
 
-- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session; `--check` writes and starts nothing. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
+- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
 
 - `merge_checkpoint.py` restores the tip before the checkpoint merge on red when origin still has its old tip.
   Rollback includes main merges from this run and preserves earlier unpublished work.

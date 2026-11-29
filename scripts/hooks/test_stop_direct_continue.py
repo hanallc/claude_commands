@@ -20,12 +20,16 @@ from typing import cast
 from unittest import mock
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lint.memory_test_support import write_config_fixture
 
 
 HOOK = Path(__file__).with_name("stop-direct-continue.py")
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
 SESSION = fixture_runtime_id("fixture-director")
 # A 200k window reserves 33k for compaction and 25k for the handoff.
 THRESHOLD = 142_000
@@ -151,15 +155,17 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         row = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "director", staff.StaffRoot(),
                              current_session=staff.StaffId(SESSION), run=staff.OpenRun(run))
         write_text_atomic(root / "staff.json", json.dumps({"schema": 2, "rows": [row.to_json()]}))
-        environment = {
+        # The startup hook gives the hook starts the dataclass code cache, as scripts/lib/py does.
+        # This environment inherits no PYTHONPATH, so the hook path is the only entry.
+        environment = startup_environment({
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
-            "PYTHONDONTWRITEBYTECODE": "1", "HERDR_BIN": MISSING_HERDR_BIN,
+            "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(root / "state"), 
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
             "CLAUDE_PROBE_SESSION": "0",
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k", "STAFF_FILE": str(root / "staff.json"), "CONF_DIR": str(root),
-        }
+        }, inherit=False)
         fixture = DirectorStopFixture(root, run, root / "staff.json", root / "transcript.jsonl", environment)
         fixture.write_usage(160_000)
         yield fixture
@@ -560,6 +566,10 @@ class DirectorStopTests(unittest.TestCase):
     def test_blocked_within_a_sentence_above_the_threshold_wakes(self) -> None:
         with director_stop_fixture() as fixture:
             self.assert_blocked(fixture.call(last_assistant_message="The first test was blocked by a missing fixture."))
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":

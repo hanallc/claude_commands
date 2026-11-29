@@ -57,7 +57,7 @@ Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 A gate that does not request placement uses natedev.
 
-The AWS scaler is not registered yet. The current registry supplies natedev and mac-linux to Claude gates.
+The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-linux and natedev to Claude gates, in that order.
 The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
 If setup fails, the next guest placement request retries it. Other targets remain available.
 To register a scaler, include its name in `targets` and set `kind.<name>=scaler`.
@@ -200,7 +200,8 @@ Lint repairs run on natedev, including under `lint --mac`. The one exception is 
 | build | build | build |
 | final | check, nextest | check, test |
 
-Linux targets permit only kinds listed in their settings.
+Verify refuses plain Linux SSH offload.
+Hana check and clippy steps use the Hana control transport.
 Remote builds print `binary: <target>:<path>`.
 An unpinned final keeps the local clean-tree and compiler checks and can save a pass.
 A pinned final runs both steps on its target and keeps the clean-tree check.

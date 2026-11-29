@@ -190,6 +190,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the nextest tail in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/aws_target/teardown.py", "GATE_BUCKET_DELETE_RETRIES",
+        "Retry each S3 batch delete a fixed number of times.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
         "The Hana control message format has a fixed size limit.",
     ),
@@ -513,6 +517,7 @@ SECTION_FILES: tuple[FileException, ...] = (
             "config/copies.conf",
             "config/design_roles.conf",
             "config/lint.conf",
+            "config/waits.conf",
         )
     ),
 )

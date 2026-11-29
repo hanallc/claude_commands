@@ -374,16 +374,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
         self.assertEqual(stub.read_bytes(), source)
 
-    def test_name_only_uses_the_recorded_plan_and_explicit_plan_wins(self) -> None:
+    def test_name_only_uses_the_recorded_plan(self) -> None:
         write_text_atomic(self.doc, self.doc.read_text() +
                           "\n## Units\n\n| Unit | Plan |\n| --- | --- |\n| alpha | docs/plans/given.md |\n")
         _ = self.git("add", str(self.doc))
         _ = self.git("commit", "-m", "record unit plan")
-        for flags in ((), ("--plan", "docs/plans/given.md")):
-            with self.subTest(flags=flags):
-                result = self.cli("alpha", "--check", *flags)
-                self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.servers_started(), [])
+        _ = self.successful("alpha")
+        self.assertIn("/unit:direct docs/plans/given.md", self.opening_prompt())
 
     def test_hana_unit_without_a_port_gets_an_unused_port(self) -> None:
         write_text_atomic(self.checkout / "crates/hana/Cargo.toml", '[package]\nname = "hana"\n')
@@ -420,7 +417,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertLessEqual(saved.port.number, settings.whole("unit_port_last"))
 
     def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
-        result = self.cli("alpha", "--check")
+        result = self.cli("alpha")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertIn("plan", result.stderr)
@@ -952,15 +949,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
         config = recorded / ".unit.toml"
         config.unlink()
         before = self.repository_state(), self.staff.staff_file.read_bytes()
-        for flags in ((), ("--check",)):
-            with self.subTest(flags=flags):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", *flags)
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertEqual(result.stderr, f"add_unit: {config}: configuration is missing\n")
-                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes()), before)
-                self.assertFalse(self.unit_tree("alpha").exists())
-                self.assertFalse(config.exists())
-                self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, f"add_unit: {config}: configuration is missing\n")
+        self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes()), before)
+        self.assertFalse(self.unit_tree("alpha").exists())
+        self.assertFalse(config.exists())
+        self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
 
     def test_new_work_refuses_recorded_production_checkouts(self) -> None:
         merge_checkout = self.root / "merge-checkout"
@@ -1135,11 +1130,11 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("already used by beta", result.stderr)
         self.assertEqual((self.doc.read_text(), self.git("rev-parse", "HEAD"), self.servers_started()), (document, head, []))
 
-    def test_check_refuses_invalid_session_name_without_any_change(self) -> None:
+    def test_refuses_invalid_session_name_without_any_change(self) -> None:
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         result = self.cli("new director", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-                          "--cwd", str(self.root / "prior-session"), "--check", "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
+                          "--cwd", str(self.root / "prior-session"), "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(len(result.stderr.strip().splitlines()), 1)
         self.assertIn("name must contain only letters", result.stderr)
@@ -1254,12 +1249,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_refuses_checkout_off_merge_branch(self) -> None:
         _ = self.git("checkout", "-b", "wrong-branch")
-        for flags in (("--check",), ()):
-            with self.subTest(flags=flags):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", *flags)
-                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                self.assertFalse((self.unit_tree("alpha")).exists())
-                self.assert_staff_units()
+        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertFalse((self.unit_tree("alpha")).exists())
+        self.assert_staff_units()
 
     def test_new_work_records_no_scheduled_prompt(self) -> None:
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")

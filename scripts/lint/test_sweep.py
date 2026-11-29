@@ -11,12 +11,14 @@ import io
 import json
 import os
 import pty
+import resource
 import select
 import shlex
 import shutil
 import signal
 import socket
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -26,10 +28,10 @@ from collections.abc import Callable, Collection, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
-from typing import TYPE_CHECKING, BinaryIO, Literal, cast, override
+from typing import TYPE_CHECKING, BinaryIO, ClassVar, Literal, cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -291,8 +293,9 @@ class SweepCase(unittest.TestCase):
         host = conf.local_host_key_name()
         _ = write_config_fixture(conf.path("build_folders"), f"removal.path_templates.{host}={root}/<repo>/<unit>/<short> {root}/<repo>/ci/<number>\n")
 
-    def output_fixture(self) -> Path:
-        return Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.output_root))).resolve()
+    def output_fixture(self, scope: ExitStack | None = None) -> Path:
+        enter = self.enterContext if scope is None else scope.enter_context
+        return Path(enter(tempfile.TemporaryDirectory(dir=self.output_root))).resolve()
 
     def target(self) -> Target:
         return Target(self.output_fixture())
@@ -3941,9 +3944,11 @@ class FloorTests(SweepCase):
         self.assert_manual_review(mapping.build_directory)
 
 
-    def base(self) -> Path:
-        base = self.output_fixture()
-        self.enterContext(mock.patch.dict(os.environ, {
+    def base(self, scope: ExitStack | None = None) -> Path:
+        """Make a sweep fixture folder. A scope removes it and its patches when the scope ends."""
+        enter = self.enterContext if scope is None else scope.enter_context
+        base = self.output_fixture(scope)
+        enter(mock.patch.dict(os.environ, {
             **{key: value for key, value in copies_environment(base).items() if key != "HOME"},
             tmp_sweep.STATE_ENV: str(base),
             "BUILDLOG_DIR": str(base / "buildlog"),
@@ -3951,19 +3956,19 @@ class FloorTests(SweepCase):
         }))
         self.declare_output_root(base)
         create_step_index(build_index.index_path())
-        _ = self.enterContext(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
-        _ = self.enterContext(mock.patch.object(sessions, "live_sessions", return_value=[]))
-        _ = self.enterContext(mock.patch.object(sweep, "process_uses", return_value={}))
+        _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
+        _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
+        _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))
         _ = write_config_fixture(conf.path("lint"),
                                  FLOOR_TEST_SETTINGS + f"sweep_ci_targets={base / 'ci-1'} {base / 'ci-2'}\n"
                                  + f"sweep_floor_roots={base}\nsweep_phone_floor_gib=0\n")
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_floor_alert", side_effect=AssertionError("unexpected floor alert send")))
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_phone_push", side_effect=AssertionError("unexpected phone push send")))
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_holder_message", side_effect=AssertionError("unexpected session message send")))
-        _ = self.enterContext(mock.patch.object(sweep, "holder_sessions", return_value={}))
+        _ = enter(mock.patch.object(sweep, "holder_sessions", return_value={}))
         return base
 
     def test_base_blocks_real_phone_sends(self) -> None:
@@ -4577,10 +4582,11 @@ class FloorTests(SweepCase):
         self.assertIn("Not swept: CI's targets (0.0 GiB).", cast(str, send.call_args.args[0]))
 
     @contextmanager
-    def crossing_delivery(self, replies: dict[str, list[int]]) -> Generator[CrossingDelivery]:
+    def crossing_delivery(self, replies: dict[str, list[int]],
+                          scope: ExitStack | None = None) -> Generator[CrossingDelivery]:
         send_floor_alert = fixture_send_floor_alert
         send_holder_message = fixture_send_holder_message
-        base = self.base()
+        base = self.base(scope)
         _ = write_config_fixture(conf.path("lint"), "sweep_phone_floor_gib=150\n")
         delivery = CrossingDelivery(base)
         delivered: set[str] = set()
@@ -5062,7 +5068,9 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                                ("Mac", "recorded checkout target root"), ("natedev", "recorded checkout target root"),
                                ("Mac", "git checkout target root"), ("natedev", "git checkout target root"),
                                ("Mac", "recorded git checkout target root"), ("natedev", "recorded git checkout target root")):
-            with self.subTest(machine=machine, links=links), self.crossing_delivery({}) as delivery:
+            # Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill /dev/shm.
+            with (self.subTest(machine=machine, links=links), ExitStack() as subtest,
+                  self.crossing_delivery({}, subtest) as delivery):
                 # The fixture paths are under TMPDIR, so their length varies. This test checks the choice
                 # text, not the length fit, so neither limit may drop a folder line.
                 _ = write_config_fixture(conf.path("lint"), "sweep_message_limit=100000\nsweep_push_text_limit=100000\n")
@@ -7742,6 +7750,64 @@ class MacCullTests(SweepCase):
         self.assertTrue(later.parent.is_dir())
         self.assertTrue(used.parent.is_dir())
 
+    def test_floor_removes_kept_remote_claim_output_only_after_idle_release(self) -> None:
+        from scripts.copies.remote_test_support import warm_claim_servers
+
+        state = self.build_home.parent / "claims-state"
+        remote_state = self.build_home.parent / "remote-claims-state"
+        _ = write_config_fixture(conf.path("mac_test"), "claim_idle_minutes=15\n")
+        now = datetime.now(UTC)
+        idle_since = mac_test.timestamp(now - timedelta(minutes=15))
+        tree, payload = self.output("sample", now.timestamp() - 4 * DAY)
+        target = tree.parent
+        mirror = self.mirror()
+        with subprocess.Popen([sys.executable, "-B", "-c", "pass"]) as owner:
+            self.assertEqual(owner.wait(timeout=5), 0)
+        record: claim_state.RemoteJobClaim = {
+            "claim_id": "sample-claim", "episode": "sample-episode", "attempt": "sample-attempt",
+            "submitting_session": "sample-session", "pid": owner.pid, "proc_start": "ended-owner",
+            "what": "sample tests", "worktree": str(mirror / "sample"),
+            "since": mac_test.timestamp(now - timedelta(hours=1)),
+            "remote_host": "fixture-mac", "cleanup_pending": True,
+            "repo_name": "sample", "repo_key": "sample-key",
+            "idle_since": idle_since, "work_idle_since": idle_since,
+        }
+        read_claims = floor_claims.read_claims
+
+        def current_claims() -> floor_claims.ClaimSnapshot:
+            return read_claims(10)
+
+        def free(_home: str) -> int:
+            return int(not target.exists())
+
+        with (mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": str(state), "REMOTE_CLAIM_STATE": str(remote_state)}),
+              warm_claim_servers()):
+            paths = mac_test.state_paths()
+            paths.claims.mkdir(parents=True)
+            claim = paths.claims / "sample.json"
+            _ = claim.write_text(json.dumps(record))
+
+            snapshot = current_claims()
+            self.assertEqual(snapshot.repositories, frozenset({"sample"}))
+            self.assertTrue(snapshot.holds(str(target), mirror))
+            kept = self.cull(free, claims=current_claims)
+            self.assertEqual(kept.held_targets, (str(target),))
+            self.assertEqual(kept.removed, 0)
+            self.assertTrue(payload.is_file())
+
+            with (mock.patch.object(mac_test, "utc_now", return_value=now),
+                  mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()),
+                  mock.patch.object(subprocess, "run", side_effect=AssertionError("Unexpected external command")),
+                  redirect_stdout(io.StringIO())):
+                self.assertFalse(mac_test.claim_watch_pass(paths, mac_test.read_config()))
+            self.assertFalse(claim.exists())
+            self.assertFalse(current_claims().holds(str(target), mirror))
+
+            released = self.cull(free, claims=current_claims)
+            self.assertEqual(released.status, 0)
+            self.assertGreater(released.removed, 0)
+            self.assertFalse(target.exists())
+
     def test_a_recent_repository_within_its_budget_takes_no_exclusive_hold(self) -> None:
         now = time.time()
         tree, payload = self.output("sample", now - DAY)
@@ -8036,6 +8102,23 @@ class MacCullTests(SweepCase):
         retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks) * 512
         self.assertIn(f"over budget: {retained_bytes} bytes, budget 0 bytes", output.getvalue())
 
+    def test_post_run_trim_opens_each_directory_of_a_large_group_once(self) -> None:
+        tree, payload = self.output("sample", time.time() - 2 * DAY)
+        parts = [write(tree / "deps" / f"{payload.name}.part{index}") for index in range(80)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        # About 40 free descriptors: one chain of directories per entry needs about 400 for this group.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/dev/fd")) + 40, hard))
+        try:
+            output = io.StringIO()
+            with mock.patch.object(sweep, "mac_output_in_use", return_value=False), redirect_stdout(output):
+                status = self.trim(tree, 0)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(status, 1, output.getvalue())
+        self.assertIn("over budget", output.getvalue())
+        self.assertFalse(payload.exists())
+        self.assertFalse(any(part.exists() for part in parts))
+
     def trim(self, tree: Path, budget: int) -> int:
         checkout = tree.parents[1]
         with (floor_claims.mirror_lock_path(checkout).open("a+") as owner,
@@ -8060,7 +8143,10 @@ class MacCullTests(SweepCase):
             try:
                 self.assertTrue(select.select([stdout], [], [], TEST_HANG_GUARD_SECS)[0])
                 self.assertEqual(stdout.readline(), b"ready\n")
-                self.assertEqual(self.trim(tree, budget), 1)
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(self.trim(tree, budget), 1)
+                self.assertEqual(output.getvalue(), f"repository lease is busy (kept {tree.parent})\n")
                 self.assertTrue(older.is_file())
                 _ = queued.communicate(input=b"done\n", timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(queued.returncode, 0)
@@ -8069,6 +8155,25 @@ class MacCullTests(SweepCase):
                     queued.kill()
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
+
+    def test_post_run_trim_reports_a_missing_mirror_mark(self) -> None:
+        tree, payload = self.output("sample", time.time() - DAY)
+        (tree.parents[1] / floor_claims.MIRROR_MARK).unlink()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(self.trim(tree, 0), 1)
+        self.assertEqual(output.getvalue(), f"missing or invalid mirror mark (kept {tree.parent})\n")
+        self.assertTrue(payload.is_file())
+
+    def test_post_run_trim_names_a_settings_error_before_its_path(self) -> None:
+        tree, payload = self.output("sample", time.time() - DAY)
+        settings = self.build_home / ("lint" * 55) / "lint.conf"
+        error = conf.Unusable(f"{settings}: sweep_max_tree_depth: expected a whole number")
+        output = io.StringIO()
+        with mock.patch.object(sweep, "scan_mac_trim", side_effect=error), redirect_stdout(output):
+            self.assertEqual(self.trim(tree, 0), 1)
+        self.assertEqual(output.getvalue(), f"cannot read Mac trim settings: {error} (kept {tree.parent})\n")
+        self.assertTrue(payload.is_file())
 
     def test_post_run_trim_requires_the_exact_mirror_lease_and_uses_atime(self) -> None:
         now = time.time()
@@ -8091,7 +8196,47 @@ class MacCullTests(SweepCase):
         self.assertEqual(marker.read_text(), "keep")
 
 
+FLOOR_FIXTURE_IMPORTS = """
+import fcntl
+import os
+import signal
+import sys
+import termios
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.environ["FLOOR_TEST_PACKAGE_ROOT"])
+from scripts.lib import conf
+from scripts.lint import sweep
+from scripts.mac_test import floor_claims
+from scripts.mac_test.mirror_root import MacMirrorRoot
+"""
+
+
 class MacFloorTests(SweepCase):
+    _floor_startup_seconds: ClassVar[float | None] = None
+
+    @classmethod
+    def measure_floor_startup(cls) -> float:
+        if cls._floor_startup_seconds is not None:
+            return cls._floor_startup_seconds
+        guard = LauncherHangGuard("floor fixture startup measure")
+        package_root = str(Path(__file__).resolve().parents[2])
+        env = {**os.environ, "FLOOR_TEST_PACKAGE_ROOT": package_root}
+        samples: list[float] = []
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "sweep_fixture.py"
+            _ = program.write_text(FLOOR_FIXTURE_IMPORTS)
+            for _ in range(3):
+                started = time.monotonic()
+                # Use the supervisor's flags for the first start and the worker's for the second.
+                for flags in ((), ("-u",)):
+                    _ = subprocess.run([sys.executable, *flags, str(program)], env=env,
+                                       check=True, timeout=guard.remaining())
+                samples.append(time.monotonic() - started)
+        cls._floor_startup_seconds = statistics.median(samples)
+        return cls._floor_startup_seconds
+
     def policy(self, base: Path, claims: frozenset[str] = NO_MAC_CLAIMS) -> sweep.MacFloor:
         return sweep.MacFloor((str(base),), floor_claims.ClaimSnapshot(claims), base / "mirror")
 
@@ -8309,25 +8454,12 @@ class MacFloorTests(SweepCase):
         alert.assert_not_called()
 
     def test_mac_sweep_releases_the_floor_lock_when_the_session_ends(self) -> None:
+        startup_seconds = self.measure_floor_startup()
         base = self.output_fixture()
         mirror = MacMirrorRoot.read(conf.read("mac_test")).local_path()
         mirror.mkdir(parents=True)
         program = base / "sweep_fixture.py"
-        _ = program.write_text("""
-import fcntl
-import os
-import signal
-import sys
-import termios
-from pathlib import Path
-from unittest import mock
-
-sys.path.insert(0, os.environ["FLOOR_TEST_PACKAGE_ROOT"])
-from scripts.lib import conf
-from scripts.lint import sweep
-from scripts.mac_test import floor_claims
-from scripts.mac_test.mirror_root import MacMirrorRoot
-
+        _ = program.write_text(FLOOR_FIXTURE_IMPORTS + """
 base = Path(__file__).parent
 mode = os.environ["FLOOR_TEST_MODE"]
 scandir = os.scandir
@@ -8399,10 +8531,12 @@ with (mock.patch.object(sweep, "__file__", __file__),
                 barrier_path = lock if waiting_for_lock else base / "scan.lock"
                 barrier = terminal.enter_context(barrier_path.open("a+"))
                 fcntl.flock(barrier, fcntl.LOCK_EX)
-                client_deadline = time.monotonic() + seconds
+                client_deadline = time.monotonic() + seconds + startup_seconds
                 # The caller sends this time before SSH starts the Mac process.
-                sent_at = time.time() - (seconds if mode == "delayed startup" else 0)
-                mac_deadline = sent_at + seconds / 2
+                sent_at = time.time()
+                if mode == "delayed startup":
+                    sent_at -= seconds + startup_seconds
+                mac_deadline = sent_at + seconds / 2 + startup_seconds
                 with os.fdopen(slave, "rb") as slave_stream:
                     child = subprocess.Popen(
                         [sys.executable, str(program), "--mac-floor-deadline", str(mac_deadline),
@@ -8670,12 +8804,16 @@ class BudgetTests(unittest.TestCase):
         _ = budget_path.write_text("# range: 0..\nsweep_budget_gib=17\n")
         target = root / "target"
         target.mkdir()
-        repository = Path(__file__).resolve().parents[2] / "config" / "lint.conf"
+        repository = root / "repository" / "lint.conf"
+        repository.parent.mkdir()
+        _ = repository.write_text("# range: 32..32\nsweep_doc_index_mib=32\n"
+                                  + "# whole: 1..\nsweep_max_tree_depth=3\n")
         doc_budget = int(conf.read(repository).number("sweep_doc_index_mib") * MIB)
         environment = {key: value for key, value in os.environ.items() if key != "CONF_DIR"}
         environment.update({sweep.BUDGET_ENV: "", sweep.DOC_INDEX_ENV: ""})
         with (mock.patch.dict(os.environ, environment, clear=True),
               mock.patch.object(conf, "directory", return_value=root),
+              mock.patch.object(conf, "_repository_path", return_value=repository),
               mock.patch.object(sweep, "process_uses", return_value={}),
               mock.patch.object(sweep, "_build_trees", return_value=[]),
               mock.patch.object(sweep, "prune_doc_index", return_value=0) as prune,

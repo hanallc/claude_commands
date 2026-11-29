@@ -29,9 +29,10 @@ import sys
 from unittest.mock import patch
 from scripts.agents import remote
 from scripts.production import staff
-from scripts.production.staff_test_support import observe_operation_lock
 
 if "COPY_REAL_FLOCK" in os.environ:
+    # Only the lock-order test needs this support module, and it costs about 130 ms to import.
+    from scripts.production.staff_test_support import observe_operation_lock
     observe_operation_lock()
 with (patch.object(remote, "local_machine", return_value="natedev"),
       patch.object(remote, "other_machine", return_value="mac"),
