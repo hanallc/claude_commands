@@ -49,3 +49,9 @@ class BehaviorCheckSwitchTests(unittest.TestCase):
               self.assertRaisesRegex(behavior_check.BehaviorCheckError, "no review is on record")):
             behavior_check.require_review(change)
         changed.assert_called_once_with(change, timeout=None)
+
+    def test_a_fixture_without_the_file_uses_the_repository_switch(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, CONF_DIR=str(directory))))
+        repository = Path(behavior_check.__file__).resolve().parents[2] / "config" / "behavior_check.conf"
+        self.assertEqual(behavior_check.enabled(), "enabled = true" in repository.read_text(encoding="utf-8"))
