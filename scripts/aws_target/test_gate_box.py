@@ -680,16 +680,21 @@ elif name == 'loginctl':
 elif name == 'shutdown':
     assert args == ['-h', 'now'], args
     event('shutdown -h now')
-elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git', 'install'):
+elif name == 'git':
     pass
 else:
     print('fixture-version')
 '''
-                for name in ('nix', 'runuser', 'systemd-run', 'loginctl', 'useradd', 'mount', 'curl', 'ps',
-                             'id', 'git', 'chown', 'ln', 'cp', 'shutdown', 'cargo', 'rustc', 'rustdoc', 'rustup',
-                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap', 'install'):
+                for name in ('nix', 'runuser', 'loginctl', 'useradd', 'curl', 'ps', 'id', 'git', 'shutdown', 'cargo',
+                             'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
                     command = tools / name
                     _ = command.write_text(stub)
+                    command.chmod(0o700)
+                # The boot links each tool of each Nix store folder on PATH. On the AWS box PATH holds hundreds,
+                # and a Python stub for each call took about 25 s for each boot. These stubs only note the call.
+                for name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'):
+                    command = tools / name
+                    _ = command.write_text(f'#!/bin/sh\nprintf "%s\\n" {name} >> "$FIXTURE/trace"\n')
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
@@ -724,10 +729,13 @@ else:
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
                 _ = environment.pop('PYTHONPATH', None)
+                # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
+                coreutils = Path(os.path.realpath(shutil.which('ls') or '/')).parent
+                store_tools = [coreutils] if coreutils.is_relative_to('/nix/store') else []
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
-                    'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+                    'PATH': os.pathsep.join([str(tools), os.environ['PATH'], *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
                 uploaded = (root / 'uploads').read_text()
                 for output in (log, reply.stdout, reply.stderr, uploaded):
@@ -738,6 +746,8 @@ else:
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
                 if failure == '' and not candidate_change:
+                    linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
+                    self.assertGreaterEqual(trace.count('ln'), len(linked))
                     fonts = (box / 'fonts.conf').read_text()
                     self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
                     self.assertNotIn('tool-package', fonts)
