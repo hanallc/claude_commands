@@ -12,6 +12,7 @@ from unittest import mock
 
 from scripts.direct import tree_watch
 from scripts.direct.tree_watch_test_support import TreeWatchFixture
+from scripts.direct.verify_helper_harness_test_support import verify_helper_harness
 from scripts.direct.verify_lint_cache_test_support import VerifyLintCacheFixture
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, VERIFY, write_fixture_cargo_mend
 from scripts.lib.shell_test_support import shell_functions
@@ -28,8 +29,8 @@ class VerifyLintToolVersionTests(VerifyLintCacheFixture):
             "SCRATCH_ROOT": str(self.root / "scratch"),
         })
 
-    def invoke_cache_functions(self) -> subprocess.CompletedProcess[str]:
-        """Run the cache decisions with the fixture's real tool queries."""
+    def invoke_cache_functions(self, *, helper: bool = True) -> subprocess.CompletedProcess[str]:
+        """Run the cache decisions with the fixture's real tool queries, through the helper as verify.sh runs them."""
         self.events.unlink(missing_ok=True)
         self.taplo_events.unlink(missing_ok=True)
         functions = self.root / "cache-functions.sh"
@@ -57,6 +58,7 @@ LOOKUP_STATUS=0
 export VERIFY_LINT_VERSIONS_FILE="$PACKAGE_ROOT/direct-lint-versions"
 export VERIFY_LINT_RUSTFMT_VERSION_FILE="$PACKAGE_ROOT/direct-rustfmt-version"
 rm -f "$VERIFY_LINT_VERSIONS_FILE" "$VERIFY_LINT_RUSTFMT_VERSION_FILE"
+''' + (verify_helper_harness(VERIFY) if helper else "") + r'''
 LINT_LOADED_CODE_KEY="$(
     if [[ -n "${TEST_CODE_KEY_READ_LOG:-}" ]]; then
         CONF_READ_LOG="$TEST_CODE_KEY_READ_LOG"
@@ -187,8 +189,9 @@ if sys.argv[1:] == ["mend", "--build-info"]:
                     f"    raise SystemExit({status})\n"
                 ) + CARGO_STUB)
                 for attempt in range(2):
+                    # The cache call keeps the path with no helper, where each verify_helper call starts its own Python process.
                     result = (self.invoke_verify("lint", "sample", cwd=self.root)
-                              if status == 0 and attempt == 0 else self.invoke_cache_functions())
+                              if status == 0 and attempt == 0 else self.invoke_cache_functions(helper=False))
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertNotIn("(recorded)", result.stdout)
                     self.assertTrue(self.clippy_ran())
