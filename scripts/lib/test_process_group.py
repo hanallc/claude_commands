@@ -112,56 +112,61 @@ def unguarded_group_signals(scripts: Path) -> list[str]:
     """Inspect source without executing any candidate signal."""
     findings: list[str] = []
     for path in sorted(scripts.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.suffix not in {".py", ".sh", ".bash"}:
-            with path.open("rb") as candidate:
-                header = candidate.readline()
-            if not header.startswith(b"#!"):
-                continue
-        relative = path.relative_to(scripts)
-        source = path.read_text(encoding="utf-8")
-        # Each finding needs the word kill: a parse of each other file only costs time.
-        if "kill" not in source.replace("\\\n", ""):
-            continue
-        lines: set[int] = set()
-        if path.suffix == ".py" or (source.startswith("#!") and "python" in source.partition("\n")[0]):
-            tree = ast.parse(source, filename=str(path))
-            direct_names = {"killpg"}
-            names: list[ast.Name] = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.name == "killpg":
-                            direct_names.add(alias.asname or alias.name)
-                            lines.add(node.lineno)
-                elif isinstance(node, ast.Attribute) and node.attr == "killpg":
-                    lines.add(node.lineno)
-                elif isinstance(node, ast.Name):
-                    names.append(node)
-                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    text = node.value.replace("\\\n", "")
-                    if "kill" in text and any("kill" in line and (shell_group_kills(line)
-                                                                  or re.search(r"\.\s*killpg\s*\(", line))
-                                              for line in text.splitlines()):
-                        lines.add(node.lineno)
-            lines.update(node.lineno for node in names if node.id in direct_names)
-        else:
-            for number, line in enumerate(source.replace("\\\n", "").splitlines(), 1):
-                if "kill" in line and (re.search(r"(?:\.\s*|\b)killpg\s*\(|\bfrom\s+os\s+import\s+killpg\b", line)
-                                       or shell_group_kills(line)):
-                    lines.add(number)
-        if relative == Path("lib/process_group.py"):
-            allowed = next((node for node in ast.walk(ast.parse(source))
-                            if isinstance(node, ast.FunctionDef) and node.name == "_send_checked_group"), None)
-            if allowed is not None:
-                send_line = next((node.lineno for node in ast.walk(allowed)
-                                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                                  and isinstance(node.func.value, ast.Name)
-                                  and node.func.value.id == "os" and node.func.attr == "killpg"), 0)
-                lines.discard(send_line)
-        findings.extend(f"{relative}:{number}" for number in sorted(lines))
+        if path.is_file() and scans_group_signals(path):
+            findings.extend(group_signal_findings(path, path.relative_to(scripts), path.read_text(encoding="utf-8")))
     return findings
+
+
+def scans_group_signals(path: Path) -> bool:
+    """Select Python and shell files, and other files that start with a #! line."""
+    if path.suffix in {".py", ".sh", ".bash"}:
+        return True
+    with path.open("rb") as candidate:
+        return candidate.readline().startswith(b"#!")
+
+
+def group_signal_findings(path: Path, relative: Path, source: str, tree: ast.Module | None = None) -> list[str]:
+    """Give the unguarded group signal lines of one file; tree is the parse of source when the caller has one."""
+    # Each finding needs the word kill: a parse of each other file only costs time.
+    if "kill" not in source.replace("\\\n", ""):
+        return []
+    lines: set[int] = set()
+    if path.suffix == ".py" or (source.startswith("#!") and "python" in source.partition("\n")[0]):
+        tree = ast.parse(source, filename=str(path)) if tree is None else tree
+        direct_names = {"killpg"}
+        names: list[ast.Name] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "killpg":
+                        direct_names.add(alias.asname or alias.name)
+                        lines.add(node.lineno)
+            elif isinstance(node, ast.Attribute) and node.attr == "killpg":
+                lines.add(node.lineno)
+            elif isinstance(node, ast.Name):
+                names.append(node)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value.replace("\\\n", "")
+                if "kill" in text and any("kill" in line and (shell_group_kills(line)
+                                                              or re.search(r"\.\s*killpg\s*\(", line))
+                                          for line in text.splitlines()):
+                    lines.add(node.lineno)
+        lines.update(node.lineno for node in names if node.id in direct_names)
+    else:
+        for number, line in enumerate(source.replace("\\\n", "").splitlines(), 1):
+            if "kill" in line and (re.search(r"(?:\.\s*|\b)killpg\s*\(|\bfrom\s+os\s+import\s+killpg\b", line)
+                                   or shell_group_kills(line)):
+                lines.add(number)
+    if relative == Path("lib/process_group.py"):
+        allowed = next((node for node in ast.walk(tree if tree is not None else ast.parse(source))
+                        if isinstance(node, ast.FunctionDef) and node.name == "_send_checked_group"), None)
+        if allowed is not None:
+            send_line = next((node.lineno for node in ast.walk(allowed)
+                              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                              and isinstance(node.func.value, ast.Name)
+                              and node.func.value.id == "os" and node.func.attr == "killpg"), 0)
+            lines.discard(send_line)
+    return [f"{relative}:{number}" for number in sorted(lines)]
 
 
 class PrivateGroupFixture(unittest.TestCase):

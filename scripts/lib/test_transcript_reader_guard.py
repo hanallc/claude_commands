@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterator
-from pathlib import Path
-from time import perf_counter
 from typing import NamedTuple
 import unittest
 
@@ -68,10 +66,11 @@ def enumerates_transcripts(call: ast.Call) -> bool:
     return True
 
 
-def direct_enumerations(path: str, source: str) -> list[DirectTranscriptEnumeration]:
+def direct_enumerations(path: str, source: str, tree: ast.Module | None = None) -> list[DirectTranscriptEnumeration]:
+    """Give the direct transcript enumerations of one file; tree is the parse of source when the caller has one."""
     if ".jsonl" not in source:
         return []
-    tree = ast.parse(source, filename=path)
+    tree = ast.parse(source, filename=path) if tree is None else tree
     found: list[DirectTranscriptEnumeration] = []
     for name, body in (("<module>", tree.body), *function_scopes(tree)):
         nodes = list(scope_nodes(body))
@@ -116,24 +115,3 @@ class TranscriptReaderGuardTests(unittest.TestCase):
         for name, source, allowed, expected in cases:
             with self.subTest(name=name):
                 self.assertEqual(guard_failures(direct_enumerations("example.py", source), allowed), expected)
-
-    def test_repository_readers_use_shared_transcript_discovery(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        start = perf_counter()
-        found: list[DirectTranscriptEnumeration] = []
-        parsed = 0
-        for path in sorted((root / "scripts").rglob("*.py")):
-            if path.name.startswith("test_") or path.stem.endswith("_test_support"):
-                continue
-            relative = path.relative_to(root).as_posix()
-            if relative == "scripts/lib/transcripts.py":
-                continue
-            source = path.read_text(encoding="utf-8")
-            if ".jsonl" not in source:
-                continue
-            parsed += 1
-            found.extend(direct_enumerations(relative, source))
-        elapsed = perf_counter() - start
-        print(f"Transcript reader scan: {parsed} files parsed; {len(found)} scopes flagged; {elapsed:.3f} seconds.")
-        failures = guard_failures(found, ALLOW_LIST)
-        self.assertEqual(failures, [], "\n" + "\n".join(failures))
