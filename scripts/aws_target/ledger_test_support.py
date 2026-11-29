@@ -15,6 +15,7 @@ from unittest import mock
 
 from scripts.lint.memory_test_support import config_environment
 from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.aws_target import ledger
 
@@ -228,6 +229,8 @@ class AwsSettingsFixture(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # The fixture state lives in a temporary folder, so a sync to disk only costs time.
+        _ = self.enterContext(fsync_skipped())
         self.settings = self.root / "aws_target.conf"
         self.state = self.root / "state"
         self.state.mkdir()
