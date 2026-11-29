@@ -763,6 +763,48 @@ class RollbackRecoveryRefused(GateRefused):
     """The resources are free, but the checkout still needs rollback."""
 
 
+def confirm_gate_groups_stopped(groups: set[int], *, deadline: float, sample_seconds: float) -> None:
+    """Confirm that no live process remains in the stopped groups."""
+    remaining: set[int] = set()
+    for group in groups:
+        try:
+            process_group.send_process_group(group, 0)
+        except ProcessLookupError:
+            continue
+        remaining.add(group)
+    if not remaining:
+        return
+    if sys.platform != "linux":
+        while (seconds := deadline - time.monotonic()) > 0:
+            try:
+                result = subprocess.run(["ps", "-A", "-o", "pgid=", "-o", "stat="], capture_output=True,
+                                        text=True, timeout=seconds, check=True)
+            except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+                raise GateRefused(f"cannot read the process groups after SIGKILL: {error}") from error
+            rows = [line.split() for line in result.stdout.splitlines()]
+            if result.stderr or not rows or any(len(row) != 2 or not row[0].isdigit() for row in rows):
+                raise GateRefused("cannot read the process groups after SIGKILL")
+            if all(int(group) not in remaining or state.startswith(("Z", "X")) for group, state in rows):
+                return
+            time.sleep(max(0, min(sample_seconds, deadline - time.monotonic())))
+        raise GateRefused("gate process groups did not stop after SIGKILL")
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            if int(fields[2]) not in remaining:
+                continue
+            descriptor = os.pidfd_open(int(entry.name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        try:
+            if not select.select([descriptor], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise GateRefused(f"gate group member {entry.name} did not stop")
+        finally:
+            os.close(descriptor)
+
+
 @dataclass
 class GateRecovery:
     """Own the resources and merge baseline of one gate process."""
@@ -818,7 +860,8 @@ class GateRecovery:
                 stopping.add(pid)
             except ProcessLookupError:
                 pass
-        deadline = time.monotonic() + admission_records.read_memory_config().program_stop_seconds
+        config = admission_records.read_memory_config()
+        deadline = time.monotonic() + config.program_stop_seconds
         for pid in stopping:
             try:
                 descriptor = os.pidfd_open(pid)
@@ -833,22 +876,8 @@ class GateRecovery:
                 process_group.send_process_group(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        # A dead leader can leave writers in its group.
-        for entry in Path("/proc").iterdir() if stopping else ():
-            if not entry.name.isdecimal():
-                continue
-            try:
-                fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
-                if int(fields[2]) not in stopping or fields[0] == b"Z":
-                    continue
-                descriptor = os.pidfd_open(int(entry.name))
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            try:
-                if not select.select([descriptor], [], [], admission_records.read_memory_config().program_stop_seconds)[0]:
-                    raise GateRefused(f"gate group member {entry.name} did not stop")
-            finally:
-                os.close(descriptor)
+        confirm_gate_groups_stopped(stopping, deadline=time.monotonic() + config.program_stop_seconds,
+                                    sample_seconds=config.program_sample_seconds)
         self.groups.clear()
         self.save()
         while self.tokens:
@@ -1069,11 +1098,11 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
             finally:
                 ACTIVE_GATE_RECOVERY.reset(token)
     finally:
-        if recovery.folders:
-            if not (recovery.groups or recovery.tokens or recovery.rollback):
+        if not (recovery.groups or recovery.tokens or recovery.rollback):
+            if recovery.folders:
                 recovery.finish()
-        else:
-            shutil.rmtree(directory)
+            else:
+                shutil.rmtree(directory)
 
 
 @contextmanager
@@ -1202,39 +1231,58 @@ def save_measures(path: Path, measures: dict[str, float] | dict[str, list[float]
             temporary.unlink(missing_ok=True)
 
 
-def reap_gate_job(job: RunningGateJob, *, block: bool = False) -> None:
+def reap_gate_job(job: RunningGateJob) -> None:
     """Collect the leader's status and CPU once, including children it waited for."""
     if job.process.returncode is not None:
         return
     with cancellation.defer_cleanup_signals():
-        pid, status, usage = os.wait4(job.process.pid, 0 if block else os.WNOHANG)
+        pid, status, usage = os.wait4(job.process.pid, os.WNOHANG)
         if pid:
             job.process.returncode = os.waitstatus_to_exitcode(status)
             job.cpu_seconds = usage.ru_utime + usage.ru_stime
 
 
-def kill_job_group(job: RunningGateJob) -> None:
-    # Also run this after the leader exits: a successful module may have leaked
-    # children. SIGKILL prevents a child that ignores TERM from surviving cleanup.
+def signal_gate_group(group: int, number: signal.Signals) -> None:
     try:
-        process_group.send_process_group(job.process.pid, signal.SIGKILL)
+        process_group.send_process_group(group, number)
     except ProcessLookupError:
         pass
-    reap_gate_job(job, block=True)
+
+
+def reap_stopped_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
+    if not jobs:
+        return
+    config = admission_records.read_memory_config()
+    deadline = time.monotonic() + config.program_stop_seconds
+    while True:
+        for job in jobs:
+            reap_gate_job(job)
+        if all(job.process.returncode is not None for job in jobs):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GateRefused("gate module leaders did not stop after SIGKILL")
+        time.sleep(min(config.program_sample_seconds, remaining))
+    confirm_gate_groups_stopped({job.process.pid for job in jobs}, deadline=deadline,
+                                sample_seconds=config.program_sample_seconds)
     recovery = ACTIVE_GATE_RECOVERY.get()
     if isinstance(recovery, GateRecovery):
-        recovery.remove_group(job.process.pid)
+        for job in jobs:
+            recovery.remove_group(job.process.pid)
+
+
+def kill_job_group(job: RunningGateJob) -> None:
+    # A module can leave children after its leader exits.
+    signal_gate_group(job.process.pid, signal.SIGKILL)
+    reap_stopped_gate_jobs([job])
 
 
 def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
-    """Stop all groups with one deadline, then reap their leaders."""
+    """Stop all groups, reap their leaders, and check for live members."""
     config = admission_records.read_memory_config()
     deadline = time.monotonic() + config.program_stop_seconds
     for job in jobs:
-        try:
-            process_group.send_process_group(job.process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        signal_gate_group(job.process.pid, signal.SIGTERM)
     while True:
         for job in jobs:
             reap_gate_job(job)
@@ -1243,7 +1291,8 @@ def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
             break
         time.sleep(min(config.program_sample_seconds, remaining))
     for job in jobs:
-        kill_job_group(job)
+        signal_gate_group(job.process.pid, signal.SIGKILL)
+    reap_stopped_gate_jobs(jobs)
 
 
 def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
@@ -1934,6 +1983,18 @@ def report_retained_gate_test_folders(tmpfs: Path) -> None:
 
 
 _GATE_RECEIVED_SIGTERM: ContextVar[bool] = ContextVar("gate_received_sigterm", default=False)
+_AWS_GATE_SETTLEMENT_REQUIRED: ContextVar[bool] = ContextVar("aws_gate_settlement_required", default=False)
+
+
+@contextmanager
+def unwind_aws_gate_on_interrupt() -> Generator[None]:
+    """Let the AWS route report settlement before the gate exits."""
+    token = _AWS_GATE_SETTLEMENT_REQUIRED.set(True)
+    try:
+        with unwind_gate_on_sigterm():
+            yield
+    finally:
+        _AWS_GATE_SETTLEMENT_REQUIRED.reset(token)
 
 
 @contextmanager
@@ -1964,8 +2025,9 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         interrupted_journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
         if handlers[stopped_by] is signal.default_int_handler:
             raise KeyboardInterrupt
-        if stopped_by is not signal.SIGTERM:
-            # Preserve the operating system's immediate exit for these signals.
+        if stopped_by is not signal.SIGTERM and not (
+                stopped_by is signal.SIGINT and _AWS_GATE_SETTLEMENT_REQUIRED.get()):
+            # These signals keep the immediate exit.
             try:
                 write_interrupted_end()
             finally:
