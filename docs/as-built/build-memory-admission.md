@@ -1358,7 +1358,10 @@ It uses `pthread_sigmask` and installs no handler.
 
 ### Tests outside the queue
 
-The Builds page lists live commands above the direct test CPU limit.
+The Builds page lists live command trees above the direct test CPU limit if they contain a test runner.
+The test runners include Python unittest, pytest, `test_*.py`, `gate.py`, `verify.sh test`, `cargo test`, `cargo nextest run`, and `node --test`.
+The table includes tests that run through `cargo-tile-real`.
+The table excludes `gate.py --promote-only`.
 It scans agent and detached scopes and excludes session launchers, agents, bare shells, and queued work.
 It also excludes commands with waiting or admitted descendants in a separate scope.
 The table shows Command, Owner, Pid, Age, Current CPU, and CPU total.
@@ -2219,11 +2222,16 @@ It prints `verify.sh: example-test is removed: examples carry no tests (user, 20
 
 ### Stop a Builds run
 
-The Running table offers **Kill this run** for a verified natedev Cargo run with a detached run record.
+The Running table offers **Kill this run** for a verified natedev Cargo run or Verify call with a detached run record.
+For Verify, the running `verify.sh` process must lead the recorded command group.
+The server checks that the Verify leader and the step holder belong to the record's run slice.
+Kill uses that record to stop the whole Verify call, including later steps.
+The Verify reference stays the same when a new step starts in the same call.
+All running gate rows show **Kill is not available for this run yet**.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 
-1. The feed publishes an opaque reference for each eligible reservation.
+1. The feed publishes an opaque reference for each eligible Cargo reservation or Verify call.
 2. The console supplies a handle if the detached record has `completion_after_slice_cleanup` and the server verifies the stop route.
 3. The server checks the handle and reads the run record when the operator confirms.
 4. The server reports **Run already ended** if the record shows completion or is missing on that read.
@@ -2233,6 +2241,13 @@ The server identifies the caller from the reservation's session ID and the curre
 
 The detached helper stages the reason and the pass cancellation before TERM.
 A detached run with a saved slice uses `builds-detached-<id>.slice`.
+For a Builds stop, the helper freezes the slice and checks its members before TERM.
+It thaws the slice for cleanup, then freezes and checks it again before KILL.
+It sends each signal through the pidfds from that check.
+If a process joins after the KILL check and stays, the page reports its PID.
+The helper thaws the slice and refuses the stop if it finds a gate or a copy that needs cleanup.
+The helper refuses a Builds request if another stop owns the record.
+The supervisor and reaper use the same checks for recovery.
 The helper checks `cgroup.events` for `populated 0` to confirm that the slice is empty.
 The supervisor sets `completion_after_slice_cleanup` when it publishes its process identity.
 It writes the completion stamp after the run slice is empty.
@@ -2241,32 +2256,46 @@ The supervisor finishes the record after the slice is empty.
 If the supervisor exits before it finishes the record, the normal reaper owns the result.
 Kill recovery asks the reaper to check the selected record.
 The reaper checks the saved supervisor PID and start time and confirms pending hold stops.
+It confirms pending hold stops after the slice empties, including after a Builds refusal.
 It preserves the saved exit status and checks for a newer run of the same command.
 The page shows **Stopping** until the record confirms the stop.
 The server confirms the saved slice is empty before it sends the notice.
 If the detached record changes identity, the server saves **Stop unconfirmed**.
 The detached helper keeps the original run record until the server acknowledges its stop notice.
+After the server acknowledges a refusal, a fresh Builds request can check the populated slice again.
+If the route changes before the fresh request sends a signal, the earlier refusal keeps the request eligible for retry.
+The Running row shows **Last Kill refused** when it has a fresh offer.
 If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
+Rows with `gate.py` or `copies.py run` in their stop boundary show **Kill is not available for this run yet**.
+The server checks for gate ownership again when the operator confirms.
 The confirmation shows the command, PID, age, and starter.
 The server checks the handle against the current reading when the operator confirms.
 A command with a detached record uses the detached stop path and its slice check.
 For other commands, the server opens a pidfd and checks the PID and start time before it sends any signal.
-The server scans parent IDs to find descendants. It sends TERM to each process through its own pidfd.
+The server scans parent IDs to find descendants.
+It saves the boot ID, PID, and start time before it sends SIGSTOP to a running process.
+It leaves pre-existing stops paused if a check fails.
+It waits for the threads of each process to stop.
+It reads the command lines while the processes are stopped.
+It sends TERM through the checked pidfds.
+It sends SIGCONT only to the processes that received SIGSTOP from this action.
+If a check fails, it skips TERM or KILL.
 It keeps the identities of descendants that reparent during the stop.
-After the grace period, it sends KILL through the pidfds of processes that remain.
+After the grace period, it repeats the stop and the checks before it sends KILL.
 The server saves **Stopped** only when the last scan finds no live process in the observed tree.
 The scan can miss a child that starts and reparents between readings.
 If a process remains, the result names its PID.
-If the server restarts during the stop, it saves **Stop unconfirmed**.
+After a restart, the server checks the saved boot ID, PID, and start time before it sends SIGCONT.
+If a recovery pass fails to resume some processes, it keeps only those processes in the saved record.
+It saves **Stop unconfirmed** after it completes that cleanup.
 The page shows **Stopping** while the command is still present in the reading.
 The row leaves the table when the feed no longer lists the command.
 If the stop fails, the row shows **Not stopped** and the reason.
 The control returns if the server still verifies the command.
 The server sends the keyed notice and the operator's words to the starter after it confirms the stop.
-Verify still has no Kill action because it creates only step scopes.
 The server retries pending actions during its existing maintenance cycle.
 It retries an unclear delivery result with the saved key.
 A queued or kept message appears as **Message queued**.
