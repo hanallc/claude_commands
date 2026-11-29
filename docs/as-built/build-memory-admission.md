@@ -260,6 +260,13 @@ A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
 Other temporary Mac refusals delay that destination for 180 seconds.
+
+Across passes, a current Mac assignment blocks a grant that overlaps its scope.
+A whole-Mac scope overlaps every repository scope on the same target.
+Placement, status, and replay use the same assignment state.
+An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+A normal step can take the place of a live speculative copy that can give way.
+
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
 A reading taken before the last backoff failure is also stale.
