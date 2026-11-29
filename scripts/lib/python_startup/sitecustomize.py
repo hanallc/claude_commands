@@ -22,6 +22,7 @@ from types import CodeType, ModuleType
 # Keep typing out of interpreter startup.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from typing import Literal, Protocol, overload
 
     class _CheckoutStartupAttributes(Protocol):
@@ -89,6 +90,17 @@ def startup_pythonpath(inherited: str) -> str:
     library = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     other_paths = (entry for entry in inherited_paths(inherited) if not _session_startup(entry))
     return os.pathsep.join((os.path.join(library, _SESSION_STARTUP), *other_paths))
+
+
+def startup_environment(base: Mapping[str, str] | None = None, *, inherit: bool = True) -> dict[str, str]:
+    """Return base, or os.environ, with this startup hook first in PYTHONPATH.
+
+    With inherit, the general paths of os.environ's PYTHONPATH follow the hook.
+    Without it, the hook is the only entry.
+    """
+    environment = dict(os.environ if base is None else base)
+    environment["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", "") if inherit else "")
+    return environment
 
 
 def _session_startup(entry: str) -> bool:

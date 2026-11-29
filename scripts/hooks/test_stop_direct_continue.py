@@ -20,7 +20,7 @@ from typing import cast
 from unittest import mock
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.lib.python_startup.sitecustomize import startup_pythonpath
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -152,18 +152,17 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         row = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "director", staff.StaffRoot(),
                              current_session=staff.StaffId(SESSION), run=staff.OpenRun(run))
         write_text_atomic(root / "staff.json", json.dumps({"schema": 2, "rows": [row.to_json()]}))
-        environment = {
+        # The startup hook gives the hook starts the dataclass code cache, as scripts/lib/py does.
+        # This environment inherits no PYTHONPATH, so the hook path is the only entry.
+        environment = startup_environment({
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
-            # The startup hook gives the hook starts the dataclass code cache, as scripts/lib/py does.
-            # This environment inherits no PYTHONPATH, so the hook path is the only entry.
-            "PYTHONPATH": startup_pythonpath(""),
             "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(root / "state"), 
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
             "CLAUDE_PROBE_SESSION": "0", "MODELS_CONFIG_FILE": str(config),
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k", "STAFF_FILE": str(root / "staff.json"),
-        }
+        }, inherit=False)
         fixture = DirectorStopFixture(root, run, root / "staff.json", root / "transcript.jsonl", environment)
         fixture.write_usage(160_000)
         yield fixture
