@@ -2369,14 +2369,13 @@ try {
               const tooltip = document.querySelector('#tip'), tipBox = bounds(tooltip);
               const card = tooltip.firstElementChild;
               const labels = [...card.querySelectorAll(':scope > dt')];
-              const titleRange = document.createRange();
+              const range = document.createRange();
               const wrapped = [...labels, card.querySelector(':scope > dd.title')].filter(cell => {
-                titleRange.selectNodeContents(cell);
-                return titleRange.getBoundingClientRect().height > parseFloat(getComputedStyle(cell).lineHeight);
+                range.selectNodeContents(cell);
+                return range.getBoundingClientRect().height > parseFloat(getComputedStyle(cell).lineHeight);
               }).map(cell => cell.textContent);
               const split = labels.flatMap(label => {
                 const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
-                const range = document.createRange();
                 for (let node; (node = walker.nextNode());) {
                   for (const word of node.data.matchAll(/\\S+/g)) {
                     range.setStart(node, word.index);
@@ -2422,6 +2421,14 @@ try {
               const shot = await call('Page.captureScreenshot',
                 {format:'png',captureBeyondViewport:true,clip:layout.clip});
               await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
+            }
+            if (width === 1440) {
+              const compact = await evaluate(`(() => {
+                showTip('waiting', 350, 400);
+                const card = document.querySelector('#tip > .tip');
+                return parseFloat(getComputedStyle(card).maxWidth) / parseFloat(getComputedStyle(document.documentElement).fontSize);
+              })()`);
+              assert.equal(compact, 24, 'A tooltip with short labels must keep the 24 rem limit.');
             }
           }
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:720,deviceScaleFactor:1,mobile:false});

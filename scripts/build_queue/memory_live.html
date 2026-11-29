@@ -177,9 +177,8 @@ __PAGE_FRAME_STYLE__
 #tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
-@media (min-width: 900px) {
-  #tip > .tip:has(dd.folder) { max-width: min(36rem, var(--tip-width, 36rem)); }
-}
+#tip > .tip[data-wide-tip] { max-width: min(36rem, var(--tip-width, 36rem)); }
+#tip > .tip[data-wide-tip] > dt { max-width: none; }
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
@@ -2336,11 +2335,23 @@ function placeTipAt(tip, x, y, fit, anchor) {
   const maxHeight = Math.max(0, clientHeight - 2 * inset);
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
-  fit?.(tip, maxHeight);
   const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, .program-memory)');
+  if (wideTip) wideTip.style.zoom = "";
+  const card = tip.querySelector(":scope > .tip:not([data-held-count])");
+  if (card) {
+    card.removeAttribute("data-wide-tip");
+    if (clientWidth >= 900) {
+      const range = document.createRange();
+      const wraps = [...card.querySelectorAll(":scope > dt, :scope > dd.title")].some(cell => {
+        range.selectNodeContents(cell);
+        return range.getBoundingClientRect().height > parseFloat(getComputedStyle(cell).lineHeight);
+      });
+      card.toggleAttribute("data-wide-tip", wraps);
+    }
+  }
+  fit?.(tip, maxHeight);
   if (wideTip) {
     tip.style.left = "0px";
-    wideTip.style.zoom = "";
     const widthLimit = parseFloat(getComputedStyle(wideTip).maxWidth);
     const scale = Math.min(1, Math.max(1, widthLimit) / wideTip.getBoundingClientRect().width);
     if (scale < 1) wideTip.style.zoom = scale;

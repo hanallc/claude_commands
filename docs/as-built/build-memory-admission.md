@@ -323,8 +323,9 @@ The Machine cell shows one bright Apple icon with a 🐧 badge.
 The Apple icon has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Named targets`.
-The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
-On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
+On a viewport 900 px or wider, the step tooltip can grow from 24rem to 36rem if the title or a label wraps.
+At narrow widths, the title and labels can wrap between words.
+The Folder value wraps at slashes. The Call value can show up to two lines.
 A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
