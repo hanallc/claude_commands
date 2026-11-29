@@ -1480,6 +1480,18 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nRuns on  natedev\n" +
                     ("" if queued else "Started by  not the queue\n") + "Uses  1.0 GiB")
 
+    def test_a_running_row_on_aws_shows_its_region_below_runs_on(self) -> None:
+        # nate, Nov 29 about 00:00 EST: "i want to see the aws region it is running in the tooltip".
+        run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
+               "reserved": 0, "counted": 1, "queued": True, "keep_text": "", "started_at": 100}
+        for machine, region, expected in (("claude-aws", "eu-south-2", "Runs on  claude-aws\nAWS region  eu-south-2\n"),
+                                          ("natedev", "", "Runs on  natedev\n")):
+            with self.subTest(machine=machine):
+                row = {**run, "machine": machine, **({"aws_region": region} if region else {})}
+                hover = cast(list[str], self.page_expression(
+                    "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
+                self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
+
     def test_cloud_hover_uses_the_table_stage_and_shows_location_and_progress(self) -> None:
         for stage, counter, expected in (
             ("testing", progress.ProgressCounter("modules", 852, 852), "Testing  852 of 852 modules"),
