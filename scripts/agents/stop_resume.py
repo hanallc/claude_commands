@@ -714,6 +714,7 @@ _resume_names: ContextVar[LaunchNames | LaunchNamesNotRead] = ContextVar("resume
 _NO_SOURCE_ACCOUNTS: Mapping[str, str] = MappingProxyType({})
 _detached_moves: ContextVar[bool] = ContextVar("detached_moves", default=False)
 _move_resume: ContextVar[bool] = ContextVar("move_resume", default=False)
+_report_move_failure: ContextVar[bool] = ContextVar("report_move_failure", default=True)
 # A user command checks a held row again after this time. A poll is necessary: flock has no timeout, and the
 # wait also watches the restart activity lock.
 _ROW_POLL_SECONDS = 0.2
@@ -2306,6 +2307,9 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
                 why: str = "", failure: str = "", generation: str = "") -> str:
     """Build one actionable outcome for the showrunner, user push and stay log."""
     from scripts.production import showrunners, staff_sources
+    if not _report_move_failure.get():
+        # A move reports a unit's failed start once, after its row lock closes.
+        return failure or f"{identity} stopped {elapsed:.1f} s after its move to {account}"
     from scripts.accounts import unit_watchdog
 
     try:
@@ -2431,9 +2435,6 @@ def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp 
     return ResumeFailed(identity, failure) if failure else result
 
 
-_report_move_failure: ContextVar[bool] = ContextVar("report_move_failure", default=True)
-
-
 def _resume_move(identity: str, target: str, requester: str, why: str, began: float,
                  client: herdr.Herdr) -> ResumeResult:
     token = _move_resume.set(True)
@@ -2445,9 +2446,8 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
             result = ResumeFailed(identity, str(error))
         if isinstance(result, ClaudeUp):
             return _confirm_move_start(replace(result, elapsed_seconds=monotonic() - began), requester, why)
-        if _report_move_failure.get():
-            reason = "session has no tab after stop" if isinstance(result, SessionNotFound) else result.reason
-            _ = _early_exit(identity, "", target, 0.0, requester=requester, why=why, failure=reason)
+        reason = "session has no tab after stop" if isinstance(result, SessionNotFound) else result.reason
+        _ = _early_exit(identity, "", target, 0.0, requester=requester, why=why, failure=reason)
         return result
     finally:
         _move_resume.reset(token)

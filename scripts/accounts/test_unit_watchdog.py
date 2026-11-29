@@ -388,6 +388,8 @@ class UnitWatchdogTests(unittest.TestCase):
 
     def test_failed_move_starts_watchdog_recovery_at_once_on_the_group_account(self) -> None:
         _ = self.add_unit("alpha")
+        # The launch is on claude4 and the units group selects claude2, so the result shows which one recovery uses.
+        _ = self.fixture.groups(units="claude2")
         with (self.stop_process_leaves(), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(staff, "snapshot", side_effect=self.current_staff),
               patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed("alpha", "never started"))):
@@ -396,10 +398,11 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertFalse(pane_record.read("shared")["alpha"].get("ended", False))
         # After its row lock closes, the move hands the unit to the watchdog, which starts it on the group account.
         self.assertEqual(len(self.pending), 1)
-        self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude4")
+        self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude2")
+        self.assertEqual(len(self.notices), 1)
         for minute in (0, 2, 4):
             _ = self.pass_at(minute)
-        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
+        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude2", "--only", "alpha"]])
         self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
 
     def test_move_keeps_a_unit_running_when_its_restart_cannot_be_proved(self) -> None:
