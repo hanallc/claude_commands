@@ -76,7 +76,7 @@ from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 from scripts.accounts import outage_alerts
 
 if TYPE_CHECKING:
-    from scripts.aws_target import ledger as aws_ledger
+    from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import HeldClaim, RemoteJobClaim
@@ -160,7 +160,7 @@ def _provider_configuration() -> ProviderConfiguration:
 class CloudGateProvider(Protocol):
     def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
 
-    def reconcile_dispatch(self, binding: aws_ledger.GateDispatchBinding) -> None: ...
+    def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
 
 
 def scaler_provider() -> CloudGateProvider:
@@ -179,7 +179,7 @@ def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.Te
 class ScalerReader(Protocol):
     def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
 
-    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
                  ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
 
     def close(self) -> None: ...
@@ -191,7 +191,7 @@ class InProcessScalerReader:
     def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
         return scaler_availability(mode)
 
-    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
                  ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending
@@ -209,7 +209,7 @@ class InProcessScalerReader:
 @dataclass(frozen=True)
 class SpendingAnswer:
     """One AWS spending check for the AWS grants that the service held when the check started."""
-    bindings: tuple[aws_ledger.GateDispatchBinding, ...]
+    bindings: tuple[gate_dispatch.GateDispatchBinding, ...]
     started_at: float
     eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
 
@@ -6207,14 +6207,14 @@ done
         except OSError:
             pass
 
-    def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> aws_ledger.GateDispatchBinding:
-        from scripts.aws_target import ledger as aws_ledger
+    def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> gate_dispatch.GateDispatchBinding:
+        from scripts.aws_target import gate_dispatch
         from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
         journal = self.state_dir / f"aws-gate-{claim.claim_id}.json"
         directory = target_config.ssh_target_state_directory("aws").resolve()
-        return aws_ledger.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
+        return gate_dispatch.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
                                                account_settings_path().resolve())
 
     def _require_enabled_scaler(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
@@ -6229,14 +6229,14 @@ done
 
     def _publish_aws_gate_binding(self, request: wire.PlacementRequest,
                                   assignment: placement.PlacementAssignment) -> None:
-        from scripts.aws_target import ledger as aws_ledger
+        from scripts.aws_target import gate_dispatch
 
         local = request.local
         if not isinstance(local, wire.LocalAdmissionContext) or not local.sidecar:
             raise ValueError("The AWS gate placement has no sidecar")
         binding = self._aws_gate_binding(assignment)
         self._require_enabled_scaler(request, assignment.destination, binding.registry)
-        path = aws_ledger.gate_dispatch_binding_path(Path(local.sidecar))
+        path = gate_dispatch.gate_dispatch_binding_path(Path(local.sidecar))
         self.writes.require(path)
         binding.publish(path)
 
@@ -6749,14 +6749,14 @@ done
                 except (OSError, ValueError) as error:
                     return self._placement_status(assignment, f"adoption evidence is unavailable: {error}")
         if destination.provider == "scaler":
-            from scripts.aws_target import ledger as aws_ledger
+            from scripts.aws_target import gate_dispatch
 
             binding = self._aws_gate_binding(assignment)
             if reference != binding.claim:
                 return self._placement_status(assignment, "the exact AWS claim does not match")
             try:
                 self._require_enabled_scaler(submitted, destination, binding.registry)
-                record = aws_ledger.GateDispatchJournal(binding.journal).require_open(reference, request.holder)
+                record = gate_dispatch.GateDispatchJournal(binding.journal).require_open(reference, request.holder)
                 if record.binding != binding:
                     raise ValueError("The AWS journal names a different binding")
             except (OSError, ValueError) as error:
@@ -6959,11 +6959,11 @@ done
     def _settle_aws_dispatch(self, saved: records.SavedPlacementAssignment, *,
                              persist_change: bool = True) -> bool:
         """Close an AWS assignment when its journal proves settlement."""
-        from scripts.aws_target import ledger as aws_ledger
+        from scripts.aws_target import gate_dispatch
 
         assignment = saved.assignment
         binding = self._aws_gate_binding(assignment)
-        journal = aws_ledger.GateDispatchJournal(binding.journal)
+        journal = gate_dispatch.GateDispatchJournal(binding.journal)
         report = saved.terminal_report
         holder = saved.holder
         try:
@@ -7003,7 +7003,7 @@ done
                     return placement.DispatchPathSettled()
                 reconcile = getattr(scaler_provider(), "reconcile_dispatch", None)
                 if callable(reconcile) and not self.closed and self.current_assignments.get(assignment.episode) == key:
-                    _ = cast(Callable[[aws_ledger.GateDispatchBinding], None], reconcile)(binding)
+                    _ = cast(Callable[[gate_dispatch.GateDispatchBinding], None], reconcile)(binding)
                 return observed
 
             probe = self._dispatch_settlement_probe(saved, read_dispatch)
