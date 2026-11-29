@@ -69,7 +69,8 @@ class CheckpointDocGateTests(unittest.TestCase):
             name: value for name, value in os.environ.items()
             if not name.startswith("GIT_")
         }
-        self.environment.update({"HOME": str(home), "PYTHONPYCACHEPREFIX": BYTECODE.name,
+        # The gate turns bytecode writes off; the hook starts write to the module folder.
+        self.environment.update({"HOME": str(home), "PYTHONPYCACHEPREFIX": BYTECODE.name, "PYTHONDONTWRITEBYTECODE": "",
                                  "XDG_STATE_HOME": str(self.root / "xdg-state"),
                                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
 
