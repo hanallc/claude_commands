@@ -46,6 +46,9 @@ class NoRemoteUse:
     reason: str
 
 
+NOT_READ = NoRemoteUse("the queue did not read a remote use record")
+
+
 def use_path(sidecar: Path) -> Path:
     return sidecar.with_suffix(SUFFIX)
 
