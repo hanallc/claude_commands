@@ -137,9 +137,12 @@ def select_checkout(arguments: list[str]) -> str:
     return selected
 
 
+DATACLASS_CODE_ROOT_ENV = "CLAUDE_DATACLASS_CODE_ROOT"
+
+
 def dataclass_code_root() -> str:
-    """Return this user's dataclass code cache root."""
-    return f"/var/tmp/dataclass-code-{os.getuid()}"
+    """Return this user's dataclass code cache root, or a fixture's private root."""
+    return os.environ.get(DATACLASS_CODE_ROOT_ENV) or f"/var/tmp/dataclass-code-{os.getuid()}"
 
 
 def dataclass_code_usable(root: str, uid: int) -> bool:
