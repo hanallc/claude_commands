@@ -1963,7 +1963,7 @@ def settle_guest_dispatch(dispatch: GuestGateDispatch, result: AttemptCompleted 
 
     def warn(reason: str) -> None:
         with suppress(OSError, ValueError):
-            print(f'Mac Linux guest completion report failed: {reason}', file=sys.stderr, flush=True)
+            _report_warning(f'Mac Linux guest completion report failed: {reason}')
 
     with ExitStack() as reports:
         _start_guest_queue_report(send, math.inf, reports, warn)
@@ -1977,8 +1977,18 @@ def save_guest_no_start(dispatch: GuestGateDispatch) -> None:
         print(f'Mac Linux guest settlement report failed: {error}', file=sys.stderr, flush=True)
 
 
+def _report_warning(line: str) -> None:
+    """Write a report thread's warning line and its newline in one write.
+
+    With PYTHONUNBUFFERED, print writes the text and the newline apart, so a line from another thread on a
+    shared pipe can land between them.
+    """
+    _ = sys.stderr.write(line + '\n')
+    _ = sys.stderr.flush()
+
+
 def warn_guest_report(reason: str) -> None:
-    print(f'Mac Linux guest queue report failed: {reason}', file=sys.stderr, flush=True)
+    _report_warning(f'Mac Linux guest queue report failed: {reason}')
 
 
 def start_guest_report(armed: ArmedGuestAttempt, dispatch: GuestGateDispatch, transfer_deadline: float,
