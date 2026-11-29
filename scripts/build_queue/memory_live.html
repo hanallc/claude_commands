@@ -219,10 +219,10 @@ __PAGE_FRAME_STYLE__
 .program-times { display: flex; justify-content: space-between; width: 69%; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 .seg-remote { background: var(--remote-memory); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
-   mac-linux is the Linux guest on the Mac, so it takes the mac color. hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
+   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
 /* The icon fits the 20px text line. CSS draws its badge. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
   margin-block: -2px; vertical-align: top; border-radius: 6px; }
@@ -345,6 +345,9 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
+   fitWaitNotes sets the room. */
+.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -844,6 +847,7 @@ function machineName(name) {
 }
 const MACHINE_ICONS = new Map([["natedev", {emoji: "🐧"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badge: "🐧"}], ["aws", {symbol: "cloud", badge: "🐧"}],
+  ["claude-aws", {symbol: "cloud", badge: "🐧"}],
   ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
@@ -1980,9 +1984,9 @@ function macRow(row) {
   return row.kind === "mac-build" || row.kind === "mac-unavailable";
 }
 function ciRow(row) { return row.ci || !!row.ci_label; }
-// A guest row is the queue row of a gate run on mac-linux. Its gate consumed the launch permission.
-// An unconfirmed row has no confirmed guest attempt yet.
-function guestRow(row) { return !!row.guest_run || !!row.guest_unconfirmed; }
+// A placed row is the queue row of a run that the queue placed on mac-linux or on a scaler machine.
+// A mac-linux gate consumed the launch permission. An unconfirmed row has no confirmed guest attempt yet.
+function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run; }
 const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiting"};
 function ownerText(text) {
   const shown = publicText(text || '');
@@ -1992,7 +1996,7 @@ function ownerText(text) {
 function stageText(row) {
   if (row.kind === "cloud" && row.stage !== undefined) return row.stage || "—";
   if (macRow(row)) return ["MacTesting", "MacTestingCounter"].includes(row.stage?.kind) ? "testing" : row.stage?.kind === "MacBuilding" ? "building" : "—";
-  return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (guestRow(row) ? "testing" : "—")
+  return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
 function doneText(row) {
@@ -2067,19 +2071,19 @@ function stepTooltip(key, data) {
   const callFields = call ? [field('Call', call, 'call', true)] : [];
   const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
-  const guest = guestRow(row);
+  const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
   const runningLocation = [machineField('Runs on', machine), ...folderFields];
-  const guestFields = guest ? [...runningLocation, ...progressRows(row, data)] : [];
-  const unavailableLocation = guest ? guestFields : folderFields;
+  const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
+  const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
-  const namedTargets = !waiting && (guest || namesGuest)
+  const namedTargets = !waiting && (placed || namesGuest)
     ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || ''),
       ...detailRows('Because', row.because, row.because_parts)] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
-    : stepTitle(row, unavailable && !guestRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
+    : stepTitle(row, unavailable && !placedRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
@@ -2128,7 +2132,7 @@ function stepTooltip(key, data) {
       rows.push(...groupRows(need));
     }
   } else {
-    rows.push(...(guest ? guestFields : runningLocation), ...namedTargets);
+    rows.push(...(placed ? placedFields : runningLocation), ...namedTargets);
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
@@ -2142,7 +2146,7 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
-    if (!guest) rows.push(...progressRows(row, data));
+    if (!placed) rows.push(...progressRows(row, data));
   }
   rows.push(...callFields);
   return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.value || rows[index+1]?.kind === 'long');
@@ -3737,17 +3741,17 @@ function renderWalk(d) {
       (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
       `<td class="moved">${moved}</td><td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
   };
-  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || guestRow(row) || row.queued && !row.ci);
+  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
-    const guest = guestRow(r);
+    const placed = placedRow(r);
     const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.last_move, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, guest ? `on ${r.machine}` : "")) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, placed ? `on ${r.machine}` : "")) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
   const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "moved", "row-action"];
@@ -4106,7 +4110,7 @@ function placeMemoryBars(d) {
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
   for (const row of document.querySelectorAll(".wrow[data-run]")) {
     const run = d.walk.find(run => run.key === row.dataset.run);
-    if (guestRow(run)) continue;
+    if (placedRow(run)) continue;
     const amount = shown.stepReadings.get(run);
     let bars = "";
     const amounts = [];
@@ -4220,9 +4224,28 @@ function cutCapLine() {
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
+// A waiting row's note runs past the label column into free row space. It stops before the first mark on its
+// memory track at the same height, and before the step table. With less room, it ends in an ellipsis as before.
+function fitWaitNotes() {
+  const walk = $("walk");
+  const table = walk.querySelector(".walk-table");
+  const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
+  for (const note of walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")) {
+    note.style.removeProperty("--note-room");
+    const line = note.getBoundingClientRect();
+    const labelRight = note.closest(".row-label").getBoundingClientRect().right;
+    const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
+      .map(mark => mark.getBoundingClientRect())
+      .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
+    const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;
+    note.style.setProperty("--note-room", `${Math.floor(Math.max(labelRight, end) - line.left)}px`);
+  }
+}
+
 function fitLabels() {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
+  fitWaitNotes();
   cutCapLine();
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.

@@ -33,7 +33,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import limits_view, memory_feed
+from scripts.build_queue import limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, ObservedAdmissionServer, only_admitted,
@@ -796,6 +796,20 @@ class AwsGatePlacementTests(unittest.TestCase):
             assert isinstance(local, wire.LocalAdmissionContext)
             self.assertFalse(aws_ledger.gate_dispatch_binding_path(Path(local.sidecar)).exists())
 
+    def test_aws_reading_lives_for_the_aws_call_limit(self) -> None:
+        with PlacementFixture() as fixture:
+            request = aws_gate_request(fixture)
+            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n# range: 1..\napi_timeout_s=30\n")
+            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            timeout = cast(Callable[[placement.HostEvidenceKey], float], getattr(fixture.server, "_host_probe_timeout"))
+            self.assertEqual(timeout(key), 30)
+            # A reading that took 3 s is still valid when it arrives.
+            started = fixture.clock.now()
+            evidence = placement.FreshHostEvidence(key, started, key.configuration_generation, ALLOWED_HOST)
+            fixture.server.publish_host_evidence(evidence)
+            fixture.clock.advance(3)
+            self.assertEqual(fixture.server.host_evidence(key), evidence)
+
     def assigned_gate(self, fixture: PlacementFixture) -> tuple[wire.PlacementRequest, placement.PlacementAssignment,
                                                                 aws_ledger.GateDispatchBinding]:
         request = aws_gate_request(fixture)
@@ -808,6 +822,29 @@ class AwsGatePlacementTests(unittest.TestCase):
         self.assertEqual(binding.journal.parent, fixture.server.state_dir)
         self.assertEqual(binding.directory, fixture.root / "queue-target-state" / "aws")
         return request, assignment, binding
+
+    def test_consumed_aws_gate_shows_its_module_counter_in_the_queue_view(self) -> None:
+        with PlacementFixture() as fixture:
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
+                                              "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                request, assignment, binding = self.assigned_gate(fixture)
+                owner = request.owner
+                holder = placement.ClaimHolderIdentity(owner.host, owner.pid, owner.start_time)
+                aws_ledger.GateDispatchJournal(binding.journal).begin(binding, holder)
+                reply, = fixture.server.handle_request(
+                    wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim))
+                assert isinstance(request.local, wire.LocalAdmissionContext)
+                for counter in (progress_profile.NoCounter(), progress_profile.ProgressCounter("modules", 7, 12)):
+                    with self.subTest(counter=counter):
+                        if isinstance(counter, progress_profile.ProgressCounter):
+                            progress_profile.publish_counter(Path(request.local.sidecar), counter)
+                        _ = fixture.run_pass()
+                        view, = fixture.server.handle_request(wire.ViewRequest())
+                        assert isinstance(view, wire.ViewReply)
+                        step, = [step for step in view.reading.view.running
+                                 if step.assignment_host == assignment.destination.host]
+                        self.assertEqual(step.counter, counter)
 
     def test_dead_caller_after_prelaunch_closes_without_a_launch(self) -> None:
         for consumed in (True, False):
@@ -1158,6 +1195,81 @@ class PlacementTests(unittest.TestCase):
                     availability.assert_called_once_with(mode=mode)
                     _ = fixture.run_pass()
                     self.assertEqual(assignment_for(fixture, request).destination, candidate.destination)
+
+    def test_scaler_keys_share_one_availability_reading_in_each_waiting_pass(self) -> None:
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=1, waiting_pass_seconds=1)
+            request = scaler_gate_request(fixture)
+            first = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            second = replace(first, command=(*first.command, "--module", "lib/test_conf.py"))
+            targeted = replace(first, step=SuiteMode.TARGETED.value)
+            availability = mock.Mock(return_value=placement.Available())
+            provider = mock.Mock(spec=service.CloudGateProvider, availability=availability)
+            with mock.patch.object(service, "scaler_provider", return_value=provider):
+                started = fixture.clock.now()
+                evidence = [fixture.read_host_evidence(key) for key in (first, second)]
+                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE)])
+                for item in evidence:
+                    assert isinstance(item, placement.FreshHostEvidence), item
+                    self.assertEqual((item.observed_at, item.eligibility), (started, placement.AllowedHost()))
+                with self.subTest(mode=SuiteMode.TARGETED):
+                    _ = fixture.read_host_evidence(targeted)
+                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED))
+                availability.reset_mock()
+                fixture.clock.advance(0.5)
+                _ = fixture.read_host_evidence(second)
+                availability.assert_not_called()
+                fixture.clock.advance(0.5)
+                renewed = fixture.read_host_evidence(second)
+                availability.assert_called_once_with(mode=SuiteMode.GATE)
+                assert isinstance(renewed, placement.FreshHostEvidence), renewed
+                self.assertEqual(renewed.observed_at, fixture.clock.now())
+
+    def test_a_run_with_a_current_scaler_assignment_shows_only_in_running(self) -> None:
+        with PlacementFixture(private_child_starts=True) as fixture:
+            request = scaler_gate_request(fixture)
+            cloud, _guest, local = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints, candidates=(cloud, local)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, _folder = scaler_launch(fixture, request, assignment)
+            authorization, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
+            assert isinstance(authorization, wire.FirstAuthorization), authorization
+            _ = fixture.run_pass()
+            saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
+            # The natedev fallback place stays in the queue while AWS starts the run.
+            self.assertIsInstance(saved.remote_start_hold, records.RemoteStartHold)
+            self.assertIn(request.episode, fixture.server.waiters)
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            decoded = wire.parse_reply(wire.encode_reply(reply))
+            assert isinstance(decoded, wire.ViewReply), decoded
+            self.assertEqual(decoded.reading.view.waiting, ())
+            self.assertEqual(list(decoded.reading.ordered), [])
+            self.assertIn(cloud.destination.host, [step.assignment_host for step in decoded.reading.view.running])
+
+    def test_the_aws_limit_counts_a_run_on_a_scaler_target(self) -> None:
+        with PlacementFixture(private_child_starts=True) as fixture:
+            fixture.configure(cloud_gate_slots=16)
+            request = scaler_gate_request(fixture)
+            cloud, _guest, local = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints, candidates=(cloud, local)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, _folder = scaler_launch(fixture, request, assignment)
+            authorization, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
+            assert isinstance(authorization, wire.FirstAuthorization), authorization
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            decoded = wire.parse_reply(wire.encode_reply(reply))
+            assert isinstance(decoded, wire.ViewReply), decoded
+            reading = decoded.reading
+            # The run has no cloud row, but it holds one of the 16 slots.
+            assert isinstance(reading, wire.CloudQueueRead), reading
+            self.assertEqual((reading.cloud, reading.cloud_slots, reading.cloud_slots_used), ((), 16, 1))
+            saved = limits_view.Background(frozenset(), limits_view.Metric("money", 0, 5, "USD", "estimate"))
+            limits = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+            used = next(metric for metric in limits.aws.shared if metric.label == "cloud")
+            self.assertEqual((used.used, used.limit), (1, 16))
 
     def test_scaler_reconciles_only_pending_expired_bookings_on_the_worker(self) -> None:
         self.check_worker_reconcile(guest=False)

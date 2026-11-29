@@ -13,7 +13,10 @@
     "notices.mac": 32
   },
   "cloud_gate": {
-    "hana_gpu_route_enabled": 3
+    "enabled": 35,
+    "hana_gpu_route_enabled": 3,
+    "instance_types": 36,
+    "max_gate_minutes": 37
   },
   "console": {
     "page.accounts.owner": 7,
@@ -23,6 +26,7 @@
     "gate_time_limit_factor": 5
   },
   "hana_aws": {
+    "enabled": 34,
     "source_allowed_ignored": 1
   },
   "lint": {

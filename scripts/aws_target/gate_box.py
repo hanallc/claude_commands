@@ -712,7 +712,6 @@ def user_data(links: dict[str, str], revision: str, lifetime_minutes: int, log_p
     from scripts.lib import conf
     if tool_paths:
         from scripts.aws_target.gate_source import NIX_BINARY_CACHE
-        tools = '"$@"'
         prepare_tools = f'''set -- {shlex.join(tool_paths)}
 if ! nix --extra-experimental-features nix-command path-info --recursive "$@" >/dev/null 2>&1; then
     nix --extra-experimental-features nix-command copy --from {NIX_BINARY_CACHE} "$@"
@@ -720,8 +719,7 @@ fi
 '''
     else:
         packages = conf.read_or_repository('cloud_gate').words('packages')
-        tools = shlex.join(f'github:NixOS/nixpkgs/{revision}#{name}' for name in packages)
-        prepare_tools = ''
+        prepare_tools = 'set -- ' + shlex.join(f'github:NixOS/nixpkgs/{revision}#{name}' for name in packages) + '\n'
     if links['step'] == 'size':
         cold = warm = 'boot_error' if 'boot_error' in links else 'result'
     else:
@@ -746,15 +744,41 @@ umask 022
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
+# Link each pinned tool into the profile, so tools and sys.executable have the natedev paths.
+tool_folders=
+old_ifs=$IFS
+IFS=:
+for tool_folder in $PATH; do
+    case "$tool_folder" in /nix/store/*) tool_folders="$tool_folder $tool_folders" ;; esac
+done
+IFS=$old_ifs
+for tool_folder in $tool_folders; do
+    for tool in "$tool_folder"/*; do
+        if [ -x "$tool" ] && [ ! -d "$tool" ]; then ln -sf "$tool" "$box_dir/tool-profile/"; fi
+    done
+done
 ln -sf "$(command -v python3)" "$box_dir/tool-profile/python3"
 ln -sf "$(command -v chromium)" "$box_dir/tool-profile/google-chrome"
 mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin
 chown -R gate-trial:users "$box_dir"
+# The test fixtures expect the natedev folder layout: /build and /session exist.
+install -d -m 1775 -o root -g users /build
+install -d -m 755 -o gate-trial -g users /session
+# The box has no fonts: fontconfig reads the font folders of the pinned packages, as natedev does.
+{{
+    printf '<?xml version="1.0"?>\\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\\n<fontconfig>\\n'
+    printf '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\\n'
+    for tool_output in $(nix --extra-experimental-features "nix-command flakes" path-info "$@"); do
+        if [ -d "$tool_output/share/fonts" ]; then printf '  <dir>%s/share/fonts</dir>\\n' "$tool_output"; fi
+    done
+    printf '</fontconfig>\\n'
+}} > "$box_dir/fonts.conf"
 runuser -u gate-trial -- env HOME=/home/gate-trial XDG_RUNTIME_DIR=/run/user/$(id -u gate-trial) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u gate-trial)/bus bash -c '
 tool_path=$PATH
 unset __NIXOS_SET_ENVIRONMENT_DONE __ETC_PROFILE_SOURCED
 . /etc/profile
-export PATH="$tool_path:$PATH"
+export PATH="/run/current-system/sw/bin:$tool_path:$PATH"
+export FONTCONFIG_FILE="$box_dir/fonts.conf"
 if ! bwrap --ro-bind / / true; then
     printf "%s stage={BWRAP_UNAVAILABLE_STAGE}\\n" "$(date -u +%FT%TZ)" >&2
     exit 1
@@ -809,7 +833,7 @@ id -u gate-trial >/dev/null 2>&1 || useradd -m -g users gate-trial
 loginctl enable-linger gate-trial
 export PYTHONUNBUFFERED=1
 printf '%s stage=tool preparation\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-{prepare_tools}nix --extra-experimental-features 'nix-command flakes' shell {tools} --command bash -ec {shlex.quote(session)}
+{prepare_tools}nix --extra-experimental-features 'nix-command flakes' shell "$@" --command bash -ec {shlex.quote(session)} gate-tools "$@"
 '''
 
 
