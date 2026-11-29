@@ -51,7 +51,7 @@ from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.lib.build_copies import CopyGitFailure, source_checkout
 from scripts.build_queue import first_step
-from scripts.build_queue.admission_records import (
+from scripts.build_queue.copy_owners import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyError as CopyError, checked_owner, recorded_owner as recorded_owner,
 )

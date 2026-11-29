@@ -17,6 +17,7 @@ scripts/build_queue/admission_protocol.py
 scripts/build_queue/admission_records.py
 scripts/build_queue/admission_wire.py
 scripts/build_queue/cloud_progress.py
+scripts/build_queue/copy_owners.py
 scripts/build_queue/execution_identity.py
 scripts/build_queue/first_step.py
 scripts/build_queue/placement.py
