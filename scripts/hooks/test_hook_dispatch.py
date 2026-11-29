@@ -568,8 +568,7 @@ class FakeHookTests(IsolatedHookTests):
 
 class SettingsRegistrationTests(IsolatedHookTests):
     def test_matching_hooks_share_parent_imports_and_frozen_objects(self) -> None:
-        copy_modules = ["scripts.copies.copies", "scripts.copies.copy_guard", "scripts.lib.conf",
-                        "scripts.production.staff"]
+        copy_modules = ["scripts.copies.copies_config", "scripts.copies.copy_guard", "scripts.lib.conf"]
         stop_modules = ["scripts.lib.conf", "scripts.lib.script_prompts", "scripts.production.staff"]
         rows: tuple[tuple[str, str, list[str]], ...] = (
             ("pre_tool_use", "Bash", sorted([*copy_modules, "scripts.hooks.checkpoint_gate"])),
