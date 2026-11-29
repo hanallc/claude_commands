@@ -283,11 +283,16 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
 
 
 def enrolled_launch_directory(lines: list[str], legacy: Path) -> Path:
-    if not staff.declares_merge_checkout(lines):
-        return legacy
-    from scripts.production.production_doc import Refusal, production_field
+    from scripts.production.production_doc import FieldPresent, Refusal, cell_value, optional_field, production_field
     from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
+    if not staff.declares_merge_checkout(lines):
+        declared = optional_field(lines, "Showrunner checkout")
+        if isinstance(declared, FieldPresent) and (value := cell_value(declared.text)):
+            checkout = Path(value).expanduser()
+            if checkout.is_absolute() and legacy.resolve().is_relative_to(checkout.resolve()):
+                return checkout.resolve()
+        return legacy
     try:
         directory = Path(production_field(lines, "Repository"))
         if not directory.is_absolute() or directory != Path(production_field(lines, MERGE_CHECKOUT_FIELD)):

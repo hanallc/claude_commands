@@ -336,7 +336,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/unit_config.py` | read | snapshot |
 | `scripts/production/unit_config_test_support.py` | read | staff.json path |
 | `scripts/production/unit_lookup.py` | read | snapshot |
-| `scripts/production/unit_move.py` | write | native_id, row_operation, set_worktree, snapshot |
+| `scripts/production/unit_move.py` | write | native_id, row_operation, set_doc, set_worktree, snapshot |
 | `scripts/production/unit_phases.py` | read | snapshot |
 | `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId |
 | `scripts/production/unit_status.sh` | read | snapshot |
