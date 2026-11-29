@@ -4940,7 +4940,10 @@ class Ledger:
         """
         if not ticket["base"]:
             raise LedgerError(f"{ticket['id']}: changed paths require a ticket base")
-        style_tip = self._style_branch_tip()[1]
+        return self._ticket_changed_paths(ticket, end, self._style_branch_tip()[1])
+
+    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
+        """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
         peers = cast(list[tuple[str]], self._connection.execute(
             "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer "
             + "ON peer.id=CASE WHEN p.ticket=? THEN p.predecessor ELSE p.ticket END "
@@ -4988,8 +4991,9 @@ class Ledger:
             crates = tuple(sorted({crate for commit in trees for crate in self._tip(commit).crate_dirs}, key=len, reverse=True))
             prior, current = (self._reserve_references(self.open_ticket_reservation(ticket), trees)
                               for ticket in (predecessor, successor))
-            waiting = prior.paths | self.ticket_changed_paths(predecessor, ends[0])
-            selected = current.paths | self.ticket_changed_paths(successor, ends[1])
+            # The branch check below refuses the pair if the style tip moved after this read.
+            waiting = prior.paths | self._ticket_changed_paths(predecessor, ends[0], style_tip)
+            selected = current.paths | self._ticket_changed_paths(successor, ends[1], style_tip)
             overlap = ((waiting & protected_ticket_files(selected, crates))
                        | (selected & protected_ticket_files(waiting, crates))
                        | prior.crate_overlap(current, waiting, selected))
