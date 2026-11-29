@@ -14,7 +14,8 @@
   },
   "cloud_gate": {
     "enabled": 35,
-    "hana_gpu_route_enabled": 3
+    "hana_gpu_route_enabled": 3,
+    "instance_types": 36
   },
   "console": {
     "page.accounts.owner": 7,
