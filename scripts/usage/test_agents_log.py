@@ -26,6 +26,7 @@ from scripts.production.staff_test_support import fixture_runtime_id
 
 
 SCRIPT = Path(__file__).with_name("agents_log.py")
+REPOSITORY = Path(__file__).resolve().parents[2]
 AT = datetime(2026, 10, 11, 17, 30, tzinfo=timezone.utc)
 ARCHIVED_THREAD = fixture_runtime_id("archived-thread")
 LIVE_THREAD = fixture_runtime_id("live-thread")
@@ -59,6 +60,18 @@ class AgentsLogTests(unittest.TestCase):
             except SystemExit as exit_status:
                 code = exit_status.code if isinstance(exit_status.code, int) else 1
         return subprocess.CompletedProcess([str(SCRIPT), *arguments], code, output.getvalue(), errors.getvalue())
+
+    def cli_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        # One test keeps the real start, so the script entry and the lib/py start stay tested.
+        return subprocess.run(
+            [str(Path(__file__).resolve().parents[1] / "lib/py"), str(SCRIPT), *arguments],
+            cwd=REPOSITORY,
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=TEST_HANG_GUARD_SECS,
+            check=False,
+        )
 
     def records(self) -> list[dict[str, object]]:
         return [cast("dict[str, object]", json.loads(line))
@@ -124,7 +137,7 @@ class AgentsLogTests(unittest.TestCase):
         result = self.cli("append", "--id", "rerun-worker", "--role", "review", "--lens", "rerun")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.records()[0]["lens"], "rerun")
-        shown = self.cli("show", "--id", "rerun-worker")
+        shown = self.cli_line("show", "--id", "rerun-worker")
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("| rerun-worker | review | rerun |", shown.stdout)
 
