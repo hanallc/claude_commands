@@ -1000,8 +1000,8 @@ class LabeledProductions:
 
     @property
     def failures(self) -> tuple[str, ...]:
-        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists),
-                *(item.reason for item in self.unassigned_panes))
+        # An unassigned pane has no staff candidate, so it cannot hide any unit. It is reported, not a failure.
+        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)

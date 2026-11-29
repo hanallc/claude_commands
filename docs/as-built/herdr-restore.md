@@ -184,6 +184,8 @@ A composer with a draft waits until the deadline without changes to the draft.
 ## Checked unit lookups
 
 Pane reports keep failed pane lists, unassigned panes, and unreadable registry evidence. A proved owner establishes presence even when other observations fail. A lookup requires complete relevant evidence to report absence.
+An unassigned pane has no staff candidate, so it gives an anomaly line and blocks no unit's absence.
+A failed pane list or an unreadable registry still blocks absence for every unit.
 
 An observed empty pane requires one foreground shell with the same PID as the pane shell and the foreground process group.
 The unit lookup checks the ancestry and controlling terminal of each other holder.
