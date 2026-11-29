@@ -1205,8 +1205,8 @@ if(example.filterOn){
         row = '<div class="record-filter-row" role="group" aria-label="Producer" data-filter-row="producer">'
         self.assertEqual(studio.count(row), 1)
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
-        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div data-record-filters>',
-                    'data-filter-row="owner"', '<div class="record-filter-words">', 'data-filter-row="show"',
+        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="studio-search">',
+                    '<div class="record-filter-words">', '<div data-record-filters>', 'data-filter-row="owner"', 'data-filter-row="show"',
                     '<div class="list-top-bands">')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
@@ -1239,21 +1239,25 @@ if(example.filterOn){
   const heading=find('.list-table thead'), row=find('[data-number="20"] .list-row');
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
+  const search=find('#list-search');
   const scrolling=['#filter-owner-all','#list-search','#filter-show-all'].map(find);
-  check(tabs.length>0 && filters.matches('.page-top ~ [data-record-filters]') && filters.nextElementSibling===band &&
-   scrolling.every(control=>filters.contains(control)),
-   'The picture tabs freeze. The scrolling filters precede the Top priority card.');
+  check(tabs.length>0 && filters.nextElementSibling===band &&
+   scrolling.every(control=>!top.contains(control)),
+   'The picture tabs are the only filters in the frozen top.');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';
    scrollTo({top:0,behavior:'instant'});
    await paint();
+   check(hit(search),width+' px: Search accepts pointer input.');
    const first=box(row).top,headerStart=box(heading).top;
+   const searchStart=box(search).top;
    for(const scroll of [700,980]){
     scrollTo({top:scroll,behavior:'instant'});
     await paint();
     check(innerWidth===width && scrollY===scroll && Math.abs(box(row).top-first+scroll)<1,
      width+' px: the table rows scroll under the frame.');
-    check(Math.abs(box(heading).top-headerStart+scroll)<1 && scrolling.every(control=>box(control).bottom<0),
+    check(Math.abs(box(heading).top-headerStart+scroll)<1 && Math.abs(box(search).top-searchStart+scroll)<1 &&
+     scrolling.every(control=>box(control).bottom<0),
      width+' px: the other filters and the table header scroll with the rows.');
     check(width===1440 ? tabs.every(hit) : tabs.every(tab=>box(tab).bottom<0) && hit(title),
      width+' px: the desktop keeps the picture tabs in view. The phone keeps only the title.');
@@ -15915,8 +15919,15 @@ const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();
 const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
-check(words.top>=producerBox.bottom && words.top>=rows[0].getBoundingClientRect().bottom &&
- words.bottom<=rows[2].getBoundingClientRect().top,'Search sits below Owner and above Show.');
+check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
+if(innerWidth>640){
+ check(words.left>=producerBox.right &&
+  Math.abs(words.top+words.bottom-producerBox.top-producerBox.bottom)<=2,
+  'Search is centered at the right of the picture tabs.');
+}else{
+ check(words.top>=producerBox.bottom && Math.abs(words.left-producerBox.left)<=1,
+  'Search takes the full width below the picture tabs on a phone.');
+}
 const allChips=rows.slice(0,2).map(row=>row.querySelector('[data-filter-value="all"]'));
 const staffChips=rows.slice(0,2).map(row=>row.querySelector('[data-filter-value="staff:all"]'));
 const chipText=chip=>chip?.querySelector('.studio-name') ? chip.querySelector('.studio-name').textContent+' '+chip.querySelector('b').textContent : chip?.textContent;
@@ -15943,6 +15954,7 @@ check(matchesAllStaff() && staffChips.every(chip=>chip.getAttribute('aria-presse
 if(innerWidth===1440){
  const tabs=rows[1].querySelector('div');
  tabs.append(...Array.from({length:16},()=>document.createElement('button')));
+ dispatchEvent(new Event('resize'));
  const bounds=producerBounds();
  check([...tabs.children].every(tab=>{
   const box=tab.getBoundingClientRect();
