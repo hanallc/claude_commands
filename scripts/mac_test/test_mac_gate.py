@@ -31,10 +31,11 @@ from scripts.lib import build_folders, scratch
 from scripts.lib.checkout_test_support import fixture_shim_source, write_stdlib_tool
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test import mac_gate
-from scripts.mac_test.test_mac_queue_run import end_queue_fixture, queue_fixture, queue_with_ready_event
+from scripts.mac_test.test_mac_queue_run import end_queue_fixture, python_stub, queue_fixture, queue_with_ready_event
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
@@ -1191,11 +1192,12 @@ print(json.dumps(sys.argv[1:]))
     def cancel_route(self, root: Path, *, explicit: bool, cleanup_refused: bool = False,
                      prepare_bundle: bool = False, force_signal_to_sender: bool = False,
                      wait_for_ready: bool = False) -> None:
-        environment = {**queue_fixture(root, LOCAL_MAC_SSH),
+        # The startup hook gives the route and callback starts the dataclass code cache.
+        environment = startup_environment({**queue_fixture(root, python_stub(LOCAL_MAC_SSH)),
                        **fixture_zsh_environment(),
                        **copies_environment(root),
                        'PATH': os.pathsep.join((str(root), os.defpath)),
-                       'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])}
+                       'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])})
         python_shim = root / '.claude/scripts/lib/py'
         python_shim.parent.mkdir(parents=True)
         _ = python_shim.write_text(fixture_shim_source())

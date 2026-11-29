@@ -28,7 +28,7 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire, admission_service, execution_identity, placement
-from scripts.build_queue.test_placement import PlacementFixture, placement_request
+from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
 from scripts.build_targets import build_targets as build_targets, target_config, targets
 from scripts.build_targets.test_targets import fixture_mac_mirror
 from scripts.mac_test import eligibility, claim_state, mac_test as mac_test, offload as offload

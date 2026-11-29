@@ -428,11 +428,22 @@ class AdoptedProviderClaim:
     generation: str
 
 
+class CleanupOwner(Enum):
+    """The saved owner of a retained cleanup claim runs or has ended."""
+
+    LIVE = auto()
+    ENDED = auto()
+
+
 @dataclass(frozen=True)
 class RetainedCleanupClaim:
-    """The claim remains retained for cleanup for this reason."""
+    """The claim remains retained for cleanup for this reason.
+
+    An owner that ended lets one step through to take over the cleanup.
+    """
     reference: ProviderClaimReference
     reason: str
+    owner: CleanupOwner = CleanupOwner.LIVE
 
 
 @dataclass(frozen=True)

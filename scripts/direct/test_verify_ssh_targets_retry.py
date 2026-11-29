@@ -72,6 +72,7 @@ class VerifySshRetryTests(VerifySshTargetsFixture):
 
     def test_permanent_mac_refusal_keeps_other_ssh_retry_candidates(self) -> None:
         self.configure_two_macs("mac,natedev,mac2")
+        self.assign_mac_before_other_readings()
         self.release_memory_after_hook()
         result = self.verify("test", "sample", "--no-cache", extra={"TEST_SSH_MODES": '{"mac":"no-tests"}'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 from subprocess import SubprocessError
 import sys
+import time
 from urllib.parse import unquote
 from typing import TYPE_CHECKING, Literal, NotRequired, Self, TypedDict, cast, override
 from uuid import uuid4
@@ -30,7 +31,9 @@ from scripts.direct.runner_result import (
 from scripts.lib import process_start as process_identity
 from scripts.lib import conf
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.mac_test.mirror_root import MacMirrorRoot
+from scripts.mac_test.mirror_root import (
+    MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
+)
 
 if TYPE_CHECKING:
     from scripts.buildlog.repository import MacSourceRepository
@@ -337,6 +340,9 @@ class RemoteJobClaim(ClaimOwnerRecord):
     mac_watch_origin: NotRequired[MacWatchOrigin]
     cleanup_pending: NotRequired[bool]
     cleanup_request_id: NotRequired[str]
+    # A takeover saves the ended owner here, so a failed cleanup gives the claim back to it.
+    cleanup_previous_pid: NotRequired[int]
+    cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
     slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
     replaced_reservation: NotRequired[ReplacedMacReservation]
@@ -362,13 +368,6 @@ ClaimScope = RepositoryScope | WholeMacScope
 
 
 WHOLE_MAC = WholeMacScope()
-
-
-class ResolveMacRepository:
-    """Read the repository at the claim caller boundary."""
-
-
-RESOLVE_MAC_REPOSITORY = ResolveMacRepository()
 
 
 class MacRepositoryRecord(TypedDict):
@@ -672,6 +671,17 @@ def read_retired_mac_reservation(
                                  record["worktree"], reservation)
 
 
+
+@dataclass(frozen=True)
+class ClaimReleaseDeadline:
+    """The monotonic deadline for the release helper and its SSH work."""
+
+    expires_at: float
+
+    def remaining(self) -> float:
+        return max(0.0, self.expires_at - time.monotonic())
+
+
 def claim_owner_ended(record: RunRecord) -> bool:
     """Confirm that the saved process no longer owns the claim."""
     owner = process_identity.process_start(record["pid"])
@@ -932,6 +942,15 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
             if not request_id:
                 raise StateReadError(f"{path} has an invalid cleanup_request_id")
             remote["cleanup_request_id"] = request_id
+        if "cleanup_previous_pid" in values or "cleanup_previous_proc_start" in values:
+            previous_pid = values.get("cleanup_previous_pid")
+            previous_start = values.get("cleanup_previous_proc_start")
+            if type(previous_pid) is not int or previous_pid <= 0:
+                raise StateReadError(f"{path} has an invalid cleanup_previous_pid")
+            if not isinstance(previous_start, str) or not previous_start:
+                raise StateReadError(f"{path} has an invalid cleanup_previous_proc_start")
+            remote["cleanup_previous_pid"] = previous_pid
+            remote["cleanup_previous_proc_start"] = previous_start
     return remote
 
 

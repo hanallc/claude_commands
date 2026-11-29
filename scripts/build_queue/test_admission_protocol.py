@@ -36,7 +36,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, Exchang
 class ProtocolTests(unittest.TestCase):
     def test_placement_status_round_trips_without_launch_permission(self) -> None:
         from scripts.build_queue import admission_wire as status_wire
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -62,7 +62,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_placement_status_report_parses_across_service_and_client_versions(self) -> None:
         from scripts.build_queue import admission_wire as status_wire
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -90,7 +90,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(wire.parse_reply(json.dumps(envelope), status_request), older_service)
 
     def test_older_placement_messages_keep_absence_and_authority_as_named_states(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             current = placement_request(fixture)
@@ -201,7 +201,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(parsed.session, wire.SessionNotSent())
 
     def test_placement_exchanges_preserve_identity_without_replaying_authority(self) -> None:
-        from scripts.build_queue.test_placement import placement_request, coordinator_holder
+        from scripts.build_queue.placement_test_support import placement_request, coordinator_holder
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -594,7 +594,7 @@ printf '%s\\n' "$BUILDLOG_ADMISSION_CODE_VERSION"
             _ = wire.parse_request(json.dumps(envelope))
 
     def test_verify_metadata_is_optional_and_older_decoders_ignore_it(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             old = fixture.request(step="build")

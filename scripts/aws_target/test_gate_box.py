@@ -8,9 +8,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import Self, cast, override
 import unittest
@@ -257,14 +259,63 @@ subprocess.run = fail_log_put
         for name in ('guest.py', 'request.json'):
             with self.subTest(download=name):
                 self.assertIn(f'-o "$box_dir/{name}"', script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertLess(session.index("gate_curl 'GET guest'"), session.index('exec python3'))
         check = session.index('if ! bwrap --ro-bind / / true; then')
         self.assertLess(session.index('stage=tools ready'), check)
         self.assertLess(session.index('runuser -u gate-trial'), check)
-        self.assertLess(session.index('export PATH="$tool_path:$PATH"'), check)
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'), check)
+        # The fixtures expect the natedev layout: /build and /session exist, and tools run from the system profile.
+        self.assertLess(session.index('install -d -m 1775 -o root -g users /build'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('install -d -m 755 -o gate-trial -g users /session'), session.index('runuser -u gate-trial'))
+        profile = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+        self.assertLess(profile, session.index('ln -sf "$tool" "$box_dir/tool-profile/"'))
+        self.assertLess(session.index('ln -sf "$tool" "$box_dir/tool-profile/"'),
+                        session.index('mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin'))
         self.assertLess(check, session.index('stage=bwrap ready'))
         self.assertLess(session.index('stage=bwrap ready'), session.index('exec python3'))
+        # The box has no fonts: fontconfig reads the font folders of the pinned packages.
+        self.assertIn('shell "$@" --command bash -ec', script)
+        self.assertTrue(script.rstrip().endswith('gate-tools "$@"'), script[-200:])
+        self.assertLess(session.index('path-info "$@"'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'),
+                        session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'))
+        self.assertLess(session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'), check)
+
+    def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = Path('/nix/store')
+            if not store.is_dir():
+                self.skipTest('requires a Nix store')
+            # The loop reads only /nix/store folders, so the fixture uses two real store bin folders.
+            folders = tuple(dict.fromkeys(Path(os.path.realpath(found)).parent for name in ('sh', 'python3', 'git')
+                                          if (found := shutil.which(name)) and found.startswith('/')))
+            folders = tuple(folder for folder in folders if folder.is_relative_to(store))
+            if len(folders) < 2:
+                self.skipTest('requires two tool folders in the Nix store')
+            script = gate_box.user_data({'production': 'true', 'expires': '1800000000', 'step': 'size',
+                                         'guest': 'https://fixture.invalid/guest.py',
+                                         'result': 'https://fixture.invalid/result.json',
+                                         'log': 'https://fixture.invalid/gate.log'}, 'f' * 40, 20, 5, 1800)
+            session = trial_tests.boot_session(script)
+            start = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+            loop = session[session.index('\n', start) + 1:session.index('ln -sf "$(command -v python3)"')]
+            profile = root / 'tool-profile'
+            profile.mkdir()
+            (profile / 'stale').symlink_to('/nonexistent')
+            # The loop needs ln from a folder outside the store, as on the box.
+            system = os.path.dirname(shutil.which('ln') or '/bin/ln')
+            result = subprocess.run(['sh', '-ec', loop], env={'PATH': ':'.join(map(str, folders)) + ':' + system,
+                                    'box_dir': str(root)}, text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+                                    check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = {tool.name: tool for tool in folders[0].iterdir() if os.access(tool, os.X_OK) and not tool.is_dir()}
+            self.assertTrue(first)
+            for name, tool in first.items():
+                with self.subTest(tool=name):
+                    self.assertEqual(os.readlink(profile / name), str(tool))
+            self.assertEqual(os.readlink(profile / 'stale'), '/nonexistent')
 
     def test_full_gate_downloads_program_and_request_without_inlining_modules(self) -> None:
         modules = [f'scripts/fixture/test_module_{index:04d}.py' for index in range(740)]
@@ -280,7 +331,7 @@ subprocess.run = fail_log_put
         self.assertNotIn('test_module_', script)
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         downloads = session[:session.index('ln -sf')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -396,7 +447,7 @@ subprocess.run = fail_log_put
         links = {**dict.fromkeys(('guest', 'request', 'log', 'result', 'boot_error'), signed), 'step': 'size'}
         script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertTrue(script.startswith('#!/bin/sh\nset +x +v\n'))
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertTrue(session.startswith('set +x +v\n'))
         self.assertFalse(TRANSFER_MARKER in session)
         curls = [line for line in script.splitlines() if 'gate_curl ' in line]
@@ -474,6 +525,9 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 _ = (library / 'py').write_text('#!/bin/sh\nexec python3 "$@"\n')
                 self.assertFalse((library / 'python_startup/sitecustomize.py').exists())
                 _ = (library / 'cancellation.py').write_bytes((ROOT / 'scripts/lib/cancellation.py').read_bytes())
+                for name in ('conf.py', 'conf_reads.py'):
+                    _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
+                _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
@@ -519,8 +573,8 @@ def run_guest(root, links, result):
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
                     'mode': request_mode,
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
-                stub = '#!' + sys.executable + '\n' + r'''import json, os, pathlib, shutil, signal, subprocess, sys
-from urllib.parse import urlsplit
+                # Isolated mode, no site import and late imports keep each stub start small.
+                stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 def event(value):
@@ -530,18 +584,14 @@ def fail(stage, url=''):
     if os.environ['FAIL_STAGE'] == stage and not marker.exists():
         marker.touch()
         if url:
+            from urllib.parse import urlsplit
             parsed = urlsplit(url)
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
         sys.exit(7)
 event(name)
-if name == 'nix':
-    command = args[args.index('--command') + 1:]
-    event('tools shell')
-    if os.environ['FAIL_STAGE'] == 'nix': sys.exit(7)
-    fail('tools shell')
-    sys.exit(subprocess.call(command))
-elif name == 'curl':
+if name == 'curl':
+    import json, shutil, signal
     config = pathlib.Path(args[args.index('--config') + 1])
     assert config.stat().st_mode & 0o077 == 0
     url = json.loads(config.read_text().partition('= ')[2])
@@ -594,46 +644,70 @@ elif name == 'curl':
             output.write(json.dumps({'destination': destination, 'body': body, 'retries': retries}) + '\n')
     print('200', end='')
 elif name == 'runuser':
+    import subprocess
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
     sys.exit(subprocess.call(command))
-elif name == 'bwrap':
-    assert args == ['--ro-bind', '/', '/', 'true'], args
-    fail('bwrap unavailable')
-elif name == 'ps':
-    if 'etimes,pcpu,rss,args' in args:
-        print('1 0.0 0 fixture-process')
-        print('1 0.0 0 transfer-wrapper ' + os.environ['FIXTURE_SIGNED_LINK'])
-elif name == 'id':
-    if not (root / 'user').exists(): sys.exit(1)
-    print('1000')
-elif name == 'useradd':
-    (root / 'user').touch()
-elif name == 'git' and args[0] == 'clone':
-    fail('source ready')
-    print('Cloning the fixture repository.')
-    shutil.copytree(root / 'repo', args[-1])
-elif name == 'git' and 'fetch' in args:
-    event('fetch ' + args[-1])
-elif name == 'git' and 'rev-parse' in args:
-    print('c' * 40)
-elif name == 'loginctl':
-    fail('boot')
-    fail('boot error record')
-    fail('boot error write')
-elif name == 'shutdown':
-    assert args == ['-h', 'now'], args
-    event('shutdown -h now')
-elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git'):
-    pass
-else:
-    print('fixture-version')
 '''
-                for name in ('nix', 'runuser', 'systemd-run', 'loginctl', 'useradd', 'mount', 'curl', 'ps',
-                             'id', 'git', 'chown', 'ln', 'cp', 'shutdown', 'cargo', 'rustc', 'rustdoc', 'rustup',
-                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
+                for name in ('runuser', 'curl'):
                     command = tools / name
                     _ = command.write_text(stub)
+                    command.chmod(0o700)
+                # The other stubs are shell scripts: the boot calls them often, and a shell start costs
+                # about 2 ms, a Python start about 18 ms. Each one writes the same trace line first.
+                def fail_at(stage: str) -> str:
+                    return (f'if [ "$FAIL_STAGE" = {shlex.quote(stage)} ] && [ ! -e "$FIXTURE/failed" ]; then\n'
+                            + '    : > "$FIXTURE/failed"\n    exit 7\nfi\n')
+                def expect(*words: str) -> str:
+                    return (f'if [ "$*" != {shlex.quote(" ".join(words))} ] || [ "$#" != {len(words)} ]; then\n'
+                            + '    printf "unexpected arguments: %s\\n" "$*" >&2\n    exit 1\nfi\n')
+                shell_stubs = {
+                    'nix': ('path_info=0\nafter=0\nfor word in "$@"; do\n'
+                            + '    if [ "$path_info" = 1 ]; then after=1; fi\n'
+                            + '    if [ "$word" = path-info ]; then path_info=1; fi\ndone\n'
+                            + 'if [ "$path_info" = 1 ]; then\n'
+                            + '    if [ "$after" = 0 ]; then\n'
+                            + '        printf "unexpected arguments: %s\\n" "$*" >&2\n        exit 1\n    fi\n'
+                            + '    mkdir -p "$FIXTURE/font-package/share/fonts"\n'
+                            + '    echo "$FIXTURE/font-package"\n    echo "$FIXTURE/tool-package"\n    exit 0\nfi\n'
+                            + 'echo nix >> "$FIXTURE/trace"\n'
+                            + 'while [ "$#" -gt 0 ] && [ "$1" != --command ]; do shift; done\n'
+                            + 'if [ "$#" = 0 ]; then\n    echo "nix: no --command word" >&2\n    exit 1\nfi\nshift\n'
+                            + 'echo "tools shell" >> "$FIXTURE/trace"\n'
+                            + 'if [ "$FAIL_STAGE" = nix ]; then\n    exit 7\nfi\n'
+                            + fail_at('tools shell') + 'exec "$@"\n'),
+                    'git': ('for last in "$@"; do :; done\n'
+                            + 'if [ "$1" = clone ]; then\n'
+                            + ''.join('    ' + line + '\n' for line in fail_at('source ready').splitlines())
+                            + '    echo "Cloning the fixture repository."\n'
+                            # The cp on the fixture PATH is a stub, so the clone names the host cp.
+                            + f'    {shlex.quote(shutil.which("cp") or "cp")} -RL "$FIXTURE/repo" "$last"\n    exit\nfi\n'
+                            + 'for word in "$@"; do\n'
+                            + '    if [ "$word" = fetch ]; then\n'
+                            + '        echo "fetch $last" >> "$FIXTURE/trace"\n        exit\n    fi\ndone\n'
+                            + 'for word in "$@"; do\n'
+                            + '    if [ "$word" = rev-parse ]; then\n'
+                            + '        echo cccccccccccccccccccccccccccccccccccccccc\n        exit\n    fi\ndone\n'),
+                    'bwrap': expect('--ro-bind', '/', '/', 'true') + fail_at('bwrap unavailable'),
+                    'ps': ('for word in "$@"; do\n    if [ "$word" = etimes,pcpu,rss,args ]; then\n'
+                           + "        printf '1 0.0 0 fixture-process\\n1 0.0 0 transfer-wrapper %s\\n' \"$FIXTURE_SIGNED_LINK\"\n"
+                           + '        break\n    fi\ndone\n'),
+                    'id': '[ -e "$FIXTURE/user" ] || exit 1\necho 1000\n',
+                    'useradd': ': > "$FIXTURE/user"\n',
+                    'loginctl': fail_at('boot') + fail_at('boot error record') + fail_at('boot error write'),
+                    'shutdown': expect('-h', 'now') + 'echo "shutdown -h now" >> "$FIXTURE/trace"\n',
+                    # The boot links each tool of each Nix store folder on PATH.
+                    **dict.fromkeys(('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'), ''),
+                    **dict.fromkeys(('cargo', 'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3'),
+                                    'echo fixture-version\n'),
+                }
+                for name, body in shell_stubs.items():
+                    command = tools / name
+                    # The nix stub notes its call itself: a path-info call writes no trace line.
+                    # The ln line keeps its words, so the test can see each tool that the loop links.
+                    note = {'nix': '', 'ln': 'echo "ln $*" >> "$FIXTURE/trace"\n'}.get(
+                        name, f'echo {name} >> "$FIXTURE/trace"\n')
+                    _ = command.write_text('#!/bin/sh\n' + note + body)
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
@@ -646,6 +720,10 @@ else:
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
                 if failure == 'paired request download':
                     links['paired'] = 'true'
+                if failure == 'transient result upload':
+                    # With no history limit and a near box expiry, the box life less the result margin sets the limit.
+                    del links['gate_time_limit_s']
+                    links['expires'] = str(int(time.time()) + 90)
                 if failure == 'timings download':
                     links['module_seconds'] = 'https://fixture.invalid/artifacts/attempt/module_seconds.json'
                 if failure == 'source rejection upload':
@@ -653,6 +731,10 @@ else:
                 signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
                 script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
+                # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
+                profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+                self.assertIn(profile_path, script)
+                script = script.replace(profile_path, f'export PATH="{tools}:$tool_path:$PATH"')
                 if failure == 'boot error record':
                     script = script.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     script = script.replace('"$message" "$status" > "$file"',
@@ -664,10 +746,29 @@ else:
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
                 _ = environment.pop('PYTHONPATH', None)
+                # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
+                # The bash folder holds few tools, so the loop runs with few links.
+                bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent
+                store_tools = [bash_tools] if bash_tools.is_relative_to('/nix/store') else []
+                # The host store folders on PATH become one folder of links outside the store. The boot
+                # still finds each host tool, and the link loop sees the same one store folder on each machine.
+                host_tools = root / 'host-tools'
+                host_tools.mkdir()
+                inherited_path: list[str] = []
+                for entry in os.environ['PATH'].split(os.pathsep):
+                    if not entry.startswith('/nix/store/'):
+                        inherited_path.append(entry)
+                        continue
+                    if str(host_tools) not in inherited_path:
+                        inherited_path.append(str(host_tools))
+                    for tool in Path(entry).iterdir() if Path(entry).is_dir() else ():
+                        link = host_tools / tool.name
+                        if not link.is_symlink():
+                            link.symlink_to(tool)
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
-                    'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+                    'PATH': os.pathsep.join([str(tools), *inherited_path, *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
                 uploaded = (root / 'uploads').read_text()
                 for output in (log, reply.stdout, reply.stderr, uploaded):
@@ -677,6 +778,14 @@ else:
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                if failure == '' and not candidate_change:
+                    linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
+                    made = {line.split()[2] for line in trace if line.startswith('ln -sf ')}
+                    self.assertLessEqual({str(path) for path in linked}, made)
+                    fonts = (box / 'fonts.conf').read_text()
+                    self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
+                    self.assertNotIn('tool-package', fonts)
+                    self.assertIn('<include ignore_missing="yes">/etc/fonts/fonts.conf</include>', fonts)
                 if failure == 'boot error write':
                     self.assertIn('boot-error.json:', log)
                     self.assertIn('shutdown -h now', trace)
@@ -751,7 +860,12 @@ else:
                 else:
                     self.assertTrue(all(row['retries'] == 2 for row in uploads))
                 if failure in ('', 'transient result upload') and candidate_change not in ('missing', 'old transfer'):
-                    self.assertEqual((root / 'received-limit').read_text(), '2.5')
+                    limit = float((root / 'received-limit').read_text())
+                    if failure == 'transient result upload':
+                        self.assertGreater(limit, 0)
+                        self.assertLessEqual(limit, 30)
+                    else:
+                        self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
@@ -926,6 +1040,47 @@ else:
                     _ = gate_box.decode_run(row)
         with self.assertRaises(KeyError):
             _ = gate_box.decode_run({})
+
+    def test_log_push_line_gives_the_memory_use_and_the_guest_notes_the_gate_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / 'meminfo'
+            _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
+            used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+        self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
+        loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
+        self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
+
+    def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
+        # Before this wait, the log upload that ran at the failure lived on after the boot script ended.
+        # It wrote into the box folder later, and a late log PUT could replace the final log.
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
+                            + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
+                            + '    sleep 0.5\n    echo pusher >> "$box_dir/puts"\nelse\n    echo final >> "$box_dir/puts"\nfi\n')
+        curl.chmod(0o700)
+        _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
+        # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\nexec >> "$box_dir/boot.log" 2>&1\n'
+                  + 'safe_gate_record() {\n    cat\n}\n' + gate_box.SHELL_CURL
+                  + gate_box.boot_trap('boot-error', 'boot-error', production=False)
+                  + gate_box.log_push_loop({}, 0.01)
+                  + 'until [ -e "$box_dir/upload-pid" ]; do sleep 0.01; done\nexit 1\n')
+        reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
+                               timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
+        # The upload of the loop ends first; the final log PUT and the error record PUT follow it.
+        puts = (box / 'puts').read_text().split()
+        self.assertEqual(puts[0], 'pusher')
+        self.assertEqual(set(puts[1:]), {'final'})
+        upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
+        # An ended upload can stay a zombie until its new parent reaps it.
+        state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
+        self.assertIn(state, ('gone', 'Z'))
 
 
 class GateResourcesTests(unittest.TestCase):

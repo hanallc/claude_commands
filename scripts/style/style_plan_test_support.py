@@ -98,7 +98,6 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
                       encoding: str | None = None, errors: str | None = None,
                       input: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """Run supported style commands directly and preserve required child processes."""
-    environment = dict(os.environ) if env is None else env
     directory = Path.cwd() if cwd is None else Path(cwd)
     module = None
     arguments = command[2:]
@@ -108,7 +107,8 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
     if module is style_plan and process_boundary_for_case(case):
         command = style_cli_command(Path(command[1]), *arguments)
         module = None
-    executable = Path(shutil.which(command[0], path=environment.get("PATH")) or command[0])
+    search_path = os.environ.get("PATH") if env is None else env.get("PATH")
+    executable = Path(shutil.which(command[0], path=search_path) or command[0])
     if executable.parent == root / "bin" and executable.name in fake_fmt.NAMES:
         module = ModuleType("style_plan_formatter_fixture")
         module.__file__ = str(executable)
@@ -134,6 +134,8 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
         return REAL_RUN(command, capture_output=capture_output, text=text, check=check, cwd=cwd, env=env,
                         stdin=stdin, stdout=stdout, stderr=stderr, encoding=encoding, errors=errors,
                         input=input, timeout=timeout)
+    # Copy the environment only for an in-process command. A git call takes the real run and needs no copy.
+    environment = dict(os.environ) if env is None else env
     result = invoke_cli(cast(ModuleType, module), main, arguments, environment, directory)
     if not capture_output:
         if stdout != subprocess.DEVNULL:
