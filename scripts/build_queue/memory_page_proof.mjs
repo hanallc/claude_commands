@@ -1578,6 +1578,13 @@ try {
             // The narrow layout checks use the read-only view.
             queueFixture = showHandle ? reading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
+            if (!shootBefore) await evaluate(`(async () => {
+              // Use the natedev font for the layout checks on each machine.
+              const walk = document.querySelector('#walk');
+              walk.style.fontFamily = '"Noto Sans", ' + getComputedStyle(walk).fontFamily;
+              await document.fonts.ready;
+              fitLabels();
+            })()`);
             if (showHandle) await waitForMoveHandle(evaluate, waiting.move.row_id);
           };
           const machineGraphics = {
