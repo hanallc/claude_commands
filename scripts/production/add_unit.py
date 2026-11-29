@@ -1222,17 +1222,15 @@ def registered_unit(request: RequestedUnitLaunch, record: staff.StaffSnapshot) -
     return isinstance(unit_config.read(worktree, cleanup=False), unit_config.UnitConfig)
 
 
-def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str, check: bool) -> None:
+def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str) -> None:
     """Record a registered unit's window for its next restart; a running unit is not relaunched."""
     try:
         value = autocompact.checked(value)
-        if not check:
-            autocompact.record(session_id, value)
+        autocompact.record(session_id, value)
     except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
         raise Refusal(f"auto-compact record: {error}") from error
-    verb = "would apply" if check else "applies"
     setting = "the saved setting" if value == autocompact.AUTO else f"auto-compact {value}"
-    print(f"{request.unit}: {setting} {verb} to session {session_id} at its next restart")
+    print(f"{request.unit}: {setting} applies to session {session_id} at its next restart")
 
 
 def configuration_for(request: UnitLaunch) -> unit_config.UnitConfig:
@@ -1408,7 +1406,6 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--join-recovery-locks", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
-    _ = parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
     staff.validate_unit_name_for_write(cast(str, args.name))
     try:
@@ -1427,7 +1424,7 @@ def _main(argv: list[str]) -> int:
                     and registered_unit(request, identity_record)
                     and not pending_opening(request.production, request.unit, request.session.session_id)):
                 # Setting a registered unit's window is not new work: no new-work check or launch applies.
-                set_autocompact(request, request.session.session_id, explicit_autocompact, cast(bool, args.check))
+                set_autocompact(request, request.session.session_id, explicit_autocompact)
                 return 0
             # Readers import this module from copied trees without accounts.
             from scripts.accounts import accounts
@@ -1447,8 +1444,6 @@ def _main(argv: list[str]) -> int:
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                 attach_ready = preflight(request, unit_account, record=identity_record)
                 source = attach_ready.handoff
-                if cast(bool, args.check):
-                    return 0
                 assert isinstance(source, RunningSessionHandoff)
                 stop_for_attach(source)
                 require_stopped_session(source)
@@ -1459,8 +1454,6 @@ def _main(argv: list[str]) -> int:
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             ready = preflight(request, unit_account, record=identity_record)
             request = ready.launch
-            if cast(bool, args.check):
-                return 0
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
                 pending.record.unlink()
