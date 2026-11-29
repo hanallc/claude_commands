@@ -707,12 +707,14 @@ Closed idle workers stay closed until their next assignment.
 `scripts/whoami/quota_state.py` is a leaf module, so restart, resume and worker code never import `quota_alert`.
 A missing or unreadable state reads as off.
 In no-worker mode, `worker.restore` prints `<worker>: not resumed: no-worker mode` for each Codex worker it would start or resume, and leaves it stopped.
-At weekly zero with credits off, the quota watcher starts an account stop if workers cannot move to an account with room.
-If a move starts, the watcher checks the source after the move ends, even when the journal records confirmation.
+The quota watcher checks every Codex account at weekly zero with credits off.
+The workers move run lock defers stops while the move runs.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
+If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It checks the pinned process before SIGSTOP and again before SIGKILL.
-It starts cleanup after it confirms that all matches have exited.
-The cleanup checks each worker's account and session under its lock before it changes records.
+Each stop records the identified sessions and their open passes.
+The cleanup starts after it confirms that the processes from that stop have exited.
+The cleanup checks each worker's account, session, and open pass under the worker lock.
 The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;

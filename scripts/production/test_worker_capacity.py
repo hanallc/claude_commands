@@ -10,7 +10,6 @@ import time
 import unittest
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, redirect_stdout
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, Event
 from typing import override
@@ -220,9 +219,11 @@ class WorkerCapacityTests(StaffTestCase):
         home = self.root / "codex"
         other = fixture_worker("other", self.parent.id, backend=staff.CodexBackend(Path.home() / ".codex2"))
         stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
-        for change in ("none", "home", "session"):
+        same_home = fixture_worker("same-home", self.parent.id, backend=staff.CodexBackend(home))
+        recorded_pass = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
+        for change in ("none", "home", "pass", "session"):
             with self.subTest(change=change):
-                self.first = [stopped, self.open_worker(other), self.open_worker(self.claude)]
+                self.first = [stopped, self.open_worker(other), self.open_worker(same_home), self.open_worker(self.claude)]
                 self.later = [stopped]
                 self.sent.clear()
                 self.close.reset_mock()
@@ -230,12 +231,15 @@ class WorkerCapacityTests(StaffTestCase):
                 fixture_session(self.codex.current_session, staff.CodexBackend(home))
                 new_session = staff.native_id(fixture_runtime_id("cleanup-moved-session"))
                 token = f"cleanup-{change}"
+                self.active.return_value = recorded_pass
 
                 @contextmanager
                 def lock(*args: object, **kwargs: object) -> Generator[object]:
                     del args, kwargs
                     if change == "home":
                         fixture_session(self.codex.current_session, staff.CodexBackend(self.root / "new-home"))
+                    if change == "pass":
+                        self.active.return_value = progress_history.ActiveDispatch("new-pass", ("fixture",))
                     if change == "session":
                         fixture_session(new_session, staff.CodexBackend(home))
                         _ = staff.update_current_session(self.codex.current_session, new_session)
@@ -247,14 +251,14 @@ class WorkerCapacityTests(StaffTestCase):
                       mock.patch.object(quota_state, "no_worker_mode", return_value=False),
                       mock.patch.object(worker_panes, "worker_lock", side_effect=lock),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("cleanup cannot kill"))):
-                    reset = datetime.now(timezone.utc) + timedelta(days=1)
+                    target = codex_hard_stop.capture_worker_cleanup(self.codex.current_session)
+                    assert not isinstance(target, codex_hard_stop.NoWorkerCleanupTarget)
                     with quota_alert.state_file() as state:
-                        state["weekly_zero_cleanups"] = {str(home): quota_alert.WeeklyZeroCleanup(
-                            request=quota_alert.WeeklyZeroCleanupRequest(account="codex1", home=str(home),
-                                                                        weekly_reset=reset.isoformat()), token=token)}
+                        state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
+                            home=str(home), sessions=[self.codex.current_session], workers=[target], awaiting_exit=[])}
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                     with quota_alert.state_file() as state:
-                        self.assertTrue(state.get("weekly_zero_cleanups", {})[str(home)].get("completed"))
+                        self.assertTrue(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                 self.stop_row.assert_not_called()
                 if change == "none":

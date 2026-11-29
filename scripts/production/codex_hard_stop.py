@@ -13,7 +13,8 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import NotRequired, TypedDict, cast
+from uuid import UUID
 
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import conf, process_start
@@ -32,6 +33,48 @@ class ProcessNotEligible(Enum):
     NO_LIVE_MATCH = "no live match for the account and Codex tree"
 
 
+class NoStopCapture(Enum):
+    REQUESTED = "the caller does not capture worker state"
+
+
+class NoResumeSession(Enum):
+    FOUND = "the process has no proved resume session"
+
+
+class WorkerCleanupTarget(TypedDict):
+    worker: str
+    session: str
+    run: str
+    open_pass: NotRequired[str]
+
+
+class NoWorkerCleanupTarget(Enum):
+    FOUND = "the stopped session has no worker cleanup target"
+
+
+def capture_worker_cleanup(session: str) -> WorkerCleanupTarget | NoWorkerCleanupTarget:
+    """Read the worker and its open pass before signaling the session."""
+    from scripts.direct import progress_history, recorder_state
+    from scripts.herdr import worker_panes
+    from scripts.production import staff
+
+    record = staff.local_snapshot()
+    row = record.by_current_session(session)
+    if row is None or row.kind != "worker":
+        return NoWorkerCleanupTarget.FOUND
+    try:
+        run = worker_panes.worker_run(row, record=record)
+    except recorder_state.OldRecorderState as error:
+        raise ValueError(str(error)) from error
+    dispatch = progress_history.active_dispatch(row.id, run)
+    if isinstance(dispatch, progress_history.ActiveDispatchUnavailable):
+        raise ValueError(dispatch.reason)
+    target = WorkerCleanupTarget(worker=row.id, session=session, run=str(run))
+    if isinstance(dispatch, progress_history.ActiveDispatch):
+        target["open_pass"] = dispatch.instance_id
+    return target
+
+
 @dataclass(frozen=True)
 class ProcessStopFailure:
     pid: int
@@ -43,6 +86,7 @@ class HardStopReport:
     killed: tuple[int, ...]
     failures: tuple[ProcessStopFailure, ...]
     awaiting_exit: tuple[ProcessLifetime, ...] = ()
+    sessions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -92,6 +136,16 @@ class AccountProcess:
             name in {"node", "nodejs"} and len(self.arguments) > 1
             and is_codex_process((name, self.arguments[1])))
 
+    def resume_session(self) -> str | NoResumeSession:
+        if self.runs_codex():
+            for argument, value in zip(self.arguments, self.arguments[1:]):
+                if argument == "resume":
+                    with suppress(ValueError):
+                        if str(UUID(value)) == value:
+                            return value
+                    break
+        return NoResumeSession.FOUND
+
 
 @dataclass(frozen=True)
 class CodexTreeProcess:
@@ -109,13 +163,20 @@ def _account_process(root: Path, pid: int, home: AccountDirectory) -> AccountPro
         raise OSError(start.reason)
     if not isinstance(start, process_start.Started):
         return ProcessNotEligible.NO_LIVE_MATCH
-    homes = tuple(value.removeprefix(b"CODEX_HOME=")
-                  for value in (entry / "environ").read_bytes().split(b"\0") if value.startswith(b"CODEX_HOME="))
-    if any(not os.path.isabs(value) for value in homes):
-        raise OSError("CODEX_HOME is relative")
+    environment = (entry / "environ").read_bytes().split(b"\0")
+    homes = tuple(value.removeprefix(b"CODEX_HOME=") for value in environment if value.startswith(b"CODEX_HOME="))
     if len(homes) > 1:
         raise OSError("the process has more than one CODEX_HOME")
-    if not homes or _process_home(entry / "root", homes[0]) != home:
+    if homes:
+        directory = homes[0]
+        if not os.path.isabs(directory):
+            raise OSError("CODEX_HOME is relative")
+    else:
+        defaults = tuple(value.removeprefix(b"HOME=") for value in environment if value.startswith(b"HOME="))
+        if len(defaults) != 1 or not os.path.isabs(defaults[0]):
+            return ProcessNotEligible.NO_LIVE_MATCH
+        directory = os.path.join(defaults[0], b".codex")
+    if _process_home(entry / "root", directory) != home:
         return ProcessNotEligible.NO_LIVE_MATCH
     arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
     if not arguments:
@@ -168,6 +229,7 @@ def _stop_account(account: AccountDirectory, root: Path, kill: Callable[[CodexTr
             failures.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
 
     killed: list[int] = []
+    sessions: set[str] = set()
     # Keep ancestors alive until their selected descendants have been checked.
     for process in sorted(processes, key=lambda member: -member.depth):
         pid = process.member.lifetime.pid
@@ -177,7 +239,9 @@ def _stop_account(account: AccountDirectory, root: Path, kill: Callable[[CodexTr
             failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
             killed.append(pid)
-    return HardStopReport(tuple(killed), tuple(failures))
+            if isinstance(session := process.member.resume_session(), str):
+                sessions.add(session)
+    return HardStopReport(tuple(killed), tuple(failures), sessions=tuple(sorted(sessions)))
 
 
 def _account_directory(home: Path) -> AccountDirectory:
@@ -223,7 +287,21 @@ def _wait_for_exit(observer: select.poll, pending: dict[int, int], grace: int) -
     return tuple(failures)
 
 
-def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...] = ()) -> HardStopReport:
+def unconfirmed_exits(processes: set[ProcessLifetime]) -> tuple[ProcessLifetime, ...]:
+    """Check whether any recorded process lifetime still exists."""
+    return _remaining_processes(processes, proc_root())
+
+
+def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[ProcessLifetime, ...]:
+    remaining = []
+    for process in sorted(processes, key=lambda process: process.pid):
+        start = process_start.proc_table_start(process.pid, root)
+        if isinstance(start, process_start.Unreadable) or start == process_start.Started(process.start):
+            remaining.append(process)
+    return tuple(remaining)
+
+
+def stop_live(home: Path, *, capture_session: Callable[[str], None] | NoStopCapture = NoStopCapture.REQUESTED) -> HardStopReport:
     """Stop each pinned process before the final account check."""
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
@@ -232,19 +310,19 @@ def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...] = ()) ->
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     observer = select.poll()
     pending: dict[int, ProcessLifetime] = {}
-    awaiting = set(awaiting_exit)
     with ExitStack() as pins:
         def kill(member: CodexTreeProcess) -> None:
             process = member.member.lifetime
-            awaiting.add(process)
 
             def require_match() -> None:
                 if _codex_tree_process(root, process.pid, account) != member:
-                    awaiting.discard(process)
                     raise PermissionError("the process no longer matches the account and Codex tree")
 
             with ExitStack() as pin:
                 descriptor = pin.enter_context(pin_process(process))
+                session = member.member.resume_session()
+                if isinstance(session, str) and not isinstance(capture_session, NoStopCapture):
+                    capture_session(session)
                 require_match()
                 signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 try:
@@ -262,10 +340,6 @@ def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...] = ()) ->
         report = _stop_account(account, root, kill)
         unconfirmed = _wait_for_exit(observer, {fd: process.pid for fd, process in pending.items()}, grace)
         unconfirmed_pids = {failure.pid for failure in unconfirmed}
-        awaiting.difference_update(process for process in pending.values() if process.pid not in unconfirmed_pids)
-    remaining = []
-    for process in sorted(awaiting, key=lambda process: process.pid):
-        start = process_start.proc_table_start(process.pid, root)
-        if isinstance(start, process_start.Unreadable) or start == process_start.Started(process.start):
-            remaining.append(process)
-    return HardStopReport(report.killed, (*report.failures, *unconfirmed), tuple(remaining))
+        awaiting = {process for process in pending.values() if process.pid in unconfirmed_pids}
+    return HardStopReport(report.killed, (*report.failures, *unconfirmed),
+                          _remaining_processes(awaiting, root), report.sessions)

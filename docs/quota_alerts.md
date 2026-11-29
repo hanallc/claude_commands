@@ -186,9 +186,12 @@ The title of `quota.codex_workers_moved` names the exhausted account and the acc
 If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
-Without room, or after a failed move, the pass starts an immediate account stop and routes Codex assignments to Claude.
+Without room, or after a failed move, the pass routes Codex assignments to Claude.
+The pass checks every Codex account at weekly zero with credits off.
+It defers a stop only while the workers move holds its run lock.
 After it takes the state lock, the pass checks the current time, account, credits setting, and saved weekly reading.
 On Linux, the quota pass compares the device and inode of the account home with those of `CODEX_HOME` in the process root.
+If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 The process must run Codex or descend from a Codex process on that account.
 The quota pass pins each match and checks its lifetime, owner, home, and command before SIGSTOP.
 It waits for all threads to stop and checks the match again before SIGKILL.
@@ -197,12 +200,10 @@ It skips Claude processes and processes from other users.
 Each eligible quota pass retries the stop.
 It reports each signal and each process read, signal, or exit check failure.
 It waits for exit up to `kill_grace_seconds`.
-It starts cleanup after it confirms all matched processes have exited.
-The cleanup verifies each worker's account and session under its lock before it changes records.
+It records the identified sessions and their open passes for each stop.
+It starts cleanup after it confirms that the processes from that stop have exited.
+The cleanup verifies each worker's account, session, and open pass under the worker lock.
 The cleanup records its own completion. The quota pass retries cleanup until it completes.
-The quota pass defers the source account stop while a detached move is pending.
-After confirmation or failure, it checks the source account once if weekly usage is zero and credits are off.
-A tracked move with no request in the journal counts as a failure.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.
 The notice `quota.codex_workers_stay` is one line: `<account> is empty; we're in self-actualize mode; worker work moves to <units>`.

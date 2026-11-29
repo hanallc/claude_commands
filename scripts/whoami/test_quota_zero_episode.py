@@ -9,7 +9,8 @@ import json
 import os
 import socket
 import unittest
-from contextlib import redirect_stdout
+from collections.abc import Callable
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -833,7 +834,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         accounts_conf = conf.read("accounts")
         mode_on, mode_off = accounts_conf.text("no_worker_mode_on"), accounts_conf.text("no_worker_mode_off")
         expected: list[str] = []
-        with mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST):
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(codex_hard_stop, "stop_live", wraps=codex_hard_stop.stop_live) as stop):
             _ = self.alert(spare_left=0)
             self.assertEqual((self.worker_mode_texts(), self.broadcasts.stops), ([], []))
             for minute, setting in ((2, "off"), (6, "on"), (10, "off")):
@@ -848,84 +850,78 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                     self.assertEqual(quota_alert.registry_assignments()["direct"], "claude" if setting == "off" else "codex")
                     with quota_alert.state_file() as state:
                         self.assertEqual(state.get("no_worker_mode", False), setting == "off")
-        self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]] * 2)
+        self.assertEqual(stop.call_count, 4)
+        self.assertEqual(self.broadcasts.stops, [])
         self.assertEqual(self.broadcasts.fyi, [(producer, f"FYI, no action: {text}")
                                                for text in expected for producer in ("morty", "dwight")])
         self.swap.assert_not_called()
 
-    def test_credits_off_checks_the_source_only_after_the_workers_move_ends(self) -> None:
+    def test_credits_off_checks_the_source_unless_the_workers_move_lock_is_held(self) -> None:
         source, destination = self.root / ".codex1", self.root / ".codex"
         proc = self.enterContext(isolated_hard_stop())
         pid = 34001
-        worker_env = write_process(proc, pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(source))
+        environment = b"CODEX_HOME=" + os.fsencode(source)
+        worker_env = write_process(proc, pid, 1, b"/opt/codex", environment)
         _ = write_process(proc, 34002, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(destination))
-        for move, source_credits, source_left, worker_home, stops in (
-            ("confirmed", "off", 0, source, 1),
-            ("confirmed", "off", 0, destination, 1),
-            ("failed", "off", 0, source, 1),
-            ("pending", "off", 0, source, 0),
-            ("failed", "on", 0, source, 0),
-            ("failed", "off", 50, source, 0),
-            ("journal write failed", "off", 0, source, 1),
-            ("confirmed before later move", "off", 0, destination, 1),
+        run_lock = accounts._workers_move_lock  # pyright: ignore[reportPrivateUsage]
+        for move, credits, left, worker_home, locked, scans in (
+            ("confirmed", "off", 0, source, False, 1),
+            ("confirmed", "off", 0, destination, False, 1),
+            ("failed", "off", 0, source, False, 1),
+            ("pending", "off", 0, source, False, 1),
+            ("pending", "off", 0, source, True, 0),
+            ("confirmed", "off", 0, source, True, 0),
+            ("failed", "on", 0, source, False, 0),
+            ("failed", "off", 50, source, False, 0),
+            ("journal write failed", "off", 0, source, False, 1),
         ):
-            with self.subTest(move=move, source_credits=source_credits, source_left=source_left,
-                              worker_home=worker_home):
+            with self.subTest(move=move, credits=credits, left=left, worker_home=worker_home, locked=locked):
                 quota_alert.STATE.unlink(missing_ok=True)
                 usage_store.store_file().unlink(missing_ok=True)
                 accounts.set_role("workers", "codex1")
                 self.swap.reset_mock()
                 self.broadcasts.stops.clear()
                 _ = self.note(1, "off")
-                _ = worker_env.write_bytes(b"CODEX_HOME=" + os.fsencode(source) + b"\0")
+                _ = worker_env.write_bytes(environment + b"\0")
                 signaled: list[ProcessLifetime] = []
+                checked: list[Path] = []
 
-                def stop_live(home: Path, *, awaiting_exit: tuple[ProcessLifetime, ...]) -> codex_hard_stop.HardStopReport:
-                    self.assertEqual(awaiting_exit, ())
-                    return codex_hard_stop.stop(home, root=proc, kill=signaled.append)
+                def stop_live(home: Path, *, capture_session: Callable[[str], None]) -> codex_hard_stop.HardStopReport:
+                    checked.append(home)
+                    report = codex_hard_stop.stop(home, root=proc, kill=signaled.append)
+                    for session in report.sessions:
+                        capture_session(session)
+                    return report
 
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
-                      mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live) as stop):
-                    if move == "journal write failed":
-                        with (mock.patch.object(moves, "append_move", side_effect=OSError("journal write failed")),
-                              self.assertRaisesRegex(OSError, "journal write failed")):
+                      mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
+                    with run_lock("run"):
+                        if move == "journal write failed":
+                            with (mock.patch.object(moves, "append_move", side_effect=OSError("journal write failed")),
+                                  self.assertRaisesRegex(OSError, "journal write failed")):
+                                _ = self.alert(spare_left=50)
+                            self.swap.assert_not_called()
+                        else:
                             _ = self.alert(spare_left=50)
-                        self.swap.assert_not_called()
-                    else:
-                        _ = self.alert(spare_left=50)
-                        stop.assert_not_called()
-                        _ = self.alert(self.now + timedelta(minutes=1), spare_left=50)
-                    stop.assert_not_called()
+                            self.swap.assert_called_once()
+                            _ = self.alert(self.now + timedelta(minutes=1), spare_left=50)
+                    self.assertEqual(checked, [])
                     accounts.set_role("workers", "codex2")
                     _ = worker_env.write_bytes(b"CODEX_HOME=" + os.fsencode(worker_home) + b"\0")
-                    if move in ("confirmed", "confirmed before later move", "failed"):
-                        self.finish_workers_move(succeeded=move != "failed")
-                    _ = self.note(1, source_credits, left=source_left)
-                    _ = self.alert(self.now + timedelta(minutes=2), selected=2, left=50,
-                                   spare_accounts=((1, source_left, "0"),))
-                    if move == "confirmed before later move":
-                        self.broadcasts.finish_account_cleanups()
-                        accounts.set_role("workers", "codex1")
-                        _ = self.note(1, "on", left=50)
-                        _ = self.alert(self.now + timedelta(minutes=3), left=50)
-                        _ = self.note(1, "off")
-                        _ = worker_env.write_bytes(b"CODEX_HOME=" + os.fsencode(source) + b"\0")
-                        later = self.now + timedelta(minutes=4)
-                        moves.append_move(moves.RequestedMove(kind="requested", scope="group", at=later.isoformat(),
-                            tool="codex", subject="workers", move_id="later-move",
-                            **{"from": "codex1", "to": "codex3"}, why="manual move", window="unknown", cause="by hand"))
-                        accounts.set_role("workers", "codex3")
-                        _ = self.alert(later, selected=3, left=50)
-                    if stops:
-                        stop.assert_called_once_with(source, awaiting_exit=())
-                    else:
-                        stop.assert_not_called()
-                    self.assertEqual(signaled, [ProcessLifetime(pid, str(pid))] if stops and worker_home == source else [])
+                    if move in ("confirmed", "failed"):
+                        self.finish_workers_move(succeeded=move == "confirmed")
+                    _ = self.note(1, credits, left=left)
+                    with run_lock("run") if locked else nullcontext():
+                        _ = self.alert(self.now + timedelta(minutes=2), selected=2, left=50,
+                                       spare_accounts=((1, left, "0"),))
+                    self.assertEqual(checked, [source] * scans)
+                    killed = [ProcessLifetime(pid, str(pid))] if scans and worker_home == source else []
+                    self.assertEqual(signaled, killed)
                 self.broadcasts.finish_account_cleanups()
                 if move != "journal write failed":
                     self.swap.assert_called_once()
                 self.assertEqual((self.worker_mode_texts(), self.broadcasts.stops),
-                                 ([], [["worker_capacity.py", "stop"]] * stops))
+                                 ([], [["worker_capacity.py", "stop"]] * len(killed)))
                 with quota_alert.state_file() as state:
                     self.assertFalse(state.get("no_worker_mode", False))
 
@@ -933,12 +929,14 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         """A failed move to an account with room is treated like no room."""
         _ = self.note(1, "off")
         self.swap.side_effect = accounts.AccountsError("server could not stop")
-        with mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST):
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(codex_hard_stop, "stop_live", wraps=codex_hard_stop.stop_live) as stop):
             for minute in (0, 2, 30):
                 _ = self.alert(self.now + timedelta(minutes=minute), spare_left=50)
                 self.broadcasts.finish_account_cleanups()
         self.assertEqual(self.worker_mode_texts(), [conf.read("accounts").text("no_worker_mode_on")])
-        self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
+        self.assertEqual(stop.call_count, 3)
+        self.assertEqual(self.broadcasts.stops, [])
         with quota_alert.state_file() as state:
             self.assertTrue(state.get("no_worker_mode", False))
         self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
@@ -946,12 +944,14 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_failed_credits_off_move_to_an_account_that_can_pay_starts_no_worker_mode(self) -> None:
         _ = self.note(1, "off")
         self.swap.side_effect = accounts.AccountsError("server could not stop")
-        with mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST):
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(codex_hard_stop, "stop_live", wraps=codex_hard_stop.stop_live) as stop):
             for minute in (0, 2):
                 _ = self.alert(self.now + timedelta(minutes=minute), spare_accounts=((2, 0, "166"),))
                 self.broadcasts.finish_account_cleanups()
         self.swap.assert_called_once()
-        self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
+        self.assertEqual(stop.call_count, 2)
+        self.assertEqual(self.broadcasts.stops, [])
         with quota_alert.state_file() as state:
             self.assertTrue(state.get("no_worker_mode", False))
 

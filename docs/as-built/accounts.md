@@ -456,22 +456,22 @@ The state context saves each flag change and releases the lock before it starts 
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
-When it cannot move them, it starts an account stop before it sends the mode notice.
-A queued move also starts the account stop at weekly zero because a queued entry can leave workers running.
+The quota pass checks every Codex account at weekly zero with credits off.
+The workers move run lock defers stops while the move runs.
 The quota pass checks the current time and saved weekly reading under the state lock.
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
+If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
 It checks each pinned process before SIGSTOP and again before SIGKILL.
 It sends SIGCONT when the final check fails. It skips Claude processes and other users.
 It reports every signal and each process read, signal, or exit check failure.
 It waits up to `kill_grace_seconds` for exit.
-It starts account cleanup after it confirms that all matched processes have exited.
-The cleanup uses pane proof, checks the account and session under the worker lock, and sends no signals.
+Each stop records the identified sessions and their open passes.
+It starts cleanup after it confirms that the processes from that stop have exited.
+The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
+The cleanup sends no signals.
 The cleanup records completion after success. A later quota pass retries incomplete cleanup.
-The quota pass defers the source account stop while a detached move is pending.
-After confirmation or failure, it checks the source account once if weekly usage is zero and credits are off.
-A tracked move with no request in the journal counts as a failure.
-It ends each open pass of a stopped worker as `canceled`, also for a Codex worker whose pane is already closed.
+It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
 Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.
 A live detached run without the stopped account's `CODEX_HOME` can continue. The report names its result file and its log.

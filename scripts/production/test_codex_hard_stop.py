@@ -3,10 +3,7 @@ from __future__ import annotations
 
 import os
 import select
-import shutil
 import signal
-import subprocess
-import sys
 import tempfile
 import unittest
 from collections.abc import Generator
@@ -16,7 +13,6 @@ from unittest import mock
 
 from scripts.lib import process_stop
 from scripts.lib.process_stop import ProcessLifetime
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 
@@ -30,6 +26,9 @@ class CodexHardStopTests(unittest.TestCase):
         (root / "link").symlink_to(remote, target_is_directory=True)
         home.mkdir()
         (root / ".codex20").mkdir()
+        (root / "legacy").mkdir()
+        (root / "legacy" / ".codex").symlink_to(home, target_is_directory=True)
+        (remote / ".codex").mkdir()
         (remote.parent / home.name).mkdir()
         isolated_root = root / "isolated-root"
         (isolated_root / home.relative_to("/")).mkdir(parents=True)
@@ -58,6 +57,9 @@ class CodexHardStopTests(unittest.TestCase):
             (28, 1, b"/opt/codex", account),
             (29, 12, b"/usr/bin/git", account),
             (30, 1, b"/opt/codex", account),
+            (31, 1, b"/opt/codex", b"HOME=" + os.fsencode(root / "legacy")),
+            (32, 1, b"/opt/codex", b"HOME=" + os.fsencode(remote)),
+            (33, 1, b"/opt/codex", other + b"\0HOME=" + os.fsencode(root / "legacy")),
         ):
             environ = write_process(root, pid, parent, command, environment,
                                      executable="/bin/bash" if pid == 27 else "")
@@ -79,8 +81,8 @@ class CodexHardStopTests(unittest.TestCase):
 
         report = codex_hard_stop.stop(home, root=root, kill=kill)
 
-        self.assertCountEqual(attempted, [10, 11, 13, 20, 29])
-        self.assertCountEqual(report.killed, [10, 11, 13, 29])
+        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31])
+        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31])
         failures = {failure.pid: failure.reason for failure in report.failures}
         self.assertEqual(set(failures), {19, 20, 24, 30})
         self.assertIn("cannot read process", failures[19])
@@ -136,40 +138,45 @@ class CodexHardStopTests(unittest.TestCase):
                 self.assertIn("no longer matches", report.failures[0].reason)
                 self.assertEqual(signals, [] if change_after == "pin" else [signal.SIGSTOP, signal.SIGCONT])
 
-    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
-    def test_real_stop_kills_the_child_with_the_matching_home_and_leaves_the_other_child(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        home = root / "target"
-        proc = root / "proc"
-        proc.mkdir()
-        executable = shutil.copy2(sys.executable, root / "codex")
-        processes: list[subprocess.Popen[str]] = []
-        try:
-            for account in (home, root / "other"):
-                account.mkdir()
-                child = subprocess.Popen(
-                    ["codex", "-I", "-S", "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
-                    executable=executable, env={**os.environ, "CODEX_HOME": str(account)},
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                )
-                processes.append(child)
-                assert child.stdout is not None
-                ready, _, _ = select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)
-                self.assertTrue(ready, "the test child did not start")
-                self.assertEqual(child.stdout.readline(), "ready\n")
-                (proc / str(child.pid)).symlink_to(Path("/proc") / str(child.pid), target_is_directory=True)
-            target, other = processes
+    def test_pinned_stop_signals_only_the_matching_process_and_checks_its_exit(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        target, other = 12001, 12002
+        home, other_home = root / "target", root / "other"
+        home.mkdir()
+        other_home.mkdir()
+        session = "65729842-68a2-440e-bf69-4a665691de89"
+        command = b"/opt/codex\0resume\0" + session.encode()
+        _ = write_process(root, target, 1, command, b"CODEX_HOME=" + os.fsencode(home))
+        _ = write_process(root, other, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(other_home))
+        thread = root / str(target) / "task" / str(target)
+        thread.mkdir(parents=True)
+        signals: list[tuple[int, signal.Signals]] = []
+        received: list[str] = []
+        pinned = ProcessLifetime(target, str(target))
+        descriptor = 7
 
-            with mock.patch.object(codex_hard_stop, "proc_root", return_value=proc):
-                report = codex_hard_stop.stop_live(home)
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            self.assertEqual(process, pinned)
+            yield descriptor
 
-            self.assertEqual(report.killed, (target.pid,))
-            self.assertFalse([failure for failure in report.failures if failure.pid in (target.pid, other.pid)])
-            _ = target.communicate(timeout=TEST_HANG_GUARD_SECS)
-            self.assertEqual(target.returncode, -signal.SIGKILL)
-            self.assertIsNone(other.poll())
-        finally:
-            for child in processes:
-                if child.poll() is None:
-                    child.kill()
-                _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+        def signal_process(fd: int, sent: signal.Signals) -> None:
+            signals.append((fd, sent))
+            if sent is signal.SIGSTOP:
+                _ = (thread / "status").write_text("State:\tT (stopped)\n")
+
+        with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin) as pins,
+              mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
+              mock.patch.object(select, "poll") as poll):
+            poll.return_value.poll.return_value = [(descriptor, select.POLLIN)]
+            report = codex_hard_stop.stop_live(home, capture_session=received.append)
+
+        pins.assert_called_once_with(pinned)
+        self.assertEqual(signals, [(descriptor, signal.SIGSTOP), (descriptor, signal.SIGKILL)])
+        self.assertEqual(report.killed, (target,))
+        self.assertEqual(report.failures, ())
+        self.assertEqual(report.awaiting_exit, ())
+        self.assertEqual(report.sessions, (session,))
+        self.assertEqual(received, [session])
+        poll.return_value.register.assert_called_once_with(descriptor, select.POLLIN)
+        poll.return_value.unregister.assert_called_once_with(descriptor)

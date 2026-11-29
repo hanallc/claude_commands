@@ -79,7 +79,7 @@ class WorkerModeRequests(list[list[str]]):
 
     def finish_account_cleanups(self, result: int = 0) -> None:
         for home, token in self.account_cleanups:
-            _ = quota_alert.run_weekly_zero_cleanup(home, token, lambda: result)
+            _ = quota_alert.run_weekly_zero_cleanup(home, token, lambda _workers: result)
         self.account_cleanups.clear()
 
 
