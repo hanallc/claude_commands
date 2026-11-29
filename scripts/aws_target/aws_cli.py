@@ -16,11 +16,17 @@ class AwsExecutor(Protocol):
                  timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]: ...
 
 
+def command_arguments(arguments: Sequence[str]) -> list[str]:
+    """Give the words that execute_command runs: an aws command keeps the legacy error format."""
+    if arguments and arguments[0] == 'aws':
+        return [*arguments, '--cli-error-format', 'legacy']
+    return list(arguments)
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    if arguments and arguments[0] == 'aws':
-        arguments = [*arguments, '--cli-error-format', 'legacy']
-    return subprocess.run(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+    return subprocess.run(command_arguments(arguments), capture_output=capture_output, text=text, timeout=timeout,
+                          check=check, env=env)
 
 
 class AwsUnavailable(RuntimeError):

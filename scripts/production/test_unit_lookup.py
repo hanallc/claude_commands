@@ -25,6 +25,7 @@ from scripts.production import fake_unit_host
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr.fake_herdr_test_support import PROCESS_RUN_PROGRAM, fake_herdr_in_process
 from scripts.message import sessions
 from scripts.production.fake_unit_host import HostedUnit, labeled
 from scripts.message.sessions import SessionRecord
@@ -230,6 +231,7 @@ class UnitLookupTests(unittest.TestCase):
         _ = showrunner_relationship("show")
         self.enterContext(mock.patch.dict(os.environ, self.environment))
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
+        self.enterContext(fake_herdr_in_process())
 
     def hosts(self, units: dict[str, HostedUnit]) -> None:
         fake_unit_host.write(self.environment, list(units.values()))
@@ -920,7 +922,8 @@ print(observed.row.id)
         self.herdr_session()
         self.claude("current", "")
         run = subprocess.run
-        with mock.patch("shutil.which", return_value=None), mock.patch.object(subprocess, "run", wraps=run) as commands:
+        with (mock.patch.object(herdr, "run_program", PROCESS_RUN_PROGRAM), mock.patch("shutil.which", return_value=None),
+              mock.patch.object(subprocess, "run", wraps=run) as commands):
             found = unit_lookup.every_labeled_session()
         self.assertEqual(list(found.units["show"]), ["trunk"])
         self.assertTrue(commands.call_args_list)

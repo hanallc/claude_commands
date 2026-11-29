@@ -4,7 +4,7 @@ from __future__ import annotations
 from enum import Enum
 import os
 import shutil
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -37,10 +37,14 @@ def admission_policy_fixture() -> AdmissionPolicy:
     return admission_configuration_fixture().policy
 
 
+# The committed configuration folder; each fixture copy reads its templates here.
+_CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
+
+
 def _template(name: str) -> Path:
     if name == ADMISSION_CONFIG_FIXTURE.name:
         return ADMISSION_CONFIG_FIXTURE
-    return Path(__file__).resolve().parents[2] / "config" / name
+    return _CONFIG_ROOT / name
 
 
 # Every SSH route reads this build target registry key. 45 seconds gives an SSH keepalive count of 3.
@@ -73,9 +77,17 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one config with shifted numbers and pinned words."""
-    contents = "\n".join(fixture_config_lines(source, "", "")) + "\n"
-    _ = destination.write_text(contents, encoding="utf-8")
+    text = source.read_text(encoding="utf-8") if source.exists() else ""
+    _ = destination.write_text(_copied_config_text(source.name, text, source == ADMISSION_CONFIG_FIXTURE),
+                               encoding="utf-8")
     return destination
+
+
+@lru_cache(maxsize=256)
+def _copied_config_text(name: str, text: str, explicit: bool) -> str:
+    """Keep each merged copy by its source text: every fixture copies the same templates many times."""
+    return "\n".join(conf_fixture.config_lines(name, text, settings=conf.settings, decimal=conf.decimal,
+                                              explicit=explicit)) + "\n"
 
 
 def copy_config_fixture(source: Path, destination: Path) -> Path:

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -77,6 +78,24 @@ class GateModuleOwnerTests(unittest.TestCase):
             child = cast(dict[str, str], start.call_args.kwargs["env"])
         self.assertEqual(child["PATH"], os.defpath)
         self.assertFalse(child.keys() & (environment.keys() - {"PATH"}))
+
+
+class GateBytecodeTests(unittest.TestCase):
+    def test_compile_fills_only_the_private_folder_with_hash_checked_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo, folder = Path(temporary) / "repo", Path(temporary) / "bytecode"
+            (repo / "scripts/lib").mkdir(parents=True)
+            source, test = repo / "scripts/lib/helper.py", repo / "scripts/lib/test_helper.py"
+            _ = source.write_text("VALUE = 1\n")
+            _ = test.write_text("VALUE = 2\n")
+            previous = sys.pycache_prefix
+            gate.compile_bytecode(repo, folder)
+            self.assertEqual(sys.pycache_prefix, previous)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
+            compiled = Path(folder, *source.with_suffix(f".{sys.implementation.cache_tag}.pyc").parts[1:])
+            # Flags 3 mark a file that checks the hash of its source at each import.
+            self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
+            self.assertEqual([path.name for path in folder.rglob("*.pyc")], [compiled.name])
 
 
 class DirectGatePlacementTests(unittest.TestCase):
@@ -436,8 +455,11 @@ class MergeGateCheckpointTests(MergeGateFixture):
     def install_rollback_prepare_hook(self, body: str) -> Path:
         hook = self.checkout / ".git/hooks/reference-transaction"
         marker = self.checkout / ".git/rollback-prepare"
-        self.write(hook, f'''#!{sys.executable}
-import sys
+        # Git runs the hook for each phase of each ref update; sh skips the phases the check ignores.
+        program = hook.with_name("reference-transaction.py")
+        self.write(hook, f'#!/bin/sh\n[ "$1" = prepared ] || exit 0\nexec {shlex.quote(sys.executable)} '
+                   + f'{shlex.quote(str(program))} "$@"\n')
+        self.write(program, f'''import sys
 from pathlib import Path
 
 rows = [line.split() for line in sys.stdin]
