@@ -593,7 +593,7 @@ class ChangePageTests(unittest.TestCase):
 
     def command(self, module: ModuleType, main: Callable[[list[str]], int],
                 arguments: list[str], *, in_process: bool = False) -> subprocess.CompletedProcess[str]:
-        # A boundary test still runs a later repeat in the test process; its first call proves the boundary.
+        # A boundary test can run a call in the test process when a real process call proves the same behavior.
         if process_boundary_for_case(self) and not in_process:
             return subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"),
                                    "-m", "scripts.console_text.test_support", str(module.__file__), *arguments],
@@ -3469,7 +3469,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(self.answer_question("All groups.", in_process=True).returncode, 0)
         record = status.path(self.page, "C1")
         before = (record.read_bytes(), record.stat().st_mtime_ns, self.review_list.read_bytes())
-        result = self.answer_question("All groups.", in_process=True)
+        result = self.answer_question("All groups.")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns, self.review_list.read_bytes()), before)
         self.assertEqual(self.answer_question("Some groups.", in_process=True).returncode, 1)
