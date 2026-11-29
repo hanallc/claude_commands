@@ -86,6 +86,7 @@ TEST_CONFIG_DEFAULTS = {
         "scaler_user_name=build-scaler\n"
         "admin_secret_file=~/.config/aws-build/admin.gpg\n"
     ),
+    "behavior_check.conf": "enabled=true\n",
     "build_admission.conf": (
         "min_pass_gap_seconds=0\n"
         "running_pass_seconds=5\n"
