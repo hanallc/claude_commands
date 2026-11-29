@@ -407,7 +407,8 @@ class IndexTests(unittest.TestCase):
                 mock.patch.object(index, "update_lock_in", lock_after_another_update):
             self.assertEqual(index.update(), 0)
         self.assertEqual(self.ids(), ["first"])
-        self.assertEqual(self.rows("SELECT value FROM meta WHERE key='read_started_at'"), [("11.0",)])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
+                         [index.index_path_in(self.root).name, "11.0"])
 
     def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
         self.write(self.host_file, step("first"))
@@ -426,7 +427,8 @@ class IndexTests(unittest.TestCase):
                 mock.patch.object(index, "update_lock_in", lock_after_an_earlier_update):
             _ = index.update()
         self.assertEqual(self.ids(), ["first", "second"])
-        self.assertEqual(self.rows("SELECT value FROM meta WHERE key='read_started_at'"), [("10.0",)])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
+                         [index.index_path_in(self.root).name, "10.0"])
 
     def test_reader_keeps_complete_rows_during_an_uncommitted_refresh(self) -> None:
         self.write(self.host_file, step("retained"))

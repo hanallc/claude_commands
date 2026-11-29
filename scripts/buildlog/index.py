@@ -53,6 +53,8 @@ COST_INDEXES = (
 # Step and call fields under a former name, read as the current name.
 FORMER_FIELDS = (("seat", "worker"), ("delegate_session", "unit_session"))
 LOCK_NAME = "index.lock"
+# The update lock holder writes this file. The index file stays unchanged when no line is new.
+READ_STARTED_NAME = "index.read_started"
 INDEX_PREFIX = "index"
 INDEX_SUFFIX = ".sqlite"
 INDEX_PATTERN = re.compile(rf"{INDEX_PREFIX}(-[0-9a-f]{{64}})?{re.escape(INDEX_SUFFIX)}")
@@ -1303,21 +1305,28 @@ def has_numeric_update_time(connection: sqlite3.Connection) -> bool:
     return True
 
 
-def read_started_after(path: Path, requested: float) -> bool:
-    """Return whether a completed update of the index started its reads after the request time."""
-    if not path.exists():
+def read_started_path_in(root: Path) -> Path:
+    """Return the file that names the index and the time its last completed update started its reads."""
+    return root / READ_STARTED_NAME
+
+
+def read_started_after(root: Path, current: Path, requested: float) -> bool:
+    """Return whether a completed update of the current index started its reads after the request time."""
+    if not current.exists():
         return False
     try:
-        connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
-        try:
-            started = cast(tuple[str] | None, connection.execute(
-                "SELECT value FROM meta WHERE key = 'read_started_at'"
-            ).fetchone())
-        finally:
-            connection.close()
-        return started is not None and float(started[0]) > requested
-    except (sqlite3.Error, ValueError):
+        name, started = read_started_path_in(root).read_text(encoding="utf-8").split()
+        return name == current.name and float(started) > requested
+    except (OSError, ValueError):
         return False
+
+
+def record_read_started(root: Path, current: Path, started: float) -> None:
+    """Record, under the update lock, the time when the completed update of the current index started its reads."""
+    stamp = read_started_path_in(root)
+    pending = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
+    _ = pending.write_text(f"{current.name} {started!r}\n", encoding="utf-8")
+    os.replace(pending, stamp)
 
 
 def update_in(root: Path) -> int:
@@ -1330,7 +1339,7 @@ def update_in(root: Path) -> int:
     requested = time.time()
     with update_lock_in(root):
         current = index_path_in(root)
-        if read_started_after(current, requested):
+        if read_started_after(root, current, requested):
             return 0
         connection = open_for_update(current)
         try:
@@ -1363,9 +1372,6 @@ def update_in(root: Path) -> int:
             if connection.total_changes or not has_numeric_update_time(connection):
                 _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
                                        (str(time.time()),))
-            # BEGIN IMMEDIATE came before the first file read, so the reads hold every line written before now.
-            _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('read_started_at', ?)",
-                                   (str(now),))
             _ = connection.execute("COMMIT")
         except BaseException:
             if connection.in_transaction:
@@ -1373,6 +1379,8 @@ def update_in(root: Path) -> int:
             raise
         finally:
             connection.close()
+        # BEGIN IMMEDIATE came before the first file read, so the reads hold every line written before now.
+        record_read_started(root, current, now)
         cleanup_unused_indexes(root, current, settings)
     return lines
 
