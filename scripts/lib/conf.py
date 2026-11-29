@@ -9,7 +9,7 @@ except FileNotFoundError:
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from importlib import import_module
@@ -458,11 +458,15 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
     return ConfigRead(file, source, _read_settings(contents, source), repository_allowed, stamp)
 
 
-def read_or_repository(stem: str) -> ConfigRead:
-    """Use the repository file when the fixture has no copy."""
+def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False) -> ConfigRead:
+    """Use the repository file when the fixture has no copy.
+
+    Allow callers to use repository values for missing fixture keys.
+    """
     source = _repository_override(stem)
     fixture_stem = stem if isinstance(source, Path) and conf_reads.shift_reads_enabled() else None
-    return _read_file(source, path(source), fixture_stem=fixture_stem)
+    config = _read_file(source, path(source), fixture_stem=fixture_stem)
+    return replace(config, repository_allowed=True) if missing_keys_from_repository else config
 
 
 def _repository_override(stem: str) -> str | Path:
