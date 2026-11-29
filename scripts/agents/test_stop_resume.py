@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from scripts.agents.test_support import write_machine_config
+from scripts.agents.test_support import write_committed_config_fixtures, write_machine_config
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
 from scripts.agents import remote
@@ -62,6 +62,11 @@ from scripts.direct import progress_history, step_record
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_transcript
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib.fsync_test_support import fsync_skipped
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(fsync_skipped())
+
 
 RUN_IN_PANE = herdr.Herdr.run_in_pane
 ROLE_ACCOUNT = accounts.role_account
@@ -2766,8 +2771,7 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        write_committed_config_fixtures(configuration)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
         _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
