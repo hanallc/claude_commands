@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from scripts.agents.test_support import write_machine_config
+from scripts.agents.test_support import write_committed_config_fixtures, write_machine_config
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
 from scripts.agents import remote
@@ -64,30 +64,8 @@ from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib.fsync_test_support import fsync_skipped
 
-COMMITTED_CONFIGS = tuple(sorted((Path(__file__).resolve().parents[2] / "config").glob("*.conf")))
-# An empty folder gets the same fixture text for each committed config; compute each text once per module run.
-_COMMITTED_CONFIG_TEXT: dict[str, str] = {}
-
-
 def setUpModule() -> None:
     _ = unittest.enterModuleContext(fsync_skipped())
-
-
-def write_committed_config_fixtures(configuration: Path) -> None:
-    """Write each committed config as write_config_fixture writes it into an empty folder."""
-    if configuration.exists():
-        for source in COMMITTED_CONFIGS:
-            _ = write_config_fixture(configuration / source.name)
-        return
-    configuration.mkdir(parents=True)
-    for source in COMMITTED_CONFIGS:
-        target = configuration / source.name
-        text = _COMMITTED_CONFIG_TEXT.get(source.name)
-        if text is None:
-            _ = write_config_fixture(target)
-            _COMMITTED_CONFIG_TEXT[source.name] = target.read_text(encoding="utf-8")
-        else:
-            _ = target.write_text(text, encoding="utf-8")
 
 
 RUN_IN_PANE = herdr.Herdr.run_in_pane
