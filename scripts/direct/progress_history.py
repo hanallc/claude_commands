@@ -33,14 +33,14 @@ from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.direct import pass_record as pass_recorder
-from scripts.direct import phase_table, plan_history, recorder_state  # noqa: E402
+from scripts.direct import phase_table, plan_history, recorder_state, run_owner  # noqa: E402
 from scripts.direct.pass_record import CompletionActions as CompletionActions, DispatchDelivery as DispatchDelivery
 from scripts.direct.pass_record import MatchedDispatch as MatchedDispatch, SCHEMA_VERSION as SCHEMA_VERSION
 from scripts.direct.pass_record import HookCompletion as HookCompletion, NoHookCompletion as NoHookCompletion
 from scripts.direct.pass_record import StoppedReplyDisposition as StoppedReplyDisposition
 from scripts.direct.pass_record import dispatch_delivery as dispatch_delivery, hook_completion as hook_completion
-from scripts.direct.pass_record import require_ordinary_review_run as require_ordinary_review_run
 from scripts.direct.pass_record import worker_artifact as worker_artifact
+from scripts.direct.run_owner import require_ordinary_review_run as require_ordinary_review_run
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
 from scripts.lib import file_lock, git_files, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
@@ -327,7 +327,7 @@ def _protected_recorder(
     session_dir: Path, *, director: str = "",
     prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
 ) -> RunArtifactWriter | OrdinaryRecorderRun:
-    owner = pass_recorder.read_run_owner(session_dir, starting_director=director)
+    owner = run_owner.read_run_owner(session_dir, starting_director=director)
     ending_prepared_run = isinstance(prepared_owner, staff.StaffRow)
     if ending_prepared_run and (not isinstance(owner, staff.StaffRow) or owner.id != prepared_owner.id):
         raise ValueError(f"{session_dir}: prepared run owner changed")
@@ -1243,7 +1243,7 @@ def _start_run(args: argparse.Namespace) -> None:
             "Unable to detect the unit director's model and effort; pass explicit --main-* values"
         )
     record = staff.initial_snapshot()
-    owner = pass_recorder.resolve_run_owner(session_dir, {}, record, starting_director=main_agent["session_id"])
+    owner = run_owner.resolve_run_owner(session_dir, {}, record, starting_director=main_agent["session_id"])
     private_helper = pass_recorder.optional_arg(args, "private_helper")
     if private_helper and (session_dir.resolve().parent != unit_runs.ASTRA_RUN_ROOT.resolve()
             or isinstance(owner, staff.StaffRow) and unit_runs.points_to_run(owner, session_dir)):
@@ -2453,7 +2453,7 @@ def cancel_worker_passes(session_dir: Path, worker_id: staff.StaffId) -> int:
         record = staff.initial_snapshot()
         state = _read_state(session_dir, record=record)
         worker = record.by_id(worker_id)
-        owner = pass_recorder.resolve_run_owner(session_dir, state, record)
+        owner = run_owner.resolve_run_owner(session_dir, state, record)
         if (worker is None or not isinstance(owner, staff.StaffRow)
                 or not worker.reports_to(owner.id)):
             raise ValueError(f"{worker_id}: cannot resolve the stopped worker's run owner")
