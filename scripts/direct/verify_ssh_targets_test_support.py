@@ -16,7 +16,7 @@ from typing import Callable, TypedDict, cast, override
 
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, caller_provider_controls
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
-from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, GIT_STUB, install_fixed_cargo
+from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, GIT_STUB, install_fixed_cargo, measured
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, fake_memory_readings, write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -355,6 +355,7 @@ finally:
         print(f"offload: cannot record the attempt: {error}", file=sys.stderr)
 raise SystemExit(status)
 '''
+SSH_RUNNER = measured(SSH_RUNNER, "SSH_RUNNER")
 
 
 class VerifySshTargetsFixture(VerifyMacOffloadFixture):

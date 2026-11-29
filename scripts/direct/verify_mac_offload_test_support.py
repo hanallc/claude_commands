@@ -529,6 +529,49 @@ else
 fi
 '''
 
+# Measurement only: process CPU by phase and by top-level import, one JSON line per runner start.
+MEASURE_LOG = Path(__file__).resolve().parents[2] / "stub-measure.jsonl"
+MEASURE_PREFIX = r'''
+import atexit as _m_atexit, builtins as _m_builtins, json as _m_json, os as _m_os, resource as _m_resource, sys as _m_sys, time as _m_time
+_m = dict(start_cpu=_m_time.process_time(), phases=dict(), imports=dict())
+_m_w0 = _m_time.monotonic()
+_m_depth = [0]
+_m_real_import = _m_builtins.__import__
+def _m_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if _m_depth[0]:
+        return _m_real_import(name, globals, locals, fromlist, level)
+    _m_depth[0] = 1
+    started = _m_time.process_time()
+    try:
+        return _m_real_import(name, globals, locals, fromlist, level)
+    finally:
+        _m_depth[0] = 0
+        key = name + (" (" + ",".join(fromlist) + ")" if fromlist and name.startswith("scripts") else "")
+        _m["imports"][key] = _m["imports"].get(key, 0.0) + _m_time.process_time() - started
+_m_builtins.__import__ = _m_import
+def _m_write():
+    _m["end_cpu"] = _m_time.process_time()
+    children = _m_resource.getrusage(_m_resource.RUSAGE_CHILDREN)
+    _m["children_cpu"] = children.ru_utime + children.ru_stime
+    _m["wall"] = _m_time.monotonic() - _m_w0
+    _m["argv"] = [word for word in _m_sys.argv[1:] if word.startswith("--")]
+    _m["env"] = dict((name, _m_os.environ.get(name, "")) for name in
+                     ("TEST_RUNNER_MAC", "TEST_RUNNER_HOLD", "TEST_RUNNER_BUSY_UNTIL", "TEST_SSH_MODES", "TEST_COPY_CLAIM"))
+    _m["runner"] = "@RUNNER_NAME@"
+    test_id = _m_os.path.join(_m_os.environ.get("TEST_RUNNER_STATE", "/nonexistent"), "measure-test-id")
+    _m["test"] = open(test_id).read() if _m_os.path.exists(test_id) else ""
+    with open("@MEASURE_LOG@", "a") as output:
+        output.write(_m_json.dumps(_m) + "\n")
+_m_atexit.register(_m_write)
+'''
+
+
+def measured(source: str, name: str) -> str:
+    future = "from __future__ import annotations\n"
+    head, found, tail = source.partition(future)
+    body = MEASURE_PREFIX.replace("@MEASURE_LOG@", str(MEASURE_LOG)).replace("@RUNNER_NAME@", name)
+    return head + found + body + tail if found else body + source
+
 
 ASSIGNED_RUNNER_SETUP = rf'''
 if "--assignment-file" in arguments:
@@ -555,9 +598,12 @@ if "--assignment-file" in arguments:
         if flag in arguments:
             setattr(claim_args, field, arguments[arguments.index(flag) + 1])
     paths = claim_state.state_paths(claim_args.target)
+    _m = globals().get("_m") or dict(phases=dict())
+    _m_p = time.process_time()
     with redirect_stdout(io.StringIO()):
         claim_status = assigned_mac_test.command_claim(claim_args, paths, watch_claim=False,
             session=assignment.session, assignment=assignment)
+    _m["phases"]["claim"] = time.process_time() - _m_p; _m_p = time.process_time()
     if claim_status == claim_state.MAC_HISTORY_KEY_UNAVAILABLE_STATUS:
         from scripts.mac_test import offload
 
@@ -591,12 +637,14 @@ if "--assignment-file" in arguments:
         time.sleep(0.05)
     with (root / "authorized-executions").open("a") as output:
         output.write(assignment.attempt + "\n")
+    _m["phases"]["permission"] = time.process_time() - _m_p
 
     fixture_outcome = placement.AttemptOutcomeUnavailable("the execution has not settled")
     fixture_evidence = execution_identity.ExecutionEvidenceUnavailable("the execution has not settled", time.time())
     fixture_cleanup_confirmed = False
 
     def finish_assigned() -> None:
+        _m_f = time.process_time()
         settled = fixture_cleanup_confirmed
         if settled:
             release = assigned_mac_test.CliArguments()
@@ -609,6 +657,7 @@ if "--assignment-file" in arguments:
         admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assignment, reference,
             fixture_evidence, fixture_outcome,
             placement.DispatchPathSettled() if settled else placement.DispatchPathPending("the private runner has unresolved work")))
+        _m["phases"]["finish (release + report)"] = time.process_time() - _m_f
 
     atexit.register(finish_assigned)
 
@@ -796,6 +845,7 @@ if output and not (mode == "declined" and last_decline in ("busy", "blocked") an
     print(output, flush=True)
 raise SystemExit(runner_status)
 '''
+RUNNER_STUB = measured(RUNNER_STUB, "RUNNER_STUB")
 
 
 # The targets and record wrappers have a top-level main, so verify_helper runs them inside its process.
@@ -1055,6 +1105,8 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
+        if self.runner_state.is_dir():
+            (self.runner_state / "measure-test-id").write_text(self.id())
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.25)
 
