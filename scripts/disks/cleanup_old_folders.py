@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TextIO, TypedDict, cast, final, override
 from urllib.parse import unquote, urlsplit
 
-from scripts.copies import copies
 from scripts.lib import build_folder_lock, build_folders, conf, git_files, git_rescue, process_start
 from scripts.lib import removal_guard
 from scripts.lib.process_failure import failure_detail
@@ -2246,6 +2245,8 @@ class FolderLeaseReview:
 
 
 def review_lease(path: Path, check: LeasePidCheck) -> FolderLeaseReview:
+    # copies costs about three quarters of this file's start, and only a lease review uses it.
+    from scripts.copies import copies
     try:
         fields = copies.clone_lease_fields(path)
     except FileNotFoundError:

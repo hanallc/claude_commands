@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal, NotRequired, Protocol, TypedDict, cast
 from itertools import chain
 
-from scripts.build_queue import admission_records as records, placement, progress_profile as progress, snapshot_codec as codec, step_estimator
+from scripts.build_queue import admission_records as records, placement, progress_profile as progress, remote_use, snapshot_codec as codec, step_estimator
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, ServiceJobState, ScopeActivityReader, ScopeProcesses,
     SESSION_KEYS, environment_values)
@@ -1224,7 +1224,8 @@ def member_programs(members: Iterable[int], proc: Path, *, skip_unreadable: bool
         try:
             programs[pid] = _read_proc_text(proc / str(pid) / "comm").strip()
         except OSError as error:
-            if not skip_unreadable and error.errno != errno.ENOENT:
+            # A process that ends during the read gives ESRCH in place of ENOENT.
+            if not skip_unreadable and error.errno not in (errno.ENOENT, errno.ESRCH):
                 raise
     return programs
 
@@ -1289,12 +1290,32 @@ class LiveMemoryReading(RuntimeError):
     """A test tried to read the host's memory state."""
 
 
+def _resolved_path(path: Path) -> str:
+    """Give the os.path.realpath answer; on Linux, one kernel lookup for an existing path.
+
+    os.path.realpath reads each parent of the path, so a deep scope tree costs time squared.
+    """
+    if sys.platform == "linux":
+        try:
+            descriptor = os.open(path, os.O_PATH)
+        except OSError:
+            return os.path.realpath(path)
+        try:
+            return os.readlink(f"/proc/self/fd/{descriptor}")
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    return os.path.realpath(path)
+
+
 def check_memory_reading(path: Path) -> None:
     record_path = os.environ.get("BUILDLOG_LIVE_MEMORY_TRIPWIRE", "")
     if not record_path:
         return
-    live_path = os.path.realpath(path)
-    cgroup = Path(live_path).is_relative_to("/sys/fs/cgroup")
+    live_path = _resolved_path(path)
+    # realpath gives a clean absolute path, so a text compare gives the result of Path.is_relative_to.
+    cgroup = live_path == "/sys/fs/cgroup" or live_path.startswith("/sys/fs/cgroup/")
     if live_path not in ("/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat") and not cgroup:
         return
     try:
@@ -2807,7 +2828,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         targets.extend((progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                        Path(str(sidecar) + ".cloud.json"), sidecar))
+                        remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar))
     require_shared_state_write(Path(__file__), "lint/memory_admit.py", *targets)
     recovering = "finalization" in row
     if not recovering:
@@ -2888,7 +2909,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         for sample in (progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                       Path(str(sidecar) + ".cloud.json"), sidecar):
+                       remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar):
             try:
                 sample.unlink(missing_ok=True)
             except PermissionError:

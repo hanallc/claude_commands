@@ -18,7 +18,6 @@ import importlib
 import json
 import math
 import os
-import pwd
 import re
 import select
 import shlex
@@ -39,7 +38,7 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import agent_program, conf, models_registry, nix_env
+from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
@@ -150,17 +149,12 @@ class ReviewerNotResolved:
 
 
 def reviewer_binary() -> ResolvedReviewerBinary | MissingReviewerBinary:
-    user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
-    candidates = (
-        Path.home() / ".local/bin/claude",
-        Path("/etc/profiles/per-user") / user / "bin/claude",
-        Path("/run/current-system/sw/bin/claude"),
-    )
+    candidates = installed_tools.profile_tool_paths("claude")
     path = os.pathsep.join((os.environ.get("PATH", os.defpath), *(str(candidate.parent) for candidate in candidates)))
     try:
-        return ResolvedReviewerBinary(Path(agent_program.resolve_program("claude", environment={**os.environ, "PATH": path})))
+        return ResolvedReviewerBinary(Path(agent_program.resolve_program("claude", environment={**os.environ, "PATH": path})).absolute())
     except FileNotFoundError:
-        return MissingReviewerBinary(("PATH: claude", *(str(candidate) for candidate in candidates)))
+        return MissingReviewerBinary(("PATH: claude", *map(str, candidates)))
 
 
 @dataclass(frozen=True)

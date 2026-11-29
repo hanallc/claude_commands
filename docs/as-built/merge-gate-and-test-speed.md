@@ -659,6 +659,7 @@ The parent assigns each path to the slice with the lowest total text length.
 `affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
+The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
 The selector runs serially with one configured process, too few misses, or an OS error during pool startup.
 The pool needs at least twice the configured process count in misses.
 If a worker exits before it sends its complete list, the parent extracts that slice from the saved source text.

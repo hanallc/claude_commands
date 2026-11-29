@@ -64,8 +64,12 @@ class AstraRolesTests(StaffTestCase):
 
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, str(SCRIPT), *arguments], env=self.environment,
-                              capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        # The CLI runs in the test process with the child's environment, so a call starts no Python.
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = astra_roles.main(list(arguments))
+        return subprocess.CompletedProcess([sys.executable, str(SCRIPT), *arguments], code,
+                                           output.getvalue(), errors.getvalue())
 
 
     def hold_process(self) -> subprocess.CompletedProcess[str]:

@@ -1,8 +1,8 @@
 """Configuration reads at use, validates limits, and recovers from git history."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stderr
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, auto
@@ -13,12 +13,12 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import cast, override
+from typing import Literal, cast, override
 import unittest
 from unittest import mock
 
 
-from scripts.lib import conf, conf_reads
+from scripts.lib import conf, conf_fixture, conf_reads
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -468,6 +468,159 @@ conf_reads.record('disabled')
                     self.assertEqual(origin.value, "~/rust/hanadocs/agents")
                 self.assertEqual(warning.getvalue(), "")
         self.assertEqual(source.read_text(), contents)
+
+    def test_repository_fallback_reads_raw_values_without_the_test_marker(self) -> None:
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(""))
+        del os.environ["CONF_DIR"]
+        live = self.root / "home/.claude/config/accounts.conf"
+        live.parent.mkdir(parents=True)
+        _ = live.write_text("local=kept\n")
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nword=raw\n")
+
+        settings = conf.read("accounts")
+        self.assertEqual(settings.whole("count"), 42)
+        self.assertEqual(settings.text("notes_directory"), "/raw")
+        self.assertEqual(settings.text("word"), "raw")
+
+    def test_known_host_names_applies_fixture_rules_to_repository_fallback(self) -> None:
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(""))
+        repository = self.root / "repository-config/machines.conf"
+        _ = repository.write_text("aliases=mac\nmac.hosts=Remote.example\n", encoding="utf-8")
+
+        # Without pins, the fixture rules omit every machines.conf word.
+        with (mock.patch.object(conf, "_repository_path", return_value=repository),
+              mock.patch.dict(conf_fixture.TEST_CONFIG_DEFAULTS, {"machines.conf": ""}),
+              mock.patch("socket.gethostname", return_value="Local.example")):
+            self.assertEqual(conf.known_host_names(), frozenset({"local", "mac", "remote"}))
+            _ = conf_reads.set_shift_read_log(str(self.root / "shift-reads"))
+            self.assertEqual(conf.known_host_names(), frozenset({"local"}))
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(repository.parent)}):
+                self.assertEqual(conf.known_host_names(), frozenset({"local", "mac", "remote"}))
+
+    def test_repository_fallback_applies_the_fixture_rules_with_the_test_marker(self) -> None:
+        log = self.root / "shift-reads"
+        previous = conf_reads.set_shift_read_log(str(log))
+        self.addCleanup(conf_reads.set_shift_read_log, previous)
+        del os.environ["CONF_DIR"]
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nword=raw\n")
+
+        settings = conf.read("accounts")
+        values = settings.values()
+        self.assertEqual(values["count"], "43")
+        self.assertEqual(values["notes_directory"], "~/rust/hanadocs/agents")
+        self.assertNotIn("word", values)
+        self.assertEqual(settings.value("word", str, default="default"), "default")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(conf.Unusable, "key is missing"):
+            _ = settings.text("word")
+
+        live = self.root / "home/.claude/config/accounts.conf"
+        live.parent.mkdir(parents=True)
+        _ = live.write_text("local=kept\n")
+        settings = conf.read("accounts")
+        self.assertEqual(settings.whole("count"), 43)
+        self.assertEqual(settings.text("notes_directory"), "~/rust/hanadocs/agents")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(conf.Unusable, "key is missing"):
+            _ = settings.text("word")
+        self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
+
+    def test_missing_override_file_uses_fixture_rules_for_explicit_repository_fallback(self) -> None:
+        log = self.root / "shift-reads"
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nword=raw\n")
+
+        settings = conf.read_or_repository("accounts")
+        self.assertEqual(settings.whole("count"), 43)
+        self.assertEqual(settings.text("notes_directory"), "~/rust/hanadocs/agents")
+        self.assertNotIn("word", settings.values())
+        self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
+
+    def test_repository_history_recovery_uses_the_fixture_rules(self) -> None:
+        log = self.root / "shift-reads"
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
+        self.history()
+        repository = self.directory / "accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nunpinned_directory=/tmp\n")
+        _ = self.git("add", "config/accounts.conf")
+        _ = self.git("commit", "-qm", "Add the repository configuration")
+        os.environ["CONF_DIR"] = str(self.root / "missing-config")
+
+        with mock.patch.object(conf, "_repository_path", return_value=repository), redirect_stderr(io.StringIO()):
+            settings = conf.read_or_repository("accounts")
+            self.assertNotIn("unpinned_directory", settings.values())
+            with self.assertRaisesRegex(conf.Unusable, "key is missing"):
+                _ = settings.text("unpinned_directory")
+
+            repository.unlink()
+            settings = conf.read_or_repository("accounts")
+            values = settings.values()
+            self.assertEqual(values["count"], "43")
+            self.assertEqual(values["notes_directory"], "~/rust/hanadocs/agents")
+            self.assertNotIn("unpinned_directory", values)
+            self.assertEqual(settings.whole("count"), 43)
+        self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
+
+    def test_repository_fixture_uses_the_stamp_of_the_open_file(self) -> None:
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(self.root / "shift-reads")))
+        repository = self.root / "repository-config/accounts.conf"
+        first, second = repository.with_name("first.conf"), repository.with_name("second.conf")
+        _ = first.write_text("# whole: 0..\ncount=42\n")
+        _ = second.write_text("# whole: 0..\ncount=50\n")
+        repository.unlink()
+        repository.symlink_to(first)
+        open_file = Path.open
+
+        def switch_target(source: Path, mode: Literal["r"] = "r", *, encoding: str | None = None,
+                          errors: str | None = None, newline: str | None = None) -> io.TextIOWrapper:
+            self.assertEqual(source, repository)
+            repository.unlink()
+            repository.symlink_to(second)
+            return open_file(source, mode, encoding=encoding, errors=errors, newline=newline)
+
+        with mock.patch.object(Path, "open", autospec=True, side_effect=switch_target):
+            raced = conf.read_or_repository("accounts")
+            self.assertEqual(raced.whole("count"), 51)
+        repository.unlink()
+        repository.symlink_to(first)
+        self.assertEqual(conf.read_or_repository("accounts").whole("count"), 43)
+        self.assertEqual(raced.stamp, conf.file_stamp(second))
+
+    def test_warm_repository_fixture_needs_no_new_reads_or_parses(self) -> None:
+        log = self.root / "shift-reads"
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
+        del os.environ["CONF_DIR"]
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\n")
+        read = conf.read("accounts")
+        parse = cast(Callable[[str], dict[str, conf.Setting]], getattr(conf, "_parse"))
+        open_file = Path.open
+        read_text = mock.Mock()
+
+        @contextmanager
+        def count_reads(source: Path, mode: Literal["r", "w"] = "r", *, encoding: str | None = None,
+                        errors: str | None = None, newline: str | None = None) -> Generator[io.TextIOWrapper]:
+            with open_file(source, mode, encoding=encoding, errors=errors, newline=newline) as stream:
+                yield stream
+                if mode == "r" and stream.tell() > 0:
+                    read_text(source, encoding=encoding)
+
+        with (mock.patch.object(Path, "open", autospec=True, side_effect=count_reads),
+              mock.patch.object(conf, "_parse", wraps=parse) as parse_settings):
+            self.assertEqual(read.whole("count"), 43)
+            cold_parse_count = parse_settings.call_count
+            self.assertGreater(cold_parse_count, 0)
+            read_text.assert_called_once_with(repository, encoding="utf-8")
+
+            self.assertEqual(read.whole("count"), 43)
+            self.assertEqual(parse_settings.call_count, cold_parse_count)
+            read_text.assert_called_once_with(repository, encoding="utf-8")
+
+            _ = repository.write_text("# whole: 0..\ncount=50\n")
+            self.assertEqual(read.whole("count"), 51)
+            self.assertGreater(parse_settings.call_count, cold_parse_count)
+            self.assertEqual(read_text.call_count, 2)
 
     def test_missing_override_key_refuses_repository_values(self) -> None:
         source = self.directory / "accounts.conf"

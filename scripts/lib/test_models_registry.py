@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -421,7 +422,17 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         lease_log = self.root / "index-leases"
         binary = shutil.which("git")
         assert binary is not None
-        write_python_tool(tools / "git", """import fcntl, os, sys
+        lease_check = self.root / "lease-check"
+        # A shell stand-in sends only the Git calls with a leased index to the Python check.
+        _ = self.write(tools / "git", f"""#!/bin/sh
+index=${{GIT_INDEX_FILE-}}
+folder=${{index%/*}}
+case $index in */*) name=${{folder##*/}} ;; *) name= ;; esac
+case $name in models-index*|models-ff-index*) exec {shlex.quote(str(lease_check))} "$@" ;; esac
+exec {shlex.quote(binary)} "$@"
+""")
+        (tools / "git").chmod(0o755)
+        write_python_tool(lease_check, """import fcntl, os, sys
 from pathlib import Path
 from scripts.lib import build_folders
 index = os.environ.get("GIT_INDEX_FILE", "")

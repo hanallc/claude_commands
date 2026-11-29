@@ -18,12 +18,12 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
-from scripts.review_links.browser_test_support import STATUS_PAGES, firefox_probe_results, status_configuration
+from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
+                                                       firefox_until_complete, shared_firefox, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
@@ -706,13 +706,17 @@ class PageStatusTests(unittest.TestCase):
   document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
   document.querySelector('#geographies').textContent='Geography';
   const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  // The page measures the frozen top in its resize listener. A slow frame can apply the new frame width after two frames.
+  const resized=()=>new Promise(resolve=>addEventListener('resize',resolve,{once:true}));
   const frozen=document.querySelector('.page-top'), regions=document.querySelector('nav.regions');
   const banner=document.querySelector('[data-page-status]');
   for(const state of ['Live','Late']){
    for(const width of [1440,320]){
+    const sized=resized();
     frameElement.style.width=width+'px';
     banner.dataset.state=state;
     scrollTo({top:2000,behavior:'instant'});
+    await sized;
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
@@ -727,9 +731,11 @@ class PageStatusTests(unittest.TestCase):
   spacer.style.height='400px';
   quotas.before(spacer);
   for(const width of [1440,440]){
+   const sized=resized();
    frameElement.style.width=width+'px';
    history.replaceState(null,'',location.pathname);
    scrollTo({top:0,behavior:'instant'});
+   await sized;
    await painted();
    location.hash='prices-quotas';
    await painted();
@@ -1058,20 +1064,32 @@ def without_frozen_top(page: bytes) -> bytes:
 
 
 def firefox_screenshot(page: bytes, width: int, height: int) -> bytes:
-    """Load one page in a headless Firefox window and return its PNG."""
-    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary:
-        root = Path(temporary)
-        (root / "profile").mkdir()
-        document = root / "page.html"
-        _ = document.write_bytes(page)
-        run = run_process_group(["firefox", "--headless", "--no-remote", "--profile", str(root / "profile"),
-                                 "--window-size", f"{width},{height}", "--screenshot", str(root / "page.png"),
-                                 document.as_uri()],
-                                timeout=45,
-                                env={**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)})
-        if run.returncode:
-            raise AssertionError(run.stderr)
-        return (root / "page.png").read_bytes()
+    """Load one page in a clean tab of the shared Firefox and return its PNG at the load event."""
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            _ = self.wfile.write(page)
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            destination = f"http://127.0.0.1:{server.server_port}/"
+            browser = shared_firefox()
+            with browser.page(destination, width, height):
+                browser.wait_for_load(destination)
+                browser.screenshot(Path(temporary) / "page.png")
+        finally:
+            server.shutdown()
+            thread.join(TEST_HANG_GUARD_SECS)
+        return (Path(temporary) / "page.png").read_bytes()
 
 
 def assert_component_states(case: unittest.TestCase, markup: str) -> None:
@@ -1262,24 +1280,22 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory(prefix='page-window-') as temporary, \
-            ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         thread.start()
         url = f'http://127.0.0.1:{server.server_port}/'
         try:
-            # Each browser takes its screenshot after the load event, and /complete holds that event for the results.
-            profile, shot = Path(temporary) / 'profile', Path(temporary) / 'page.png'
-            profile.mkdir()
-            command = (['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run',
-                        f'--user-data-dir={profile}', '--window-size=1440,900', f'--screenshot={shot}', url]
-                       if browser == 'chrome' else
-                       ['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                        '--window-size', '1440,900', '--screenshot', str(shot), url])
-            done = subprocess.run(command, capture_output=True, text=True, timeout=60)
-            if done.returncode or not complete.is_set():
-                raise AssertionError(f'{browser} did not report the window probe: {done.stderr}')
+            if browser == 'firefox':
+                # The shared Firefox keeps the tab open until the probe posts its results.
+                if not firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60):
+                    raise AssertionError('firefox did not report the window probe')
+            else:
+                # The module's Chrome returns after the load event, and /complete holds that event for the results.
+                _ = chrome_page_dom('google-chrome', url, (1440, 900))
+                if not complete.is_set():
+                    raise AssertionError(f'{browser} did not report the window probe')
         finally:
+            complete.set()
             server.shutdown()
             thread.join(TEST_HANG_GUARD_SECS)
     return results

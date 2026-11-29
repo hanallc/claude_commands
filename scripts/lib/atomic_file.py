@@ -46,11 +46,18 @@ def remove_abandoned_temporary_file(path: Path, writer_pid: int) -> None:
 
 def remove_dead_temporary_files(path: Path) -> None:
     """Remove sibling temporary files whose writing process has ended."""
-    for sibling in path.parent.iterdir():
-        match = TEMPORARY_NAME.fullmatch(sibling.name)
+    folder = path.parent
+    with os.scandir(folder) as entries:
+        names = [entry.name for entry in entries]
+    # Each temporary name of this target has this prefix and the .tmp suffix; the pattern decides each such name.
+    prefix = f".{path.name}."
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(".tmp")):
+            continue
+        match = TEMPORARY_NAME.fullmatch(name)
         if match is None or match.group("target") != path.name:
             continue
-        remove_abandoned_temporary_file(sibling, int(match.group("pid")))
+        remove_abandoned_temporary_file(folder / name, int(match.group("pid")))
 
 
 @contextmanager

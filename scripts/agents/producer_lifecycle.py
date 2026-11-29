@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -17,7 +17,10 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
-from scripts.production import staff, the_list, update_registration
+from scripts.production import staff
+
+if TYPE_CHECKING:
+    from scripts.production import the_list
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "templates/producer/README.md"
 RETIRE_SOURCE = "agents retire"
@@ -319,6 +322,8 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
 
 
 def _showrunner(item: the_list.ListItem, record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    from scripts.production import the_list
+
     row = record.by_id(item.owner) if not isinstance(item.owner, the_list.UnassignedOwner) else None
     while row is not None and row.kind != "showrunner":
         row = record.parent_of(row)
@@ -392,6 +397,9 @@ def _receipt_item_ids(saved: Mapping[str, object], field: str) -> list[str]:
 
 
 def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> int:
+    # The list and the question records load the review pages; only a retirement reads them.
+    from scripts.production import the_list, update_registration
+
     try:
         questions = update_registration.question_records_for_document(
             row, update_registration.QuestionStaff.for_record(record), statuses=("open",), strict=True)

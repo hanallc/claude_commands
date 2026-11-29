@@ -80,6 +80,21 @@ elif name == "timeout":
     executable = settings["real_timeout"]
     os.execv(executable, [executable, *args])
 '''
+# A shell xprop for the default window. It starts no Python process for each poll.
+# It gives the same output and call log as STUB_BODY.
+SHELL_XPROP = r'''#!/bin/sh
+log='{"tool": "xprop", "args": ['
+separator=''
+for argument do
+    log="$log$separator\"$argument\""
+    separator=', '
+done
+printf '%s]}\n' "$log" >> "$SCREEN_RECORD_TEST_ROOT/calls.jsonl"
+case $1 in
+    -root) printf '%s\n' '_NET_CLIENT_LIST(WINDOW): window id # 0x2600006' ;;
+    *) printf '%s\n' 'WM_NAME(UTF8_STRING) = "hana debug 15731"' ;;
+esac
+'''
 
 
 class ScreenRecordTests(unittest.TestCase):
@@ -380,6 +395,8 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         self.assertEqual(self.calls_for("ffmpeg"), [])
 
     def test_no_matching_title_reports_titles_after_ten_seconds(self) -> None:
+        # This lookup polls xprop for ten seconds, so a shell xprop saves hundreds of starts.
+        _ = (self.stubs / "xprop").write_text(SHELL_XPROP)
         start = time.monotonic()
         result = self.run_script("--window", "absent title", "--seconds", "2")
         elapsed = time.monotonic() - start

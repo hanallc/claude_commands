@@ -29,6 +29,11 @@ if TYPE_CHECKING:
 
 TOOL = Path(__file__).with_name("coverage_overlap.py").resolve()
 CHILD_STARTUP = TOOL.with_name("coverage_child")
+# A fixture child outside a gate or a direct test scope starts its own direct test, so it needs the committed limit.
+_CONF_LINES = (TOOL.parents[2] / "config/test_times.conf").read_text().splitlines()
+_LIMIT_AT = next(index for index, line in enumerate(_CONF_LINES) if line.startswith("direct_test.time_limit_seconds="))
+# The key and its range line.
+DIRECT_TEST_LIMIT = "\n".join(_CONF_LINES[_LIMIT_AT - 1:_LIMIT_AT + 1]) + "\n"
 
 
 @dataclass(frozen=True)
@@ -223,6 +228,7 @@ class CoverageOverlapTests(unittest.TestCase):
                                      "coverage_leaf_programs=git\nmodule_cost.max_output_replay_bytes=1048576\n")
             sources = {
                 "scripts/fixture/product.py": PRODUCT,
+                "config/test_times.conf": "coverage_leaf_programs=git\n" + DIRECT_TEST_LIMIT,
                 **sources,
             }
             for relative, source in sources.items():

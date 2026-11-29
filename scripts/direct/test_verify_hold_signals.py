@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import fcntl
 import subprocess
+import tempfile
 import os
 import signal
 import time
@@ -159,125 +160,6 @@ placement_once
         self.assertEqual(status, 130)
         self.assertFalse(Path(f"/proc/{placement_pid}").exists())
 
-    def verify_exit_command(self, token: Path, action: str) -> list[str]:
-        harness = shell_functions(INVOKE, "close_verify_exit_stderr") + shell_functions(
-            VERIFY, "first_free_fd", "save_verify_exit_stderr", "finish_exit_diagnostics",
-            "run_log_tee", "start_run_log", "stop_interrupted_run_log",
-            "report_stop", "verify_exit", "verify_interrupted", "finish_verify_temp_allocation",
-            "close_verify_session_temp", "stop_verify_step",
-        ) + r'''
-RUN_LOG=$1 RUN_LOG_PIDS=() CMD=test held_token=$2 VERIFY_START_DIR=$3
-RUN_STEP_PID=""
-PY=$VERIFY_START_DIR/../lib/py
-exec 74>"$RUN_LOG.lease"
-save_verify_exit_stderr
-[[ /dev/fd/74 -ef "$RUN_LOG.lease" && -n "$VERIFY_EXIT_STDERR_FD" ]] || exit 90
-exit_diagnostics="$RUN_LOG.exit-diagnostics"
-: > "$exit_diagnostics"
-interrupt_hold_wait() { printf 'hold diagnostic\n' >&2; }
-release_token() { rm -- "$held_token"; }
-verify_cleanup() {
-    printf '%*s\n' "${cleanup_diagnostic_width:-0}" 'cleanup diagnostic' >&2
-    release_token
-    printf '%s\n' "$1"
-}
-finish_verify_run() { :; }
-'''
-        return ["bash", "-c", harness + action, "test", str(self.fixture.root / "run.log"), str(token), str(VERIFY.parent)]
-
-    def test_exit_reports_interruption_when_the_log_cannot_report(self) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        action = "start_run_log\nexec 2>/dev/null\nverify_exit 0 'printf output'\n"
-        result = subprocess.run(self.verify_exit_command(token, action),
-                                env=verify_test_environment(), capture_output=True, text=True,
-                                check=False, timeout=SIGNAL_EXIT_SECONDS)
-        self.assertEqual(result.returncode, 128, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, "\n".join((
-            "hold diagnostic", "cleanup diagnostic", "interrupted",
-            "verify.sh: interrupted before test completed (status 128).", "",
-        )))
-        self.assertEqual(result.stdout, "")
-        self.assertFalse((self.fixture.root / "run.log.exit-diagnostics").exists())
-
-    def test_interrupted_exit_finishes_with_full_stderr(self) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        with full_output_pipe() as write_fd:
-            result = subprocess.run(self.verify_exit_command(token, "verify_exit 0 'printf output'"),
-                                    env=verify_test_environment(), stdout=subprocess.PIPE, stderr=write_fd, text=True,
-                                    check=False, timeout=SIGNAL_EXIT_SECONDS)
-        self.assertEqual(result.returncode, 128, result.stdout)
-        self.assertFalse(token.exists())
-        self.assertFalse((self.fixture.root / "run.log.exit-diagnostics").exists())
-
-    def test_normal_exit_keeps_result_messages_on_stdout(self) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        try:
-            result = subprocess.run(self.verify_exit_command(token, "start_run_log\nverify_exit 0 exit"),
-                                    env=verify_test_environment(), capture_output=True, text=True,
-                                    check=False, timeout=TEST_HANG_GUARD_SECS)
-        except subprocess.TimeoutExpired:
-            self.fail("The normal Verify exit did not return the result messages.")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "completed\n")
-        self.assertEqual(result.stderr, "cleanup diagnostic\n")
-        self.assertFalse(token.exists())
-
-    def test_normal_exit_releases_the_token_with_full_stdout(self) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        with full_output_pipe() as write_fd:
-            try:
-                result = subprocess.run(self.verify_exit_command(token, "verify_exit 0 exit"),
-                                        env=verify_test_environment(), stdout=write_fd, stderr=subprocess.PIPE,
-                                        text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-            except subprocess.TimeoutExpired:
-                self.fail("Verify did not exit and release the token with stdout full.")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "cleanup diagnostic\n")
-        self.assertFalse(token.exists())
-
-    def test_normal_exit_does_not_repeat_cleanup_on_term_during_replay(self) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        action = r'''
-trap 'verify_interrupted 15' TERM
-finish_verify_run() { printf 'recorded %s\n' "$1"; }
-real_py=$PY
-replay_helper() {
-    if [[ "${!#}" == */verify-result.* ]]; then
-        [[ ! -e "$held_token" ]] || exit 90
-        kill -TERM "$BASHPID"
-    fi
-    "$real_py" "$@"
-}
-PY=replay_helper
-verify_exit 23 'exit 23'
-'''
-        result = subprocess.run(self.verify_exit_command(token, action),
-                                env=verify_test_environment(), capture_output=True, text=True,
-                                check=False, timeout=SIGNAL_EXIT_SECONDS)
-        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "error\nrecorded 23\n")
-        self.assertEqual(result.stderr, "cleanup diagnostic\n")
-        self.assertFalse(token.exists())
-
-    def test_normal_exit_keeps_stdout_when_the_result_buffer_fails(self) -> None:
-        for fail_mktemp in ("return 1", 'printf "%s/child\\n" "$held_token"'):
-            with self.subTest(fail_mktemp=fail_mktemp):
-                token = self.fixture.root / "held-token"
-                token.touch()
-                action = f"mktemp() {{ {fail_mktemp}; }}\nverify_exit 0 exit"
-                result = subprocess.run(self.verify_exit_command(token, action),
-                                        env=verify_test_environment(), capture_output=True, text=True,
-                                        check=False, timeout=SIGNAL_EXIT_SECONDS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(result.stdout, "completed\n")
-                self.assertEqual(result.stderr.count("cleanup diagnostic\n"), 1, result.stderr)
-                self.assertFalse(token.exists())
-
     def test_stderr_closes_while_a_step_child_is_still_running(self) -> None:
         cargo = self.fixture.bin_directory / "cargo"
         _ = cargo.rename(cargo.with_name("cargo-original"))
@@ -308,65 +190,6 @@ exec "${0%/*}/cargo-original" "$@"
                 _ = os.write(release_fd, b"go\n")
             finally:
                 os.close(release_fd)
-
-    def test_exit_and_term_release_token_when_diagnostics_cannot_open(self) -> None:
-        setup = r'''
-set -e
-exit_diagnostics="$exit_diagnostics/child"
-trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
-trap 'verify_interrupted 15' TERM
-'''
-        for action, status in (("exit 23", 23), ('kill -TERM "$$"', 143)):
-            with self.subTest(status=status):
-                token = self.fixture.root / "held-token"
-                token.touch()
-                with full_output_pipe() as write_fd:
-                    result = subprocess.run(self.verify_exit_command(token, setup + action),
-                                            env=verify_test_environment(), stdout=subprocess.PIPE,
-                                            stderr=write_fd, text=True, check=False, timeout=SIGNAL_EXIT_SECONDS)
-                self.assertEqual(result.returncode, status, result.stdout)
-                self.assertFalse(token.exists())
-
-    def assert_dead_run_log_releases_token(self, command: str, status: int) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        action = r'''
-start_run_log
-reader_pid=${RUN_LOG_PIDS[1]}
-kill -KILL "$reader_pid" || exit 90
-wait "$reader_pid" 2>/dev/null || true
-if kill -0 "$reader_pid" 2>/dev/null; then exit 91; fi
-trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
-trap 'verify_interrupted 15' TERM
-''' + command
-        result = subprocess.run(self.verify_exit_command(token, action), env=verify_test_environment(),
-                                capture_output=True, text=True, check=False, timeout=SIGNAL_EXIT_SECONDS)
-        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-        self.assertFalse(token.exists(), result.stdout + result.stderr)
-
-    def test_nonzero_exit_releases_token_after_log_reader_dies(self) -> None:
-        self.assert_dead_run_log_releases_token("exit 23", 23)
-
-    def test_term_releases_token_after_log_reader_dies(self) -> None:
-        self.assert_dead_run_log_releases_token('kill -TERM "$$"', 143)
-
-    def test_term_releases_token_with_live_log_reader_and_full_stderr(self) -> None:
-        token = self.fixture.root / "held-token"
-        token.touch()
-        action = r'''
-start_run_log
-kill -0 "${RUN_LOG_PIDS[1]}" || exit 90
-# Keep the original stderr pipe full during diagnostic forwarding.
-cleanup_diagnostic_width=1048576
-trap 'verify_interrupted 15' TERM
-kill -TERM "$$"
-'''
-        with full_output_pipe() as write_fd:
-            result = subprocess.run(self.verify_exit_command(token, action), env=verify_test_environment(),
-                                    stdout=subprocess.PIPE, stderr=write_fd, text=True,
-                                    check=False, timeout=SIGNAL_EXIT_SECONDS)
-        self.assertEqual(result.returncode, 143)
-        self.assertFalse(token.exists())
 
     def test_hup_reaps_log_readers_when_the_output_pipe_is_full(self) -> None:
         # Fill the consumer's pipe before starting verify's real log helpers.
@@ -470,6 +293,194 @@ read -r command
         self.assertTrue(started)
         self.assertEqual({row["wait_id"] for row in started}, {row["wait_id"] for row in finished})
         self.assertTrue(all(cast(dict[str, object], row["wait_end"])["state"] == "Finished" for row in finished))
+
+
+class VerifyExitTests(unittest.TestCase):
+    """Run the verify_exit shell functions alone; these tests start no admission service or verify tree."""
+
+    root: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-exit-", dir=_SIGNAL_FIXTURE_PARENT)))
+
+    def verify_exit_command(self, token: Path, action: str) -> list[str]:
+        harness = shell_functions(INVOKE, "close_verify_exit_stderr") + shell_functions(
+            VERIFY, "first_free_fd", "save_verify_exit_stderr", "finish_exit_diagnostics",
+            "run_log_tee", "start_run_log", "stop_interrupted_run_log",
+            "report_stop", "verify_exit", "verify_interrupted", "finish_verify_temp_allocation",
+            "close_verify_session_temp", "stop_verify_step",
+        ) + r'''
+RUN_LOG=$1 RUN_LOG_PIDS=() CMD=test held_token=$2 VERIFY_START_DIR=$3
+RUN_STEP_PID=""
+PY=$VERIFY_START_DIR/../lib/py
+exec 74>"$RUN_LOG.lease"
+save_verify_exit_stderr
+[[ /dev/fd/74 -ef "$RUN_LOG.lease" && -n "$VERIFY_EXIT_STDERR_FD" ]] || exit 90
+exit_diagnostics="$RUN_LOG.exit-diagnostics"
+: > "$exit_diagnostics"
+interrupt_hold_wait() { printf 'hold diagnostic\n' >&2; }
+release_token() { rm -- "$held_token"; }
+verify_cleanup() {
+    printf '%*s\n' "${cleanup_diagnostic_width:-0}" 'cleanup diagnostic' >&2
+    release_token
+    printf '%s\n' "$1"
+}
+finish_verify_run() { :; }
+'''
+        return ["bash", "-c", harness + action, "test", str(self.root / "run.log"), str(token), str(VERIFY.parent)]
+
+    def test_exit_reports_interruption_when_the_log_cannot_report(self) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        action = "start_run_log\nexec 2>/dev/null\nverify_exit 0 'printf output'\n"
+        result = subprocess.run(self.verify_exit_command(token, action),
+                                env=verify_test_environment(), capture_output=True, text=True,
+                                check=False, timeout=SIGNAL_EXIT_SECONDS)
+        self.assertEqual(result.returncode, 128, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "\n".join((
+            "hold diagnostic", "cleanup diagnostic", "interrupted",
+            "verify.sh: interrupted before test completed (status 128).", "",
+        )))
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.root / "run.log.exit-diagnostics").exists())
+
+    def test_interrupted_exit_finishes_with_full_stderr(self) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        with full_output_pipe() as write_fd:
+            result = subprocess.run(self.verify_exit_command(token, "verify_exit 0 'printf output'"),
+                                    env=verify_test_environment(), stdout=subprocess.PIPE, stderr=write_fd, text=True,
+                                    check=False, timeout=SIGNAL_EXIT_SECONDS)
+        self.assertEqual(result.returncode, 128, result.stdout)
+        self.assertFalse(token.exists())
+        self.assertFalse((self.root / "run.log.exit-diagnostics").exists())
+
+    def test_normal_exit_keeps_result_messages_on_stdout(self) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        try:
+            result = subprocess.run(self.verify_exit_command(token, "start_run_log\nverify_exit 0 exit"),
+                                    env=verify_test_environment(), capture_output=True, text=True,
+                                    check=False, timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail("The normal Verify exit did not return the result messages.")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "completed\n")
+        self.assertEqual(result.stderr, "cleanup diagnostic\n")
+        self.assertFalse(token.exists())
+
+    def test_normal_exit_releases_the_token_with_full_stdout(self) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        with full_output_pipe() as write_fd:
+            try:
+                result = subprocess.run(self.verify_exit_command(token, "verify_exit 0 exit"),
+                                        env=verify_test_environment(), stdout=write_fd, stderr=subprocess.PIPE,
+                                        text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            except subprocess.TimeoutExpired:
+                self.fail("Verify did not exit and release the token with stdout full.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "cleanup diagnostic\n")
+        self.assertFalse(token.exists())
+
+    def test_normal_exit_does_not_repeat_cleanup_on_term_during_replay(self) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        action = r'''
+trap 'verify_interrupted 15' TERM
+finish_verify_run() { printf 'recorded %s\n' "$1"; }
+real_py=$PY
+replay_helper() {
+    if [[ "${!#}" == */verify-result.* ]]; then
+        [[ ! -e "$held_token" ]] || exit 90
+        kill -TERM "$BASHPID"
+    fi
+    "$real_py" "$@"
+}
+PY=replay_helper
+verify_exit 23 'exit 23'
+'''
+        result = subprocess.run(self.verify_exit_command(token, action),
+                                env=verify_test_environment(), capture_output=True, text=True,
+                                check=False, timeout=SIGNAL_EXIT_SECONDS)
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "error\nrecorded 23\n")
+        self.assertEqual(result.stderr, "cleanup diagnostic\n")
+        self.assertFalse(token.exists())
+
+    def test_normal_exit_keeps_stdout_when_the_result_buffer_fails(self) -> None:
+        for fail_mktemp in ("return 1", 'printf "%s/child\\n" "$held_token"'):
+            with self.subTest(fail_mktemp=fail_mktemp):
+                token = self.root / "held-token"
+                token.touch()
+                action = f"mktemp() {{ {fail_mktemp}; }}\nverify_exit 0 exit"
+                result = subprocess.run(self.verify_exit_command(token, action),
+                                        env=verify_test_environment(), capture_output=True, text=True,
+                                        check=False, timeout=SIGNAL_EXIT_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "completed\n")
+                self.assertEqual(result.stderr.count("cleanup diagnostic\n"), 1, result.stderr)
+                self.assertFalse(token.exists())
+
+    def test_exit_and_term_release_token_when_diagnostics_cannot_open(self) -> None:
+        setup = r'''
+set -e
+exit_diagnostics="$exit_diagnostics/child"
+trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
+trap 'verify_interrupted 15' TERM
+'''
+        for action, status in (("exit 23", 23), ('kill -TERM "$$"', 143)):
+            with self.subTest(status=status):
+                token = self.root / "held-token"
+                token.touch()
+                with full_output_pipe() as write_fd:
+                    result = subprocess.run(self.verify_exit_command(token, setup + action),
+                                            env=verify_test_environment(), stdout=subprocess.PIPE,
+                                            stderr=write_fd, text=True, check=False, timeout=SIGNAL_EXIT_SECONDS)
+                self.assertEqual(result.returncode, status, result.stdout)
+                self.assertFalse(token.exists())
+
+    def assert_dead_run_log_releases_token(self, command: str, status: int) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        action = r'''
+start_run_log
+reader_pid=${RUN_LOG_PIDS[1]}
+kill -KILL "$reader_pid" || exit 90
+wait "$reader_pid" 2>/dev/null || true
+if kill -0 "$reader_pid" 2>/dev/null; then exit 91; fi
+trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
+trap 'verify_interrupted 15' TERM
+''' + command
+        result = subprocess.run(self.verify_exit_command(token, action), env=verify_test_environment(),
+                                capture_output=True, text=True, check=False, timeout=SIGNAL_EXIT_SECONDS)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertFalse(token.exists(), result.stdout + result.stderr)
+
+    def test_nonzero_exit_releases_token_after_log_reader_dies(self) -> None:
+        self.assert_dead_run_log_releases_token("exit 23", 23)
+
+    def test_term_releases_token_after_log_reader_dies(self) -> None:
+        self.assert_dead_run_log_releases_token('kill -TERM "$$"', 143)
+
+    def test_term_releases_token_with_live_log_reader_and_full_stderr(self) -> None:
+        token = self.root / "held-token"
+        token.touch()
+        action = r'''
+start_run_log
+kill -0 "${RUN_LOG_PIDS[1]}" || exit 90
+# Keep the original stderr pipe full during diagnostic forwarding.
+cleanup_diagnostic_width=1048576
+trap 'verify_interrupted 15' TERM
+kill -TERM "$$"
+'''
+        with full_output_pipe() as write_fd:
+            result = subprocess.run(self.verify_exit_command(token, action), env=verify_test_environment(),
+                                    stdout=subprocess.PIPE, stderr=write_fd, text=True,
+                                    check=False, timeout=SIGNAL_EXIT_SECONDS)
+        self.assertEqual(result.returncode, 143)
+        self.assertFalse(token.exists())
 
 
 if __name__ == "__main__":

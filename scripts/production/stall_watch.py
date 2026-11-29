@@ -46,7 +46,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 
 from scripts.production import showrunners, staff, session_staff
-from scripts.production import unit_lookup
+from scripts.production import stall_watch_config, unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.whoami import account, usage_store
 
@@ -58,13 +58,14 @@ from scripts.message import sessions  # noqa: E402
 from scripts.herdr import herdr, worker_panes  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Iterator
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 
 STATE_DIR = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch")
 PROJECTS_DIR = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude/projects")
 SESSIONS = Path(os.environ.get("STALL_WATCH_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
 SEND = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
 PS = os.environ.get("STALL_WATCH_PS") or "ps"
+WATCH_DEFAULTS = stall_watch_config.WATCH_DEFAULTS
 WAITING_KINDS = ("done", "blocked", "gate", "decision")
 COMPACTION_WAKE_KIND = "blocked"
 HOLDING_KIND = "holding"
@@ -653,15 +654,18 @@ def prompt_alert_seconds() -> float:
     return tunables.read("production").number("prompt_alert_seconds")
 
 
-def watch_config(*, status_defaults: bool = False) -> dict[str, str]:
+def watch_config(*, status_defaults: bool = False, packaged_only: bool = False) -> Mapping[str, str]:
     """Read the current watch settings and recover missing status patterns when requested."""
-    settings = tunables.read("stall_watch")
+    override = os.environ.get("STALL_WATCH_CONFIG")
+    source = WATCH_DEFAULTS if packaged_only else Path(override) if override else "stall_watch"
+    settings = tunables.read(source)
     fields = settings.values()
     if status_defaults:
+        defaults = tunables.read(WATCH_DEFAULTS)
         for key in ("paused_status_pattern", "external_wait_pattern", "external_owner_pattern",
                     "holding_party_pattern", "login_limit_pattern"):
             if key not in fields:
-                fields[key] = settings.text(key)
+                fields[key] = defaults.text(key)
     return fields
 
 

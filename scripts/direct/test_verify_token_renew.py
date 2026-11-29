@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import override
 import unittest
 from unittest import mock
 
@@ -354,6 +355,13 @@ release_token
         _ = self.board(board, "release", "same", "cargo", "--pid", str(os.getpid()))
 
 class LintInputIdentityTests(VerifyLintCacheFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+
     def private_scripts(self) -> tuple[Path, Path]:
         scripts = Path(self.environment["HOME"]) / ".claude" / "scripts"
         _ = copy_helpers(Path(self.environment["HOME"]), *VERIFY_HELPERS)

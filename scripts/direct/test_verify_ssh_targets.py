@@ -43,6 +43,7 @@ class VerifySshTargetsTests(VerifySshTargetsFixture):
                                  template="mac_test")
         self.write_executable(self.runner, self.runner.read_text().replace(
             'if mode == "probe-leftovers":', 'if mode == "probe-failed":'))
+        self.assign_mac_before_other_readings()
         first_wait, wait_environment = self.first_wait()
         result = self.verify("test", "sample", "--no-cache", extra={
             "TEST_SSH_MODES": '{"mac":"probe-failed"}', **wait_environment})

@@ -15,6 +15,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -62,16 +63,37 @@ class CargoWorkspaceMetadata(TypedDict):
 
 
 def write_fixture_cargo_mend(path: Path, build_id: str = "fixture") -> None:
-    """Install a fixture with a stable version and a selectable build ID."""
-    write_stdlib_tool(path, f'''import os
-import sys
+    """Install a shell fixture with a stable version and a selectable build ID."""
+    _ = path.write_text(f'''#!/bin/sh
+printf '%s\\n' "${{TEST_VERSION_MEND-cargo-mend 0.23.0-dev}}"
+for last; do :; done
+if [ "${{last-}}" = --build-info ]; then
+    printf '%s\\n' 'git_hash: fixture' {shlex.quote("build_id: " + build_id)} 'build_sysroot: fixture'
+fi
+''', encoding="utf-8")
+    path.chmod(0o755)
 
-print(os.environ.get("TEST_VERSION_MEND", "cargo-mend 0.23.0-dev"))
-if sys.argv[-1] == "--build-info":
-    print("git_hash: fixture")
-    print({("build_id: " + build_id)!r})
-    print("build_sysroot: fixture")
-''')
+
+# The lint tool version reads are most of the Cargo calls, so a shell front answers them.
+# Each other call goes to the Python stub beside it, with the same arguments.
+CARGO_VERSION_FRONT = '''#!/bin/sh
+case $#:${1-}:${2-}:${3-} in
+    2:mend:--version:|2:mend:--build-info:) tool=MEND ;;
+    3:+nightly:fmt:--version)
+        tool=RUSTFMT
+        printf '%s\\n' '{"args": ["+nightly", "fmt", "--version"]}' >> "${TEST_CARGO_EVENTS:?}" ;;
+    2:clippy:--version:) tool=CLIPPY ;;
+    *) exec "${0%/*}/cargo-stub" "$@" ;;
+esac
+if [ "${TEST_VERSION_EVENTS+set}" ]; then
+    printf '%s\\n' "$tool" >> "$TEST_VERSION_EVENTS"
+fi
+case $tool in
+    MEND) exec "${0%/*}/cargo-mend" "$2" ;;
+    RUSTFMT) printf '%s\\n' "${TEST_VERSION_RUSTFMT-RUSTFMT fixture}" ;;
+    CLIPPY) printf '%s\\n' "${TEST_VERSION_CLIPPY-CLIPPY fixture}" ;;
+esac
+'''
 
 
 CARGO_MEND_DISPATCH_SOURCE = '''
@@ -254,7 +276,8 @@ class VerifyLintScopeFixture(unittest.TestCase):
         self.taplo_events = self.root / "taplo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.write_config(clippy="on")
-        write_stdlib_tool(bin_directory / "cargo", CARGO_STUB)
+        write_stdlib_tool(bin_directory / "cargo-stub", CARGO_STUB)
+        self.write_shell(bin_directory / "cargo", CARGO_VERSION_FRONT.removeprefix("#!/bin/sh\n"))
         write_fixture_cargo_mend(bin_directory / "cargo-mend")
         write_stdlib_tool(bin_directory / "taplo", TAPLO_STUB)
         self.write_shell(bin_directory / "git", GIT_STUB)

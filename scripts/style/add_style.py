@@ -521,6 +521,11 @@ def _run_script(script: Path, *arguments: str) -> None:
         raise Refusal(f"{script.name} exited {result.returncode}; rerun add_style to continue")
 
 
+def _launch(arguments: list[str]) -> int:
+    """Run the showrunner launcher and return its exit status."""
+    return subprocess.run([str(SCRIPTS / "lib/py"), str(LAUNCHER), *arguments], check=False).returncode
+
+
 def _open_session_guidance(style: StyleProduction, reason: str) -> str:
     attach = herdr.attach_hint(style.name, style.name)
     return (
@@ -656,15 +661,13 @@ def main(argv: list[str]) -> int:
         else:
             production = read_production(style.name)
             doc_options = []
-        result = subprocess.run([
-            str(SCRIPTS / "lib/py"), str(LAUNCHER), "--production", production.name, *doc_options,
-            "--model", cast(str, args.model), "--effort", cast(str, args.effort),
-        ], check=False)
-        if result.returncode in (1, 3):
-            print("add_style: " + _open_session_guidance(style, f"exit {result.returncode}"), file=sys.stderr)
-            return result.returncode
-        if result.returncode:
-            raise Refusal(f"{LAUNCHER.name} exited {result.returncode}; rerun add_style to continue")
+        status = _launch(["--production", production.name, *doc_options,
+                          "--model", cast(str, args.model), "--effort", cast(str, args.effort)])
+        if status in (1, 3):
+            print("add_style: " + _open_session_guidance(style, f"exit {status}"), file=sys.stderr)
+            return status
+        if status:
+            raise Refusal(f"{LAUNCHER.name} exited {status}; rerun add_style to continue")
         _attach_parent(style)
         return 0
     except (Refusal, worktree_records.Refused, rules.RuleValidationError, style_ledger.LedgerError,

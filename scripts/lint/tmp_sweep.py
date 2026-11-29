@@ -671,9 +671,12 @@ class MissingProcessData(Enum):
     TASK_LINK = "a task's working directory or root could not be read"
 
 
+PATH_ESCAPE = b"\\012"
+
+
 def proc_path_candidates(text: bytes) -> tuple[bytes, ...] | MissingProcessData:
     """Keep each possible spelling of one path from /proc."""
-    escape = b"\\012"
+    escape = PATH_ESCAPE
     escape_count = text.count(escape)
     if escape_count > 4:
         return MissingProcessData.PATH_VARIANTS
@@ -736,8 +739,14 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
     process = os.fsencode(path)
     first_match = len(found)
     match_prefix = tuple(root.rstrip(b"/") + b"/" for root in prefix) if stop_after_first_use else prefix
+    # A spelling that differs from the text has a newline in place of an escape, so a prefix with no
+    # newline matches a spelling only when it starts the text itself. Most text then needs one check.
+    plain_prefix = not any(b"\n" in root for root in prefix)
+    find_prefix = re.compile(b"|".join(map(re.escape, prefix))).search
 
     def matching_paths(text: bytes) -> Iterator[str]:
+        if plain_prefix and not text.startswith(prefix) and PATH_ESCAPE not in text:
+            return
         candidates = proc_path_candidates(text)
         if isinstance(candidates, MissingProcessData):
             read_errors.add(candidates)
@@ -809,13 +818,18 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
         return read_errors
     try:
         with open(os.path.join(path, "maps"), "rb") as handle:
-            for line in handle:
-                parts = line.removesuffix(b"\n").split(maxsplit=5)
-                if len(parts) != 6:
-                    continue
-                found.extend((target, pid, MAPS_FILE) for target in matching_paths(parts[5]))
-                if stop_after_first_use and len(found) > first_match:
-                    return read_errors
+            maps = handle.read()
+        # One search of the whole file skips the line scan when no line can name a prefix.
+        skip_maps = plain_prefix and PATH_ESCAPE not in maps and find_prefix(maps) is None
+        for line in () if skip_maps else maps.split(b"\n"):
+            if plain_prefix and PATH_ESCAPE not in line and find_prefix(line) is None:
+                continue
+            parts = line.split(maxsplit=5)
+            if len(parts) != 6:
+                continue
+            found.extend((target, pid, MAPS_FILE) for target in matching_paths(parts[5]))
+            if stop_after_first_use and len(found) > first_match:
+                return read_errors
     except FileNotFoundError:
         read_errors.add(ENOENT)
     except OSError as error:
