@@ -73,8 +73,11 @@ SESSION_DIR="${1:?Usage: review.sh <session_dir> [working_dir] [prompt_file] [ta
 LENS="${REQUESTED_LENS:-${8:-}}"
 # One Python start resolves the owner before this launcher writes artifacts, then names the team slot.
 # An unknown lens prints its refusal in place of the slot; the refusal keeps its place below.
-TEAM_SLOT="$("${BASH_SOURCE[0]%/*}/../lib/py" - "${BASH_SOURCE[0]}" "${SESSION_DIR}" "${LENS}" "${PHASE_ID}" <<'PYSTART'
+# The same start also gives the launcher command JSON and the fast-track unit, so those need no start.
+PYSTART_LINES="$("${BASH_SOURCE[0]%/*}/../lib/py" - "${BASH_SOURCE[0]}" "${SESSION_DIR}" "${LENS}" "${PHASE_ID}" \
+  "${7:-1}" "${LAUNCHER_COMMAND[@]}" <<'PYSTART'
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -89,7 +92,7 @@ try:
     pass_record.require_ordinary_review_run(Path(sys.argv[2]))
 except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffUnreadable, staff.StaffRefused) as error:
     raise SystemExit(f"review.sh: {error}. Use assign.sh --role review --style-since.") from error
-lens, phase = sys.argv[3:]
+lens, phase, pass_index = sys.argv[3:6]
 if lens and lens not in PHASE_REVIEW_LENSES:
     print(f"ERROR: unknown review lens '{lens}' ({', '.join(PHASE_REVIEW_LENSES)})")
 elif phase:
@@ -97,8 +100,21 @@ elif phase:
     print(f"review-{lens or 'single'}-{digest}")
 else:
     print({"adversary": "test", "contract": "impl", "": ""}.get(lens, "review"))
+print(json.dumps(sys.argv[6:]))
+# The fast-track unit of a broad first pass. After an error, the launcher reads it again at its old place.
+unit = "-"
+state_file = Path(sys.argv[2], "progress_history_state.json")
+if pass_index == "1" and lens != "ux" and state_file.is_file():
+    try:
+        from scripts.lib import unit_runs
+        owner = unit_runs.run_owner(json.loads(state_file.read_text()), staff.local_snapshot())
+        unit = "unit:" + (owner.name if isinstance(owner, staff.StaffRow) else "")
+    except Exception:
+        unit = "-"
+print(unit)
 PYSTART
 )"
+{ IFS= read -r TEAM_SLOT; IFS= read -r LAUNCHER_COMMAND_JSON; IFS= read -r FAST_TRACK_PRESET; } <<< "${PYSTART_LINES}"
 
 # A named phase keeps its review files in its own directory, so two phases reviewing at once
 # never write the same pass's findings, status or log. Run-wide files stay in the session.
@@ -297,7 +313,7 @@ record_pass_start() {
     --called-family "${AGENT_FAMILY}" \
     --called-model "${AGENT_MODEL}" \
     --called-effort "${AGENT_EFFORT:-unset}" \
-    --launcher-command "$("$PY" -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${LAUNCHER_COMMAND[@]}")" \
+    --launcher-command "${LAUNCHER_COMMAND_JSON}" \
     ${PHASE_ID:+--phase-id "${PHASE_ID}"})"
 }
 
@@ -316,7 +332,10 @@ FAST_TRACK_UNIT=""
 FAST_TRACK_COMMITS=()
 FAST_TRACK_SCRIPT="${SCRIPT_DIR}/../production/fast_track.py"
 if [[ "${PASS_INDEX}" == 1 && "${LENS}" != ux && -f "${PROGRESS_STATE}" ]]; then
-  FAST_TRACK_UNIT="$("$PY" - "${PROGRESS_STATE}" <<'PY'
+  if [[ "${FAST_TRACK_PRESET}" == unit:* ]]; then
+    FAST_TRACK_UNIT="${FAST_TRACK_PRESET#unit:}"
+  else
+    FAST_TRACK_UNIT="$("$PY" - "${PROGRESS_STATE}" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -328,6 +347,7 @@ owner = unit_runs.run_owner(state, staff.local_snapshot())
 print(owner.name if isinstance(owner, staff.StaffRow) else "")
 PY
 )"
+  fi
   if [[ -n "${FAST_TRACK_UNIT}" ]]; then
     FAST_TRACK_DIFF="${ARTIFACT_DIR}/review_fast_track_${PASS_INDEX}.diff"
     # One atomic snapshot for every lens and retry of this phase's broad pass.
