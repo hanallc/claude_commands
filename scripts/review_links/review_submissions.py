@@ -2027,7 +2027,7 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
                 f"The assignment notice to {notice.recipient} could not be delivered.", (notice.recipient,),
-                still_unrouted=lambda: True)
+                still_unrouted=lambda: True, instruction=f"Pass the notice on to {notice.recipient}.")
 
 
 def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:
