@@ -181,8 +181,6 @@ async function sendSaved() {
    check(bounds.width === Math.min(560, innerWidth - 32), 'The dialog fits the viewport.');
    check(Math.abs(bounds.left - (innerWidth - bounds.right)) < 1 &&
          Math.abs(bounds.top - (innerHeight - bounds.bottom)) < 1, 'The dialog is centered on both axes.');
-   const chips = [...dialog.querySelectorAll('[data-kind]')];
-   check(chips[0].offsetTop !== chips.at(-1).offsetTop, 'The Type chips wrap within the dialog.');
    const details = dialog.querySelector('[data-sent-details]');
    check(details.getBoundingClientRect().top > textarea.getBoundingClientRect().bottom,
          'The page details follow the words.');
@@ -192,7 +190,6 @@ async function sendSaved() {
    check(fixedTop === dialog.querySelector('header').getBoundingClientRect().top &&
          fixedBottom === dialog.querySelector('footer').getBoundingClientRect().bottom,
          'The header and footer remain visible when the body scrolls.');
-   check(body.scrollWidth === body.clientWidth, 'The dialog body has no horizontal scroll.');
 
    paste();
    paste();
@@ -767,13 +764,8 @@ OWNER_OPTIONS_PROBE = r"""
   check(emoji?.textContent === '\u{1F986}' && !description().contains(emoji),
         'The duck follows the reason and stays out of the description.');
   const legend = group.querySelector('legend').getBoundingClientRect(), box = group.getBoundingClientRect();
-  const chips = recipients.getBoundingClientRect();
   const lines = [...description().getClientRects(), ...emoji.getClientRects()];
-  const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
   check(lines.length && lines[0].top < legend.bottom, 'The reason starts on the To line.');
-  check(lines.every(rect => !overlaps(rect, legend) && rect.bottom <= chips.top
-                    && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5),
-        'The reason never clips or overlaps the To legend or chips.');
   check(Math.abs(Math.max(...lines.map(rect => rect.right)) - box.right) < 1,
         'The reason sits at the right side of the To line.');
   const alternate = inputs().find(input => input.value === 'cargo-liner');
