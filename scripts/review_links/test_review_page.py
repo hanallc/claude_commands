@@ -50,7 +50,7 @@ from scripts.review_links import change_browser, change_page, console, for_you, 
 from scripts.review_links import question_path, question_record
 from scripts.review_links import list_page, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
+from scripts.review_links.browser_test_support import FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
 from scripts.statusline import counts_row
@@ -3345,7 +3345,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
     def start_firefox(cls) -> Generator[Callable[..., object]]:
         with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
             profile = Path(temporary)
-            _ = (profile / 'user.js').write_text('user_pref("marionette.port", 0);\n')
+            _ = (profile / 'user.js').write_text(FIREFOX_TEST_PREFS)
             environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': '1600', 'MOZ_HEADLESS_HEIGHT': '1100',
                            'XDG_CACHE_HOME': str(profile / 'cache'), 'XDG_STATE_HOME': str(profile / 'state')}
             with subprocess.Popen(['firefox', '--headless', '--no-remote', '--profile', str(profile),

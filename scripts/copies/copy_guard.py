@@ -794,9 +794,12 @@ def _union(values: list[PythonValue]) -> PythonValue:
 
 def _join_bindings(target: dict[str, PythonValue], branches: list[dict[str, PythonValue]]) -> None:
     first, *rest = branches
-    keys = set(first)
-    for branch in rest:
-        keys.update(branch)
+    every = set(first).union(*rest)
+    # A name that every branch holds with the target's own value keeps that value, so only other names join.
+    keys = {key for branch in branches for key, value in branch.items() if target.get(key) is not value}
+    for branch in branches:
+        if len(branch) != len(every):
+            keys.update(every - branch.keys())
     for key in keys:
         value = first.get(key)
         # Branches copy one incoming scope, so most names keep one value; its union is that value.
@@ -911,19 +914,34 @@ def _function_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple
     names: set[str] = set()
     declarations: set[str] = set()
     global_names: list[str] = []
-    for part in _scope_nodes(node):
+    # The _scope_nodes walk in one loop: this runs for every function in the repository scan.
+    pending: list[ast.AST] = [node]
+    while pending:
+        part = pending.pop()
         if isinstance(part, (ast.Global, ast.Nonlocal)):
             declarations.update(part.names)
             if isinstance(part, ast.Global):
                 global_names.extend(part.names)
-        elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
-            names.add(part.id)
-        elif part is not node and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(part.name)
+        elif isinstance(part, ast.Name):
+            if isinstance(part.ctx, (ast.Store, ast.Del)):
+                names.add(part.id)
+        elif part is not node and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if not isinstance(part, ast.Lambda):
+                names.add(part.name)
+            continue
         elif isinstance(part, ast.alias):
             names.add(part.asname or part.name.split(".")[0])
         elif isinstance(part, ast.ExceptHandler) and part.name is not None:
             names.add(part.name)
+        children: list[ast.AST] = []
+        for field in part._fields:
+            value: object = getattr(part, field, None)
+            if isinstance(value, ast.AST):
+                children.append(value)
+            elif isinstance(value, list):
+                children.extend(item for item in cast(list[object], value) if isinstance(item, ast.AST))
+        children.reverse()
+        pending.extend(children)
     names.difference_update(declarations)
     names.update(parameter.arg for parameter in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs))
     if node.args.vararg is not None:

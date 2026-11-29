@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, land_main, scratch, session_folder,
+    git_exclude, git_files, land_main, origin_branches, scratch, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -1052,7 +1052,13 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
         source = main_checkout_for_word(repo)
         owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
         start = "HEAD"
-    return create_checkout(path, source, build_folders.NewWorktreeBranch(f"{unit}-{short_name}", start),
+    branch = f"{unit}-{short_name}"
+    # A first make names a new branch; a recorded make keeps its branch.
+    if checkout_record(path) is None:
+        refusal = origin_branches.taken_refusal(source, branch, start, origin_branches.deadline())
+        if refusal:
+            raise Refused(1, f"make_worktree: {refusal}")
+    return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
                            output_record(repo, unit, short_name), owner=owner, merge_branch=merge_branch,
                            fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
                            carry_envrc_permission=True)
