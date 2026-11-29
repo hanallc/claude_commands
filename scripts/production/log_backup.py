@@ -71,7 +71,8 @@ def step_timeout() -> int:
     return conf.read("production_backup").whole("command_timeout_seconds")
 
 
-def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
+def limited(arguments: tuple[str, ...], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run one step with the step limit; past it, end the step's process group and raise OSError."""
     timeout = step_timeout()
     # Its own process group, so a step past its limit ends with every child, such as the ssh of a push.
     with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -80,9 +81,14 @@ def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as error:
             os.killpg(process.pid, signal.SIGKILL)
-            _ = process.communicate()
+            # Do not read the pipes again: a child outside the group can keep them open.
+            _ = process.wait()
             raise OSError(f"{arguments[0]} passed its {timeout} s limit") from error
-    result = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+
+
+def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
+    result = limited(arguments, env)
     if result.returncode:
         raise OSError(result.stderr.strip() or f"{arguments[0]} exited with code {result.returncode}")
     return result.stdout.strip()
@@ -367,9 +373,8 @@ def alert_failure() -> None:
     """Tell the configured session while the hourly backup fails; a failed send prints one line."""
     scripts = Path(__file__).resolve().parents[1]
     try:
-        result = subprocess.run((str(scripts / "lib/py"), str(scripts / "message/send.py"), *failure_alert()),
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=60)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        result = limited((str(scripts / "lib/py"), str(scripts / "message/send.py"), *failure_alert()))
+    except (OSError, ValueError) as error:
         print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)
         return
     if result.returncode:

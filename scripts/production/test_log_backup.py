@@ -338,7 +338,7 @@ class MirrorSetupTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--repeat-minutes") + 1], "7")
         with (patch.object(log_backup, "run", return_value=1),
               patch.object(conf, "read", side_effect=ValueError("no production_backup.conf")),
-              patch("subprocess.run") as send, redirect_stderr(io.StringIO()) as errors):
+              patch.object(log_backup, "limited") as send, redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(log_backup.main(["--hourly"]), 1)
         send.assert_not_called()
         self.assertIn("no production_backup.conf", errors.getvalue())
@@ -346,14 +346,14 @@ class MirrorSetupTests(unittest.TestCase):
     def test_failed_hourly_run_alerts_the_configured_session(self) -> None:
         sent: list[tuple[str, ...]] = []
 
-        def send(arguments: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+        def send(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
             sent.append(arguments)
             return subprocess.CompletedProcess(arguments, 0, "", "")
 
         for arguments, status, alerts in ((["--hourly"], 1, 1), (["--hourly"], 0, 0), (["demo"], 1, 0)):
             with (self.subTest(arguments=arguments, status=status),
                   patch.object(log_backup, "run", return_value=status),
-                  patch("subprocess.run", side_effect=send)):
+                  patch.object(log_backup, "limited", side_effect=send)):
                 sent.clear()
                 self.assertEqual(log_backup.main(arguments), status)
                 self.assertEqual(len(sent), alerts)
