@@ -176,6 +176,22 @@ def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.Te
     return placement.AllowedHost() if isinstance(result, placement.Available) else placement.TemporaryExclusion(result.reason)
 
 
+class ScalerReader(Protocol):
+    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
+
+    def close(self) -> None: ...
+
+
+class InProcessScalerReader:
+    """Read AWS availability on the calling thread, through the provider of this module."""
+
+    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+        return scaler_availability(mode)
+
+    def close(self) -> None:
+        pass
+
+
 @dataclass(frozen=True)
 class ScalerReading:
     """One AWS availability reading that every scaler key of the same target and gate mode shares."""
@@ -2348,7 +2364,8 @@ class AdmissionServer:
                  capture_root: Path = CARGO_CAPTURE_ROOT,
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
-                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None) -> None:
+                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
+                 scaler_reader: ScalerReader | None = None) -> None:
         state_dir = state_dir.resolve()
         self.writes: ServiceStateWrites = ServiceStateWrites(state_dir)
         self.writes.require()
@@ -2401,6 +2418,7 @@ class AdmissionServer:
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         self.scaler_readings: dict[tuple[str, SuiteMode], ScalerReading] = {}
+        self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -2946,12 +2964,23 @@ class AdmissionServer:
                 and (place := self.places.get(_place_key(request.owner, request.since))) is not None
                 and place.episode == request.episode}
 
+    def _scaler_fallback_waits(self) -> set[str]:
+        # A run with a current scaler assignment shows in Running; its natedev fallback place is not shown.
+        return {place.move_id for request in self.placement_requests.values()
+                if (saved := self.assignments.get(self.current_assignments.get(request.episode, ""))) is not None
+                and saved.assignment.destination.provider == "scaler"
+                and isinstance(saved.state, placement.CurrentAssignment)
+                and (place := self.places.get(_place_key(request.owner, request.since))) is not None
+                and place.episode == request.episode and place.move_id}
+
     def _published_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]], hidden: set[str]
                                ) -> list[tuple[Path, records.RankedWaiter]]:
         candidates = self.last_inputs.placement_candidates if isinstance(self.last_inputs, records.QueueInputs) else {}
-        return [(path, row) for path, row in ordered if row.get("move_id") not in hidden
-                or any(candidate.destination.target == "mac-linux"
-                       for candidate in candidates.get(records.waiter_owner(row), ()))]
+        running = self._scaler_fallback_waits()
+        return [(path, row) for path, row in ordered if row.get("move_id") not in running
+                and (row.get("move_id") not in hidden
+                     or any(candidate.destination.target == "mac-linux"
+                            for candidate in candidates.get(records.waiter_owner(row), ())))]
 
     def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...],
                           kept_runs: tuple[str, ...]) -> records.QueueMoveLine:
@@ -4980,7 +5009,7 @@ class AdmissionServer:
         reading = self.scaler_readings.get((target, mode))
         if reading is None or self.clock.now() - reading.finished_at >= self._waiting_pass_interval():
             started_at = self.clock.now()
-            eligibility = scaler_availability(mode)
+            eligibility = self.scaler_reader.read(mode)
             reading = ScalerReading(started_at, self.clock.now(), eligibility)
             self.scaler_readings[(target, mode)] = reading
         return reading
@@ -8519,6 +8548,7 @@ done
         self.stopped = True
         for worker in self.host_targets.values():
             worker.close()
+        self.scaler_reader.close()
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
         os.close(self.reading_events)
@@ -8771,8 +8801,11 @@ def main() -> int:
         if args.command == "export-priority":
             export_priority(args.state_dir)
             return 0
+        from scripts.build_queue.scaler_reading import ScalerChild
+
+        # The AWS reading runs in a child process, so its CPU time never delays an answer of the loop thread.
         server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(),
-                                 trace_policy=memory_trace.read_policy())
+                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild())
         try:
             server.serve_forever()
         finally:

@@ -1225,6 +1225,28 @@ class PlacementTests(unittest.TestCase):
                 assert isinstance(renewed, placement.FreshHostEvidence), renewed
                 self.assertEqual(renewed.observed_at, fixture.clock.now())
 
+    def test_a_run_with_a_current_scaler_assignment_shows_only_in_running(self) -> None:
+        with PlacementFixture(private_child_starts=True) as fixture:
+            request = scaler_gate_request(fixture)
+            cloud, _guest, local = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints, candidates=(cloud, local)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, _folder = scaler_launch(fixture, request, assignment)
+            authorization, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
+            assert isinstance(authorization, wire.FirstAuthorization), authorization
+            _ = fixture.run_pass()
+            saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
+            # The natedev fallback place stays in the queue while AWS starts the run.
+            self.assertIsInstance(saved.remote_start_hold, records.RemoteStartHold)
+            self.assertIn(request.episode, fixture.server.waiters)
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            decoded = wire.parse_reply(wire.encode_reply(reply))
+            assert isinstance(decoded, wire.ViewReply), decoded
+            self.assertEqual(decoded.reading.view.waiting, ())
+            self.assertEqual(list(decoded.reading.ordered), [])
+            self.assertIn(cloud.destination.host, [step.assignment_host for step in decoded.reading.view.running])
+
     def test_scaler_reconciles_only_pending_expired_bookings_on_the_worker(self) -> None:
         self.check_worker_reconcile(guest=False)
 
