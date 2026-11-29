@@ -1,6 +1,7 @@
 """Measure task CPU at kernel exit events and group it by the last command."""
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
 import ctypes
@@ -11,6 +12,7 @@ from pathlib import Path
 import resource
 import select
 import signal
+import sys
 import threading
 import time
 from typing import Never, cast
@@ -185,8 +187,24 @@ class TaskCPU:
     left_out_cpu_s: float = 0.0
 
 
+def first_import(code: str) -> str:
+    """Return the first module that the code imports outside the standard library, else its first import."""
+    try:
+        nodes = [node for node in ast.walk(ast.parse(code)) if isinstance(node, ast.Import | ast.ImportFrom)]
+    except (SyntaxError, ValueError):
+        return ""
+    names: list[str] = []
+    for node in sorted(nodes, key=lambda node: (node.lineno, node.col_offset)):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif node.module and not node.level and node.module != "__future__":
+            names.append(node.module)
+    outside = (name for name in names if name.partition(".")[0] not in sys.stdlib_module_names)
+    return next(outside, names[0] if names else "")
+
+
 def command_name(arguments: Sequence[str]) -> str:
-    """Keep the program and the script when the program is an interpreter."""
+    """Keep the program and the script when the program is an interpreter, and the first import of python -c."""
     program = Path(arguments[0]).name
     python = program.startswith(("python", "pypy"))
     if not python and program not in {"bash", "sh", "zsh"}:
@@ -201,7 +219,8 @@ def command_name(arguments: Sequence[str]) -> str:
         if argument.startswith("--"):
             continue
         if argument.endswith("c"):
-            return f"{program} -c"
+            module = first_import(next(options, "")) if python else ""
+            return f"{program} -c {module}".rstrip()
         if python and argument.endswith("m"):
             return f"{program} -m {next(options, '')}".rstrip()
         if argument.endswith(("W", "X") if python else ("o", "O")):
