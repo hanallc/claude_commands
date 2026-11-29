@@ -22,6 +22,7 @@ from unittest.mock import patch
 from scripts.production import merge_checkpoint
 from scripts.production import change_review
 from scripts.production import land_runs, staff, unit_lookup
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import (
@@ -144,6 +145,9 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                 published = interruption == "published before validator exit"
                 rollback_fails = interruption == "rollback fails"
                 self.env["GATE_STATE_DIR"] = str(self.root / "merge-gate")
+                # The startup hook gives the merge_checkpoint.py and progress_history.py starts
+                # the dataclass code cache, as scripts/lib/py does.
+                self.env["PYTHONPATH"] = startup_pythonpath(self.env.get("PYTHONPATH", ""))
                 path = "src/shared.toml"
                 middle = "".join(f"key{index} = {index}\n" for index in range(12))
                 self.write(self.checkout, path, f"alpha = 0\n{middle}beta = 0\n")
