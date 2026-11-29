@@ -36,7 +36,7 @@ class ReviewHoldTests(unittest.TestCase):
             self.assertEqual(review_hold.main(["end-now"]), 0)
         return output.getvalue()
 
-    def open_review(self, session: str, at: float) -> None:
+    def open_review(self, session: str | review_hold.ReviewKey, at: float) -> None:
         review_hold.set_count(session, 3, at, self.fail, record_keys=review_hold_delivery.record_keys)
 
     def test_a_clear_keeps_the_count_and_the_held_messages(self) -> None:
@@ -55,6 +55,17 @@ class ReviewHoldTests(unittest.TestCase):
                     self.assertEqual(review_hold.item_count(session), 3)
             self.assertIn("Kept message.", (root / ".holds" / "fixed-staff-id.json").read_text(encoding="utf-8"))
             self.assertEqual(review_hold.count_file("other-session"), root / "other-session")
+
+    def test_a_resolved_key_is_never_resolved_again(self) -> None:
+        rows = {"session-b": SimpleNamespace(id="staff-a"), "staff-a": SimpleNamespace(id="staff-c")}
+        root = Path(os.environ["HOME"]) / ".local/state/adhoc_review"
+        with mock.patch("scripts.production.staff.local_by_current_session", side_effect=rows.get) as reads:
+            key = review_hold.review_key("session-b")
+            self.assertEqual(review_hold.count_file(key), root / "staff-a")
+            self.open_review(key, RELEASE_AT - 60)
+            self.assertEqual(review_hold.item_count(key), 3)
+        self.assertEqual(reads.call_count, 1)
+        self.assertFalse((root / "staff-c").exists())
 
     def test_an_unreadable_staff_record_opens_no_review_under_the_native_id(self) -> None:
         from scripts.production import staff

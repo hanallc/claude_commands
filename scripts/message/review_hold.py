@@ -19,11 +19,14 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from time import time
-from typing import NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
+
+if TYPE_CHECKING:
+    from scripts.production.staff import StaffSnapshot
 
 
 URGENT_PREFIX = "URGENT:"
@@ -175,29 +178,47 @@ def _review_root() -> Path:
     return Path.home() / ".local/state/adhoc_review"
 
 
-def review_key(session: str) -> str:
-    """The fixed staff id of a session, so a /clear keeps the count and the holds; a staff id maps to itself."""
+@dataclass(frozen=True)
+class ReviewKey:
+    """The fixed staff id that names one review's files; resolved once per call, never again."""
+
+    value: str
+
+
+def review_key(session: str | ReviewKey) -> ReviewKey:
+    """The fixed staff id of a session, so a /clear keeps the count and the holds."""
     from scripts.production import staff
 
+    if isinstance(session, ReviewKey):
+        return session
     if not session or Path(session).name != session or session.startswith("."):
         raise ValueError("invalid review session ID")
     try:
         row = staff.local_by_current_session(session)
     except (FileNotFoundError, staff.StaffAbsent):
-        # A machine with no staff record has only native ids.
-        return session
+        # A machine with no staff record has only native ids; the record is replaced whole, never removed.
+        return ReviewKey(session)
     except staff.StaffRefused as error:
         # Never fall back to the native id: a review must keep one key for its whole life.
         raise OSError(f"staff record: {error}") from error
-    return session if row is None else str(row.id)
+    return ReviewKey(session if row is None else str(row.id))
 
 
-def count_file(session: str) -> Path:
+def key_in(record: StaffSnapshot, session: str) -> ReviewKey:
+    """The review key from a staff record the caller already read; a session it lacks is read again."""
+    row = record.by_current_session(session)
+    return review_key(session) if row is None else ReviewKey(str(row.id))
+
+
+def count_file(session: str | ReviewKey) -> Path:
     """The count file of a review, named by the staff id of the session."""
-    return _review_root() / review_key(session)
+    key = review_key(session).value
+    if not key or Path(key).name != key or key.startswith("."):
+        raise ValueError("invalid review session ID")
+    return _review_root() / key
 
 
-def item_count(session: str) -> int:
+def item_count(session: str | ReviewKey) -> int:
     try:
         return _read_count(count_file(session))
     except (OSError, ValueError):
@@ -220,8 +241,9 @@ def _held_file(count: Path) -> Path:
     return count.parent / ".holds" / (count.name + ".held.md")
 
 
-def held_file(session: str) -> Path:
+def held_file(session: str | ReviewKey) -> Path:
     """The file that receives this session's released review messages."""
+    session = review_key(session)
     return _held_file(count_file(session))
 
 
@@ -309,7 +331,8 @@ def _hold_open(count: Path, state: ReviewState, at: float, settings: conf.Config
     return _enabled(settings) and at - activity < settings.number("review_hold_idle_minutes") * 60
 
 
-def keep_native_message(session: str, message: ReviewMessage) -> bool:
+def keep_native_message(session: str | ReviewKey, message: ReviewMessage) -> bool:
+    session = review_key(session)
     if message.text.startswith(URGENT_PREFIX):
         return False
     count = count_file(session)
@@ -459,8 +482,9 @@ def _file_release(count: Path, batch: ReleasedMessages, at: float, *, batch_only
     return "\n".join(notices)
 
 
-def file_release(session: str, batch: ReleasedMessages, at: float, *, batch_only: bool) -> str:
+def file_release(session: str | ReviewKey, batch: ReleasedMessages, at: float, *, batch_only: bool) -> str:
     """Append the batch's held part to the session's held messages file before its notice goes out."""
+    session = review_key(session)
     return _file_release(count_file(session), batch, at, batch_only=batch_only)
 
 
@@ -540,8 +564,9 @@ def _emit_saved(count: Path, path: Path, held: tuple[ReviewMessage, ...], at: fl
             batch.accepted_at = at
 
 
-def set_count(session: str, remaining: int, at: float, emit: Callable[[str], None], *,
+def set_count(session: str | ReviewKey, remaining: int, at: float, emit: Callable[[str], None], *,
               record_keys: RecordReleasedKeys) -> None:
+    session = review_key(session)
     count = count_file(session)
     path = _state_file(count)
     with ExitStack() as delivery:
@@ -564,8 +589,9 @@ def set_count(session: str, remaining: int, at: float, emit: Callable[[str], Non
         _emit_saved(count, path, held, at, emit, record_keys)
 
 
-def record_user_prompt(session: str, at: float, emit: Callable[[str], None], *,
+def record_user_prompt(session: str | ReviewKey, at: float, emit: Callable[[str], None], *,
                        record_keys: RecordReleasedKeys) -> None:
+    session = review_key(session)
     count = count_file(session)
     path = _state_file(count)
     with ExitStack() as delivery:
@@ -590,17 +616,19 @@ def record_user_prompt(session: str, at: float, emit: Callable[[str], None], *,
         _emit_saved(count, path, held, at, emit, record_keys)
 
 
-def deliver_at_session_start(session: str, emit: Callable[[str], None], *, record_keys: RecordReleasedKeys) -> None:
+def deliver_at_session_start(session: str | ReviewKey, emit: Callable[[str], None], *, record_keys: RecordReleasedKeys) -> None:
+    session = review_key(session)
     _deliver_saved(session, datetime.now(timezone.utc).timestamp(), emit, record_keys)
 
 
-def deliver_if_disabled(session: str, at: float, emit: Callable[[str], None], *,
+def deliver_if_disabled(session: str | ReviewKey, at: float, emit: Callable[[str], None], *,
                         record_keys: RecordReleasedKeys) -> None:
+    session = review_key(session)
     if not _enabled(conf.read("send")):
         _deliver_saved(session, at, emit, record_keys)
 
 
-def _deliver_saved(session: str, at: float, emit: Callable[[str], None], record_keys: RecordReleasedKeys, *,
+def _deliver_saved(session: str | ReviewKey, at: float, emit: Callable[[str], None], record_keys: RecordReleasedKeys, *,
                    end_now: bool = False) -> None:
     count = count_file(session)
     path = _state_file(count)
@@ -629,8 +657,9 @@ def _deliver_saved(session: str, at: float, emit: Callable[[str], None], record_
 
 
 @contextmanager
-def pending_release(session: str, *, record_keys: RecordReleasedKeys) -> Generator[ReleasedMessages]:
+def pending_release(session: str | ReviewKey, *, record_keys: RecordReleasedKeys) -> Generator[ReleasedMessages]:
     """Take a release that had to wait for a sender to settle."""
+    session = review_key(session)
     count = count_file(session)
     path = _state_file(count)
     held: tuple[ReviewMessage, ...] = ()
@@ -645,8 +674,9 @@ def pending_release(session: str, *, record_keys: RecordReleasedKeys) -> Generat
 
 
 @contextmanager
-def route(session: str, message: ReviewMessage, *, urgent: bool,
+def route(session: str | ReviewKey, message: ReviewMessage, *, urgent: bool,
           record_keys: RecordReleasedKeys, include_new: bool = True) -> Generator[OpenReview | AlreadyKeptForReview | ReleasedMessages]:
+    session = review_key(session)
     count = count_file(session)
     path = _state_file(count)
     if count.exists() or path.exists():

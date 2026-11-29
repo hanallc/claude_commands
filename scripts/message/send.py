@@ -6139,7 +6139,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     log_route: Route = NO_CLAUDE_ROUTE
     review_session = ""
     # Resolved once, so a /clear during this send cannot move the review to other files and locks.
-    review_key = ""
+    review_key: str | review_hold.ReviewKey = ""
     review_route: review_hold.OpenReview | review_hold.AlreadyKeptForReview | review_hold.ReleasedMessages
     review_route = review_hold.ReleasedMessages(())
     review_error = ""
@@ -6450,7 +6450,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         # Settle the urgent key before taking the pending batch.
         review_access.close()
         try:
-            with review_hold.pending_release(review_session, record_keys=record_released_acceptances) as pending:
+            with review_hold.pending_release(review_key, record_keys=record_released_acceptances) as pending:
                 if pending.held:
                     released = deliver(review_transport(pending, batch_only=True), batch_only=True)
                     confirm_review_delivery(pending, released)
