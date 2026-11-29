@@ -43,13 +43,13 @@ from scripts.review_links.test_page_question import FakeQuestionTransport, quest
 from scripts.production import (change_review, change_routing, delivery_state, investigation, record_store, repeat_rule,
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert)
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (browser_test_support, console, go_ledger, list_page, page_frame, serve, staff_names,
+from scripts.review_links import (console, go_ledger, list_page, page_frame, serve, staff_names,
                                   studio_page)
 from scripts.review_links import change_browser, change_page, new_item_dialog, page_question, question_record
 from scripts.review_links import review_items, review_link, review_page, search_fold, send_hold
 from scripts.review_links.browser_test_support import (FIREFOX_MIN_SHARED_WIDTH, UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
                                                        assert_status_states, firefox_probe_results,
-                                                       private_firefox_command)
+                                                       private_firefox_command, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_record_table import save_notice_failures
@@ -439,13 +439,8 @@ class ListPageTests(unittest.TestCase):
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:
-        if cls._firefox is not None:
-            if not cls._firefox.closed and cls._firefox.process.poll() is None:
-                return cls._firefox
-            cls._firefox.close()
-        root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="firefox-"))
-        cls._firefox = MarionetteFirefox(root)
-        cls.addClassCleanup(cls._firefox.close)
+        # The process shares one Firefox; a test that closes it to free memory gets a new one later.
+        cls._firefox = shared_firefox()
         return cls._firefox
 
     def firefox_view(self, destination: str, path: Path | None, width: int, height: int,
@@ -474,13 +469,7 @@ class ListPageTests(unittest.TestCase):
         return subprocess.CompletedProcess(destination, 0, "", "")
 
     def firefox_probe(self, page: bytes, *, window_size: tuple[int, int] | None = None) -> list[list[str]]:
-        width, height = window_size or (1366, 768)
-
-        def load(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            return self.firefox_view(arguments[-1], None, width, height)
-
-        with patch.object(browser_test_support, "run_process_group", side_effect=load):
-            return firefox_probe_results(page, window_size=(width, height))
+        return firefox_probe_results(page, window_size=window_size or (1366, 768))
 
     def test_review_links_use_the_card_body_for_every_state(self) -> None:
         source = review_items.ProposalLedgerSource(self.root / "proposals.md")
@@ -6532,11 +6521,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             _ = self.add(f"List item {number}", number=number)
         with patch.object(list_page, "counts_strip", return_value=""):
             page = list_page.render(self.root / "reviews")
-        def load(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            return self.firefox_view(arguments[-1], None, 1366, 768)
-
-        with patch.object(browser_test_support, "run_process_group", side_effect=load):
-            self.assertEqual(save_notice_failures(page, 'remove'), [[]])
+        self.assertEqual(save_notice_failures(page, 'remove'), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_keeps_the_question_request_after_a_service_failure(self) -> None:
@@ -10213,14 +10198,7 @@ window.fetch=async(_path,options={})=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_shared_page_status_uses_the_real_list_loader(self) -> None:
         _ = self.add("Check the List loader")
-
-        def screenshot(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            path = Path(arguments[arguments.index("--screenshot") + 1])
-            width, _, height = arguments[arguments.index("--window-size") + 1].partition(",")
-            return self.firefox_view(arguments[-1], path, int(width), int(height))
-
-        with patch.object(browser_test_support, "run_process_group", side_effect=screenshot):
-            assert_status_states(self, list_page.render(self.root / "reviews", include_counts=False).decode(), 15)
+        assert_status_states(self, list_page.render(self.root / "reviews", include_counts=False).decode(), 15)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_sort_filters_hash_refresh_open_rows_and_phone_cards(self) -> None:
