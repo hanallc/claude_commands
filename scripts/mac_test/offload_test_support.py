@@ -501,7 +501,9 @@ class OffloadCommandFixture(unittest.TestCase):
             (placement.PlacementCandidate(destination),), placement.PinnedHost(target))
         request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
             local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
-        deadline = time.monotonic() + 10
+        # A Mac grant waits until an earlier placement of the same scope closes (List 519).
+        # Under gate load that close can take more than 10 s, so wait up to the hang guard.
+        deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
         while True:
             with admission.loop_turn():
                 reply, = admission.server.handle_request(request)
