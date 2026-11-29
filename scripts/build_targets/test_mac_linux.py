@@ -3784,7 +3784,9 @@ with (patch.object(conf, 'read', read_config),
         helper = Path(process_group.__file__)
         read_text = Path.read_text
         now = 0.0
-        started = time.monotonic()
+        # A whole-second start keeps each clock sum exact; near a power of two, started + 2.25 can round
+        # and leave a connect budget just under one second.
+        started = float(int(time.monotonic()))
 
         def read_with_delay(path: Path, **options: str | None) -> str:
             nonlocal now
