@@ -5,9 +5,12 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import signal
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
+from typing import override
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from scripts.lib import process_stop
 
@@ -116,3 +119,51 @@ class ProcessStopTests(unittest.TestCase):
                 self.assertTrue(process_stop.slice_has_ended(identity))
                 process_stop.stop_slice(identity, 0, 0)
             self.assertEqual(signals, [(701, signal.SIGTERM)])
+
+
+@unittest.skipUnless(sys.platform == "linux", "run slices need Linux")
+class ReleaseSliceTests(unittest.TestCase):
+    cgroups: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    events: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    identity: process_stop.RunSliceIdentity  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        self.cgroups = Path(self.enterContext(TemporaryDirectory())) / "cgroup"
+        run_slice = self.cgroups / "builds.slice/builds-detached.slice/builds-detached-fixture.slice"
+        run_slice.mkdir(parents=True)
+        self.events = run_slice / "cgroup.events"
+        _ = self.events.write_text("populated 0\n")
+        stat = run_slice.stat()
+        self.identity = {"path": "/" + str(run_slice.relative_to(self.cgroups)), "unit": run_slice.name,
+                         "device": stat.st_dev, "inode": stat.st_ino}
+
+    def release(self, returncode: int = 0) -> MagicMock:
+        stopped = subprocess.CompletedProcess[str]([], returncode, "", "fixture unit failed\n")
+        with (patch.object(process_stop, "CGROUP_ROOT", self.cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", self.cgroups),
+              patch.object(subprocess, "run", return_value=stopped) as run):
+            process_stop.release_slice(self.identity)
+        return run
+
+    def test_an_empty_slice_in_the_system_tree_stops_its_unit(self) -> None:
+        self.release().assert_called_once_with(
+            ["systemctl", "--user", "--no-block", "stop", "--", "builds-detached-fixture.slice"],
+            capture_output=True, text=True, check=False)
+
+    def test_a_slice_with_a_process_keeps_its_unit(self) -> None:
+        _ = self.events.write_text("populated 1\n")
+        self.release().assert_not_called()
+
+    def test_a_removed_slice_needs_no_stop(self) -> None:
+        self.events.unlink()
+        self.events.parent.rmdir()
+        self.release().assert_not_called()
+
+    def test_a_slice_outside_the_system_tree_needs_no_stop(self) -> None:
+        self.identity["device"] += 1
+        self.release().assert_not_called()
+
+    def test_a_failed_unit_stop_is_an_error(self) -> None:
+        with self.assertRaisesRegex(process_stop.SliceStopFailed, "exited 1: fixture unit failed"):
+            _ = self.release(returncode=1)

@@ -32,7 +32,8 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import admin_secrets, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
-from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, execute_command
+from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, command_arguments, execute_command
+from scripts.aws_target.aws_cli_host_test_support import AwsCliHosts
 
 SOURCE = Path(__file__).resolve().parent
 MODEL = Path('iam/2010-05-08/service-2.sdk-extras.json')
@@ -471,7 +472,12 @@ def fake_environment(root: Path, endpoint: str, path: str) -> dict[str, str]:
     }
 
 
-def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> str:
+def run_command(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(arguments, capture_output=True, text=True, env=environment, timeout=15, check=False)
+
+
+def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand],
+             run: Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[str]] = run_command) -> str:
     index, command = item
     service, operation = command.operation
     words = command.arguments
@@ -500,10 +506,9 @@ def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand
         environment['AWS_DATA_PATH'] = str(work)
     arguments = [binary, '--endpoint-url', endpoint, *arguments[1:]]
     try:
-        if '--cli-error-format' in words:
-            result = subprocess.run(arguments, capture_output=True, text=True, env=environment, timeout=15, check=False)
-        else:
-            result = execute_command(['aws', *arguments[1:]], capture_output=True, text=True, env=environment, timeout=15, check=False)
+        if '--cli-error-format' not in words:
+            arguments = command_arguments(['aws', *arguments[1:]])
+        result = run(arguments, environment)
     except subprocess.TimeoutExpired:
         return f'{service} {operation}: the CLI timed out'
     if (service, operation) == ('configure', 'export-credentials') and result.returncode == 0:
@@ -702,6 +707,31 @@ class RealAwsCliTests(unittest.TestCase):
                 with self.subTest(operation=command.operation, arguments=command.arguments):
                     self.assertEqual(validate(binary, root, endpoint, (index, command)), '')
 
+    def test_cli_host_gives_the_result_of_a_new_cli_process(self) -> None:
+        binary = shutil.which('aws')
+        if binary is None:
+            self.skipTest('The aws binary is absent')
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            work = root / 'work'
+            work.mkdir()
+            environment = fake_environment(work, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+            _ = (work / 'aws-credentials').write_text(
+                '[fixture]\naws_access_key_id = AKIAFAKEFAKEFAKE\naws_secret_access_key = fixture-secret\n')
+            commands = (['aws', '--profile', 'fixture', 'configure', 'list'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'describe-instances', '--cli-error-format', 'legacy'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'run-instances', '--no-such-option'])
+            with AwsCliHosts(root / 'host-home') as hosts:
+                for arguments in commands:
+                    with self.subTest(arguments=arguments):
+                        hosted = hosts.run(arguments, environment)
+                        real = run_command(arguments, environment)
+                        self.assertEqual((hosted.returncode, hosted.stdout, hosted.stderr),
+                                         (real.returncode, real.stdout, real.stderr))
+                # On Linux a host runs the commands; elsewhere each command is a new process.
+                self.assertEqual(len(hosts.hosts), int(sys.platform == 'linux'))
+
     def test_fixture_commands_pass_the_real_aws_cli_parser(self) -> None:
         binary = shutil.which('aws')
         if binary is None:
@@ -713,7 +743,7 @@ class RealAwsCliTests(unittest.TestCase):
             expected = source_calls()
             origins: dict[CliCommand, set[CallSite]] = {}
             replayed: dict[CliCommand, Future[str]] = {}
-            with (ThreadPoolExecutor(max_workers=32) as replays,
+            with (AwsCliHosts(root / 'host-home') as hosts, ThreadPoolExecutor(max_workers=32) as replays,
                   ProcessPoolExecutor(max_workers=8, mp_context=get_context('spawn')) as fixtures):
                 jobs = [fixtures.submit(fixture_commands, root, endpoint, os.environ['PATH'], name)
                         for name in scenario_names()]
@@ -722,7 +752,7 @@ class RealAwsCliTests(unittest.TestCase):
                         origins.setdefault(command, set()).update(sites)
                         if command not in replayed:
                             replayed[command] = replays.submit(validate, binary, root, endpoint,
-                                                               (len(replayed), command))
+                                                               (len(replayed), command), hosts.run)
                 covered = {site for sites in origins.values() for site in sites}
                 missing = sorted(expected - covered)
                 if missing:
