@@ -1558,6 +1558,38 @@ process.stdout.write($("leftover-rows").innerHTML);
               mock.patch.object(memory_feed, "mac_build_units", return_value={})):
             return memory_feed.reading()
 
+    def test_scaler_run_shows_as_a_running_row_on_its_target(self) -> None:
+        base = captured_reading()
+        now = base.explanation.now
+        candidates = (placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("claude_commands")), placement.AllowedHost()),)
+        step = GatePlacementStep("gate-session", "fixture gate", "test-affected", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
+            placement_candidates=candidates)
+        explained = (admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
+            0, 0, 0, owner="scaler-run"),)
+        reading = replace(base, view=replace(base.view, running=(step,)),
+                          explanation=replace(base.explanation, running=explained))
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+              mock.patch.object(memory_feed, "mac_build_units", return_value={})):
+            page = memory_feed.reading()
+        (row,) = (row for row in page["walk"] if row.get("scaler_run"))
+        self.assertEqual(row.get("scaler_run"), {"target": "claude-aws"})
+        self.assertEqual((row.get("machine"), row.get("state")), ("claude-aws", "running"))
+        self.assertEqual((row.get("targets"), row.get("runs_on")), (["claude-aws"], "claude-aws only"))
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        # The run shows once in the running list, with the AWS icon in the Machine cell.
+        self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
+        self.assertIn('class="machine machine-icon run" data-machine="claude-aws"', table)
+        text = "\n".join(tips["walk"][page["walk"].index(row)])
+        self.assertIn("Runs on  claude-aws", text)
+        self.assertIn("Named targets  claude-aws only", text)
+        self.assertNotIn("unavailable", text.splitlines()[0])
+
     def test_guest_gate_is_starting_just_before_the_start_report_limit(self) -> None:
         page = self.guest_gate_page(unconfirmed_age=FIXTURE_GUEST_START_LIMIT - 0.001)
         pending = next(row for row in page["walk"] if row["pid"] == 8201)

@@ -1591,6 +1591,7 @@ try {
             'mac':['#machine-apple', null],
             'mac-linux':['#machine-apple', '🐧'],
             'aws':['#machine-cloud', '🐧'],
+            'claude-aws':['#machine-cloud', '🐧'],
             'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
           };
