@@ -100,7 +100,7 @@ def observe_folder(recovery, tool, parent):
 gate.gate_temporary = observe_folder
 """
                 with mock.patch.dict(self.environment, {"BUILDLOG_DIR": str(buildlog)}):
-                    result = self.run_gate("--tests-only", "--full", own_process=True, preamble=preamble)
+                    result = self.run_gate("--tests-only", "--full", forked=True, preamble=preamble)
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                     record = self.only_record()
                 start, = [row for path in buildlog.glob("*/*.jsonl")
@@ -137,7 +137,7 @@ def arm_after_suite(recovery, tool, parent):
 
 gate.gate_temporary = arm_after_suite
 """
-        result = self.run_gate("--tests-only", "--full", own_process=True, preamble=preamble)
+        result = self.run_gate("--tests-only", "--full", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         record = self.only_record()
         self.assertEqual(record.get("end"), "sigterm")
@@ -204,7 +204,7 @@ gate.gate_temporary = fail_suite_cleanup
 """
         buildlog = self.root / f"records-{signum.name}-{status}"
         with mock.patch.dict(self.environment, {"BUILDLOG_DIR": str(buildlog)}):
-            result = self.run_gate("--tests-only", "--full", own_process=True, preamble=preamble)
+            result = self.run_gate("--tests-only", "--full", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         rows = [row for path in buildlog.glob("*/*.jsonl") for row in store.locked_rows(path)]
         start, = [row for row in rows if row.get("kind") == "gate_folder_start"]
@@ -228,7 +228,7 @@ def stop_during_timing_append(descriptor, data):
 
 store._write_all = stop_during_timing_append
 """
-        result = self.run_gate("--tests-only", "--full", own_process=True, preamble=preamble)
+        result = self.run_gate("--tests-only", "--full", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         self.assertEqual(self.only_record().get("end"), "normal")
         kinds = [row.get("kind") for path in Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
@@ -256,7 +256,7 @@ def arm_after_append(descriptor, data):
 
 store._write_all = arm_after_append
 """
-        result = self.run_gate("--tests-only", "--full", own_process=True, preamble=preamble)
+        result = self.run_gate("--tests-only", "--full", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         rows = [row for path in Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
                 for row in store.locked_rows(path)]
