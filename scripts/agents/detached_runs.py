@@ -819,9 +819,13 @@ class OrphanReapResult:
                         fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue
-                    current = _read_record_if_present(path)
-                    if current is not None and _needs_completion(current):
-                        _ = _replay_completion(path, current, pane_wait=pane_wait)
+                    current = _read_record(path)
+                    completion_wait = CompletionPaneWait.ALLOW
+                    if (_needs_pane_input_retry(current) and not _cancels_pass(current)
+                            and not current.get("self_stop")):
+                        completion_wait = pane_wait
+                    if _needs_completion(current):
+                        _ = _replay_completion(path, current, pane_wait=completion_wait)
                 current = _read_record_if_present(path)
                 if current is None:
                     continue
@@ -830,7 +834,7 @@ class OrphanReapResult:
                         _stage_push_alert(path)
                 elif current.get("push_alert_delivery") or _needs_push_retry(current):
                     _alert_failed_push(path, check_receipt=True)
-                _resume_orphan_result(path, replay_completion=pane_wait == CompletionPaneWait.READY_NOW
+                _resume_orphan_result(path, replay_completion=completion_wait == CompletionPaneWait.READY_NOW
                                       and _needs_completion(current))
             except (SystemExit, worker_lifecycle.WorkerStateUnreadable) as error:
                 print(" ".join(str(error).splitlines()), file=sys.stderr)
@@ -974,8 +978,6 @@ def _replay_completion(path: Path, record: RunRecord, *,
             if not _unconfirmed_pass_result(record):
                 return CompletionReplay.RETRY
         if _cancels_pass(record) and delivery in ("", ORPHAN_RESULT_PENDING):
-            if pane_wait == CompletionPaneWait.READY_NOW:
-                return CompletionReplay.RETRY
             delivery = _complete_stopped_run(path, record)
             if delivery is CompletionReplay.RETRY or _worker_result_pending(delivery):
                 return CompletionReplay.RETRY
@@ -988,7 +990,7 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 if pending_close(staff.StaffId(record["staff_id"]), Path(record["session_dir"])):
                     return CompletionReplay.CLOSE_PENDING
         elif _retired_worker_result(record):
-            if pane_wait == CompletionPaneWait.READY_NOW or _result_push_failed(deliver(record, command_result(record))):
+            if _result_push_failed(deliver(record, command_result(record))):
                 return CompletionReplay.RETRY
         else:
             if delivery == ORPHAN_RESULT_PENDING:
@@ -1012,13 +1014,11 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 current.get("completion_pending") is True
                 and current.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT)):
             return CompletionReplay.RETRY
-        if pane_wait == CompletionPaneWait.READY_NOW and current.get("pane_dispatch_id") != "":
-            return CompletionReplay.RETRY
-        return _settle_completion_diagnostics(path, current)
     except (Exception, SystemExit) as error:
         detail = " ".join(str(error).splitlines())
         print(f"anomaly: {record['run_id']}: completion event failed: {detail}", file=sys.stderr)
         return CompletionReplay.RETRY
+    return _settle_completion_diagnostics(path, current)
 
 
 def _settle_completion_diagnostics(path: Path, record: RunRecord) -> CompletionReplay:
