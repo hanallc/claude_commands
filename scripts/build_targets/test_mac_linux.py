@@ -2921,12 +2921,12 @@ with (patch.object(conf, 'read', read_config),
     read_started.wait()
     print('The guest result returned and the config read is still blocked.', flush=True)
 """
+        # The report thread writes its stderr line in two writes, so a shared pipe can split it with the stdout line.
         process = subprocess.run([sys.executable, '-B', '-c', program, str(self.repo), str(self.guest_home)],
-                                 cwd=CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual(process.returncode, 0, process.stdout)
+                                 cwd=CHECKOUT, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         self.assertIn('The guest result returned and the config read is still blocked.',
-                      process.stdout.splitlines(), process.stdout)
+                      process.stdout.splitlines(), process.stdout + process.stderr)
 
     def test_a_report_preparation_start_failure_preserves_the_command_output(self) -> None:
         self.check_folder_report_thread_failure('prepare')
