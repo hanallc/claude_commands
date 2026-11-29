@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from scripts.lib import build_folder_lock, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import UseConfiguredValue
+from scripts.lib.path_within import path_within
 
 if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
@@ -1215,6 +1216,9 @@ class LinuxMount:
 
 
 def _decode_mount_path(value: bytes) -> Path:
+    # The kernel writes each special byte as a backslash and three octal digits.
+    if b"\\" not in value:
+        return Path(os.fsdecode(value))
     return Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), value)))
 
 
@@ -1239,8 +1243,8 @@ def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
     root = build_root().resolve()
-    if (root.is_relative_to(physical) or physical == Path("/build")
-            or physical.is_relative_to(root / _UNIT_LOCKS) or physical.is_relative_to(root / _CLAIM_LOCKS)):
+    if (path_within(root, physical) or physical == Path("/build")
+            or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
     if physical.parent in (root, Path("/build")):
         try:
@@ -1263,7 +1267,7 @@ def may_remove_folder_tree(*paths: Path) -> bool:
             return False
         for path in paths:
             physical = path.resolve()
-            if path.is_mount() or any(point.is_relative_to(physical) for point in mounts):
+            if path.is_mount() or any(path_within(point, physical) for point in mounts):
                 return False
         return True
     except (OSError, ValueError, RuntimeError):
