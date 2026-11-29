@@ -61,7 +61,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.lib.process_start import Gone, Started, Unreadable, process_start
 from scripts.build_hold.build_hold_test_support import IsolatedBuildHoldTest, invoke_hold, write_holder
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
-from scripts.build_queue import admission_records, queue_evidence
+from scripts.build_queue import admission_records, queue_evidence, remote_use
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.message.unit_labels import OwnerRole, UnitLabels
 
@@ -2595,6 +2595,11 @@ with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
         self.assertEqual(progress_profile.read_counter(sidecar), finished_counter)
         self.assertEqual(publish.call_args_list, [mock.call(sidecar, counter)
             for counter in (started_counter, finished_counter, finished_counter)])
+        use = remote_use.read(sidecar)
+        assert isinstance(use, remote_use.RemoteUse)
+        self.assertEqual((use.vcpus, use.used, use.pid, use.at),
+                         (worker.size_vcpus, remote_use.UnknownUse(), remote_use.PidNotReported(), self.now))
+        self.assertGreater(worker.size_vcpus, 0)
 
     def test_request_publishes_module_count_before_the_box_starts(self) -> None:
         sidecar = self.root / 'first-counter.cgroup'
