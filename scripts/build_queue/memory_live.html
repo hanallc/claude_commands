@@ -78,8 +78,8 @@ __PAGE_FRAME_STYLE__
   border: 1px solid var(--line); font-size: .875rem; }
 .build-limits-table col.repository { width: var(--limit-repository-width, 14.5%); }
 .build-limits-table:has([data-machine="mac-linux"]) { min-width: 1260px;
-  --limit-repository-width: 11.5%; --limit-cell-padding: 8px;
-  --limit-running-width: 8%; --limit-value-width: 7.625%; --limit-waiting-width: 6.5%; }
+  --limit-repository-width: 13%; --limit-cell-padding: 8px;
+  --limit-running-width: 8%; --limit-value-width: 7.625%; --limit-waiting-width: 6.125%; }
 .build-limits-table:has([data-machine="mac-linux"]) :is(.columns th, .group th:not(:first-child)) {
   white-space: nowrap;
 }
@@ -97,6 +97,7 @@ __PAGE_FRAME_STYLE__
 .build-limits-table tbody tr:not(.group):hover { background: var(--hover); }
 .build-limits-table .first { border-inline-start: 1px solid var(--line); }
 .build-limits-table tbody th { font-weight: 600; }
+.build-limits-table tbody th.metric { white-space: nowrap; }
 .build-limits-table :is(.quiet, .sub) th { font-weight: 400; color: var(--ink-2); }
 .build-limits-table .sub { border-top-color: transparent; }
 .build-limits-table .sub th { padding-inline-start: 28px; }
@@ -2939,7 +2940,7 @@ function renderBuildLimits(limits) {
     const metrics = machines.map(([key]) => limits[key].shared.find(metric => metric.label === label));
     const qualifier = metrics.find(metric => metric?.qualifier && metric.qualifier !== "minimum")?.qualifier;
     const title = words[label] ?? label;
-    return `<tr><th scope="row">${esc(title)}${qualifier ? ` <span class="build-limit-note">· ${esc(words[qualifier])}</span>` : ""}</th>
+    return `<tr><th scope="row" class="metric">${esc(title)}${qualifier ? ` <span class="build-limit-note">· ${esc(words[qualifier])}</span>` : ""}</th>
       ${machines.map(([key, name], index) => limitMetricCells(metrics[index], words, `${title} on ${name}`,
         `limit:metric:${key}:${label}`, false, readings)).join("")}</tr>`;
   }).join("");

@@ -1040,6 +1040,18 @@ try {
               }
               return lines.size;
             }
+            function visualLines(element) {
+              const range = document.createRange();
+              range.selectNodeContents(element);
+              const rects = [...range.getClientRects()].filter(rect => rect.width > 0)
+                .sort((first, second) => first.top - second.top);
+              let lines = 0, bottom = -Infinity;
+              for (const rect of rects) {
+                if (rect.top >= bottom - 1) lines += 1;
+                bottom = Math.max(bottom, rect.bottom);
+              }
+              return lines;
+            }
             return {
               machines:[...section.querySelectorAll('thead .machine')].map(machine => machine.dataset.machine),
               columns:[...headers].slice(6, 9).map(column => column.textContent),
@@ -1053,6 +1065,9 @@ try {
                 .filter(box => textLines(box) !== 1).map(box => box.textContent),
               longFacts:[...section.querySelectorAll('.build-limit-facts')]
                 .filter(facts => textLines(facts) > 2).map(facts => facts.textContent),
+              wrappedLabels:[...section.querySelectorAll('tbody th[scope="row"]')]
+                .filter(label => visualLines(label) !== 1 || label.scrollWidth > label.clientWidth)
+                .map(label => label.textContent.replace(/\s+/g, ' ').trim()),
               editable:!!row.cells[8].querySelector('button'),
               waiting:row.cells[9].textContent,
               fits:scroll.scrollWidth <= scroll.clientWidth,
@@ -1063,7 +1078,7 @@ try {
           const {clip:guestClip, ...guestReading} = guestTable;
           assert.deepEqual(guestReading, {
             machines:['natedev','mac','mac-linux','aws'], columns:['Running','Limit','Waiting'],
-            headingsThatDoNotFit:[], wrappedLimits:[], longFacts:[], editable:false, waiting:'1', fits:true, dark:true,
+            headingsThatDoNotFit:[], wrappedLimits:[], longFacts:[], wrappedLabels:[], editable:false, waiting:'1', fits:true, dark:true,
           });
           const guestShot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:guestClip});
           await writeFile(resolve(folder, 'limits-mac-linux-dark.png'), Buffer.from(guestShot.data, 'base64'));
