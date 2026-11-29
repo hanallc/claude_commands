@@ -331,7 +331,7 @@ def apply(
                     "at": checked_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
                     "remaining": remaining,
                 }
-                if account.tool.lower() == "codex" and (balance := updates.get("credit_balance", note.get("credit_balance"))) is not None:
+                if note.tool == "codex" and (balance := account.credit_balance) is not None:
                     try:
                         credits = float(balance)
                     except ValueError:
