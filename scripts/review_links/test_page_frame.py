@@ -680,13 +680,17 @@ class PageStatusTests(unittest.TestCase):
   document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
   document.querySelector('#geographies').textContent='Geography';
   const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  // The page measures the frozen top in its resize listener. A slow frame can apply the new frame width after two frames.
+  const resized=()=>new Promise(resolve=>addEventListener('resize',resolve,{once:true}));
   const frozen=document.querySelector('.page-top'), regions=document.querySelector('nav.regions');
   const banner=document.querySelector('[data-page-status]');
   for(const state of ['Live','Late']){
    for(const width of [1440,320]){
+    const sized=resized();
     frameElement.style.width=width+'px';
     banner.dataset.state=state;
     scrollTo({top:2000,behavior:'instant'});
+    await sized;
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
@@ -701,9 +705,11 @@ class PageStatusTests(unittest.TestCase):
   spacer.style.height='400px';
   quotas.before(spacer);
   for(const width of [1440,440]){
+   const sized=resized();
    frameElement.style.width=width+'px';
    history.replaceState(null,'',location.pathname);
    scrollTo({top:0,behavior:'instant'});
+   await sized;
    await painted();
    location.hash='prices-quotas';
    await painted();
