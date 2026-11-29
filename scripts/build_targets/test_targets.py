@@ -9,7 +9,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import FrozenInstanceError, is_dataclass
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, TypedDict, cast, override
@@ -175,6 +175,17 @@ class IsolatedTargetTest(unittest.TestCase):
 
 
 class ConfigurationTests(IsolatedTargetTest):
+    def test_relative_state_roots_use_the_working_directory(self) -> None:
+        cwd = self.root.resolve()
+        with chdir(cwd), mock.patch.dict(os.environ, {
+            "BUILD_TARGETS_STATE_DIR": "target-state",
+            "MAC_TEST_STATE_DIR": "mac-state",
+        }):
+            self.assertEqual(target_config.build_targets_state_root(), cwd / "target-state")
+            self.assertEqual(target_config.ssh_target_state_directory("mac"), cwd / "mac-state")
+            self.assertEqual(target_config.mac_linux_end_proof_journal(),
+                             cwd / "target-state/mac-linux/end-proofs.jsonl")
+
     def test_removed_builder_cannot_register_by_name_or_settings(self) -> None:
         registry = self.root / 'removed-target.conf'
         for name, filename in (('aws', 'custom.conf'), ('builder', 'aws_target.conf')):
@@ -769,10 +780,12 @@ class ReservationTests(IsolatedTargetTest):
                 self.assertNotIsInstance(saved, mac_test.NoRun)
                 assert not isinstance(saved, mac_test.NoRun)
                 self.assertEqual(saved["submitting_session"], "cleanup-session")
-                self.assertEqual({key: value for key, value in saved.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")},
-                                 {key: value for key, value in retained.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")})
+                owner_fields = ("pid", "proc_start", "submitting_session", "cleanup_pending",
+                                "cleanup_previous_pid", "cleanup_previous_proc_start")
+                self.assertEqual({key: value for key, value in saved.items() if key not in owner_fields},
+                                 {key: value for key, value in retained.items() if key not in owner_fields})
+                self.assertEqual((saved.get("cleanup_previous_pid"), saved.get("cleanup_previous_proc_start")),
+                                 (retained["pid"], retained["proc_start"]))
 
 
 class ValueTests(unittest.TestCase):

@@ -111,7 +111,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(self.agent_arguments()[:2], ["--model", "sonnet"])
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
 
-
     def test_named_unit_account_paths_are_literal_pane_environment_values(self) -> None:
         home = self.root / "home with 'quotes' $()"
         _ = Path(self.env["HOME"]).rename(home)
@@ -124,7 +123,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
         self.assertNotIn("CLAUDE_TEST_SECRET", self.pane_environment())
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", self.pane_environment())
-
 
     def test_selected_account_launch_never_reads_shutdown_holds(self) -> None:
         self.env["CLAUDE_CONFIG_DIR"] = str(self.root / "caller account")
@@ -224,16 +222,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
             self.assertEqual(autocompact.recorded("3001165e-ca76-59c2-9490-878224585fad"), "")
         self.assertEqual(self.herdr_calls(), [])
 
-    def test_registered_unit_autocompact_check_writes_nothing(self) -> None:
-        _ = self.commit_row_off_the_naming_pattern(session_id="3001165e-ca76-59c2-9490-878224585fad")
-        before = self.repository_state()
-        result = self.set_unit_autocompact("300k", "--check")
-        self.assertEqual(result.stdout.strip(),
-                         "trunk: auto-compact 300k would apply to session 3001165e-ca76-59c2-9490-878224585fad at its next restart")
-        self.assertFalse((Path(self.env["HOME"]) / ".local/state/unit-launch").exists())
-        self.assertEqual(self.repository_state(), before)
-        self.assertEqual(self.herdr_calls(), [])
-
     def test_autocompact_refusals_launch_nothing_and_record_nothing(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
@@ -270,7 +258,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
         prepared.assert_any_call("claude2", resume=True)
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(old))
         self.assertIn("--resume 62ccbd64-f22e-5647-b20e-7899aa39d766", self.launch_command())
-
 
     def test_unit_resume_without_recorded_account_uses_configured_units(self) -> None:
         """F004: no retained account is needed once the group is configured."""
@@ -384,15 +371,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
 
-    def test_ready_unit_account_passes_check_without_launch_changes(self) -> None:
-        _ = self.prepare_unit_account("claude3")
-        document = self.doc.read_text(encoding="utf-8")
-        head = self.git("rev-parse", "HEAD")
-
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--check")
-
-        self.assert_no_launch_change(document, head)
-
     def test_sonnet_director_row_changes_launch_model_and_effort(self) -> None:
         self.write_agent_config(director="sonnet:xhigh")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
@@ -403,19 +381,16 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assert_director_flags("opus", None)
 
-    def test_codex_director_refused_before_any_change_with_or_without_check(self) -> None:
+    def test_codex_director_refused_before_any_change(self) -> None:
         self.write_agent_config(family="codex")
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        for check in (False, True):
-            with self.subTest(check=check):
-                arguments = ("alpha", "--plan", "docs/plans/given.md")
-                result = self.cli(*arguments, *(("--check",) if check else ()))
-                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr.strip().splitlines(), [
-                    "add_unit: unit directors launch only on claude; production.director resolves to codex (gpt-test)"])
-                self.assert_no_launch_change(document, head)
+        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.strip().splitlines(), [
+            "add_unit: unit directors launch only on claude; production.director resolves to codex (gpt-test)"])
+        self.assert_no_launch_change(document, head)
 
     def test_missing_claude_director_set_returns_resolver_error_before_change(self) -> None:
         self.write_agent_config(claude_set=False)

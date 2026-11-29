@@ -34,7 +34,7 @@ from scripts.copies import copies
 from scripts.copies import remote_test_support
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.copies.copies_test_support import fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport
+from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr.test_worker_panes import PaneWorld
@@ -62,6 +62,7 @@ from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname,
+    stop_at_staff_write,
     fixture_member,
     fixture_unit_saved_name,
     fixture_worker,
@@ -75,7 +76,7 @@ from scripts.worktree import worktree_records, worktrees
 
 from scripts.production import rename_test_support as support
 from scripts.production.rename_test_support import (
-    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays, stop_at_staff_write,
+    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays,
 )
 from scripts.production.rename_rerun_test_support import file_versions, final_files, saved_fixture
 from scripts.production.cli_fixture import invoke_cli
@@ -285,18 +286,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
              "Example: agents set-model producers fable high", ()),
         )
         for command, usage, guidance, forbidden_text in cases:
-            with self.subTest(command=command):
-                result = subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name("shutdown.py")), command, "--help"],
-                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-                    env={**os.environ, "COLUMNS": "100"},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr, "")
-                lines = [line for line in result.stdout.splitlines() if line]
+            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
+            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
+                status, output, errors = self.invoke([command, "--help"])
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(errors, "")
+                lines = [line for line in output.splitlines() if line]
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, result.stdout)
+                    self.assertNotIn(forbidden, output)
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])
@@ -4248,7 +4246,7 @@ fi
                 return subprocess.CompletedProcess(command, 255, "", "ssh: connect to host mac: timed out")
             return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **kwargs)
 
-        with local_remote_transport(self.root):
+        with remote_test_support.local_remote_transport(self.root):
             _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
             with mock.patch.object(subprocess, "run", unavailable):
@@ -4422,7 +4420,7 @@ fi
     def test_retirement_removes_an_idle_remote_mirror_through_the_remote_command(self) -> None:
         mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/alpha"), "alpha-session")
-        with local_remote_transport(self.root):
+        with local_mirror_removal_transport(self.root):
             _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
@@ -5106,7 +5104,10 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        with self.assertRaisesRegex(Refusal, GUARD_READY_FILE):
+        # Without an inventory, a legacy document with no receipt is told to capture one, not to prove the guard.
+        captured = form in ("legacy", "migrated")
+        refusal = GUARD_READY_FILE if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
+        with self.assertRaisesRegex(Refusal, refusal):
             production_admission.require_admission(read_production(uncaptured))
 
     def check_rename_refuses_without_receipt(self, owner: staff.StaffRow, destination: Path) -> None:

@@ -142,7 +142,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
@@ -153,7 +153,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import conf, models_registry, process_start
+from scripts.lib import conf, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -181,10 +181,9 @@ if TYPE_CHECKING:
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
 from scripts.notify import push_reference
-from scripts.whoami import mac_fallback_token, token_expiry
+from scripts.whoami import mac_fallback_token
 from scripts.message import rca  # noqa: E402
 from scripts.message import repeat_guard  # noqa: E402
-from scripts.notify import review  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -3310,7 +3309,8 @@ def _staff_recipient_match(
                 paths[candidate.id] = path
 
     match_names(tuple(row for row in membership.rows if not row.awaits_legacy_removal))
-    if allow_unit_form and not matches:
+    # Each unit form ends in "-unit"; other references skip the costly copies import.
+    if allow_unit_form and not matches and normalized.endswith("-unit"):
         from scripts.copies import copies
 
         for candidate in membership.find(kind="unit"):
@@ -4205,16 +4205,24 @@ _CLAUDE_RELAY_OPENER = rf"[{_CLAUDE_RELAY_OPENERS}](?!\\)"
 _CLAUDE_RELAY_TAG_BOUNDARY = rf"(?![{_CLAUDE_RELAY_NAME_CHARS}])"
 _CLAUDE_RELAY_TAG_FILLER = _CLAUDE_RELAY_NAME_CHARS + _CLAUDE_RELAY_OPENERS + _CLAUDE_RELAY_CLOSERS
 _CLAUDE_RELAY_FOLDED_TAGS = "|".join(_claude_relay_tag_pattern(tag, folded=True) for tag in _CLAUDE_RELAY_TAG_NAMES)
-_CLAUDE_RELAY_FIRST_ESCAPE = re.compile(
-    _CLAUDE_RELAY_OPENER
-    + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}]*?(?:{_CLAUDE_RELAY_FOLDED_TAGS}){_CLAUDE_RELAY_TAG_BOUNDARY})"
-)
 _CLAUDE_RELAY_CLOSE_NAME = _claude_relay_tag_pattern(_CLAUDE_RELAY_TAG_NAMES[0], folded=False)
-_CLAUDE_RELAY_CLOSE_ESCAPE = re.compile(
-    _CLAUDE_RELAY_OPENER
-    + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}{_CLAUDE_RELAY_SLASHES}]*+[{_CLAUDE_RELAY_SLASHES}]"
-    + rf"[^{_CLAUDE_RELAY_TAG_FILLER}]*+{_CLAUDE_RELAY_CLOSE_NAME}{_CLAUDE_RELAY_TAG_BOUNDARY})"
-)
+
+
+@cache
+def _claude_relay_escapes() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Compile the opening and closing tag escapes on first use; together they cost about 30 ms of CPU."""
+    first = re.compile(
+        _CLAUDE_RELAY_OPENER
+        + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}]*?(?:{_CLAUDE_RELAY_FOLDED_TAGS}){_CLAUDE_RELAY_TAG_BOUNDARY})"
+    )
+    close = re.compile(
+        _CLAUDE_RELAY_OPENER
+        + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}{_CLAUDE_RELAY_SLASHES}]*+[{_CLAUDE_RELAY_SLASHES}]"
+        + rf"[^{_CLAUDE_RELAY_TAG_FILLER}]*+{_CLAUDE_RELAY_CLOSE_NAME}{_CLAUDE_RELAY_TAG_BOUNDARY})"
+    )
+    return first, close
+
+
 _CLAUDE_RELAY_ANY_OPENER = re.compile(f"[{_CLAUDE_RELAY_OPENERS}]")
 
 
@@ -4222,13 +4230,14 @@ def _encode_claude_relay_body(text: str) -> str:
     """Match the message body escape in Claude Code 2.1.319."""
     if _CLAUDE_RELAY_ANY_OPENER.search(text) is None:
         return text
+    first_escape, close_escape = _claude_relay_escapes()
 
     # Find message tags in the folded reading. Replace only the opener in the original text.
     reading = text.translate(_CLAUDE_RELAY_READING)
     expanded = len(reading) != len(text)
     parts: list[str] = []
     start = position = offset = 0
-    for match in _CLAUDE_RELAY_FIRST_ESCAPE.finditer(reading):
+    for match in first_escape.finditer(reading):
         if expanded:
             while offset < match.start():
                 char = text[position]
@@ -4241,7 +4250,7 @@ def _encode_claude_relay_body(text: str) -> str:
     parts.append(text[start:])
 
     # The envelope also escapes closing cross-session tags in the original spelling.
-    return _CLAUDE_RELAY_CLOSE_ESCAPE.sub(r"<\\", "".join(parts))
+    return close_escape.sub(r"<\\", "".join(parts))
 
 
 def _matched_relay_payload(wire: bytearray, expected: str) -> str | RefusedRelayRequest:
@@ -4456,6 +4465,7 @@ def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.R
 
 
 def relay(message: Message, timeout: float) -> Result:
+    from scripts.lib import models_registry
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
         return Result("failed", "no Claude delivery attempt was selected")
@@ -4759,6 +4769,7 @@ def user(message: Message, need: Need, action: UserAction, timeout: float, *, an
          reference: push_reference.PushReference = push_reference.NO_REFERENCE, remote_forward: bool = False,
          silence_policy: silence.SilencePolicy = silence.SilencePolicy.KEEP_DURING_SILENCE, user_asked: bool = False) -> Result:
     """Reach the user. The channel is this function's business alone."""
+    from scripts.whoami import token_expiry
     if text_id in token_expiry.ALERT_IDS and not push_texts.approval_date(text_id):
         return Result("refused", "the token alert template needs current approval")
     key = ["--key", message.key] if message.key else []
@@ -4820,6 +4831,7 @@ class TemplateFixErrorRecord(TypedDict):
 
 def template_fix_notice(record: dict[str, object]) -> None:
     """Launch one session notice per template per day without waiting for another claim."""
+    from scripts.notify import review
     text_id = as_str(record.get("text_id"))
     if not text_id or push_texts.user_specified(text_id):
         return
@@ -4856,6 +4868,7 @@ def template_fix_notice(record: dict[str, object]) -> None:
 
 
 def log_template_fix_error(text_id: str, error: str) -> None:
+    from scripts.notify import review
     try:
         review.state_path().mkdir(parents=True, exist_ok=True)
         with (review.state_path() / "template-fix-errors.jsonl").open("a", encoding="utf-8") as output:
@@ -5099,6 +5112,7 @@ def mac_locked_check(asking: AskingSession | NoAskingSession, clears_when: str) 
 
 def reviewed_waits(options: Options) -> Options:
     """Review the waits clause within the budget."""
+    from scripts.notify import review
     values = template_values(options)
     waits = values.get("waits", "")
     if not waits or review.switched_off():
@@ -5931,6 +5945,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     if options.to == USER and not options.text_id:
         return Result("refused", push_texts.TEMPLATE_REQUIRED)
     if options.to == USER:
+        from scripts.notify import review
         options = options._replace(timeout=max(options.timeout, review.user_send_seconds()))
     if options.text_id == AUTO_MODE_TEXT:
         options = reviewed_waits(options)

@@ -88,8 +88,10 @@ class ScratchBranches:
 def scratch_branches() -> Generator[ScratchBranches, None, None]:
     with tempfile.TemporaryDirectory(prefix="branch-page-test-") as temporary, ExitStack() as stack:
         root = Path(temporary)
+        # A private showrunner state root keeps server startup recovery off the live List.
         stack.enter_context(patch.dict(os.environ, {
             **fixture_git_environment(root), "GIT_ALLOW_PROTOCOL": "file",
+            "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"),
         }, clear=True))
         repository, origin = root / "repository", root / "origin.git"
         repository.mkdir()

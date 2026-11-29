@@ -811,6 +811,22 @@ class LifecycleTests(LifecycleFixture):
                 self.assertEqual(registered.returncode, 0, registered.stdout + registered.stderr)
                 self.assertIn("registered", registered.stdout)
 
+    def test_an_existing_showrunner_without_a_receipt_is_told_to_capture_the_inventory(self) -> None:
+        admission = self.state / "showrunner/admission"
+        (admission / "rollout-inventory.json").unlink()
+        (admission / f"{self.owner_id()}.json").unlink()
+        command = f"capture-admission-inventory --staff-id {self.owner_id()}"
+        with mock.patch.object(agents_log, "append"):
+            registered = invoke_cli(update_registration, update_registration.main,
+                ["register", "--production", "example"], self.env, self.checkout, production_state=True)
+        resumed = self.run_lifecycle("load", "--resume")
+        for result in (registered, resumed):
+            self.assert_step(result, "failed")
+            self.assertIn("this showrunner has no admission receipt", result.stdout)
+            self.assertIn(command, result.stdout)
+            self.assertNotIn(GUARD_READY_FILE, result.stdout)
+        self.assertFalse((admission / f"{self.owner_id()}.json").exists())
+
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
         _ = self.git("rm", "--cached", "docs/plans/alpha.md")
         _ = self.git("rm", "docs/plans/beta.md")

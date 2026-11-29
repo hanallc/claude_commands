@@ -18,10 +18,8 @@ the endpoint that issued them, or decoded for the email claim.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
-import http.client
 import hashlib
 import json
 import os
@@ -32,8 +30,6 @@ import shlex
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
@@ -41,12 +37,17 @@ from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from collections.abc import Awaitable
-from typing import Literal, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from scripts.lib.user_zone import user_zone as setting_zone  # noqa: E402
 from scripts.lib import conf
 from scripts.maintenance.schedule import IntervalHistory
+
+if TYPE_CHECKING:
+    # The live readers import these when they run; a disk read starts faster without them.
+    import asyncio
+    import http.client
 
 
 @dataclass(frozen=True)
@@ -787,6 +788,8 @@ def claude_five_hour(usage: dict[str, object]) -> Quota | None:
 
 
 def claude_live(config_dir: Path | None = None, *, use_disk_identity: bool = False) -> Report:
+    import urllib.error
+    import urllib.request
     store = cast(UsageReadStore, cast(object, import_module("scripts.whoami.usage_store")))
 
     report = Report("Claude", source=ClaudeDirectorySource(
@@ -864,7 +867,7 @@ def claude_live(config_dir: Path | None = None, *, use_disk_identity: bool = Fal
                 report.usage_read_outcome = UsageReadOutcome.HELD
                 return report
             report.usage_read_claim = claim
-        opened = cast(http.client.HTTPResponse, urllib.request.urlopen(
+        opened = cast("http.client.HTTPResponse", urllib.request.urlopen(
             request, timeout=conf.read("accounts").whole("claude_usage_timeout_seconds")))
         with opened as response:
             usage = cast(dict[str, object], json.loads(response.read()))
@@ -1007,6 +1010,7 @@ class CodexAccountClient:
     async def request(
         self, identifier: int, method: str, params: dict[str, object], *, timeout_seconds: float = 20,
     ) -> object:
+        import asyncio
         await self.send({"id": identifier, "method": method, "params": params})
         stdout = self.process.stdout
         if stdout is None:
@@ -1024,6 +1028,7 @@ class CodexAccountClient:
         return await asyncio.wait_for(receive(), timeout=timeout_seconds)
 
     async def close(self) -> None:
+        import asyncio
         if self.process.returncode is not None:
             return
         try:
@@ -1091,6 +1096,7 @@ CodexHomePreparation = CodexHomePrepared | CodexHomePreparationFailed
 
 async def prepare_codex_home(home: Path) -> CodexHomePreparation:
     """Let Codex finish its own session index, retrying servers that exit unanswered."""
+    import asyncio
     deadline = time.monotonic() + CODEX_HOME_PREPARATION_SECONDS
     reason = "initialize was not answered"
     while deadline - time.monotonic() > 0:
@@ -1129,6 +1135,7 @@ async def prepare_codex_home(home: Path) -> CodexHomePreparation:
 
 
 async def codex_live(home: Path) -> Report:
+    import asyncio
     report = Report("Codex", source=CodexHomeSource(home))
     server: CodexAccountClient | None = None
     initialized = False
@@ -1226,6 +1233,7 @@ class ScheduledUsageReads:
 async def live_reports(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome, *,
                        schedule: ScheduledUsageReads | UnscheduledUsageReads = UNSCHEDULED_USAGE_READS) -> list[Report]:
     """Live Claude directories and every Codex home, fetched concurrently."""
+    import asyncio
     homes = codex_homes(workers_home)
     directories = list(dict.fromkeys([
         *(named.directory for named in selection.named_accounts),

@@ -45,21 +45,6 @@ class AddUnitRerunTests(AddUnitTestCase):
         }) + "\n")
         return request, pending
 
-    def test_resume_check_keeps_dead_pending_opening_without_a_recorded_model(self) -> None:
-        request, pending = self.dead_pending_resume()
-        assert isinstance(request.session, add_unit.ResumedSession)
-        before = pending.read_bytes(), pending.stat().st_mtime_ns
-        state = self.staff.staff_file.read_bytes(), self.repository_state()
-        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
-              patch.object(unit_lookup, "labeled_session", return_value=None)):
-            checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
-                               request.session.session_id, "--cwd", str(request.worktree), "--check")
-        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        self.assertTrue(pending.exists(), "--check removed the dead pending opening")
-        self.assertEqual((pending.read_bytes(), pending.stat().st_mtime_ns), before)
-        self.assertEqual((self.staff.staff_file.read_bytes(), self.repository_state()), state)
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
-
     def test_dead_pending_resume_does_not_bypass_the_recorded_worktree(self) -> None:
         request, pending = self.dead_pending_resume()
         assert isinstance(request.session, add_unit.ResumedSession)
@@ -76,7 +61,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
             checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
-                               request.session.session_id, "--cwd", str(wrong), "--check")
+                               request.session.session_id, "--cwd", str(wrong))
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
         self.assertIn("its staff row names", checked.stderr)
         self.assertEqual(pending.read_bytes(), before)

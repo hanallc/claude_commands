@@ -40,6 +40,7 @@ from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
     process_group, process_start, scratch, session_folder,
 )
+from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
     AllRepositories as AllRepositories,
     SelectedRepository as SelectedRepository,
@@ -49,7 +50,6 @@ from scripts.lib.copy_record import (
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.lib.build_copies import CopyGitFailure, source_checkout
-from scripts.build_queue import first_step
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
@@ -67,6 +67,7 @@ from scripts.message import process_table, sessions
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 if TYPE_CHECKING:
+    from scripts.build_queue import first_step
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -74,8 +75,16 @@ if TYPE_CHECKING:
 RSYNC_RECEIVER_WRITE_TIME_FLAGS = "-rlpc"
 LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
-COMMAND_LOCKS: ContextVar[tuple[int, ...]] = ContextVar("gate_command_locks", default=())
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
+# A gate reads its placement from these. The gate takes them from its own first step.
+CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
+# copies.py run and a first step export these to their command. A gate that sees them routes
+# to the caller's placement, so a test module, which can run gate code, never gets them.
+CALLER_ROUTE_VARIABLES = (
+    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY",
+    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
+    *CALLER_PLACEMENT_VARIABLES,
+)
 
 
 @dataclass(frozen=True)
@@ -1540,6 +1549,8 @@ def gate_command_source_check(command: Sequence[str], *,
         return None
 
     def check(source: Path) -> None:
+        from scripts.build_queue import first_step
+
         parser_root = launcher_checkout if launcher_checkout is not None else source.resolve()
         path = parser_root / GATE_SCRIPT
         if path.resolve() != path:
@@ -1582,6 +1593,7 @@ def _command_copy(
     check_source: Callable[[Path], None] | None = None,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
+    from scripts.build_queue import first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
     job = command_job(command)
@@ -1974,43 +1986,47 @@ def _list_holder_name(mirror: RemoteMirror, pid: int, staff_names: ListStaffName
 
 
 def list_remote_leases(mirrors: Sequence[RemoteMirror], staff_names: ListStaffNames) -> list[tuple[RemoteMirror, MirrorLeaseState]]:
-    """Read the lock table once and preserve each mirror's held, idle, or unavailable state."""
+    """Read the lock table for all mirrors and preserve each mirror's held, idle, or unavailable state."""
     if not mirrors:
         return []
+    devices: list[str | MirrorLeaseState] = []
+    for mirror in mirrors:
+        try:
+            devices.append(file_lock.device_key(remote_lease_path(mirror)))
+        except FileNotFoundError:
+            devices.append(IdleMirrorLease())
+        except OSError:
+            devices.append(UnavailableMirrorLease())
     try:
-        devices = file_lock.held_flock_keys()
+        held = file_lock.held_flock_pids([device for device in devices if isinstance(device, str)])
     except OSError:
         return [(mirror, UnavailableMirrorLease()) for mirror in mirrors]
     leases: list[tuple[RemoteMirror, MirrorLeaseState]] = []
-    for mirror in mirrors:
-        try:
-            device = file_lock.device_key(remote_lease_path(mirror))
-        except FileNotFoundError:
-            state: MirrorLeaseState = IdleMirrorLease()
-        except OSError:
-            state = UnavailableMirrorLease()
+    for mirror, device in zip(mirrors, devices, strict=True):
+        if not isinstance(device, str):
+            state = device
+        elif (pid := held.get(device)) is None:
+            state = IdleMirrorLease()
         else:
-            pid = devices.get(device)
-            state = IdleMirrorLease() if pid is None else HeldMirrorLease(pid, _list_holder_name(mirror, pid, staff_names))
+            state = HeldMirrorLease(pid, _list_holder_name(mirror, pid, staff_names))
         leases.append((mirror, state))
     return leases
 
 
 def held_remote_mirrors() -> tuple[floor_claims.HeldMirror, ...]:
-    """Read the kernel lock table once for all registered mirrors."""
-    try:
-        devices = file_lock.held_flock_keys(file_lock.PROC_LOCKS)
-    except OSError:
-        return ()
-    held: list[floor_claims.HeldMirror] = []
+    """Read the kernel lock table for all registered mirrors."""
+    devices: list[tuple[RemoteMirror, str]] = []
     for mirror in remote_mirrors():
         try:
-            device = file_lock.device_key(remote_lease_path(mirror))
+            devices.append((mirror, file_lock.device_key(remote_lease_path(mirror))))
         except OSError:
             continue
-        if device in devices:
-            held.append(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path), mirror.session))
-    return tuple(held)
+    try:
+        pids = file_lock.held_flock_pids([device for _, device in devices])
+    except OSError:
+        return ()
+    return tuple(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path), mirror.session)
+                 for mirror, device in devices if device in pids)
 
 
 def register_remote(mirror: RemoteMirror) -> None:
@@ -2938,6 +2954,8 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
 
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
+    from scripts.build_queue import first_step
+
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -2977,6 +2995,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
+            if args.targets and command_program(source_arguments) not in GATE_SCRIPTS:
+                # A program before gate.py hides the gate from placement, so a gate inside reads the named targets.
+                environment["BUILDLOG_GATE_TARGETS"] = args.targets
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
         arguments = [part.replace("{tree}", str(tree)) for part in command]
@@ -3016,6 +3037,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     """Place and run a gate in the caller's prepared checkout."""
     source = Path(args.repo or "").resolve()
+    from scripts.build_queue import first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
     if command_program(command) not in GATE_SCRIPTS:
@@ -3539,11 +3561,20 @@ def main(argv: list[str] | None = None) -> int:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
             remove_trees(caller_owner(), scope)
-    except (CopyError, first_step.FirstStepRefused, OSError, scratch.ScratchError, build_folders.InvalidFolderForm,
-            CopyGitFailure, conf.Unusable, subprocess.SubprocessError) as error:
+    except _reported_errors() as error:
+        from scripts.build_queue import first_step
+
         print(f"copies: {error}", file=sys.stderr)
         return error.exit_code if isinstance(error, (CopyError, first_step.FirstStepRefused)) else COPY_ERROR_STATUS
     return 0
+
+
+def _reported_errors() -> tuple[type[Exception], ...]:
+    """Errors that main reports; first_step loads only when an error needs this check."""
+    from scripts.build_queue import first_step
+
+    return (CopyError, first_step.FirstStepRefused, OSError, scratch.ScratchError, build_folders.InvalidFolderForm,
+            CopyGitFailure, conf.Unusable, subprocess.SubprocessError)
 
 
 if __name__ == "__main__":
