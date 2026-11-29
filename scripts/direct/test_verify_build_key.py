@@ -8,9 +8,12 @@ import shlex
 import subprocess
 import sys
 import unittest
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from typing import cast, override
+from unittest.mock import patch
 
-from scripts.direct import verify_lint_scope_test_support as support
+from scripts.direct import tree_watch, verify_lint_scope_test_support as support
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -55,20 +58,22 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
         metadata["target_directory"] = target or str(self.root / "configured-target")
         output = self.root / "test-build-inputs"
         output.unlink(missing_ok=True)
-        result = subprocess.run(
-            [sys.executable, str(support.VERIFY.with_name("tree_watch.py")), "--key",
-             "--package", "sample", str(support.VERIFY),
-             str(support.SCRIPTS / "lint/invoke.sh"), str(self.config), "--", command, "sample", *arguments],
-            input=json.dumps(metadata), cwd=self.root,
-            env={**self.environment, "TEST_METADATA": json.dumps(metadata), "VERIFY_COMPUTE_TEST_BUILD": "1",
-                 "VERIFY_TEST_BUILD_INPUTS_FILE": str(output), **(extra_environment or {})},
-            capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
-        )
+        # The calculator runs in this process with the command line's input, environment and folder.
+        # Each child of the calculator captures its own output.
+        printed = StringIO()
+        with patch.dict(os.environ, {**self.environment, "TEST_METADATA": json.dumps(metadata),
+                                     "VERIFY_COMPUTE_TEST_BUILD": "1", "VERIFY_TEST_BUILD_INPUTS_FILE": str(output),
+                                     **(extra_environment or {})}, clear=True), \
+                patch("sys.stdin", StringIO(json.dumps(metadata))), chdir(self.root), redirect_stdout(printed):
+            status = tree_watch.main(["--key", "--package", "sample", str(support.VERIFY),
+                                      str(support.SCRIPTS / "lint/invoke.sh"), str(self.config), "--", command,
+                                      "sample", *arguments])
+        self.assertEqual(status, 0)
         lines = output.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 3)
         self.assertRegex(lines[0], r"^[0-9a-f]{64}$")
         self.assertEqual(lines[2], lines[1])
-        return result.stdout.strip(), lines[0], lines[1]
+        return printed.getvalue().strip(), lines[0], lines[1]
 
     def test_build_input_key_changes_with_features_profile_flags_and_toolchain(self) -> None:
         arguments = ("--filter", "native_rate", "--features", "a")

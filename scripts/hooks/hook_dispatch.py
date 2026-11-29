@@ -101,7 +101,7 @@ PRE_TOOL_USE = (
     HookSpec("pre-tool-use-showrunner-move-guard.py", "Bash"),
     HookSpec("pre-tool-use-change-review-gate.py", "Bash"),
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
-    HookSpec("pre-tool-use-push-alone.py", "Bash", 10),
+    HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (
@@ -416,7 +416,7 @@ def _shared_dependencies(hooks: Sequence[HookSpec | CopyPolicyHook]) -> list[str
     modules: list[str] = []
     if CopyPolicyHook.filename in filenames:
         modules.extend(("scripts.copies.copy_guard", "scripts.copies.copies"))
-    if filenames >= {"pre-tool-use-change-review-gate.py", "pre-tool-use-push-alone.py"}:
+    if filenames >= {"pre-tool-use-change-review-gate.py", "pre-tool-use-git-guard.py"}:
         modules.append("scripts.hooks.checkpoint_gate")
     if filenames >= {"stop-context-deferral.py", "herdr_tab_title.py"}:
         modules.append("scripts.lib.conf")

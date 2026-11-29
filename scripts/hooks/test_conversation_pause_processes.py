@@ -66,6 +66,16 @@ class ConversationPauseProcessTests(ConversationPauseFixture):
             env={**self.environment, "CONVERSATION_PAUSE_HOOK_BUDGET": str(budget)},
         )
 
+    def test_output_written_before_the_budget_is_written_once(self) -> None:
+        probe = ("import sys\nfrom scripts.hooks.hook_budget import run_hook_with_budget\n"
+                 "print('before')\nprint('before error', file=sys.stderr)\n"
+                 "run_hook_with_budget(lambda: print('work'))\n")
+        result = self.invoke([sys.executable, "-c", probe],
+                             env={**self.environment, "CONVERSATION_PAUSE_HOOK_BUDGET": "25"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "before\nwork\n")
+        self.assertEqual(result.stderr, "before error\n")
+
     def test_hooks_install_no_signal_handler(self) -> None:
         _ = self.write_record({"kind": "replying", "user_wrote_at": 50})
         preamble = """

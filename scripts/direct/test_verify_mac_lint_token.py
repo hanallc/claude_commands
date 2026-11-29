@@ -5,7 +5,7 @@ from dataclasses import replace
 import unittest
 
 from scripts.build_queue import admission_protocol as wire, placement
-from scripts.build_queue.test_placement import PlacementFixture, placement_request, publish_candidate
+from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
 
 
 class VerifyMacLintTokenTests(unittest.TestCase):
