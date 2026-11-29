@@ -92,8 +92,8 @@ def module_guard_functions(tree: ast.Module) -> set[str]:
         guards.update(discovered)
 
 
-def python_launches(path: Path, source: str, relative: str) -> list[UnguardedLaunch]:
-    tree = ast.parse(source, filename=str(path))
+def python_launches(path: Path, source: str, relative: str, tree: ast.Module | None = None) -> list[UnguardedLaunch]:
+    tree = ast.parse(source, filename=str(path)) if tree is None else tree
     guards = module_guard_functions(tree)
     found: list[UnguardedLaunch] = []
     scopes: list[ast.Module | ast.FunctionDef | ast.AsyncFunctionDef] = [tree]
@@ -145,16 +145,24 @@ def shell_launches(source: str, relative: str) -> list[UnguardedLaunch]:
 def unguarded_launches(scripts: Path) -> list[UnguardedLaunch]:
     found: list[UnguardedLaunch] = []
     for path in sorted(scripts.rglob("*")):
-        if not path.is_file() or path.suffix not in {".py", ".sh"} or is_test_code(path):
-            continue
-        relative = path.relative_to(scripts).as_posix()
-        source = path.read_text(encoding="utf-8")
-        if path.suffix == ".sh":
-            found.extend(shell_launches(source, relative))
-        # A Python start needs a literal that ends in claude or codex, or the words agent and start.
-        elif PYTHON_START_WORDS.search(source) or ("agent" in source and "start" in source):
-            found.extend(python_launches(path, source, relative))
+        if path.is_file() and scans_launches(path):
+            found.extend(file_launches(path, path.relative_to(scripts).as_posix(), path.read_text(encoding="utf-8")))
     return found
+
+
+def scans_launches(path: Path) -> bool:
+    """Select the Python and shell files that are not test code."""
+    return path.suffix in {".py", ".sh"} and not is_test_code(path)
+
+
+def file_launches(path: Path, relative: str, source: str, tree: ast.Module | None = None) -> list[UnguardedLaunch]:
+    """Give the unguarded launches of one file; tree is the parse of source when the caller has one."""
+    if path.suffix == ".sh":
+        return shell_launches(source, relative)
+    # A Python start needs a literal that ends in claude or codex, or the words agent and start.
+    if PYTHON_START_WORDS.search(source) or ("agent" in source and "start" in source):
+        return python_launches(path, source, relative, tree)
+    return []
 
 
 class ClaudeLaunchScanTests(unittest.TestCase):
