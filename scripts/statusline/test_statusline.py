@@ -1413,6 +1413,15 @@ class RoleTests(ConfiguredShellTests):
                     other = self.command_lines({"session_id": identity}, shell=shell)
                     self.assertNotIn("Review:", "\n".join(other))
 
+    def test_a_cleared_session_shows_the_count_kept_under_its_staff_id(self) -> None:
+        cleared = replace(UNIT, current_session=staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f"))
+        _ = self.write_staff(OWNER, cleared, WORKER)
+        path = self.home / ".local/state/adhoc_review" / UNIT.id
+        path.parent.mkdir(parents=True)
+        _ = path.write_text("3", encoding="utf-8")
+        lines = self.command_lines({"session_id": cleared.current_session})
+        self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
+
     def test_shell_rejects_a_cached_branch_when_a_parent_git_link_appears(self) -> None:
         parent = self.home / "parent"
         folder = parent / "project"

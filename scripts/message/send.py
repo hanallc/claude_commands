@@ -2679,9 +2679,8 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(mailbox, NoRelayReplyMailbox):
         return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     registry = sessions.read_registry()
-    if review_session:
-        mailbox = ConversationRecipient(machine(), review_session)
-    elif isinstance(mailbox, StaffClaudeRecipient):
+    # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
+    if isinstance(mailbox, StaffClaudeRecipient):
         member = staff.snapshot().by_id(mailbox.staff_id)
         if member is None or isinstance(member.retirement, staff.RetiredProducer):
             return message, Result("failed", "the staff recipient is unavailable")
