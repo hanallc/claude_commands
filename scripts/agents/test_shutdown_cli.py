@@ -4180,17 +4180,15 @@ class UnitRenameTests(UnitRenameFixture):
         copy_lock = output / "1.lock"
         for checkout in (source, other):
             (checkout / "target").symlink_to(output / checkout.name)
-        alias = source_root / "alpha-legacy"
-        internal = source.with_name("legacy")
-        internal.symlink_to(source, target_is_directory=True)
-        alias.symlink_to(internal, target_is_directory=True)
+        first_source = source_root / "alpha-legacy"
+        prior_source = source.with_name("legacy")
         with mock.patch.dict(os.environ, self.env):
             record = worktrees.new_record(source, "alpha-director", worktree_records.main_checkout(source), "base",
                                           "alpha", "demo")
             worktrees.write_record(replace(record, layout=worktrees.output_record("origin", "alpha", "director")))
             identity = worktrees.FolderIdentity.read(source)
-            for former, target, stage in ((internal, source, worktrees.MoveStage.PLANNED),
-                                          (alias, internal, worktrees.MoveStage.FINISHED)):
+            for former, target, stage in ((prior_source, source, worktrees.MoveStage.PLANNED),
+                                          (first_source, prior_source, worktrees.MoveStage.FINISHED)):
                 moved = worktrees.WorktreeMove(former, target, "origin", "alpha", "director",
                                                worktrees.MoveOutput.LIVE_UNIT)
                 worktrees.write_move(worktrees.MoveJournal(
@@ -4243,24 +4241,27 @@ class UnitRenameTests(UnitRenameFixture):
         for checkout in (destination, moved_review):
             self.assertEqual((checkout / "target").readlink(), new_output / checkout.name)
             self.assertEqual((checkout / "target/artifact").read_text(), checkout.name)
-        new_internal = destination.with_name(internal.name)
-        self.assertEqual(alias.readlink(), new_internal)
-        self.assertEqual(new_internal.readlink(), destination)
-        self.assertEqual(alias.resolve(), destination)
+        for old in (source, other, first_source, prior_source, destination.with_name(prior_source.name)):
+            self.assertFalse(os.path.lexists(old), old)
         self.assertFalse((new_output / "1").exists())
         self.assertFalse((new_output / copy_lock.name).exists())
         self.assertEqual(git_files.at(copy.path).git_dir, copy_git)
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(worktree_records.read_record(worktree_records.record_file(destination)).branch, "gamma-director")
-            journal = worktrees.read_move(worktrees.move_file(alias))
-            self.assertEqual((journal.move.new, journal.move.unit), (new_internal, "gamma"))
-            self.assertFalse(worktrees.move_file(internal).exists())
-            journal = worktrees.read_move(worktrees.move_file(new_internal))
-            self.assertEqual((journal.move.old, journal.move.new), (new_internal, destination))
+            journal = worktrees.read_move(worktrees.move_file(first_source))
+            self.assertEqual((journal.move.old, journal.move.new), (first_source, prior_source))
+            self.assertEqual(journal.stage, worktrees.MoveStage.FINISHED)
+            journal = worktrees.read_move(worktrees.move_file(prior_source))
+            self.assertEqual((journal.move.old, journal.move.new, journal.move.unit),
+                             (prior_source, destination, "gamma"))
             self.assertEqual(journal.stage, worktrees.MoveStage.PLANNED)
+            self.assertEqual(worktrees.moved_launch_folder(first_source / "docs"), destination / "docs")
+            self.assertEqual(worktrees.moved_launch_folder(prior_source / "docs"), destination / "docs")
             self.assertEqual(worktrees.worktree_output(destination),
                              worktrees.output_record("origin", "gamma", "director"))
             self.assertFalse(worktree_records.record_file(source).exists())
+            worktrees.write_move(replace(journal, git_entry=journal.git_entry.with_name("other-entry")))
+            self.assertEqual(worktrees.moved_launch_folder(first_source / "docs"), first_source / "docs")
 
     def test_bare_unit_rename_rerun_keeps_the_callers_unit_and_leaves_the_foreign_unit_unchanged(self) -> None:
         parent = next(row for row in staff.find(kind="showrunner") if row.name == "demo")

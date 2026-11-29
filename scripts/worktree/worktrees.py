@@ -1571,6 +1571,18 @@ def _existing_move(path: Path) -> MoveJournal | None:
         return None
 
 
+def _planned_linked_move_matches(journal: MoveJournal, destination: Path) -> bool:
+    """Verify a same-filesystem move that stopped before it saved publication."""
+    git_entry = journal.git_entry
+    if (journal.copy_tag or journal.source != journal.destination or not git_entry.is_absolute()
+            or os.path.lexists(journal.move.old)):
+        return False
+    if git_files.at(destination).git_dir != git_entry:
+        return False
+    registered = (git_entry / "gitdir").read_text().strip()
+    return (git_entry / registered).resolve() == destination / ".git"
+
+
 def moved_launch_folder(folder: Path) -> Path:
     """Use the verified destination for a saved folder inside a moved checkout."""
     if not folder.is_absolute() or ".." in folder.parts:
@@ -1583,13 +1595,15 @@ def moved_launch_folder(folder: Path) -> Path:
             if os.path.lexists(former):
                 break
             seen = {former}
-            while journal.stage is not MoveStage.PLANNED:
+            while True:
                 current = journal.move.new
                 if not current.is_absolute() or ".." in current.parts or current in seen:
                     break
                 if journal.destination.matches(current):
-                    return current / folder.relative_to(former)
-                if os.path.lexists(current):
+                    if journal.stage is not MoveStage.PLANNED or _planned_linked_move_matches(journal, current):
+                        return current / folder.relative_to(former)
+                    break
+                if journal.stage is MoveStage.PLANNED or os.path.lexists(current):
                     break
                 following = _existing_move(current)
                 if following is None or following.source != journal.destination:
