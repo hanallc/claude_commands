@@ -85,11 +85,29 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
 
 
 
-BODY_READY_SCRIPT = r"""async function waitForReview(ready){
+# A normal frame comes in well under this time, so a wait still sees the page draw.
+# When Firefox draws no frames, the timer ends the wait, so each probe deadline still fires.
+NEXT_FRAME_FALLBACK_MS = 1000
+
+NEXT_FRAME_SCRIPT = r"""function nextFrame(count=1){
+ return new Promise(resolve=>{
+  let frame;
+  const finish=()=>{clearTimeout(timer);cancelAnimationFrame(frame);resolve();};
+  const timer=setTimeout(finish,FALLBACK_MS);
+  const advance=()=>{
+   if(--count>0) frame=requestAnimationFrame(advance);
+   else finish();
+  };
+  frame=requestAnimationFrame(advance);
+ });
+}
+""".replace('FALLBACK_MS', str(NEXT_FRAME_FALLBACK_MS))
+
+BODY_READY_SCRIPT = NEXT_FRAME_SCRIPT + r"""async function waitForReview(ready){
  const end=performance.now()+8000;
  while(!ready()){
   if(performance.now()>end) return false;
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
  }
  return true;
 }
@@ -181,10 +199,9 @@ window.fetch=async(url,options={})=>{
 SNAPSHOT_PROBE = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const until=async (predicate,label)=>{
   const end=performance.now()+8000;
-  while(!predicate()){if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');await frame();}
+  while(!predicate()){if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');await nextFrame(2);}
  };
  const row=number=>document.querySelector('[data-list-item][data-key="change-'+number+'"]');
  const summary=number=>row(number)?.querySelector('.list-row');
@@ -823,7 +840,7 @@ window.fetch=(url,options)=>{
    const end=performance.now()+8000;
    while(!recordDetails(row)?.querySelector('.review-panel')){
     if(performance.now()>end) throw new Error('The card did not load: '+key);
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    const detail=recordDetails(row);
    if(!fixtureBodies[key].includes('data-review-summary') || detail.querySelector('[data-review-summary]'))
@@ -1743,12 +1760,11 @@ window.fetch=(url,options)=>{
  };
  const edit=(field,words)=>{field.value=words;field.dispatchEvent(new Event('input'));};
  const ask=form=>form.requestSubmit(form.querySelector('[value="question"]'));
- const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
  const until=async(test,message)=>{
   const end=performance.now()+8000;
   while(!test()){
    if(performance.now()>end) throw new Error(message);
-   await frame();
+   await nextFrame();
   }
  };
  const settled=form=>until(()=>!form.dataset.sending,'The save did not settle.');
@@ -1775,7 +1791,7 @@ window.fetch=(url,options)=>{
   if(!VALIDATING){
    scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
    const departure=content.querySelector('[data-record-motion-key="page-owner/C1"]');
-   await frame();
+   await nextFrame();
    check(scrollY>=innerHeight,'The page scrolls one viewport during the save.');
    await until(()=>!departure?.isConnected,'The row did not finish leaving.');
    scrollTo({top:0,behavior:'instant'});
@@ -1836,12 +1852,11 @@ window.fetch=(url,options)=>{
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
  };
- const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
  const until=async(test,message)=>{
   const end=performance.now()+8000;
   while(!test()){
    if(performance.now()>end) throw new Error(message);
-   await frame();
+   await nextFrame();
   }
  };
  const refresh=()=>{
@@ -1867,7 +1882,7 @@ window.fetch=(url,options)=>{
    unavailable=true;version='unavailable';
    await refresh();
    await until(()=>bodyReads>=2,'The refresh did not request the unavailable body.');
-   await frame();
+   await nextFrame();
    check(detail()?.querySelector('form')===form && !detail()?.querySelector('[data-review-card-unavailable]') &&
     error().textContent==='Saved; the item could not refresh.',
     'The HTTP 200 error body leaves the shown form and saved message in place.');
@@ -1940,7 +1955,7 @@ window.fetch=(url,options)=>{
   const end=performance.now()+8000;
   while(!test()){
    if(performance.now()>end) throw new Error(message);
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  try{
@@ -2008,7 +2023,7 @@ window.fetch=(url,options)=>{
    form.querySelector('[data-later-preset]').click();
   }else form.requestSubmit(form.querySelector('[value="'+ACTION+'"]'));
   const end=performance.now()+8000;
-  while(opened() && performance.now()<end) await new Promise(resolve=>requestAnimationFrame(resolve));
+  while(opened() && performance.now()<end) await nextFrame();
   const error=content.querySelector('[data-hidden-action-status]');
   if(opened() || error.hidden || !error.textContent.includes('Saved; the item could not refresh.'))
    failures.push('The confirmed closing action collapses the row and reports the display failure.');
@@ -2054,7 +2069,7 @@ window.fetch=(url,options)=>{
   const end=performance.now()+8000;
   while(!condition()){
    if(performance.now()>end) throw new Error('The expected form did not load.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  const draft=(form,value)=>{
@@ -2124,7 +2139,6 @@ window.fetch=(url,options)=>{
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  WAIT_FOR_BROWSER_STATE
  const refresh=()=>{
   const review=document.querySelector('[data-review]');
@@ -2141,11 +2155,11 @@ window.fetch=(url,options)=>{
    if(row(key)) row(key).querySelector('.list-toggle').click();
    else location.hash=new URLSearchParams({item:key});
   }
-  await until(()=>recordIsOpen(row(key)) && form(key),'the open card '+key);await frame();
+  await until(()=>recordIsOpen(row(key)) && form(key),'the open card '+key);await nextFrame(2);
  };
  try{
   await until(()=>window.releaseColdBody,'the pending linked card');
-  await frame();await frame();
+  await nextFrame(2);await nextFrame(2);
   check(document.querySelectorAll('[data-list-item]').length>1,
     'F077: the table mounts while the linked body request is pending.');
   window.releaseColdBody();
@@ -2180,7 +2194,7 @@ window.fetch=(url,options)=>{
    'Feedback, choice and Later survive removal and mounting by key.');
   const feedback=form(DRAFT_KEY).elements.feedback;
   feedback.focus();
-  scrollTo(0,document.documentElement.scrollHeight);await frame();await frame();
+  scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);await nextFrame(2);
   check(document.activeElement===feedback && feedback.isConnected,'F013: scrolling keeps the focused row mounted.');
   await open(DRAFT_KEY);
   form(DRAFT_KEY).elements.feedback.focus();
@@ -2242,12 +2256,12 @@ window.fetch=(url,options)=>{
   location.hash=new URLSearchParams({item:'page-owner/C2'});
   await until(()=>row('page-owner/C2')?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true','the delayed card');
   const top=scrollY;
-  scrollTo(0,document.documentElement.scrollHeight);await frame();
+  scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);
   check(recordIsOpen(row('page-owner/C2')),'The delayed row stays open after background scroll.');
   scrollTo(0,top);releaseBody();
   const ready=async key=>{
    const end=performance.now()+1500;
-   while(!form(key) && performance.now()<end) await frame();
+   while(!form(key) && performance.now()<end) await nextFrame(2);
    return form(key);
   };
   check(await ready('page-owner/C2'),'F003: the delayed response fills the open row.');
@@ -2260,7 +2274,7 @@ window.fetch=(url,options)=>{
   pending.elements.later.value='2030-12-03T18:30';
   pending.elements.later.dispatchEvent(new Event('input'));
   pending.elements.later.blur();
-  scrollTo(0,document.documentElement.scrollHeight);await frame();
+  scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);
   check(new URLSearchParams(location.hash.slice(1)).get('item')==='page-owner/C2','The open row keeps its address during the save.');
   scrollTo(0,top);await until(()=>form('page-owner/C2'),'the pending form');
   const replacement=form('page-owner/C2');
@@ -2323,7 +2337,7 @@ window.fetch=(url,options)=>{
   latestQuestion.elements.feedback.value='Keep these newer words.';
   latestQuestion.elements.feedback.dispatchEvent(new Event('input'));
   releaseVersion();
-  await frame();await frame();
+  await nextFrame(2);await nextFrame(2);
   check(latestQuestion.elements.feedback.value==='Keep these newer words.',
    'The first recovery preserves words typed into the newer revision.');
   conflict='/stall-conflict';timeoutVersion=true;
@@ -2432,7 +2446,8 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         page = initial.render(show='all').decode()
         page, replacements = re.subn(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
         self.assertEqual(replacements, 1)
-        markup = page.replace('<head>', '<head>'+spy, 1).replace('</body>', probe+'</body>')
+        markup = page.replace('<head>', '<head><script>'+NEXT_FRAME_SCRIPT+'</script>'+spy, 1)
+        markup = markup.replace('</body>', probe+'</body>')
 
         class Probe(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -2559,7 +2574,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
    summary(number).querySelector('.list-toggle').click();
    while(!ready()){
     if(performance.now()-start>=1000) throw new Error('Card '+number+' took more than one second.');
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    check(performance.now()-start<1000,'The card result shows in under one second.');
   };
@@ -2591,7 +2606,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   openLater('initial');
   check(dateTimePickerOpen(draft),'The date picker opens while the index request waits.');
   holdIndex=false;releaseIndex('fresh');releaseIndex=null;
-  await frame();
+  await nextFrame(2);
   check(at('initial') && form(1)===draft && dateTimePickerOpen(draft),
    'The pending index leaves the open date picker in place.');
   closeDateTimePicker(draft.querySelector('[data-later-menu]'),false);
@@ -2642,7 +2657,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   await until(()=>releaseBody,'the body for the previous click');
   await click(2,()=>marker(2)==='sixth');
   const finishPrevious=releaseBody;releaseBody=null;holdBody='';
-  finishPrevious('fourth');await frame();
+  finishPrevious('fourth');await nextFrame(2);
   check(recordIsOpen(row(2)) && marker(2)==='sixth' && !recordIsOpen(row(1)),
    'The response for the previous click leaves the current card open.');
 
@@ -2664,7 +2679,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   await until(()=>at('gone'),'the index that removes the loading card');
   check(!notice.hidden && !document.querySelector('[data-record-inline-view]'),
    'An index that removes the loading card closes it and shows the notice.');
-  holdBody='';releaseBody('gone');await frame();
+  holdBody='';releaseBody('gone');await nextFrame(2);
   check(reads(4)===3 && !notice.hidden,'The late missing response leaves the notice in place.');
 
   await click(2,()=>marker(2)==='gone');
@@ -2701,7 +2716,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const held=toast();
   shown='fresh';
   summary(1).querySelector('.list-toggle').click();
-  await readyReviewCard(row(1));await frame();
+  await readyReviewCard(row(1));await nextFrame(2);
   check(content.dataset.version===snapshots.initial.version && versionReads===0,
    'The held send blocks the index refresh.');
   check(toast()===held && undo.posts.length===1,'The new body leaves the other send held.');
@@ -2789,7 +2804,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         self.assertNotEqual(initial['version'], fresh['version'])
         steps = r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   row(15).querySelector('.list-toggle').click();
   const form=await readyReviewCard(row(15));
   const words=form.elements.feedback;
@@ -2818,13 +2833,13 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   };
   refresh();
   await until(()=>recordDetails(row(15))?.textContent.includes('The refreshed proof.'),'the refreshed open row');
-  await frame();
+  await nextFrame(2);
   check(summary(14).getBoundingClientRect().top<top,'The changed row stays above the open row.');
   // Firefox lays out in 1/60 px units, so a match is closer than 0.1 px.
   const checkTop=label=>check(recordIsOpen(row(15)) && Math.abs(currentTop()-top)<0.1,
    label+' Expected '+top+' px. Found '+currentTop()+' px.');
   checkTop('The open row keeps its position after the refresh.');
-  for(let count=0;count<5;count++) await frame();
+  for(let count=0;count<5;count++) await nextFrame(2);
   checkTop('The open row keeps its position after the window redraws.');
   check(summary(14).getBoundingClientRect().height<heightAbove && summary(14).textContent.includes('Short title'),
    'The row above shows its new title and is shorter. Before '+heightAbove+' px. After '+
@@ -2857,13 +2872,13 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         self.assertIn('style="--list-log-max-height:9rem"', page)
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='900px';
-  await frame();
+  await nextFrame(2);
   row(2).querySelector('.list-toggle').click();
   await readyReviewCard(row(2));
   const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
   for(const width of [1440,600]){
    frameElement.style.width=width+'px';
-   await frame();
+   await nextFrame(2);
    const panel=recordDetails(row(2)).querySelector('.list-panel'),left=panel.firstElementChild.getBoundingClientRect();
    const log=panel.querySelector('.list-log-scroll'),box=log.getBoundingClientRect();
    check(getComputedStyle(log).overflowY==='auto' && log.scrollHeight>log.clientHeight,
@@ -2886,20 +2901,20 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             with self.subTest(width=width):
                 steps = r"""
   frameElement.style.width='WIDTHpx';frameElement.style.height='800px';
-  await frame();
+  await nextFrame(2);
   row(2).querySelector('.list-toggle').click();
   await readyReviewCard(row(2));
   const openLog=()=>recordDetails(row(2))?.querySelector('.list-log-scroll');
   const log=openLog(),entries=log.querySelectorAll('[data-log-index]').length;
   log.scrollTop=Math.round(log.scrollHeight/2);
-  await frame();
+  await nextFrame(2);
   const logTop=log.getBoundingClientRect().top;
   const first=[...log.querySelectorAll('[data-log-index]')].find(entry=>entry.getBoundingClientRect().bottom>logTop);
   const index=first.dataset.logIndex,offset=first.getBoundingClientRect().top-logTop;
   check(log.scrollTop>0,'The log scrolls before the refresh.');
   refresh();
   await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the new log entry');
-  await frame();
+  await nextFrame(2);
   const freshLog=openLog(),entry=freshLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-freshLog.getBoundingClientRect().top;
   check(freshLog.scrollTop>0 && Math.abs(found-offset)<1,
@@ -2914,7 +2929,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
                                        self.browser_snapshot(self.long_log_records(extra=1)))
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
@@ -2926,7 +2941,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const openLog=()=>recordDetails(row(2))?.querySelector('.list-log-scroll');
   const log=openLog(),entries=log.querySelectorAll('[data-log-index]').length;
   log.scrollTop=Math.round(log.scrollHeight/2);
-  await frame();
+  await nextFrame(2);
   const logTop=log.getBoundingClientRect().top;
   const first=[...log.querySelectorAll('[data-log-index]')].find(entry=>entry.getBoundingClientRect().bottom>logTop);
   const index=first.dataset.logIndex,offset=first.getBoundingClientRect().top-logTop;
@@ -2935,7 +2950,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="feedback"]'));
   await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await frame();
+  await nextFrame(2);
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');
@@ -2955,6 +2970,26 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         self.assert_saved_detail_keeps_the_open_log_position("detail_revision:'saved'")
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_probe_posts_a_timeout_when_frames_stop(self) -> None:
+        page = '<!doctype html><html><head></head><body></body></html>'
+        steps = r"""
+  window.requestAnimationFrame=()=>0;
+  const cardReady=waitForReview(()=>false);
+  async function waitForTimeout(){
+   try{
+    await until(()=>false,'a frame that never arrives');
+   }finally{
+    check(!await cardReady,'The card wait must time out.');
+   }
+  }
+  const watchdog=new Promise((_,reject)=>setTimeout(
+   ()=>reject(new Error('The probe deadline did not fire.')),15000));
+  await Promise.race([waitForTimeout(),watchdog]);
+"""
+        markup = snapshot_probe_page(page, {}, steps)
+        self.assertEqual(self.firefox_probe_results(markup), [['Error: Timed out waiting for a frame that never arrives.']])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_change_feedback_shows_its_state_and_keeps_its_detail(self) -> None:
         # 120 rows let the window drop the rows near the top while row 15 stays open.
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
@@ -2966,7 +3001,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
         steps = r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
@@ -2989,7 +3024,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const content=document.querySelector('[data-review]');
   // A refresh waits for the save to end, so ask again until the new snapshot shows.
   await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
-  await frame();
+  await nextFrame(2);
   const state=()=>summary(15)?.querySelector('.list-state')?.textContent;
   check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the refresh.');
   check(state()==='Waiting','The open row shows its saved state after the refresh. Found '+state()+'.');
@@ -2999,16 +3034,16 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const mountedKeys=()=>[...document.querySelectorAll('[data-list-item]')].map(item=>item.dataset.key);
   const near=mountedKeys();
   scrollTo({top:far,behavior:'instant'});
-  for(let count=0;count<3;count++) await frame();
+  for(let count=0;count<3;count++) await nextFrame(2);
   // The window drops the rows near the open row, but the open row stays mounted, so its detail never reloads.
   const box=row(15)?.getBoundingClientRect();
   check(near.some(key=>!mountedKeys().includes(key)),'The window drops the rows near the open row when the page scrolls away.');
   check(box && (box.bottom<0 || box.top>innerHeight) && recordIsOpen(row(15)) && loaded(),
    'The open row stays mounted with its detail outside the viewport.');
   scrollTo({top:pageEnd-far,behavior:'instant'});
-  for(let count=0;count<3;count++) await frame();
+  for(let count=0;count<3;count++) await nextFrame(2);
   row(15).scrollIntoView({block:'center',behavior:'instant'});
-  for(let count=0;count<3;count++) await frame();
+  for(let count=0;count<3;count++) await nextFrame(2);
   check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the page scrolls away and back.');
   check(state()==='Waiting','The open row keeps its saved state after the page scrolls away and back. Found '+state()+'.');
 """
@@ -3025,7 +3060,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
         steps = r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
@@ -3044,7 +3079,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   form.requestSubmit(form.querySelector('[value="feedback"]'));
   const shows=()=>row(15) && recordDetails(row(15))?.textContent.includes('The saved words.');
   await until(()=>shows() || !row(15),'the saved detail or a removed row');
-  for(let count=0;count<5;count++) await frame();
+  for(let count=0;count<5;count++) await nextFrame(2);
   check(Boolean(row(15)) && recordIsOpen(row(15)),'After the save, the open row is still on the page.');
   check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After the save, the open row stays at the same pixel.');
 """.replace('OPENER', opener)
@@ -3077,7 +3112,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             snapshots['stale'] = self.browser_snapshot(renamed)[1]
         return snapshot_probe_page(page, snapshots, r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   let finishSave;
   window.fetch=async(url,options={})=>{
@@ -3093,7 +3128,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
    const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
    location.hash=new URLSearchParams({item:key});
    await changed;
-   for(let count=0;count<10;count++) await frame();
+   for(let count=0;count<10;count++) await nextFrame(2);
   };
   const open15=()=>Boolean(row(15)) && recordIsOpen(row(15));
   await follow('change-15');
@@ -3113,10 +3148,10 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         """Save feedback on a linked change, leave its row, then link to it again before the next snapshot."""
         steps = r"""
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'The own save keeps the linked row open.');
   LEAVE
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(!row(15),'The handed change leaves the page after its row closes.');
   await follow('change-15');
   check(!row(15),'A new link to the handed change shows no row before the next snapshot.');
@@ -3136,7 +3171,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
     def test_browser_own_save_row_stays_open_through_a_stale_snapshot(self) -> None:
         steps = r"""
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'The own save keeps the linked row open.');
   const top=row(15).getBoundingClientRect().top;
   const content=document.querySelector('[data-review]');
@@ -3147,14 +3182,14 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   };
   shown='stale';shownMessage();
   await until(()=>content.dataset.version===snapshots.stale.version,'the stale refresh');
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   stays('a snapshot that still shows the old change');
   shownMessage();
-  for(let count=0;count<30;count++) await frame();
+  for(let count=0;count<30;count++) await nextFrame(2);
   stays('a second refresh of the same snapshot');
   // The All chip keeps the Waiting row listed; a chip that hides the row closes it by the filter rule.
   document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   stays('a chip click');
 """
         markup = self.handed_change_page(stale=True).decode().replace('AFTER_SUBMIT', steps).encode()
@@ -3164,13 +3199,13 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
     def test_browser_own_save_row_stays_open_after_a_link_to_the_same_item(self) -> None:
         steps = r"""
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'The own save keeps the linked row open.');
   const top=row(15).getBoundingClientRect().top;
   const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
   location.hash=new URLSearchParams({item:'change-15',show:'all'});
   await changed;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'After a link to the same open item, the own row is still open.');
   check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After the same-item link, the own row stays at the same pixel.');
 """
@@ -3183,7 +3218,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   await follow('change-3');
   await follow('change-15');
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(!row(15),'The deferred link keeps the handed change hidden until the next snapshot.');
   const content=document.querySelector('[data-review]');
   await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
@@ -3490,8 +3525,14 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}'):
-                    self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS), 'The browser did not post the probe result.')
+                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                    if not complete.wait(TEST_HANG_GUARD_SECS):
+                        try:
+                            state = command('WebDriver:ExecuteScript', args=[], script=
+                                'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
+                        except (AssertionError, OSError) as error:
+                            state = f'unavailable ({error})'
+                        self.fail(f'The browser did not post the probe result. Page state {state!r}.')
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -3693,7 +3734,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   const end=performance.now()+20000;
   while(!predicate()){
    if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  const frame=document.querySelector('[data-console-page=review]');
@@ -3789,7 +3830,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
                             ('REBUILD', rebuild.key)):
             probe = probe.replace(name, json.dumps(value))
-        shell_html = shell.replace('</body>', probe+'<img hidden src="/complete"></body>', 1).encode()
+        shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
+                                   probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
         review_start = (review_head+'</head><body><span hidden data-review-loading></span>').encode()
         review_end = review_body.removeprefix('<body>').encode()
@@ -6639,7 +6681,7 @@ window.fetch=async(url,options={})=>{
    const end=performance.now()+8000;
    while(recordDetails(row())?.querySelector('[name="revision"]')?.value!=='fixture-'+revision){
     if(performance.now()>end) throw new Error('The refreshed form did not load the assignment.');
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    return readyReviewCard(row());
   };
@@ -6657,7 +6699,7 @@ window.fetch=async(url,options={})=>{
   const until=performance.now()+8000,host=window.top.document;
   while(!host.querySelector('[data-send-undo]')){
    if(performance.now()>until) throw new Error('The Approve toast did not show.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
   const toast=host.querySelector('[data-send-undo]');
   const expected=__REMOVE_OPTION__ ? 'Sending.' : 'Sent to '+name+'.';
@@ -7992,7 +8034,7 @@ window.fetch=(url,options)=>String(url)==='/results' ? sendProbe(url,options) :
   const end=performance.now()+8000;
   while(!predicate()){
    if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  try{
@@ -8014,7 +8056,7 @@ window.fetch=(url,options)=>String(url)==='/results' ? sendProbe(url,options) :
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        shell = shell.replace('</body>', probe+'</body>', 1)
+        shell = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+probe+'</body>', 1)
         review_html, shell_html = (json.dumps(page).replace('</', '<\\/') for page in (review, shell))
         router = f'<script>document.write(location.pathname.endsWith("review.html") ? {review_html} : {shell_html});</script>'
         self.assertEqual(self.firefox_probe_results(router.encode()), [[]])
@@ -8709,7 +8751,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
    const end=performance.now()+8000;
    while(row().dataset.bodyLoaded!=='true' || row().dataset.bodyVersion===version){
     if(performance.now()>end) throw new Error('The card did not refresh.');
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    const current=row(),form=await readyReviewCard(current);
    check(form===wall.form,'Refresh keeps the Later form.');
