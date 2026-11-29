@@ -1899,6 +1899,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     backend = staff.backend(row) if row is not None else staff.BACKEND_UNAVAILABLE
     switching = not isinstance(backend, staff.BackendUnavailable) and backend.family != policy.settings.kind
     explicit = isinstance(dispatch_run, DispatchRun)
+    recheck_run_before_restart = False
     if row is not None and not lock.owns(row):
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     if isinstance(current, (ProcessUnknownWorker, UncertainWorker)):
@@ -1968,6 +1969,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                 state = next((item for item in recovered.states if item.row.id == row.id), None)
                 if isinstance(state, OpenWorker) and berth_session:
                     current, evidence = state, recovered
+                    recheck_run_before_restart = explicit
                 elif isinstance(state, (OpenWorker, ProcessUnknownWorker, UncertainWorker)):
                     _layout_after_open(owner.id, recovered, publish_lock_seconds)
                     return state
@@ -2021,6 +2023,10 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         closable = can_close(current, lock=lock, legacy_proof=proof)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
+        if recheck_run_before_restart:
+            fields = _lock_dispatch_run(owner, allowed.run, paths, recorder_lock)
+            if isinstance(fields, AdmissionRefused):
+                return fields
     elif switching and current is not None:
         closable = can_close(current, lock=lock)
         if isinstance(closable, Kept):
