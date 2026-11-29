@@ -96,6 +96,7 @@ class RosterTests(unittest.TestCase):
     class_root: ClassVar[Path] = Path()
     # The pane world state of the built roster; its own process folder is not part of the state.
     built_world: ClassVar[dict[str, object] | None] = None
+    built_environment: ClassVar[dict[str, str]] = {}
 
     @classmethod
     @override
@@ -354,11 +355,15 @@ class RosterTests(unittest.TestCase):
         """Build the complete roster in the first test; copy the built files and pane world in each later test.
 
         The live session sockets are not part of the copy: each test writes the session files again.
+        The build also points the environment at its fixture account homes; each later test gets the same values.
         """
         built = self.class_root / "built"
         private = ("process_directory", "process_cleanup")
         if self.built_world is None:
+            before = dict(os.environ)
             self._build_complete_roster()
+            type(self).built_environment = {name: value for name, value in os.environ.items()
+                                            if before.get(name) != value}
             _ = shutil.copytree(self.root, built, symlinks=True)
             type(self).built_world = copy.deepcopy(
                 {name: value for name, value in cast(dict[str, object], vars(self.pane_world)).items()
@@ -369,6 +374,7 @@ class RosterTests(unittest.TestCase):
         self.production_doc = self.root / "alpha-production.md"
         self.director_run = self.runs / "director-run"
         vars(self.pane_world).update(copy.deepcopy(self.built_world))
+        os.environ.update(self.built_environment)
         # A session socket lives only while its test runs, so each test binds its own.
         self._write_roster_sessions()
 
