@@ -2027,6 +2027,27 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_priority_refusal_keeps_remove_buttons_disabled(self) -> None:
+        self.browser_action_sequence(r'''
+ form.elements.words.value='Send these words.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ const finishTell=finishPost,top=form.querySelector('[value=top]');
+ submit('top');
+ const finishTop=finishPost,remove=form.querySelector('[value=remove]');
+ finishTell({state:'sent'});
+ for(let tries=0;tries<200 && remove.disabled;tries++) await flush();
+ submit('remove');
+ check([...form.querySelectorAll('button')].every(button=>button.disabled),'Remove disables every button.');
+ finishTop({reason:'The priority save was refused.'});
+ await flush();
+ check(top.disabled,'The priority refusal keeps Make top priority disabled during Remove.');
+ finishPost({reason:'The Remove was refused.'});
+ for(let tries=0;tries<200 && top.disabled;tries++) await flush();
+ check(!top.disabled,'The Remove refusal restores Make top priority.');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_studio_top_priority_link_opens_the_item(self) -> None:
         item = self.add("Check the top item", number=264)
         _ = self.add("Check the other item", owner=OTHER.id, number=265)
@@ -8286,6 +8307,7 @@ window.fetch=async(_path,options={})=>{
   await Promise.allSettled(restore.map(animation=>animation.finished));
   check(!refused.querySelector('[value="remove"]').disabled,'a refused Remove enables another attempt');
   refused.elements.until.value='2026-12-03';const parked=submit('105','park');
+  check(parked.querySelector('[value=top]:enabled'),'Park keeps Make top priority enabled');
   check(row('105').hidden,'Park hides the row before the response');
   check(document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}).length,
    'Park animates the row when it leaves Working');

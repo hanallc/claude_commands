@@ -2197,7 +2197,7 @@ Action messages add box text under `Nate's words:`. An empty box leaves the mess
 For Tell, the recipient is the producer named when the page renders the form.
 For Remove and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, and Make top priority send words from the box to the producer.
-During another send from the card, Make top priority saves only the priority.
+During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
 A retry of a saved action changes no item fields and saves no second notice.

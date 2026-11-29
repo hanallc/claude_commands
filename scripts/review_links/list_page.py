@@ -3815,6 +3815,7 @@ const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
 const clearsAwaitingSnapshot=new Set();
 const topSavesDuringSend=new Set();
+const closingListForms=new WeakSet();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
 function listRequestSignal(){
  return AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000);
@@ -4850,9 +4851,9 @@ function bindFeedbackForm(form,view=tableView){
     button.remove();activeTopButton()?.remove();
    }catch(error){
     if(!closedKeys.has(key) && !clearsAwaitingSnapshot.has(key)){
-     button.disabled=false;
-     const active=activeTopButton();
-     if(active) active.disabled=false;
+     for(const top of [button,activeTopButton()]){
+      if(top && !closingListForms.has(top.form)) top.disabled=false;
+     }
     }
     showActionFailure(notice,error.message);
    }finally{
@@ -4923,7 +4924,7 @@ function bindFeedbackForm(form,view=tableView){
     !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    const submitter=event.submitter,buttonAction=submitter?.value || 'tell';
    if(buttonAction==='top'){
-    if(submitter.disabled || topSavesDuringSend.has(key)) return;
+    if(submitter.disabled || closingListForms.has(form) || topSavesDuringSend.has(key)) return;
     if(form.dataset.sending){void saveTopDuringSend(submitter);return;}
    }
    if(cardSubmitBlocked(form)) return;
@@ -4933,6 +4934,8 @@ function bindFeedbackForm(form,view=tableView){
    const action=buttonAction==='park' && scheduleEditor?.words() ? 'schedule'
     : buttonAction==='unpark' && scheduleEditor?.scheduled ? 'unschedule' : preset ? 'park' : buttonAction;
    const questionRead=action==='read' && current.dataset.questionItem!==undefined;
+   const closesItem=action==='remove' ||
+    (questionRead && current.dataset.questionItem===questionFromNate && current.dataset.state==='Answered');
    const saveAttempt=questionRead ? newSaveAttempt() : '';
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
@@ -5047,7 +5050,8 @@ function bindFeedbackForm(form,view=tableView){
    let restoreLink;
    const submission=view.preserveRecordRowTop(()=>{
     setCardSubmitting(form,true,recordDetails(item));
-    if(topButton && !changesPriority) topButton.disabled=topSavesDuringSend.has(key);
+    if(closesItem) closingListForms.add(form);
+    else if(topButton && !changesPriority) topButton.disabled=topSavesDuringSend.has(key);
     showActionFailure(notice);
     if(action==='remove' && schedule?.scope!=='this'){
      item.dataset.state='Closed';
@@ -5348,6 +5352,7 @@ function bindFeedbackForm(form,view=tableView){
     if(hold.restore()) view.applyAction();
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
+     closingListForms.delete(form);
      if(latestRequest() && (removeConfirmedClosed || (clearsPriority && saved)))
       clearItemPriorityDisplay(item,data.get('keeper'));
      if(!clearsAwaitingSnapshot.has(key)){
