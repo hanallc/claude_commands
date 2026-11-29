@@ -83,7 +83,9 @@ class ContextDeferralTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = copy_config_file_fixture(CONFIG, self.root / "context_deferral.conf")
-        self.environment = {**os.environ, "CONF_DIR": str(self.root), "PYTHONPYCACHEPREFIX": BYTECODE.name}
+        # The gate turns bytecode writes off; the hook starts write to the module folder.
+        self.environment = {**os.environ, "CONF_DIR": str(self.root), "PYTHONPYCACHEPREFIX": BYTECODE.name,
+                            "PYTHONDONTWRITEBYTECODE": ""}
 
     def call(self, **payload: object) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True,
