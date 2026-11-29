@@ -4259,7 +4259,7 @@ const tableView=createRecordTable({content:()=>content,
    const itemTags=data.tags ? JSON.parse(data.tags) : [];
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
-  if(versionHost && data.state==='Closed') return 'all';
+  if(versionHost) return 'all';
   return chipFor(data);
  },
  filterFacets,
@@ -5002,7 +5002,7 @@ function bindFeedbackForm(form,view=tableView){
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item);
    });
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
+   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     const unparked=result.unpark_outcome==='cleared';
