@@ -12528,6 +12528,32 @@ addEventListener('DOMContentLoaded', async () => {
             "action": "clear-top", "words": "", "until": "",
         }
 
+    def test_studio_refuses_navigation_posts_before_the_writer_and_undo(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Keep this item open", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
+                                                       list_page.form_secret(self.root))
+        body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                          "action": "remove", "words": "", "until": ""})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        handler = serve.ReviewLinksHandler
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(handler, "list_post", autospec=True, side_effect=handler.list_post) as write,
+              patch.object(handler, "hold_post", autospec=True, side_effect=handler.hold_post) as hold,
+              patch.object(list_page, "deliver")):
+            for path in (studio_page.PAGE_PATH, list_page.PAGE_PATH):
+                for send_hold_header in ({}, {send_hold.HOLD_HEADER: "1"}):
+                    with self.subTest(path=path, hold=bool(send_hold_header)):
+                        headers = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"} | send_hold_header
+                        status, reply = self.post(path, body, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                        self.assertEqual(status, 403, reply)
+                        self.assertIn(b"<!doctype html>", reply)
+                        self.assertIn(b"Open the item in Studio to use its actions.", reply)
+            write.assert_not_called()
+            hold.assert_not_called()
+        self.assertEqual(the_list.load(keeper.id, item.id), item)
+
     def test_studio_remove_updates_both_producer_bands_after_reassignment(self) -> None:
         morty = self.configure_list_keeper()
         dwight = fixture_member("producer", name="dwight")
