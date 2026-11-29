@@ -986,6 +986,26 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         self.assertRegex(commands[-1], r"^unassigned [+-]\d+\.\d+ CPU s$")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
+    def test_a_caller_pythonpath_does_not_reach_the_module(self) -> None:
+        # As in a gate: a caller's startup hook on PYTHONPATH can select another checkout for a test child.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            tree, hook, marker = base / "tree", base / "caller-startup", base / "caller-hook-ran"
+            hook.mkdir()
+            _ = (hook / "sitecustomize.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+            self.enterContext(mock.patch.dict(os.environ, {"PYTHONPATH": str(hook)}))
+            copy_test_runner(tree)
+            folder = tree / "scripts" / "fixture"
+            folder.mkdir(parents=True)
+            _ = (folder / "test_plain.py").write_text(
+                "import unittest\nclass Plain(unittest.TestCase):\n    def test_plain(self):\n        pass\n",
+                encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as output:
+                status = module_cost.main(["--tree", str(tree), "fixture/test_plain.py"])
+            self.assertEqual(status, 0, output.getvalue())
+            self.assertFalse(marker.exists(), "The caller's startup hook ran in the measured module")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_counts_leave_out_only_the_exact_direct_scope_check(self) -> None:
         # The exact sitecustomize deadline check is left out; a busctl call with other arguments stays in the counts.
         scope = "/org/freedesktop/systemd1/unit/claude_2ddirect_2dtest_2d" + "0" * 32 + "_2escope"
