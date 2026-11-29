@@ -259,7 +259,8 @@ class StepGroupWaitErrorTests(unittest.TestCase):
             # Exit 3 tells stop_verify_step that the step group is gone.
             _ = group_helper.write_text("#!/bin/sh\nexit 3\n")
             group_helper.chmod(0o755)
-            functions = shell_functions(VERIFY, "wait_for_verify_child", "wait_for_verify_step_group", "stop_verify_step")
+            functions = shell_functions(VERIFY, "wait_for_verify_child", "wait_for_verify_step_group", "stop_verify_step",
+                                        "cancel_tree_run")
             script = ("set -euo pipefail\n" + functions + "release_token() { :; }\n"
                       + 'exec 9</dev/null; VERIFY_SESSION_TEMP_FD=9; true & step=$!\n' + body)
             result = subprocess.run(
@@ -285,4 +286,14 @@ class StepGroupWaitErrorTests(unittest.TestCase):
             'EXIT_STATUS=143; RUN_STEP_PID=$step; stop_verify_step TERM; echo "exit=$EXIT_STATUS"\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "exit=2\n", result.stderr)
+        self.assertEqual(len(starts), 1, starts)
+
+    def test_a_failed_group_wait_in_the_tree_cancel_path_keeps_the_cleanup(self) -> None:
+        stubs = ('after_tree_change() { :; }; find_mac_runner_pid() { runner_pid=""; }; stop_tree_watch() { :; }; '
+                 'note_event() { echo "event $1 $6"; }; TREE_WATCH_DIR=$PWD; CMD=test; RUN_STARTED=0; '
+                 'TREE_CHANGED_STATUS=77\n')
+        result, starts = self.run_failing_group_wait(stubs + 'RUN_STEP_PID=$step; cancel_tree_run\n')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "event cancelled 77\n", result.stderr)
+        self.assertIn("verify.sh: cancelled", result.stderr)
         self.assertEqual(len(starts), 1, starts)
