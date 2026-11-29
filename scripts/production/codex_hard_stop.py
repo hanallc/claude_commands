@@ -110,7 +110,7 @@ class CodexTreeProcess:
     leader: ProcessLifetime
 
 
-def _account_process(root: Path, pid: int, home: AccountDirectory) -> AccountProcess | ProcessNotEligible:
+def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligible:
     entry = root / str(pid)
     if entry.stat().st_uid != os.getuid():
         return ProcessNotEligible.NO_LIVE_MATCH
@@ -118,21 +118,6 @@ def _account_process(root: Path, pid: int, home: AccountDirectory) -> AccountPro
     if isinstance(start, process_start.Unreadable):
         raise OSError(start.reason)
     if not isinstance(start, process_start.Started):
-        return ProcessNotEligible.NO_LIVE_MATCH
-    environment = (entry / "environ").read_bytes().split(b"\0")
-    homes = tuple(value.removeprefix(b"CODEX_HOME=") for value in environment if value.startswith(b"CODEX_HOME="))
-    if len(homes) > 1:
-        raise OSError("the process has more than one CODEX_HOME")
-    if homes:
-        directory = homes[0]
-        if not os.path.isabs(directory):
-            raise OSError("CODEX_HOME is relative")
-    else:
-        defaults = tuple(value.removeprefix(b"HOME=") for value in environment if value.startswith(b"HOME="))
-        if len(defaults) != 1 or not os.path.isabs(defaults[0]):
-            return ProcessNotEligible.NO_LIVE_MATCH
-        directory = os.path.join(defaults[0], b".codex")
-    if _process_home(entry / "root", directory) != home:
         return ProcessNotEligible.NO_LIVE_MATCH
     arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
     if not arguments:
@@ -145,15 +130,41 @@ def _account_process(root: Path, pid: int, home: AccountDirectory) -> AccountPro
     return AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
 
 
+def _process_uses_home(root: Path, process: AccountProcess, home: AccountDirectory) -> bool:
+    pid = process.lifetime.pid
+    entry = root / str(pid)
+    environment = (entry / "environ").read_bytes().split(b"\0")
+    homes = tuple(value.removeprefix(b"CODEX_HOME=") for value in environment if value.startswith(b"CODEX_HOME="))
+    if len(homes) > 1:
+        raise OSError("the process has more than one CODEX_HOME")
+    if homes:
+        directory = homes[0]
+        if not os.path.isabs(directory):
+            raise OSError("CODEX_HOME is relative")
+    else:
+        defaults = tuple(value.removeprefix(b"HOME=") for value in environment if value.startswith(b"HOME="))
+        if len(defaults) != 1 or not os.path.isabs(defaults[0]):
+            return False
+        directory = os.path.join(defaults[0], b".codex")
+    return (_process_home(entry / "root", directory) == home
+            and process_start.proc_table_start(pid, root) == process_start.Started(process.lifetime.start))
+
+
 def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTreeProcess | ProcessNotEligible:
-    member = _account_process(root, pid, home)
+    member = _process_identity(root, pid)
     if isinstance(member, ProcessNotEligible):
         return member
     branch = member
     visited = {pid}
+    member_home_verified = False
     while True:
         if isinstance(branch, AccountProcess) and branch.runs_codex():
-            return CodexTreeProcess(member, branch.lifetime)
+            if not member_home_verified:
+                if not _process_uses_home(root, member, home):
+                    return ProcessNotEligible.NO_LIVE_MATCH
+                member_home_verified = True
+            if branch is member or _process_uses_home(root, branch, home):
+                return CodexTreeProcess(member, branch.lifetime)
         for line in (root / str(pid) / "status").read_bytes().splitlines():
             if line.startswith(b"PPid:") and (parent := line.removeprefix(b"PPid:").strip()).isdigit():
                 pid = int(parent)
@@ -163,7 +174,7 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
         if pid <= 1 or pid in visited:
             return ProcessNotEligible.NO_LIVE_MATCH
         visited.add(pid)
-        branch = _account_process(root, pid, home)
+        branch = _process_identity(root, pid)
 
 
 AccountCleanupStep = Callable[[tuple[CodexTreeProcess, ...]], None]
