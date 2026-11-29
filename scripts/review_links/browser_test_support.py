@@ -22,12 +22,12 @@ from typing import BinaryIO, cast, override
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group, stop_process_group
+from scripts.lib.process_group import stop_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links import console
 
 NO_DATA_FILE: dict[str, object] = {}
-# Headless Firefox cannot make a window narrower than this; a narrower page gets a private Firefox.
+# Headless Firefox cannot make a window narrower than this; a narrower page narrows its tab in the shared Firefox.
 FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
 
@@ -139,7 +139,18 @@ Services.clearData.deleteData(
             # If the switch fails, close the group to close the new tab.
             _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
             dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
-            _ = self.command("WebDriver:SetWindowRect", {"width": width + dimensions[0], "height": height + dimensions[1]})
+            _ = self.command("WebDriver:SetWindowRect", {"width": max(width, FIREFOX_MIN_SHARED_WIDTH) + dimensions[0],
+                                                         "height": height + dimensions[1]})
+            # The tab's own browser stack sets the page width, also below the narrowest window.
+            _ = self.command("Marionette:SetContext", {"value": "chrome"})
+            _ = self.script("gBrowser.selectedBrowser.parentElement.style.maxWidth = arguments[0] + 'px';", [width])
+            _ = self.command("Marionette:SetContext", {"value": "content"})
+            # A resize settles after the call returns; the page loads only at its final size.
+            deadline = time.monotonic() + 10
+            while self.script("return [innerWidth, innerHeight];", []) != [width, height]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Firefox did not size the tab to {width}x{height}")
+                time.sleep(0.01)
             _ = self.command("WebDriver:Navigate", {"url": destination})
             yield
             _ = self.command("WebDriver:CloseWindow")
@@ -312,14 +323,6 @@ def firefox_until_complete(destination: str, complete: threading.Event, *,
     Each page gets cleared cookies, storage, caches and history, so a page sees no state of an earlier page.
     """
     width, height = window_size
-    if width < FIREFOX_MIN_SHARED_WIDTH:
-        with tempfile.TemporaryDirectory(prefix="review-links-firefox-view-") as temporary:
-            command, environment = private_firefox_command(Path(temporary) / "profile", width, height, dark=dark)
-            run = run_process_group([*command, "--screenshot", str(Path(temporary) / "page.png"), destination],
-                                    timeout=timeout, env=environment)
-            if run.returncode:
-                raise AssertionError(run.stderr)
-        return complete.is_set()
     browser = shared_firefox()
     with browser.page(destination, width, height, dark=dark):
         return complete.wait(timeout)
