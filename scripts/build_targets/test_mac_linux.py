@@ -2493,7 +2493,7 @@ fi
         completion, = completions
         self.assertEqual(completion.outcome, placement.AttemptCompleted(1))
         self.assertEqual(completion.path, placement.DispatchPathSettled())
-        write.assert_called_once_with('Mac Linux guest completion report failed: no answer in 1 s')
+        write.assert_called_once_with('Mac Linux guest completion report failed: no answer in 1 s\n')
 
     def test_guest_module_progress_uses_the_placement_sidecar(self) -> None:
         sidecar = self.root / 'placement.cgroup'
