@@ -94,7 +94,8 @@ Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scrip
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 Run an `update` command from a List message as it is.
-Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--evidence`, or `--add-evidence`.
+Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--evidence`, or `--add-evidence`.
+Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
@@ -110,7 +111,8 @@ Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 
-Ask morty to reassign an item.
+Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use.
+Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
 Correct an item when morty says that its text is unclear.
@@ -131,6 +133,18 @@ A permission prompt still needs nate in the session.
 Only the item's producer or morty can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 Add `--config` for a settings.json, CLAUDE.md or config change.
+
+## Code review of top items
+
+nate, Nov 27 (List 541): review the code of your top items when the showrunner says they are ready to merge.
+Your top items are your top priority item and each item in its `related_to` and `blocked_by`.
+The showrunner sends the item number, the repo or worktree path, the branch, the base and tip hashes, and one line on what changed.
+
+1. Read `git -C <path> diff <base>...<tip>` in the same turn.
+2. Judge the diff against nate's words on the item, its Done when, and the three gods.
+3. Answer the showrunner with `send.py --urgent`: `reviewed, go`, or a numbered list of findings with file and line.
+4. Add one evidence line to the item: `--add-evidence "Code review, <date>: go"` or `"Code review, <date>: <N> findings"`.
+5. Write no code. Send findings to the showrunner, not to the unit.
 
 ## Questions and investigations
 

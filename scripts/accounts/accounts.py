@@ -6294,6 +6294,16 @@ def _status_workers_account() -> CodexWorkersAccount:
     return selected_workers
 
 
+def codex_status_labels() -> frozenset[str]:
+    """List the labels that the stored status board shows for Codex."""
+    with role_map.stored_role_map():
+        try:
+            workers_home = _status_workers_account().home
+        except AccountsError:
+            workers_home = accounts_home() / ".codex"
+        return frozenset(status.label for status in codex_statuses(workers_home))
+
+
 def _claude_role_directories(groups: GroupAccounts, *,
                              report_problem: Callable[[AccountsError | str], None]) -> dict[ClaudeGroup, Path]:
     directories: dict[ClaudeGroup, Path] = {}
