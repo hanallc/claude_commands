@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 import unittest
 from collections.abc import Callable, Generator
 from contextvars import ContextVar
@@ -28,6 +29,7 @@ from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
+from types import CodeType
 from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
@@ -691,8 +693,49 @@ class StaffOwnerRequest(TypedDict):
     stdin: str
 
 
-def run_staff_owner_request(connection: socket.socket, request: StaffOwnerRequest) -> None:
-    """Run one CLI request in its own child of the warm owner."""
+@dataclass(frozen=True)
+class CompiledScript:
+    """A script that the warm owner compiles once, and the file state at that read."""
+
+    path: str
+    state: tuple[int, int, int, int]
+    code: CodeType
+
+
+def script_state(path: str) -> tuple[int, int, int, int]:
+    """Identify one version of a file. A write to the file sets a new change time."""
+    status = os.stat(path)
+    return (status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+
+def compile_script(path: str) -> CompiledScript:
+    """Compile a script as runpy.run_path does, so that each request child does not compile it again."""
+    absolute = os.path.abspath(path)
+    state = script_state(absolute)
+    with io.open_code(absolute) as source:
+        return CompiledScript(absolute, state, compile(source.read(), absolute, "exec"))
+
+
+def run_compiled_main(script: CompiledScript) -> None:
+    """Run a compiled script as __main__ with the module fields that runpy.run_path sets."""
+    module = types.ModuleType("__main__")
+    module.__dict__.update(__file__=script.path, __cached__=None, __loader__=None, __package__="", __spec__=None)
+    previous_main, previous_name = sys.modules.get("__main__"), sys.argv[0]
+    sys.modules["__main__"], sys.argv[0] = module, script.path
+    try:
+        exec(script.code, module.__dict__)
+    finally:
+        sys.argv[0] = previous_name
+        if previous_main is not None:
+            sys.modules["__main__"] = previous_main
+
+
+def run_staff_owner_request(connection: socket.socket, request: StaffOwnerRequest,
+                            compiled: CompiledScript | None = None) -> None:
+    """Run one CLI request in its own child of the warm owner.
+
+    A request for the compiled script runs that code while the file keeps the compiled state.
+    """
     environment = request["environment"]
     environment["STAFF_FILE"] = environment["STAFF_TEST_OWNER_FILE"]
     environment.update(source_environment(Path(environment["STAFF_TEST_OWNER_SOURCE"])))
@@ -708,7 +751,11 @@ def run_staff_owner_request(connection: socket.socket, request: StaffOwnerReques
     with redirect_stdout(output), redirect_stderr(errors), isolated_source_readers():
         observe_operation_lock()
         try:
-            _ = runpy.run_path(sys.argv[0], run_name="__main__")
+            if (compiled is not None and os.path.abspath(sys.argv[0]) == compiled.path
+                    and script_state(compiled.path) == compiled.state):
+                run_compiled_main(compiled)
+            else:
+                _ = runpy.run_path(sys.argv[0], run_name="__main__")
         except SystemExit as result:
             status = result.code if isinstance(result.code, int) else 0 if result.code is None else 1
             if isinstance(result.code, str):
@@ -737,8 +784,11 @@ if os.getppid() != parent_pid:
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.production.staff_test_support import STAFF_OWNER_PARENT_CHECK_SECONDS, run_staff_owner_request
+from scripts.production.staff_test_support import STAFF_OWNER_PARENT_CHECK_SECONDS, compile_script, run_staff_owner_request
 from scripts.production import staff_sources
+
+# Each request child runs this code and does not compile the staff script again.
+compiled = compile_script(os.environ['STAFF_TEST_SCRIPT']) if os.environ.get('STAFF_TEST_SCRIPT') else None
 
 # Report a matching close request through the request child's exit status.
 STOP_REQUEST_EXIT_STATUS = 75
@@ -762,7 +812,7 @@ def fork_request(listener, connection, notices, wake):
             if request == {'close': close_token}:
                 status = STOP_REQUEST_EXIT_STATUS
             elif isinstance(request, dict) and 'close' not in request:
-                run_staff_owner_request(connection, request)
+                run_staff_owner_request(connection, request, compiled)
     finally:
         connection.close()
         os._exit(status)
