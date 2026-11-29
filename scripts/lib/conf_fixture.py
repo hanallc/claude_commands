@@ -58,6 +58,13 @@ TEST_CONFIG_DEFAULTS = {
         "stack_wait_timeout_s=30\n"
         "box_setup_timeout_s=60\n"
         "limit_action=drain\n"
+        "accounting_zone=UTC\n"
+        "cost_explorer_change_recipient=bob\n"
+        "cost_explorer_tag_key=BuildTarget\n"
+        "cost_explorer_tag_value=aws-build\n"
+        "instance_type=m7a.4xlarge\n"
+        "notification_recipient=builds\n"
+        "region=us-east-2\n"
     ),
     "build_admission.conf": (
         "min_pass_gap_seconds=0\n"
@@ -69,6 +76,9 @@ TEST_CONFIG_DEFAULTS = {
         "silence_seconds=30\n"
         "source_check_seconds=1\n"
         "source_settle_seconds=2\n"
+        "ci_label=hana CI · {runner} · {job}\n"
+        "ci_memory_slice=hana-ci.slice\n"
+        "gpu_test_repositories=hana\n"
     ),
     "build_folders.conf": (
         "roots.system=/tmp\n"
@@ -91,6 +101,23 @@ TEST_CONFIG_DEFAULTS = {
         "patterns.editable={repository}-{owner}/{purpose}\n"
         "prefixes.verify-copy=verify-copy.{owner}.\n"
         "patterns.legacy-stable={purpose}\n"
+        "repo_word.claude_commands=claude\n"
+    ),
+    "build_steps.conf": (
+        "changes.default=no branch\n"
+        "changes.integrate={branch} branch\n"
+        "changes.promote=main branch\n"
+        "names.ci=CI\n"
+        "names.fast-track=fast track\n"
+        "names.gate=gate\n"
+        "names.hand-made=hand made\n"
+        "names.integrate=integrate\n"
+        "names.promote=promote\n"
+        "names.test-affected=test affected\n"
+        "names.test-all=test all\n"
+        "names.test-modules=test named\n"
+        "names.test-nightly=test nightly\n"
+        "names.toolchain-trial=toolchain trial\n"
     ),
     "build_targets.conf": (
         "targets=hana-aws,mac,mac-linux,natedev\n"
@@ -120,6 +147,12 @@ TEST_CONFIG_DEFAULTS = {
         "loopback.command_timeout_s=60\n"
         "loopback.shell_timeout_s=30\n"
         "default_target=natedev\n"
+        "kind.claude-aws=scaler\n"
+        "settings.claude-aws=cloud_gate.conf\n"
+        "sync.hosts.aws=aws-build\n"
+        "sync.hosts.mac=Mac,Nates-MacBook-Pro-2023,mac,macbook\n"
+        "sync.hosts.natedev=natedev\n"
+        "vault.question_production=natedev\n"
     ),
     "buildlog.conf": "index_read_wait_seconds=1\n",
     "change_review.conf": (
@@ -142,6 +175,7 @@ TEST_CONFIG_DEFAULTS = {
         "result_poll_s=2\n"
         "credential_file=~/.config/aws-build/credentials\n"
         "clone_url=https://github.com/natepiano/claude_commands.git\n"
+        "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 ca-central-1 sa-east-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1 ap-south-1 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-southeast-1 ap-southeast-2\n"
     ),
     "codex_daemon.conf": (
         "timeout_seconds=5.0\n"
@@ -151,6 +185,17 @@ TEST_CONFIG_DEFAULTS = {
         "remote_registry=~/.local/state/copies/remote-mirrors\n"
         "git_timeout_seconds=30\n"
         "guard_timeout_seconds=10\n"
+        "allow.agents/shutdown.py=Restores the original unit worktree.\n"
+        "allow.bevy_migration_plan/bevy_migration_ensure_repo.sh=Clones external upstream at a version, not a copy of our work.\n"
+        "allow.copies/copies.py=The one implementation of standing gate checkouts.\n"
+        "allow.lib/build_folders.py=The one build folder maker; it makes numbered copy checkouts (build-folders D7).\n"
+        "allow.production/add_unit.py=Creates the original unit worktree.\n"
+        "allow.style/add_style.py=Creates a unit's original checkout, like add_unit.py.\n"
+        "allow.worktree/make_worktree.sh=Makes an original work worktree, not a build copy.\n"
+        "allow.worktree/worktrees.py=Makes the original work worktree for make_worktree.sh and records it.\n"
+        "owner.nightly=nightly\n"
+        "owner.style=style\n"
+        "owner.verify=verify\n"
     ),
     "dev_shell.conf": (
         "timeout_s=30\n"
@@ -165,6 +210,8 @@ TEST_CONFIG_DEFAULTS = {
         "worker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
         "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
+        "simplify_agents=reuse simplification efficiency altitude\n"
+        "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n"
     ),
     "disks.conf": (
         "measure.timeout_seconds=30\n"
@@ -199,6 +246,21 @@ TEST_CONFIG_DEFAULTS = {
         "source_upload_timeout_s=30\n"
         "result_transfer_timeout_s=30\n"
         "source_git_timeout_s=30\n"
+        "ami_id=\n"
+        "ami_owner_id=\n"
+        "availability_zone=us-east-2c\n"
+        "execution_shell=ci\n"
+        "fallback_instance_types=c7a.4xlarge,m7i.4xlarge,m6a.4xlarge\n"
+        "image_upload_tool=/etc/nixos#nixosConfigurations.aws-hana.pkgs.coldsnap\n"
+        "instance_type=m7a.4xlarge\n"
+        "region=us-east-2\n"
+        "repository_identity=https://github.com/hanallc/hana\n"
+        "source_allowed_environment=RUSTFLAGS RUSTDOCFLAGS CARGO_INCREMENTAL RUST_BACKTRACE\n"
+        "source_allowed_ignored=target/ .direnv/ __pycache__/ **/__pycache__/ .claude/settings.local.json .unit.toml\n"
+        "source_forbidden_paths=.claude/settings.local.json .direnv/ .aws/ .env .env.* **/.env **/.env.* *.pem **/*.pem *.key **/*.key\n"
+        "stack_name=hana-build\n"
+        "subnet_id=\n"
+        "vpc_id=\n"
     ),
     "hana_instances.conf": "stop_grace_seconds=5\n",
     "hana_shot.conf": (
@@ -237,6 +299,10 @@ TEST_CONFIG_DEFAULTS = {
         "placement_recheck_seconds=15\n"
         "terminate_grace_seconds=3\n"
     ),
+    "mac_linux.conf": (
+        "guest.user=gate-runner\n"
+        "ssh.hops=mac linux-guest\n"
+    ),
     "mac_test.conf": (
         "offload=on\n"
         "host=mac\n"
@@ -254,6 +320,11 @@ TEST_CONFIG_DEFAULTS = {
         "send_timeout_s=30\n"
         "claim_poll_seconds=5\n"
         "mirror_root=~/.local/state/mac-test/mirror\n"
+        "linux_only.bevy_brp=\n"
+        "linux_only.cargo-liner=\n"
+        "linux_only..claude=\n"
+        "mac_skip.hana=test(world_panel_words_match_drawn_pixels)\n"
+        "sweep_floor_roots=/tmp ~/rust ~/.local/state/mac-test/mirror\n"
     ),
     "machines.conf": (
         "aliases=natedev mac\n"
@@ -358,7 +429,15 @@ TEST_CONFIG_DEFAULTS = {
         "sender_cleanup_seconds=2\n"
         "delivery_reserve_seconds=10\n"
     ),
-    "statusline.conf": "rebuild.eval_timeout=30\n",
+    "statusline.conf": (
+        "rebuild.eval_timeout=30\n"
+        "role.showrunner=#a379fd\n"
+        "role.unit-director=#ffaf02\n"
+        "role.producer=#90fe42\n"
+        "role.astra-designer=mauve\n"
+        "role.astra-reviewer=bright-green\n"
+        "role.worker=#ff9898\n"
+    ),
     "test_times.conf": (
         "module_cost_stage_timeout_s=60\n"
         "module_cost_leftover_s=2\n"
