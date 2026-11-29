@@ -84,6 +84,8 @@ NOT_YET = "not yet"
 FORM = "<what changed for you> | <how to try it: where and what to type> | <what you see> [| after <step>] | image <id>"
 SEPARATOR = " | "
 SHORT = 8
+# One merge per line for the readiness scan: full hash, the SHORT hash, the parents and the subject.
+MERGE_FORMAT = "--format=%H%x09%h%x09%P%x09%s"
 # Commits made before the rule landed carry no line and are not read: 2026-10-15 00:00 EDT.
 CHECKED_FROM = 1792036800
 # Commits made before the image rule landed need no image: 2026-11-16 00:00 EST.
@@ -838,11 +840,12 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
 
     def write(lines: list[str]) -> list[str]:
         existing = _changes("".join(lines)) if any(isinstance(change, PublicationChange) for change in changes) else []
-        covered = _merge_covered(existing, merge_changes, repo, merged)
+        reads = _CoverageReads(repo)
+        covered = _merge_covered(existing, merge_changes, reads, merged)
         selected: list[int] = []
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
-                if change in covered or (not merge_changes and _covered(existing, change, repo)):
+                if change in covered or (not merge_changes and _covered(existing, change, reads)):
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
@@ -937,7 +940,30 @@ def _row_image(identity: str, row: str) -> str:
     return ""
 
 
-def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) -> bool:
+class _CoverageReads:
+    """Keep the Git answers of one list write, which asks about the same rows for each change."""
+
+    def __init__(self, repo: Path) -> None:
+        self.repo: Path = repo
+        self.commits: dict[str, bool] = {}
+        self.ancestors: dict[tuple[str, str], bool] = {}
+
+    def is_commit(self, name: str) -> bool:
+        if name not in self.commits:
+            self.commits[name] = subprocess.run(
+                ["git", "-C", str(self.repo), "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"],
+                capture_output=True, check=False).returncode == 0
+        return self.commits[name]
+
+    def is_ancestor(self, commit: str, of: str) -> bool:
+        if (commit, of) not in self.ancestors:
+            self.ancestors[(commit, of)] = subprocess.run(
+                ["git", "-C", str(self.repo), "merge-base", "--is-ancestor", commit, of],
+                capture_output=True, check=False).returncode == 0
+        return self.ancestors[(commit, of)]
+
+
+def _covered(rows: list[dict[str, str]], change: PublicationChange, reads: _CoverageReads) -> bool:
     """A matching row covers checkpoints that its merge already contains."""
     for row in rows:
         if row.get("Change") != change.item.change:
@@ -945,19 +971,15 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         merged = _HASH.search(row.get("Merged", ""))
         if merged is None:
             return True
-        known = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{merged[0]}^{{commit}}"],
-                               capture_output=True, check=False)
-        if known.returncode:
+        if not reads.is_commit(merged[0]):
             return True
-        ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", change.checkpoint, merged[0]],
-                                  capture_output=True, check=False)
-        if ancestor.returncode == 0:
+        if reads.is_ancestor(change.checkpoint, merged[0]):
             return True
     return False
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
-                   repo: Path, merged: str) -> list[PublicationChange]:
+                   reads: _CoverageReads, merged: str) -> list[PublicationChange]:
     """Use text matches first, then pair merge rows with changes from the same known producer.
 
     For each producer, pair ready changes in commit order before held changes that all wait on one step.
@@ -966,7 +988,7 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     used: set[int] = set()
     for change in changes:
         for index, row in enumerate(rows):
-            if _covered([row], change, repo):
+            if _covered([row], change, reads):
                 covered.append(change)
                 used.add(index)
                 break
@@ -1418,9 +1440,14 @@ def publication_changes(commits: list[Commit], production: Path, *,
     return changes
 
 
-def merge_commits(repo: Path, merge: str, *, excluded_refs: Sequence[str] = ()) -> list[Commit]:
-    """The commits a merge brought in, without merges; none for a commit that is no merge."""
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", merge, "--").split()[1:]
+def merge_commits(repo: Path, merge: str, *, excluded_refs: Sequence[str] = (),
+                  parents: Sequence[str] | None = None) -> list[Commit]:
+    """The commits a merge brought in, without merges; none for a commit that is no merge.
+
+    A caller that already read the merge's parents passes them, and Git is not asked again.
+    """
+    if parents is None:
+        parents = _git(repo, "rev-list", "--parents", "-n", "1", merge, "--").split()[1:]
     if len(parents) < 2:
         return []
     records = _git(repo, "log", "--topo-order", "--format=%x1e%H %ct %P%x1f%B", parents[1], f"^{parents[0]}",
@@ -2554,15 +2581,19 @@ class CompletedStep:
 _READINESS_SCAN = ReadinessScan()
 
 
-def _publication_exclusions(repo: Path, merge: str, refs: Iterable[str]) -> list[str]:
-    """Exclude foreign history before each branch imports this merge."""
-    merge = _git(repo, "rev-parse", merge).strip()
+def _publication_exclusions(repo: Path, merge: str, refs: Iterable[str], tips: dict[str, str]) -> list[str]:
+    """Exclude foreign history before each branch imports this merge.
+
+    merge is a full commit hash. tips keeps each ref's commit for the rest of one scan.
+    """
     excluded: set[str] = set()
     for ref in refs:
         path = [line.split() for line in _git(
             repo, "rev-list", "--ancestry-path", "--parents", f"{merge}..{ref}").splitlines()]
         if not path:
-            if _git(repo, "rev-parse", ref).strip() != merge:
+            if ref not in tips:
+                tips[ref] = _git(repo, "rev-parse", ref).strip()
+            if tips[ref] != merge:
                 excluded.add(ref)
             continue
         ancestry = {commit[0]: commit[1:] for commit in path}
@@ -2663,10 +2694,10 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         return []
     if isinstance(selection, CompletedStep):
         _require_main(repo, selection.merged)
-        merges = _git(repo, "log", "-1", "--format=%H%x09%s", selection.merged, "--").splitlines()
+        merges = _git(repo, "log", "-1", f"--abbrev={SHORT}", MERGE_FORMAT, selection.merged, "--").splitlines()
     else:
         merges = _git(repo, "log", "--reverse", "--first-parent", "--merges", f"--since={READY_FROM}T00:00:00Z",
-                      "--format=%H%x09%s", f"origin/{merge_branch}", "--").splitlines()
+                      f"--abbrev={SHORT}", MERGE_FORMAT, f"origin/{merge_branch}", "--").splitlines()
     record = staff.snapshot() if record is None else record
     own_list = _line_value(production)
     scoped: set[Path] = set()
@@ -2686,14 +2717,15 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     rows: list[WrittenReviewRow] = []
     matched_step = False
     recorded = checkpoint_producers(record)
+    tips: dict[str, str] = {}
     for entry in merges:
-        merge, subject = entry.split("\t", 1)
+        merge, short, merge_parents, subject = entry.split("\t", 3)
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs):
             continue
         if merge in foreign or not on_main(repo, merge):
             continue
-        commits = merge_commits(repo, merge, excluded_refs=_publication_exclusions(repo, merge, outside_refs))
-        short = _git(repo, "rev-parse", f"--short={SHORT}", merge).strip()
+        commits = merge_commits(repo, merge, excluded_refs=_publication_exclusions(repo, merge, outside_refs, tips),
+                                parents=merge_parents.split())
         write_commits = [replace(commit, timestamp=max(commit.timestamp, IMAGES_CHECKED_FROM)) for commit in commits]
         for commit, reason in _uncovered_problems(write_commits):
             if entries(commit.message):
