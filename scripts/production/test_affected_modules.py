@@ -33,6 +33,10 @@ from scripts.production.extraction_worker_test_support import (
 )
 from scripts.test_times.gate_record_test_support import gate_run
 
+# Pooled tests use three spawn workers: more than two slices, and a fixed
+# start cost for each worker. The pool code has no branch on the count.
+POOL_PROCESSES = 3
+
 
 class AffectedModulesTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
@@ -1065,7 +1069,7 @@ def shadow(root):
         with mock.patch.object(affected, "extract_slices") as serial_pool:
             serial = affected.select_affected(self.repo, self.base, self.modules, dirty, state_dir=serial_state)
         serial_pool.assert_not_called()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         with mock.patch.object(affected, "extract_slices", wraps=affected.extract_slices) as pool:
             pooled = affected.select_affected(self.repo, self.base, self.modules, dirty, state_dir=pool_state)
         self.assertEqual(pool.call_count, 2)
@@ -1087,7 +1091,7 @@ def shadow(root):
         _ = affected.dependency_graph(self.repo, state_dir=self.cache_dir())
         self.add_test("checks/test_new.py", "NEW = True\n")
         _ = self.commit()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         with mock.patch.object(affected, "extract_slices") as pool:
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         pool.assert_not_called()
@@ -1100,7 +1104,7 @@ def shadow(root):
         self.certify()
         self.add_test("checks/test_new.py", "NEW = True\n")
         _ = self.commit()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         start_worker = SpawnProcess.start
         started: list[int] = []
 
@@ -1124,7 +1128,7 @@ def shadow(root):
     def test_pooled_extraction_worker_error_returns_a_graph_error(self) -> None:
         self.add_extraction_sources("base")
         self.certify()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         with mock.patch.object(affected, "extract_slice", fail_extraction_worker):
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         assert isinstance(result, affected.FullSuite)
@@ -1134,7 +1138,7 @@ def shadow(root):
     def test_pooled_extraction_reaps_workers_on_interrupt(self) -> None:
         self.add_extraction_sources("base")
         self.certify()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
 
         def terminate(number: int, _frame: object) -> None:
             raise SystemExit(128 + number)
@@ -1162,7 +1166,7 @@ def shadow(root):
                         _ = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
                 finally:
                     _ = signal.signal(signal.SIGTERM, previous)
-                self.assertEqual(len(worker_pids), 8)
+                self.assertEqual(len(worker_pids), POOL_PROCESSES)
                 for worker_pid in worker_pids:
                     with self.assertRaises(ChildProcessError):
                         _ = os.waitpid(worker_pid, os.WNOHANG)
@@ -1179,10 +1183,10 @@ def shadow(root):
             serial = affected.select_affected(self.repo, self.base, self.modules, set())
         assert isinstance(serial, affected.AffectedSelection) and isinstance(serial.run, affected.SelectionRun)
         serial_sources = [(cast(str, call.args[1]), cast(str, call.args[0])) for call in serial_extract.call_args_list]
-        killed_slice = next(batch for batch in affected.extraction_slices(serial_sources, processes=8)
+        killed_slice = next(batch for batch in affected.extraction_slices(serial_sources, processes=POOL_PROCESSES)
                             if any(path == "scripts/checks/test_new.py" for _, path, _ in batch))
         expected_retries = [serial_extract.call_args_list[index] for index, _, _ in sorted(killed_slice)]
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
 
         for partial_result in (False, True):
             target = partial(kill_extraction_worker_for_new_test, partial_result=partial_result)
@@ -1221,7 +1225,7 @@ def shadow(root):
         broken = self.repo / "scripts/component/source_8.py"
         read_text = Path.read_text
         results: list[affected.FullSuite] = []
-        for processes in (1, 8):
+        for processes in (1, POOL_PROCESSES):
             attempts = 0
 
             def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
@@ -1251,7 +1255,7 @@ def shadow(root):
         self.certify()
         results: list[affected.FullSuite] = []
 
-        for processes in (1, 8):
+        for processes in (1, POOL_PROCESSES):
             self.set_gate_config(processes=processes)
             selection = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
             assert isinstance(selection, affected.FullSuite) and isinstance(selection.run, affected.SelectionRun)
@@ -1263,7 +1267,7 @@ def shadow(root):
         self.assertEqual(pooled, serial)
 
         self.write("scripts/a/test_invalid.py", "VALUE = True\n")
-        for processes in (1, 8):
+        for processes in (1, POOL_PROCESSES):
             with self.subTest(processes=processes):
                 self.set_gate_config(processes=processes)
                 with self.assertRaises(OverflowError):
