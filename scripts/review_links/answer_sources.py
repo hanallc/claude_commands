@@ -2164,7 +2164,7 @@ def file_saved_review(item: review_items.ReviewItem, members: staff.StaffSnapsho
 
 
 def _file_inline_answer(keeper: staff.StaffId, identity: str, question_id: str,
-                        members: staff.StaffSnapshot, zone: ZoneInfo, *, require_unread: bool) -> None:
+                        members: staff.StaffSnapshot, zone: ZoneInfo) -> None:
     key = the_list.inline_answer_key(keeper, identity, question_id)
     try:
         with the_list.lock_exchange_source(key) as source:
@@ -2177,26 +2177,27 @@ def _file_inline_answer(keeper: staff.StaffId, identity: str, question_id: str,
             if (original is None or not isinstance(answer := original.answer, ExchangeAnswer)
                     or not isinstance(answer.time, datetime)):
                 return
-            if require_unread and answer.read is not AnswerRead.UNREAD:
-                return
             answer_item = replace(original, source=Source.LIST_ANSWER, source_key=key, list_links=(),
                                   answer=replace(answer, read=AnswerRead.UNREAD))
             title = review_submissions.submission_title(f"Answer to #{parent.number} {question_id}: {original.question}")
             owner = keeper if isinstance(parent.owner, the_list.UnassignedOwner) else parent.owner
             _ = the_list.file_exchanges(source, (answer_item,), title, linked=the_list.NextNumber.AVAILABLE,
-                                        owner=owner, members=members)
-    except (OSError, ValueError) as error:
-        print(f"List answer {key}: {error}", file=sys.stderr)
+                                        owner=owner, members=members,
+                                        unread_inline_parent=(investigation.ListDestination(keeper, parent.number), question_id))
+    except the_list.InlineAnswerRead:
+        return
 
 
 def recover_inline_answers(entries: Iterable[the_list.ScannedListRow]) -> None:
     """File unread inline answers that have no confirmed Studio item."""
     rows = tuple(entries)
+    published: set[str] = set()
     confirmed: set[str] = set()
     for row in rows:
         for exchange in the_list.question_item_exchanges(row.item):
             if exchange.source is not Source.LIST_ANSWER:
                 continue
+            published.add(exchange.source_key)
             try:
                 if the_list.confirmed_exchanges(exchange.source_key, row.destination, (exchange,)):
                     confirmed.add(exchange.source_key)
@@ -2209,16 +2210,22 @@ def recover_inline_answers(entries: Iterable[the_list.ScannedListRow]) -> None:
         unread = the_list.unread_answer_ids(row.item)
         for question in row.item.questions:
             question_id = question.question_id
-            if (question_id in unread
-                    and the_list.inline_answer_key(row.keeper, row.item.id, question_id) not in confirmed):
-                _file_inline_answer(row.keeper, row.item.id, question_id, members, zone, require_unread=True)
+            key = the_list.inline_answer_key(row.keeper, row.item.id, question_id)
+            if key not in confirmed and (question_id in unread or key in published):
+                try:
+                    _file_inline_answer(row.keeper, row.item.id, question_id, members, zone)
+                except (OSError, ValueError) as error:
+                    print(f"List answer {key}: {error}", file=sys.stderr)
 
 
 def file_saved_list(keeper: staff.StaffId, item: the_list.ListItem, question_id: str) -> None:
+    members = staff.snapshot()
+    zone = user_zone()
+    try:
+        _file_inline_answer(keeper, item.id, question_id, members, zone)
+    except (OSError, ValueError) as error:
+        raise the_list.ListError(f"Cannot file the answer to {item.id} {question_id}: {error}") from error
     with review_items.after_store_write(f"{keeper}/{item.id}"):
-        members = staff.snapshot()
-        zone = user_zone()
-        _file_inline_answer(keeper, item.id, question_id, members, zone, require_unread=False)
         _file_live(partial(_reload_list, keeper, item.id, members, zone), members, f"list/{keeper}/{item.id}")
 
 

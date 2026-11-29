@@ -3228,6 +3228,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(path.read_bytes(), before)
 
     def test_go_keeps_other_unread_changes_unread(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         def go(item: the_list.ListItem) -> the_list.ListItem:
             ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
                                    why="It needs nate.", config=False, requester=MORTY.id, source="morty")
@@ -3495,7 +3496,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(answered.unread_since, START)
         self.assertEqual(len(answered.log), len(opened.log) + 1)
         self.assertIn('"action": "Answered", "question_id": "Q1"', path.read_text())
-        self.assertEqual(answered.log[-1].what, the_list.QuestionAnswered("Q1"))
+        self.assertEqual(answered.log[-1].what, the_list.QuestionAnswered("Q1", opened.unread_since))
         before = path.read_bytes()
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "A second answer."),
                          (1, "", "the_list: This question already has an answer.\n"))
@@ -3553,9 +3554,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         the_list.PageRequest("ask", "question", "Which check passed?"), status)
                 with staff.supplied_snapshot(without_morty), patch.dict(
                         os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
-                    self.assertEqual(self.command("answer", item.id, "--question", "Q1",
-                                                  "--text", "The check passed.", *route),
-                                     (0, f"answered {item.id} Q1\n", ""))
+                    code, output, error = self.command("answer", item.id, "--question", "Q1",
+                                                       "--text", "The check passed.", *route)
+                    self.assertEqual((code, output), (1, ""))
+                    self.assertIn(f"Cannot file the answer to {item.id} Q1", error)
                 saved = the_list.load(BOB.id, item.id)
                 self.assertEqual(saved.questions[0].recipient_id(BOB.id), OTHER.id)
                 answer = saved.questions[0].answer
@@ -3781,9 +3783,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
             _ = the_list.mark_read(MORTY.id, parent.id, source=the_list.PAGE_SOURCE)
             self.answer_inline(parent, "Q2")
         saved, = the_list.scan_list_records()
+        path = the_list.folder(saved.keeper) / f"{parent.id}.md"
+        contents = path.read_bytes()
         list_page.recover_pending(self.root / "reviews")
-        unchanged, answer = the_list.scan_list_records()
-        self.assertEqual(saved, unchanged)
+        updated, answer = the_list.scan_list_records()
+        self.assertEqual(path.read_bytes(), contents)
+        self.assertEqual(the_list.unread_answer_ids(saved.item), {"Q2"})
+        self.assertFalse(the_list.unread_answer_ids(updated.item))
         self.assertEqual(the_list.inline_answer_parent(answer.item), saved.destination)
         exchange, = answer.item.filed_exchanges
         self.assertEqual(exchange.exchange_id, "Q2")
@@ -3792,7 +3798,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         list_page.recover_pending(self.root / "reviews")
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, answer.destination, (exchange,)), {exchange})
         list_page.recover_pending(self.root / "reviews")
-        self.assertEqual(the_list.scan_list_records(), (unchanged, answer))
+        self.assertEqual(the_list.scan_list_records(), (updated, answer))
 
     def test_two_inline_answers_on_one_parent_have_separate_items(self) -> None:
         parent = self.add(changes={"state": the_list.ItemState.WORKING})
@@ -3806,6 +3812,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.load(second.keeper, second.item.id), second.item)
         self.assertEqual(the_list.load(saved.keeper, saved.item.id), saved.item)
 
+    def test_recovery_rechecks_parent_read_state_after_the_destination_scan(self) -> None:
+        parent = self.add(changes={"state": the_list.ItemState.WORKING})
+        with patch.object(answer_sources, "file_saved_list"):
+            self.answer_inline(parent, "Q1")
+        rows = the_list.scan_list_records()
+
+        def read_during_scan() -> tuple[the_list.ScannedListRow, ...]:
+            _ = the_list.mark_read(MORTY.id, parent.id, source="nate")
+            return rows
+
+        with patch.object(the_list, "scan_list_records", side_effect=read_during_scan):
+            answer_sources.recover_inline_answers(rows)
+        saved = the_list.scan_list_records()
+        self.assertEqual(len(saved), 1)
+        self.assertFalse(the_list.unread_answer_ids(saved[0].item))
+
+    def test_answer_command_retries_failed_filing_without_saving_a_second_answer(self) -> None:
+        parent = self.add(changes={"state": the_list.ItemState.WORKING})
+        unrelated = self.add("An unrelated item")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        request = the_list.PageRequest("ask-retry", "question", "Which check passed?")
+        delivery = the_list.ask_question(MORTY.id, parent.id, request, status)
+        assert isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        path = the_list.folder(MORTY.id) / f"{unrelated.id}.md"
+        valid = path.read_bytes()
+        _ = path.write_text("Unreadable List row\n")
+        args = ("answer", parent.id, "--question", "Q1", "--text", "The check passed.")
+        code, output, error = self.command(*args)
+        failed = the_list.load(MORTY.id, parent.id)
+        _ = path.write_bytes(valid)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("Cannot file", error)
+        self.assertEqual(self.command(*args), (0, f"answered {parent.id} Q1\n", ""))
+        saved, _, answer = the_list.scan_list_records()
+        self.assertEqual(saved.item.questions, failed.questions)
+        self.assertEqual(saved.item.log, failed.log)
+        self.assertEqual(the_list.inline_answer_parent(answer.item), saved.destination)
+
     def test_answer_marks_a_legacy_closed_item_unread_until_mark_read(self) -> None:
         item = self.add()
         self.close_with_legacy_question(item)
@@ -3818,21 +3863,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(saved.state, the_list.ItemState.CLOSED)
         self.assertEqual(saved.updated, answered_at)
         self.assertIsInstance(saved.questions[0].answer, question_record.Answer)
-        self.assertEqual(saved.unread_since, answered_at)
-        self.assertIsInstance(the_list.unread_update(saved), the_list.UnreadUpdate)
-        path = the_list.folder(MORTY.id) / f"{item.id}.md"
-        self.assertIn(f'unread_since: {json.dumps(answered_at.isoformat())}\n', path.read_text())
+        self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
+        answer = the_list.load(MORTY.id, "L2")
+        self.assertIsInstance(the_list.unread_update(answer), the_list.UnreadUpdate)
         page = list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode()
         self.assertRegex(page, r'<tbody data-list-item[^>]*data-number="1"[^>]*data-state="Closed"[^>]* hidden>')
         self.assertIn('Open parent item #1</a>', page)
         with patch.object(the_list, "now", return_value=answered_at):
-            _ = the_list.mark_read(MORTY.id, item.id, source="nate")
-        read = the_list.load(MORTY.id, item.id)
+            _ = the_list.mark_read(MORTY.id, answer.id, source="nate")
+        read = the_list.load(MORTY.id, answer.id)
         self.assertIs(read.state, the_list.ItemState.CLOSED)
         self.assertIs(the_list.unread_update(read), the_list.NoUnreadUpdate.ABSENT)
-        self.assertIn('unread_since: ""\n', path.read_text())
+        self.assertEqual(the_list.load(MORTY.id, item.id), saved)
 
     def test_load_reads_a_legacy_closed_record_without_an_unread_update(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         item = self.add(changes={"latest_status": "The report is ready.", "next_step": "Review the report.",
                                  "evidence": "The page check passed.", "done_when": "The report closes."})
         self.close_with_legacy_question(item)
@@ -3853,7 +3898,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, f"answered {item.id} Q1\n", ""))
         saved = the_list.load(MORTY.id, item.id)
         self.assertIn(f'unread_since: {json.dumps(answered_at.isoformat())}\n', path.read_text())
-        self.assertEqual(saved.log, (*closed.log, the_list.ItemChange(answered_at, the_list.QuestionAnswered("Q1"), "morty")))
+        entry = the_list.ItemChange(answered_at, the_list.QuestionAnswered("Q1", closed.unread_since), "morty")
+        self.assertEqual(saved.log, (*closed.log, entry))
         self.assertEqual(saved.updated, answered_at)
         answer = saved.questions[0].answer
         assert isinstance(answer, question_record.Answer)
@@ -4103,6 +4149,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.unread_update(sent), target)
 
     def test_mark_read_keeps_the_answer_read_after_the_clock_moves_back(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask", "question", "Is it ready?"), status)
@@ -4377,6 +4424,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
 
     def test_parking_reads_the_old_answer_and_a_new_answer_returns_to_needs_me(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         status = change_page.DeliveryStatus(self.root / "reviews")
 
         def answer(item_id: str, question_id: str, moment: datetime) -> None:
@@ -4405,6 +4453,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 check(item.id, {"Q2"}, list_page.ListChip.NEEDS_ME)
 
     def test_legacy_park_receipt_reads_an_older_answer(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         until = START + timedelta(days=1)
         _ = the_list.park(MORTY.id, item.id, until, source="nate")

@@ -10691,6 +10691,7 @@ addEventListener('DOMContentLoaded', async () => {
                                  for entry in closed.log), 1)
 
     def test_studio_followup_keeps_two_replies_unread_under_questions(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -10735,8 +10736,11 @@ addEventListener('DOMContentLoaded', async () => {
                 with patch.object(staff, "caller_identity", return_value=answerer.current_session):
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index + 1}", "--text", answer]), 0)
                 answered = the_list.load(keeper.id, item.id)
-                self.assertIs(answered.state, the_list.ItemState.ANSWERED)
-                self.assertEqual(self.list_filter_markup("?show=answers")[0], [str(item.number)])
+                self.assertIs(answered.state, the_list.ItemState.WORKING)
+                answer_rows = [str(row.number) for row in the_list.records(keeper.id)
+                               if the_list.inline_answer_parent(row) is not None]
+                self.assertEqual(len(answer_rows), index + 1)
+                self.assertCountEqual(self.list_filter_markup("?show=answers")[0], answer_rows)
                 if index + 1 == len(questions):
                     break
                 route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(owner.id)
@@ -10757,12 +10761,11 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                 status, _, saved = self.held_http("GET", endpoint)
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
-                self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
+                self.assertCountEqual(self.list_filter_markup("?show=answers")[0], answer_rows)
                 self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(item.number)])
                 self.assertEqual(send.call_args.args[0], owner.id)
             self.assertEqual(send.call_count, 3)
-        saved_item, = the_list.records(keeper.id)
-        self.assertEqual(saved_item.id, item.id)
+        saved_item = the_list.load(keeper.id, item.id)
         detail = list_page.action_state(keeper.id, saved_item, status=server_status, include_detail=True).get("detail_html", "")
         positions = [detail.index(words, detail.index('data-question="Q1"'))
                      for exchange in zip(questions, answers, strict=True) for words in exchange]
@@ -12415,6 +12418,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertNotIn("<form", detail)
 
     def test_studio_closed_detail_shows_an_unread_answer_without_marking_it_read(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         keeper = self.configure_list_keeper()
         item = the_list.add(keeper.id, "Check the result", owner=the_list.UnassignedOwner.NATE,
                             source="nate", changes={})
@@ -12767,6 +12771,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(chips["owner", "all"], ("true", "2"))
 
     def test_list_search_shows_a_parked_item_with_an_unread_answer_before_javascript_runs(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         morty = self.configure_list_keeper()
         item = the_list.add(morty.id, "Check the result", owner=the_list.UnassignedOwner.NATE,
                             source="nate", changes={}, number=1)

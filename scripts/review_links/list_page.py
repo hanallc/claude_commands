@@ -898,13 +898,19 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     if not scheduled:
-        route = routing.receiver(entry.keeper, entry.item.producer)
-        ask_signature = route.signature
-        split = entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY and route.name != recipient_name
-        if split:
-            words_label = "Your words"
-        ask = page_frame.send_button("Ask" if split else "Ask question", page_frame.SendTo(route.name),
-                                     'name="action" value="question" disabled', show_receiver=split)
+        owner = entry.item.owner
+        if the_list.asks_followup(entry.keeper, entry.item):
+            route = None if isinstance(owner, the_list.UnassignedOwner) else routing.followup_receiver(owner)
+        else:
+            route = routing.receiver(entry.keeper, entry.item.producer)
+        if route is not None:
+            ask_signature = route.signature
+            split = question and route.name != recipient_name
+            if split:
+                words_label = "Your words"
+            label = review_page.ASK_FOLLOW_UP_LABEL if route.followup else "Ask" if split else "Ask question"
+            ask = page_frame.send_button(label, page_frame.SendTo(route.name),
+                                         'name="action" value="question" disabled', show_receiver=split)
     producer = members.by_id(entry.item.producer) if mark is TopPriorityMark.TOP_ITEM else None
     priority = producer.top_item if producer is not None else staff.NoTopItem()
     revision = priority.revision if isinstance(priority, staff.TopItem) else NoSignedPriority.ABSENT

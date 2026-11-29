@@ -59,6 +59,10 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
+class InlineAnswerRead(ListError):
+    """The parent answer no longer needs an unread item."""
+
+
 class ParkingDeadlinePassed(ListError):
     """The request has a parking deadline that has passed."""
 
@@ -1077,6 +1081,7 @@ class PageParkingChange(FieldChange):
 @dataclass(frozen=True)
 class QuestionAnswered:
     question_id: str
+    prior_unread: Timestamp | None = None
 
 
 @dataclass(frozen=True)
@@ -2144,7 +2149,10 @@ def _log_content(content: LogContent) -> dict[str, object]:
         tags = ", ".join(tag.text for tag in content.tags) or _EMPTY_TAG_LIST_TEXT
         return {"note": _TAG_CHANGE_NOTE + tags}
     if isinstance(content, QuestionAnswered):
-        return {"action": "Answered", "question_id": _question_id(content.question_id)}
+        fields = {"action": "Answered", "question_id": _question_id(content.question_id)}
+        if content.prior_unread is not None:
+            fields["prior_unread"] = _time_text(content.prior_unread)
+        return fields
     if isinstance(content, ReturnedAnswer):
         return {"action": "Returned answer", "source_key": content.identity.source_key,
                 "exchange_id": content.identity.exchange_id, "words": content.words}
@@ -2251,6 +2259,8 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = _read_field_change(action, values, number, read_schedule)
             case {"action": "Answered", "question_id": question_id} if len(fields) == 2:
                 content = QuestionAnswered(_question_id(question_id))
+            case {"action": "Answered", "question_id": question_id, "prior_unread": str(prior)} if len(fields) == 3:
+                content = QuestionAnswered(_question_id(question_id), _required_time(prior) if prior else NoTimestamp.UNSET)
             case {"action": "Returned answer", "source_key": str(key), "exchange_id": str(exchange_id),
                   "words": str(words)} if len(fields) == 4:
                 _log_line(key, "exchange source key")
@@ -2425,7 +2435,8 @@ def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[
             return _read_keyless_question(store, identity, fields, body).item
         exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
         origin = _read_native_question(fields, exchanges)
-        return _checked_item(identity, _decode_item(store, fields, body, exchanges, origin))
+        item = _checked_item(identity, _decode_item(store, fields, body, exchanges, origin))
+        return _with_separate_answers(store.owner, item)
     except (ValueError, KeyError, TypeError) as error:
         raise store.invalid(identity, error) from None
 
@@ -3225,6 +3236,61 @@ def _exchange_path(key: str) -> Path:
     return record_store.state_root() / ".list-exchanges" / hashlib.sha256(key.encode()).hexdigest()
 
 
+def _has_inline_answer_item(key: str, question_id: str) -> bool:
+    try:
+        reservation = _exchange_reservation(_exchange_path(key))
+        if not isinstance(reservation, ExchangeDestination):
+            return False
+        destination = reservation.destination
+        fields, _ = _store(destination.keeper).read(f"L{destination.number}")
+        return any(exchange.source_key == key and exchange.exchange_id == question_id
+                   and native_question_kind(exchange) is QuestionItemKind.FROM_NATE
+                   for exchange in list_exchange.decode(fields.get("filed_exchanges", "[]")))
+    except (OSError, ValueError):
+        return False
+
+
+def _with_separate_answers(keeper: staff.StaffId, item: ListItem) -> ListItem:
+    """Use the published answer item as the only unread place for its reply."""
+    if not item.questions:
+        return item
+    published = {question.question_id for question in item.questions
+                 if question.answer is not None and question.question_id not in item.legacy_read_replies
+                 and _has_inline_answer_item(inline_answer_key(keeper, item.id, question.question_id), question.question_id)}
+    if not published:
+        return item
+
+    unread = item.unread_since
+    # Old answer entries lack the parent's previous unread time.
+    infer_legacy_unread = False
+    for entry in _unread_changes(item):
+        reply = entry.what
+        if isinstance(reply, FieldChange) and reply.fields.get("state") is ItemState.ANSWERED:
+            continue
+        if isinstance(reply, QuestionAnswered) and reply.question_id in published:
+            if entry.time == unread or infer_legacy_unread:
+                infer_legacy_unread = reply.prior_unread is None
+                if reply.prior_unread is not None:
+                    unread = reply.prior_unread
+        elif infer_legacy_unread:
+            unread = entry.time
+            infer_legacy_unread = False
+            break
+        elif entry.time == unread:
+            break
+
+    changed = replace(item, unread_since=NoTimestamp.UNSET if infer_legacy_unread else unread,
+                      legacy_read_replies=item.legacy_read_replies.union(published))
+    if item.state is ItemState.ANSWERED and not unread_answer_ids(changed):
+        for reply, change in zip(reversed(item.log[:-1]), reversed(item.log[1:])):
+            if isinstance(change.what, FieldChange) and change.what.fields.get("state") is ItemState.ANSWERED:
+                if (isinstance(reply.what, QuestionAnswered) and reply.what.question_id in published
+                        and reply.time == change.time):
+                    changed = replace(changed, state=ItemState.WORKING)
+                break
+    return changed
+
+
 def exchange_reservation(key: str) -> ExchangeDestination | NextNumber:
     reservation = _exchange_path(key)
     journal = reservation.parent.parent / ".list-exchange-allocation"
@@ -3429,7 +3495,8 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
                    owner: staff.StaffId, members: staff.StaffSnapshot,
                    question_filing: QuestionFiling = QuestionFiling.LIVE,
                    unresolved_reply_ids: frozenset[str] = _NO_UNRESOLVED_REPLIES,
-                   submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY) -> investigation.ListDestination:
+                   submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY,
+                   unread_inline_parent: tuple[investigation.ListDestination, str] | None = None) -> investigation.ListDestination:
     """Save one source and publish its receipt after the List row is durable."""
     key, reservation = source.key, source.reservation
     if not exchanges or any(exchange.source_key != key for exchange in exchanges):
@@ -3490,9 +3557,15 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
         reserved = _reserve_exchange_number(_store(route.keeper), reservation)
     destination = reserved.destination
     store = _store(destination.keeper)
-    with store.locked():
+    with store.locked(), ExitStack() as locks:
         identity = f"L{destination.number}"
         new_row = reserved.reserved_new_item and not record_store.saved_path_exists(store.path(identity))
+        if new_row and unread_inline_parent is not None:
+            parent, question_id = unread_inline_parent
+            if list_folder_identity(parent.keeper) != list_folder_identity(destination.keeper):
+                locks.enter_context(_store(parent.keeper).locked())
+            if question_id not in unread_answer_ids(load(parent.keeper, f"L{parent.number}")):
+                raise InlineAnswerRead("The parent answer is already read.")
         item = None if new_row else load(destination.keeper, identity)
         if item is None:
             history: tuple[list_exchange.FiledExchange, ...] = ()
@@ -5204,6 +5277,8 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
         if (isinstance(content, MarkedRead) or content == "Marked read"
                 or isinstance(content, FieldChange) and content.action == "Closed"):
             return
+        if isinstance(content, QuestionAnswered) and content.question_id in item.legacy_read_replies:
+            continue
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
         if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
                                 or _is_tell_move(item.log, index)):
@@ -5396,6 +5471,17 @@ def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recip
 
 def has_open_question(item: ListItem) -> bool:
     return any(question.answer is None for question in item.questions)
+
+
+def asks_followup(keeper: staff.StaffId, item: ListItem) -> bool:
+    if item.question_kind is NoQuestionItem.ORDINARY:
+        return False
+    if item.state is ItemState.ANSWERED:
+        return True
+    return item.state is ItemState.WORKING and any(
+        question.question_id in item.legacy_read_replies
+        and _has_inline_answer_item(inline_answer_key(keeper, item.id, question.question_id), question.question_id)
+        for question in item.questions)
 
 
 def has_open_followup(item: ListItem) -> bool:
@@ -5804,36 +5890,42 @@ class _ListQuestionStore:
         receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
         _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
 
-    def require_answerer(self, current: ListItem, question_id: str) -> _QuestionAnswerer:
+    def answer_target(self, current: ListItem, question_id: str) -> tuple[question_record.Question, _QuestionAnswerer]:
         question = next((question for question in current.questions if question.question_id == question_id), None)
-        if question is None or question.answer is not None:
-            raise question_record.AnswerRefused("This item has no open question with that id.")
+        if question is None:
+            raise question_record.AnswerRefused("Unknown question id.")
         answerer = self.answerer
         allowed = (self.keeper, question.recipient_id(self.keeper))
         if answerer is NoQuestionAnswerer.ABSENT or answerer.member.id not in (*allowed, answerer.morty):
             raise question_record.AnswerRefused("Only the question recipient or morty can answer.")
-        return answerer
+        return question, answerer
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
-        _ = self.require_answerer(load(self.keeper, item), question_id)
-        console_text.require(answer.text, "reply", identity=f"list/{self.keeper}/{item}/{question_id}",
-                             refusal=question_record.AnswerRefused)
+        question, _ = self.answer_target(load(self.keeper, item), question_id)
+        if question.answer is None:
+            console_text.require(answer.text, "reply", identity=f"list/{self.keeper}/{item}/{question_id}",
+                                 refusal=question_record.AnswerRefused)
         store = _store(self.keeper)
         with store.locked():
             current = load(self.keeper, item)
-            answerer = self.require_answerer(current, question_id)
-            questions = tuple(replace(saved, answer=answer) if saved.question_id == question_id else saved
-                              for saved in current.questions)
-            moment = now()
-            entry = ItemChange(moment, QuestionAnswered(question_id), answerer.member.name)
-            changed = replace(current, questions=questions, updated=moment, unread_since=moment, log=(*current.log, entry))
-            if isinstance(current.question_kind, QuestionItemKind):
-                changed = _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, answerer.member.name)
-            try:
-                _save(store, changed)
-            except AtomicDurabilityUnconfirmed:
-                if load(self.keeper, item) != changed:
-                    raise
+            question, answerer = self.answer_target(current, question_id)
+            changed = current
+            if question.answer is None:
+                questions = tuple(replace(saved, answer=answer) if saved.question_id == question_id else saved
+                                  for saved in current.questions)
+                moment = now()
+                entry = ItemChange(moment, QuestionAnswered(question_id, current.unread_since), answerer.member.name)
+                changed = replace(current, questions=questions, updated=moment, unread_since=moment, log=(*current.log, entry))
+                if isinstance(current.question_kind, QuestionItemKind):
+                    changed = _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED,
+                                             moment, answerer.member.name)
+                try:
+                    _save(store, changed)
+                except AtomicDurabilityUnconfirmed:
+                    if load(self.keeper, item) != changed:
+                        raise
+            elif question.answer.text != answer.text:
+                raise question_record.AnswerRefused("This question already has an answer.")
         file_exchange = cast(Callable[[staff.StaffId, ListItem, str], None],
                              import_module("scripts.review_links.answer_sources").file_saved_list)
         file_exchange(self.keeper, changed, question_id)
@@ -5937,7 +6029,7 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
             return delivery
         routing = ListQuestionRouting(staff.snapshot())
         prepared = _prepared_question_receiver(preparation, request, routing)
-        followup = isinstance(item.question_kind, QuestionItemKind) and item.state is ItemState.ANSWERED
+        followup = asks_followup(keeper, item)
         if followup:
             if isinstance(item.owner, UnassignedOwner):
                 raise question_record.AnswerRefused("The question has no owner for your words.")
@@ -6560,10 +6652,11 @@ def main(argv: list[str] | None = None) -> int:
             keeper = _record_keeper(answer_morty, caller.id, identity, cast(staff.StaffId | None, args.keeper),
                                     policy=_KeeperRouting.CALLER_FIRST)
             answerer = _QuestionAnswerer(caller, answer_morty)
-            result = page_question.answer(_ListQuestionStore(keeper, answerer=answerer), identity, question,
-                                          cast(str, args.text))
-            if isinstance(result, page_question.AnswerRefused):
-                raise ListError(result.reason)
+            words = cast(str, args.text).strip()
+            if not words:
+                raise ListError("Enter an answer first.")
+            _ListQuestionStore(keeper, answerer=answerer).set_answer(
+                identity, question, question_record.Answer(words, datetime.now(UTC).isoformat()))
             print(f"answered {identity} {question}")
             return 0
         morty = producer_id(record, "morty")

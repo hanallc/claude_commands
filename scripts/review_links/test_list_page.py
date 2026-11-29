@@ -4481,6 +4481,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         self.assertIn("I will use that width.", record.question)
 
     def test_question_read_form_takes_priority_over_a_second_waiting_question(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         key = "submission/question/waiting-and-answered"
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW, list_exchange.Nate.USER, OWNER.id,
@@ -4577,6 +4578,51 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         self.assertEqual(the_list.load(MORTY.id, "L2").state, the_list.ItemState.CLOSED)
         read_page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode())
         self.assertRegex(read_page, r'data-filter-value="answers"[^>]*data-filter-count="0"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_inline_followup_counts_only_the_answer_item(self) -> None:
+        self.file_answered_studio_question()
+        parent = the_list.load(MORTY.id, "L1")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        request = the_list.PageRequest("ask-width", "question", "Does that width fit a phone?")
+        delivery = the_list.ask_question(MORTY.id, parent.id, request, status)
+        assert isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        _ = the_list.mark_read(MORTY.id, parent.id, source="nate")
+        with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", parent.id, "--question", "Q1", "--text", "It fits."]), 0)
+        page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode())
+        self.assertRegex(page, r'data-filter-value="answers"[^>]*data-filter-count="1"')
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=answers")
+            self.studio_review_check(r"""
+ const answers=document.querySelector('[data-filter-row="show"] [data-filter-value="answers"]');
+ check(answers.dataset.filterCount==='1','Answers counts the follow-up once.');
+ check(row(1).hidden && !row(2).hidden,'Answers shows only the separate answer.');
+""")
+
+    def test_reading_an_inline_answer_clears_the_parents_answer_notice(self) -> None:
+        parent = self.add("Check the phone layout")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.mark_read(MORTY.id, parent.id, source="nate")
+        request = the_list.PageRequest("ask-width", "question", "Does that width fit a phone?")
+        delivery = the_list.ask_question(MORTY.id, parent.id, request, status)
+        assert isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", parent.id, "--question", "Q1", "--text", "It fits."]), 0)
+        for mark_read in (False, True):
+            if mark_read:
+                _ = the_list.mark_read(MORTY.id, "L2", source="nate")
+            with self.subTest(mark_read=mark_read):
+                page = without_scripts(list_page.render(self.root / "reviews", include_counts=False,
+                                                        query="show=needs-me").decode())
+                parent_row = re.search(r'<tbody data-list-item[^>]+data-number="1"[^>]*>.*?</tbody>', page, re.DOTALL)
+                assert parent_row is not None
+                self.assertTrue(parent_row[0].split('>', 1)[0].endswith(' hidden'))
+                self.assertNotIn('data-new-answer', parent_row[0])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answers_chip_includes_a_parked_question_with_a_new_reply(self) -> None:
@@ -7035,6 +7081,7 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_status_counts_partition_all_items(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         states = (the_list.ItemState.NEW, the_list.ItemState.WORKING, the_list.ItemState.BLOCKED,
                   the_list.ItemState.WAITING_FOR_NATE, the_list.ItemState.DELIVERED, the_list.ItemState.DONE,
                   the_list.ItemState.PAUSED, the_list.ItemState.CLOSED)
@@ -7165,6 +7212,7 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_unread_answers_take_priority_over_both_park_kinds(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         parking = (NOW + timedelta(days=7), the_list.ParkUntilDelivered.DELIVERED)
         items = [the_list.park(MORTY.id, self.add("Check the parked item", number=number).id, until, source="nate")
@@ -7235,6 +7283,7 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_parking_clears_existing_answers_and_keeps_newer_answers(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         items = [self.add("Check the answer") for _ in range(2)]
         choices = ("delivered", "2026-12-03")
@@ -10692,6 +10741,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(the_list.load(MORTY.id, item.id).unread_since, the_list.NoTimestamp.UNSET)
 
     def test_saved_question_and_answer_appear_on_the_item_and_the_answer_is_unread(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Inspect the List", number=106)
@@ -10700,9 +10750,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         answered_at = NOW - timedelta(minutes=25)
         answer_logged_at = answered_at + timedelta(minutes=1)
         asked_time = f'<time datetime="{asked_at.isoformat()}">Nov 15 13:00 EST</time>'
-        answer_time = f'<time datetime="{answered_at.isoformat()}">Nov 16 12:35 EST</time>'
         question_clock = Mock(wraps=datetime)
-        question_clock.configure_mock(**{"now.side_effect": (asked_at, answered_at)})
+        question_clock.configure_mock(**{"now.return_value": asked_at})
         with patch.object(page_question, "datetime", question_clock):
             delivery = list_page.submit(root, urlencode(fields), status)
             opened = without_scripts(list_page.render(root, status=status).decode())
@@ -10720,6 +10769,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}),
                   patch.object(the_list, "now", return_value=answer_logged_at), redirect_stdout(io.StringIO())):
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The <filter> changed."]), 0)
+        saved_answer = the_list.load(MORTY.id, item.id).questions[0].answer
+        assert saved_answer is not None
+        answer_time = list_page.question_time_html(saved_answer.answered_at, NOW.astimezone(user_zone()))
         _ = list_page.submit(root, urlencode(fields))
         answered = without_scripts(list_page.render(root).decode())
         self.assertIn('data-waiting-for-answer="false"', answered)
@@ -10756,14 +10808,14 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertLess(log.index(answer_row), log.index(question_row))
 
         saved = the_list.load(MORTY.id, item.id)
-        legacy = replace(saved, log=tuple(entry for entry in saved.log
-                                         if entry.what != the_list.QuestionAnswered("Q1")))
+        legacy = replace(saved, log=tuple(entry for entry in saved.log if not isinstance(entry.what, the_list.QuestionAnswered)))
         legacy_log = list_page.item_log(list_page.ListRecord(MORTY.id, legacy), NOW.astimezone(user_zone()),
                                         staff_names.read(), frozenset()).markup
         self.assertIn('<li class="question" data-log-index="Q1-answered">' + answer_time, legacy_log)
-        self.assertEqual(legacy_log.count('12:35 EST'), 1)
+        self.assertEqual(legacy_log.count(answer_time), 1)
 
     def test_stale_mark_read_keeps_the_newer_answer_in_the_panel(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Read the answer shown by the form")
@@ -10825,19 +10877,22 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                     self.assertIs(submission.response_outcome(current), list_page.UnparkOutcome.CLEARED)
                     self.assertEqual((current["waiting_for_answer"], current["parked"]), ("true", "false"))
 
+                before = list_page.saved_action_state(MORTY.id, item.id, status=status)
                 with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
                       redirect_stdout(io.StringIO())):
                     self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1",
                                                     "--text", "The gate passed."]), 0)
                 answered = list_page.saved_action_state(MORTY.id, item.id, status=status)
                 self.assertEqual(answered["waiting_for_answer"], "false")
-                self.assertEqual(answered["unread"], "true")
+                self.assertEqual(answered["unread"], before["unread"])
+                self.assertEqual(answered.get("unread_answer"), "false")
                 self.assertEqual(answered["parked"], "false" if unpark else "true")
                 if not unpark:
-                    current = the_list.load(MORTY.id, item.id)
+                    current, = (row for row in the_list.records(MORTY.id)
+                                if the_list.inline_answer_parent(row) == investigation.ListDestination(MORTY.id, item.number))
                     _, read = list_page.save_action(root, urlencode(self.fields(current, "read")), include_detail=True)
                     assert read is not None
-                    self.assertEqual((read.get("unread_answer"), read["parked"]), ("false", "true"))
+                    self.assertEqual((read.get("unread_answer"), read["item_state"]), ("false", "Closed"))
                     self.assertEqual(the_list.load(MORTY.id, item.id).parked_until, until)
 
     def test_another_question_does_not_show_the_first_delivery_failure(self) -> None:
@@ -11485,6 +11540,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
 
     def test_mixed_question_results_keep_counts_and_unread_in_agreement(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("The item with four questions")
@@ -12275,6 +12331,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_refresh_keeps_a_linked_delivered_item_after_its_answer(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         source = self.add("Follow the delivered item", number=1)
         target = self.add("Check the delivered item", the_list.ItemState.DELIVERED, number=2)
@@ -13387,6 +13444,7 @@ window.fetch=async(_url,options)=>{
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_open_needs_me_answer_stays_unread_after_refresh(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         root = self.root / "reviews"
         item = self.add("Check the result")
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
@@ -13538,6 +13596,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_ask_saves_and_shows_the_newer_update_and_answer(self) -> None:
+        _ = self.enterContext(patch.object(answer_sources, "_file_inline_answer"))
         item = self.add("Check the current result")
         _ = self.add("Check the other unread result", owner=OTHER.id)
         root = self.root / "reviews"
@@ -13716,7 +13775,8 @@ const change=async path=>{
                         self.json_response(500, {})
                         return
                     logged_at = next(entry.time for entry in the_list.load(MORTY.id, item.id).log
-                                     if entry.what == the_list.QuestionAnswered(question_id))
+                                     if isinstance(entry.what, the_list.QuestionAnswered)
+                                     and entry.what.question_id == question_id)
                     self.json_response(200, {"loggedAt": logged_at.isoformat()})
                 elif self.path == '/results':
                     results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))

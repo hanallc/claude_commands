@@ -1951,14 +1951,17 @@ class AnswerSourceTests(unittest.TestCase):
         with (patch.object(staff, "caller_identity", return_value=KEEPER.id),
               patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "Plan A works."]), 0)
-        answered = the_list.load(KEEPER.id, item.id)
+        parent, answered = the_list.records(KEEPER.id)
+        self.assertIs(parent.state, the_list.ItemState.WORKING)
+        self.assertFalse(the_list.unread_answer_ids(parent))
         self.assertIs(answered.state, the_list.ItemState.ANSWERED)
-        self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
+        key = the_list.inline_answer_key(KEEPER.id, item.id, "Q1")
+        self.assertEqual(the_list.unread_answer_ids(answered), {the_list.ReturnedAnswerId(key, "Q1")})
         page = list_page.render(self.review, include_counts=False, query="show=answers")
-        self.assertIn(b'data-question-read', page)
+        self.assertIn(b'data-inline-answer', page)
         self.assertIn(b'value="read">Mark read</button>', page)
-        read = the_list.mark_read(KEEPER.id, item.id, source=the_list.PAGE_SOURCE)
-        self.assertIs(read.state, the_list.ItemState.WORKING)
+        read = the_list.mark_read(KEEPER.id, answered.id, source=the_list.PAGE_SOURCE)
+        self.assertIs(read.state, the_list.ItemState.CLOSED)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
 
     def test_filed_reply_round_trips_its_verified_origins(self) -> None:
