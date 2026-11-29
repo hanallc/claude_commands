@@ -465,6 +465,8 @@ class MergeGateFixture(unittest.TestCase):
         if folders not in self.fixture_seeds:
             self.fixture_root.mkdir()
             self.build_fixture(self.fixture_root)
+            # The seed keeps the bytecode of the checkout, so the gate under test compiles only a changed source.
+            gate.compile_bytecode(self.checkout)
             snapshot = self.fixture_snapshot / str(len(self.fixture_seeds))
             _ = shutil.copytree(self.fixture_root, snapshot)
             seal_runtime(snapshot)
