@@ -193,13 +193,37 @@ The title of `quota.codex_workers_moved` names the exhausted account and the acc
 If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
-Without room, or after a failed move, that pass routes Codex assignments to Claude.
+Without room, or after a failed move, the pass routes Codex assignments to Claude.
+The pass checks every Codex account at weekly zero with credits off.
+The quota pass takes the workers move run lock without waiting.
+It skips the stop if the move holds the lock.
+It holds the lock until the stop completes.
+After it takes the state lock, the pass checks the current time, account, credits setting, and saved weekly reading.
+On Linux, the quota pass compares the device and inode of the account home with those of `CODEX_HOME` in the process root.
+If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
+The process must run Codex or descend from a Codex process on that account.
+The quota pass pins each match and checks its lifetime, owner, home, and command before SIGSTOP.
+It waits for all threads to stop and checks the match again before SIGKILL.
+If the last check fails, it sends SIGCONT and reports the failure.
+It skips Claude processes and processes from other users.
+Each eligible quota pass retries the stop.
+It reports each signal and each process read, signal, or exit check failure.
+One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
+Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
+It retains each available worker lock from capture through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
+Each worker's cleanup can start once its recorded processes have exited.
+The cleanup verifies each worker's account, session, and open pass under the worker lock.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
+The cleanup records its own completion. The quota pass retries cleanup until it completes.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.
 The notice `quota.codex_workers_stay` is one line: `<account> is empty; we're in self-actualize mode; worker work moves to <units>`.
 `<units>` is the Claude account of the units group in the role map.
 When the role map cannot be read or has no units account, the line says `the units account`.
-With credits off and a workers entry queued, the line is `<account> is empty; workers wait for their queued move`.
+With credits off and a workers entry queued, the stop also applies at weekly zero.
+A queued entry can leave a worker running and spending credits before the move.
+The entry stays queued and the line is `<account> is empty; workers wait for their queued move`.
 A failed switch to Claude can send `quota.codex_refused`.
 The picker must find no Codex account that can take work before the sender attempts this push.
 The existing Claude hold and retry rules still apply.
@@ -225,7 +249,8 @@ No-worker mode starts only when the workers account is exhausted and `accounts.p
 Unknown capacity cannot confirm exhaustion.
 At weekly zero with credits off, a failed move counts as no room, so it can start the mode.
 On the refusal path, a failed move alone does not start the mode.
-Starting the mode sends the no-capacity notice and stops the Codex workers once.
+Starting the mode sends the no-capacity notice.
+The weekly-zero path starts its account stop before the notice. Other paths start the worker stop with the notice.
 Capacity recovery ends the mode without a timer or delay.
 An off-to-on change is recorded in the episode, so a later on-to-off change acts again.
 

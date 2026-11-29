@@ -4795,6 +4795,19 @@ class BranchOwnerLocationTests(StaffTestCase):
         self.assertEqual(owners[fixture.worktree.name].production, fixture.doc)
         self.assertNotIn("director", owners)
 
+    def test_checkpoint_producer_uses_a_translated_worktree_path(self) -> None:
+        from scripts.worktree import worktree_records
+
+        fixture = self.separated_unit_folders()
+        old = fixture.worktree.with_name("former")
+        commit = "a" * 40
+        event = {"checkpoint_commit": commit, "working_dir": str(old), "unit": fixture.unit.name}
+        record = staff.snapshot()
+        with (mock.patch.object(change_review, "load_events", return_value=([event], 0)),
+              mock.patch.object(worktree_records, "resolve_saved_path", return_value=fixture.worktree) as resolve):
+            self.assertEqual(change_review.checkpoint_producers(record), {commit: (fixture.unit.id, fixture.unit.name)})
+        resolve.assert_called_once_with(old)
+
 
 if __name__ == "__main__":
     _ = unittest.main()
