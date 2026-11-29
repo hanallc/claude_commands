@@ -841,6 +841,7 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+MARK_READ_CLOSES_ANSWER = "Mark read closes this answer."
 
 
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
@@ -849,6 +850,12 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN) -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
     if question and entry.item.state is the_list.ItemState.ANSWERED:
+        if the_list.inline_answer_parent(entry.item) is not None:
+            return ('<form method="post" data-feedback-form data-inline-answer>' + signed_form_fields(entry, secret)
+                    + '<input type="hidden" name="until" value=""><input type="hidden" name="words" value="">'
+                    + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
+                    + f'<button aria-description="{MARK_READ_CLOSES_ANSWER}" name="action" value="read">'
+                    + 'Mark read</button></div></form>')
         owner = entry.item.owner
         receiver = html.escape(owner_name(members, owner), quote=True)
         field = "words-" + entry.key.replace("/", "-")
@@ -1344,10 +1351,15 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         and (not question or value and value is not the_list.EtaStatus.NOT_ASKED))
     report = review_page.list_report_details(item.report) if isinstance(item.report, the_list.ListReport) else ''
     links = item_links_html(entry, log, progress.next_step)
+    parent = the_list.inline_answer_parent(item)
+    parent_link = ('<p><a class="list-top-link" data-list-linked-card aria-haspopup="dialog" '
+                   + f'href="{html.escape(item_link(parent.keeper, parent.number) + "&reveal=1")}">'
+                   + f'Open parent item #{parent.number}</a></p>'
+                   if parent is not None else '')
     exchanges = filed_exchange_sections(item, today, names, unread_answers)
     question_first = item.state is the_list.ItemState.WAITING_FOR_NATE and item.question_kind is the_list.QuestionItemKind.TO_NATE
     return ('<div class="list-panel"><div>' + report + asks + (exchanges if question_first else '')
-            + '<div class="list-item-fields">' + fields + '</div>' + linked_items + links
+            + '<div class="list-item-fields">' + fields + '</div>' + parent_link + linked_items + links
             + ('' if question_first else exchanges)
             + '<div data-list-item-content>' + sections + '</div>'
             + '</div>' + record_table.log_panel(log_id, log.markup) + '</div>')
@@ -2656,9 +2668,16 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: the_list.Pag
 
 
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver) -> None:
-    """Retry pending notices and unconfirmed words at server start."""
+    """Recover inline answers, pending notices, and unconfirmed words at server start."""
+    from scripts.review_links import answer_sources
+
     status = change_page.DeliveryStatus(ledger)
-    for entry in records(include_closed=True):
+    entries = records(include_closed=True)
+    try:
+        answer_sources.recover_inline_answers(the_list.ScannedListRow(entry.keeper, entry.item) for entry in entries)
+    except (OSError, ValueError) as error:
+        print(f"List answer recovery: {error}", file=sys.stderr)
+    for entry in entries:
         for feedback in the_list.feedback_requests(entry.item).values():
             try:
                 if isinstance(feedback.priority, the_list.PriorityWordsRequest) and feedback.priority.save is the_list.PriorityWordsSave.PREPARED:
@@ -2883,6 +2902,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
+    targets.update(the_list.destination_key(parent) for entry in items
+                   if (parent := the_list.inline_answer_parent(entry.item)) is not None)
     linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     if status == "standalone":
@@ -3768,6 +3789,7 @@ const searchFields=Object.entries(''' + json.dumps(SEARCH_FIELDS) + r''').map(([
 const deliveryParking=''' + json.dumps(the_list.ParkUntilDelivered.DELIVERED) + r''';
 const questionFromNate=''' + json.dumps(the_list.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
+const markReadClosesAnswer=''' + json.dumps(MARK_READ_CLOSES_ANSWER) + r''';
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
@@ -4044,7 +4066,7 @@ function syncUnread(item,form,unread,unreadSort){
  if(canRead){
   const button=read ?? document.createElement('button');
   if(item.dataset.questionItem===questionFromNate && item.dataset.state==='Answered')
-   button.setAttribute('aria-description',markReadCloses);
+   button.setAttribute('aria-description',form.hasAttribute('data-inline-answer') ? markReadClosesAnswer : markReadCloses);
   else button.removeAttribute('aria-description');
   if(read) return;
   button.name='action';button.value='read';button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);

@@ -2648,6 +2648,12 @@ The Studio shows **New answer** under **Answers** while the reply mark remains.
 An ordinary item uses **Needs me**.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
+A verified inline reply to Nate gets a separate answer item with its own log.
+The reservation uses the parent item key and question ID. A retry keeps the same answer item.
+Studio startup files unread inline replies that have no confirmed answer item.
+The answer item links to the parent. Use the parent to ask another question.
+The Answers chip counts the answer item until Mark read closes it.
+Mark read on the answer item leaves the parent state and unread updates in place.
 A retry uses the recorded destination and pending exchanges.
 A repeated Proposal or Efficiency reply can finish filing after the reply saves.
 A retry keeps the saved answer entry and its read state.

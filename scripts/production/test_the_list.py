@@ -35,7 +35,7 @@ from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
-from scripts.review_links import change_page, list_page, new_item_dialog, question_record, review_items, review_submissions
+from scripts.review_links import answer_sources, change_page, list_page, new_item_dialog, question_record, review_items, review_submissions
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -3734,6 +3734,78 @@ the_list.fire_scheduled(timedelta(minutes=2))
         send.assert_not_called()
         self.assertEqual(the_list.load(MORTY.id, item.id).questions, (question,))
 
+    def answer_inline(self, item: the_list.ListItem, question_id: str) -> None:
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        request = the_list.PageRequest(f"ask-{question_id}", "question", f"Which check passed for {question_id}?")
+        delivery = the_list.ask_question(MORTY.id, item.id, request, status)
+        assert isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        self.assertEqual(self.command("answer", item.id, "--question", question_id, "--text", f"Check {question_id} passed."),
+                         (0, f"answered {item.id} {question_id}\n", ""))
+
+    def test_inline_answer_files_a_separate_item(self) -> None:
+        parent = self.add(changes={"state": the_list.ItemState.WORKING})
+        self.answer_inline(parent, "Q1")
+        saved, answer = the_list.scan_list_records()
+        self.assertEqual(saved.item.state, the_list.ItemState.WORKING)
+        self.assertEqual(the_list.inline_answer_parent(answer.item), saved.destination)
+        self.assertEqual(answer.item.state, the_list.ItemState.ANSWERED)
+        exchange, = answer.item.filed_exchanges
+        key = the_list.inline_answer_key(saved.keeper, saved.item.id, "Q1")
+        self.assertEqual(exchange.source_key, key)
+        self.assertEqual(exchange.binding, list_exchange.ExchangeBinding(
+            list_exchange.QuestionRecord("Q1"), list_exchange.ReplyWithoutEvent.NATIVE_RECORD))
+        identity = the_list.ReturnedAnswerId(key, "Q1")
+        self.assertEqual(the_list.unread_answer_ids(answer.item), {identity})
+        stored_answer = saved.item.questions[0].answer
+        assert stored_answer is not None
+        answered_at = datetime.fromisoformat(stored_answer.answered_at)
+        self.assertIn(the_list.ItemChange(answered_at, the_list.ReturnedAnswer(identity, "Check Q1 passed."), MORTY.id),
+                      answer.item.log)
+        self.assertEqual(the_list.confirmed_exchanges(key, answer.destination, (exchange,)), {exchange})
+
+    def test_repeat_inline_answer_filing_keeps_the_item_read(self) -> None:
+        parent = self.add(changes={"state": the_list.ItemState.WORKING})
+        self.answer_inline(parent, "Q1")
+        saved, answer = the_list.scan_list_records()
+        read = the_list.mark_read(answer.keeper, answer.item.id, source=the_list.PAGE_SOURCE)
+        answer_sources.file_saved_list(saved.keeper, saved.item, "Q1")
+        self.assertEqual(the_list.scan_list_records(), (saved, replace(answer, item=read)))
+        self.assertEqual(read.state, the_list.ItemState.CLOSED)
+        self.assertFalse(the_list.unread_answer_ids(read))
+
+    def test_startup_recovers_only_unread_inline_answers(self) -> None:
+        parent = self.add(changes={"state": the_list.ItemState.WORKING})
+        with patch.object(answer_sources, "file_saved_list"):
+            self.answer_inline(parent, "Q1")
+            _ = the_list.mark_read(MORTY.id, parent.id, source=the_list.PAGE_SOURCE)
+            self.answer_inline(parent, "Q2")
+        saved, = the_list.scan_list_records()
+        list_page.recover_pending(self.root / "reviews")
+        unchanged, answer = the_list.scan_list_records()
+        self.assertEqual(saved, unchanged)
+        self.assertEqual(the_list.inline_answer_parent(answer.item), saved.destination)
+        exchange, = answer.item.filed_exchanges
+        self.assertEqual(exchange.exchange_id, "Q2")
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            source.reservation.with_suffix(".saved").unlink()
+        list_page.recover_pending(self.root / "reviews")
+        self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, answer.destination, (exchange,)), {exchange})
+        list_page.recover_pending(self.root / "reviews")
+        self.assertEqual(the_list.scan_list_records(), (unchanged, answer))
+
+    def test_two_inline_answers_on_one_parent_have_separate_items(self) -> None:
+        parent = self.add(changes={"state": the_list.ItemState.WORKING})
+        self.answer_inline(parent, "Q1")
+        self.answer_inline(parent, "Q2")
+        saved, first, second = the_list.scan_list_records()
+        self.assertEqual(the_list.inline_answer_parent(first.item), saved.destination)
+        self.assertEqual(the_list.inline_answer_parent(second.item), saved.destination)
+        self.assertEqual([row.item.filed_exchanges[0].exchange_id for row in (first, second)], ["Q1", "Q2"])
+        _ = the_list.mark_read(first.keeper, first.item.id, source=the_list.PAGE_SOURCE)
+        self.assertEqual(the_list.load(second.keeper, second.item.id), second.item)
+        self.assertEqual(the_list.load(saved.keeper, saved.item.id), saved.item)
+
     def test_answer_marks_a_legacy_closed_item_unread_until_mark_read(self) -> None:
         item = self.add()
         self.close_with_legacy_question(item)
@@ -3750,6 +3822,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(the_list.unread_update(saved), the_list.UnreadUpdate)
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         self.assertIn(f'unread_since: {json.dumps(answered_at.isoformat())}\n', path.read_text())
+        page = list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode()
+        self.assertRegex(page, r'<tbody data-list-item[^>]*data-number="1"[^>]*data-state="Closed"[^>]* hidden>')
+        self.assertIn('Open parent item #1</a>', page)
         with patch.object(the_list, "now", return_value=answered_at):
             _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         read = the_list.load(MORTY.id, item.id)

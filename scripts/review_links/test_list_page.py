@@ -4537,6 +4537,48 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                       the_list.ItemState.WORKING)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_inline_answer_has_its_own_answers_row(self) -> None:
+        parent = self.add("Check the new layout")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        request = the_list.PageRequest("ask-layout", "question", "Which width passed?")
+        delivery = the_list.ask_question(MORTY.id, parent.id, request, status)
+        assert isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": MORTY.id, "CODEX_THREAD_ID": ""}),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", parent.id, "--question", "Q1", "--text", "Use 800 pixels."]), 0)
+        saved = the_list.update(MORTY.id, parent.id, {"latest_status": "The second check is still running."}, source=MORTY.name)
+        page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode())
+        self.assertRegex(page, r'data-filter-value="answers"[^>]*data-filter-count="1"')
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const answers=document.querySelector('[data-filter-row="show"] [data-filter-value="answers"]');
+ check(answers.dataset.filterCount==='1','Answers counts the separate answer.');
+ answers.click();await paint();
+ check(row(1).hidden && !row(2).hidden,'Answers shows the answer and hides the parent.');
+ row(2).querySelector('.list-toggle').click();await paint();
+ const detail=recordDetails(row(2));
+ const parent=detail.querySelector('[data-list-linked-card]');
+ check(new URLSearchParams(parent.hash.slice(1)).get('item').endsWith('/L1'),'The answer links to its parent.');
+ check(detail.textContent.includes('Use 800 pixels.'),'The detail shows the answer.');
+ check(!detail.querySelector('[value="question"]'),'The answer leaves Ask on the parent.');
+ parent.click();
+ const opened=dialog.querySelector('[data-list-item]');
+ check(dialog.open && opened?.dataset.number==='1','The link opens the parent outside the Answers filter.');
+ check(opened && recordDetails(opened).querySelector('[value="question"]'),'The parent keeps its Ask button.');
+ close();
+ recordDetails(row(2)).querySelector('[value="read"]').click();
+ await until(()=>answers.dataset.filterCount==='0');
+ check(!row(2) || row(2).hidden,'Mark read removes the answer from Answers.');
+ check(row(1).dataset.state==='Working' && row(1).dataset.unread==='true','The parent keeps its state and unread update.');
+""")
+        self.assertEqual(the_list.load(MORTY.id, parent.id), saved)
+        self.assertEqual(the_list.load(MORTY.id, "L2").state, the_list.ItemState.CLOSED)
+        read_page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode())
+        self.assertRegex(read_page, r'data-filter-value="answers"[^>]*data-filter-count="0"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answers_chip_includes_a_parked_question_with_a_new_reply(self) -> None:
         key = "submission/question/parked-and-answered"
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",

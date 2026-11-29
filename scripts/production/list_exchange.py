@@ -16,6 +16,7 @@ class Source(StrEnum):
     STAFF_QUESTION = "staff-question"
     SCOPED_REPLY = "sent-question/scoped-reply"
     LIST = "list"
+    LIST_ANSWER = "list-answer"
     PICTURE = "picture"
 
 

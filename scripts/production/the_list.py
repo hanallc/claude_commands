@@ -902,10 +902,33 @@ class ListItem:
         return NoTimestamp.UNSET
 
 
+def inline_answer_key(keeper: staff.StaffId, identity: str, question_id: str) -> str:
+    return f"list-answer/{list_folder_identity(keeper).parent.name}/{identity}/{question_id}"
+
+
+def _inline_answer_source(key: str) -> re.Match[str] | None:
+    return re.fullmatch(r"list-answer/([^ /]+)/L([1-9][0-9]*)/(Q[1-9][0-9]*)", key)
+
+
+def inline_answer_parent(item: ListItem) -> investigation.ListDestination | None:
+    origin = item.native_question
+    if isinstance(origin, NativeQuestionItem) and (match := _inline_answer_source(origin.source_key)):
+        return investigation.ListDestination(staff.StaffId(match[1]), int(match[2]))
+    return None
+
+
 def native_question_kind(exchange: list_exchange.Exchange) -> QuestionItemKind | NoQuestionItem:
     if exchange.source is list_exchange.Source.STAFF_QUESTION and exchange.source_key.startswith("question/"):
         return QuestionItemKind.TO_NATE
     if exchange.source is list_exchange.Source.SCOPED_REPLY and exchange.source_key.startswith("submission/question/"):
+        return QuestionItemKind.FROM_NATE
+    if (exchange.source is list_exchange.Source.LIST_ANSWER and (match := _inline_answer_source(exchange.source_key))
+            and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+            and isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+            and isinstance(exchange.binding, list_exchange.ExchangeBinding)
+            and exchange.binding.question == list_exchange.QuestionRecord(match[3])
+            and exchange.binding.reply is list_exchange.ReplyWithoutEvent.NATIVE_RECORD
+            and exchange.exchange_id == match[3]):
         return QuestionItemKind.FROM_NATE
     return NoQuestionItem.ORDINARY
 
@@ -3141,7 +3164,8 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         current = previous.updated(exchange) if previous is not None else exchange
         saved[key] = current
         answer = current.answer
-        if (current.source in (list_exchange.Source.SCOPED_REPLY, list_exchange.Source.STAFF_QUESTION)
+        if (current.source in (list_exchange.Source.SCOPED_REPLY, list_exchange.Source.STAFF_QUESTION,
+                               list_exchange.Source.LIST_ANSWER)
                 and current.direction is list_exchange.Direction.ANSWER_TO_NATE
                 and isinstance(answer, list_exchange.ExchangeAnswer) and answer.read is list_exchange.AnswerRead.UNREAD
                 and isinstance(answer.time, datetime)
@@ -5810,9 +5834,9 @@ class _ListQuestionStore:
             except AtomicDurabilityUnconfirmed:
                 if load(self.keeper, item) != changed:
                     raise
-        file_exchange = cast(Callable[[staff.StaffId, ListItem], None],
+        file_exchange = cast(Callable[[staff.StaffId, ListItem, str], None],
                              import_module("scripts.review_links.answer_sources").file_saved_list)
-        file_exchange(self.keeper, changed)
+        file_exchange(self.keeper, changed, question_id)
 
 
 class ListQuestionRouting:
@@ -5891,6 +5915,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
     store = _store(keeper)
     with status.locked(), store.locked():
         item = load(keeper, identity)
+        if inline_answer_parent(item) is not None:
+            raise question_record.AnswerRefused("Ask on the parent item.")
         previous = _previous_page_request(item, request)
         if item.state == ItemState.CLOSED:
             if isinstance(previous, QuestionRequestReceipt):

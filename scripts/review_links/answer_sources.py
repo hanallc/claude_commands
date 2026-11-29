@@ -31,6 +31,9 @@ from scripts.review_links import (
 from scripts.review_links.review_events import ReviewLog
 
 
+_INVENTORY_SOURCES = tuple(source for source in Source if source is not Source.LIST_ANSWER)
+
+
 @dataclass(frozen=True)
 class LegacyListLink:
     """The link names a number without a unique List keeper."""
@@ -1810,7 +1813,7 @@ def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
 
 def _count(inventory: ExchangeInventory) -> Iterator[str]:
     rows = {the_list.destination_key(destination) for destination in inventory.list_items}
-    for source in Source:
+    for source in _INVENTORY_SOURCES:
         exchanges = [exchange for exchange in inventory.exchanges if exchange.source is source]
         records = {exchange.source_key: exchange.list_links for exchange in exchanges}
         linked = sum(bool(links) for links in records.values())
@@ -2160,10 +2163,63 @@ def file_saved_review(item: review_items.ReviewItem, members: staff.StaffSnapsho
                members, _review_source_key(item))
 
 
-def file_saved_list(keeper: staff.StaffId, item: the_list.ListItem) -> None:
+def _file_inline_answer(keeper: staff.StaffId, identity: str, question_id: str,
+                        members: staff.StaffSnapshot, zone: ZoneInfo, *, require_unread: bool) -> None:
+    key = the_list.inline_answer_key(keeper, identity, question_id)
+    try:
+        with the_list.lock_exchange_source(key) as source:
+            parent = the_list.load(keeper, identity)
+            if not any(isinstance(event.what, the_list.QuestionAnswered) and event.what.question_id == question_id
+                       for event in parent.log):
+                return
+            original = next((exchange for exchange in _list_exchanges(the_list.ScannedListRow(keeper, parent), members, zone)
+                             if exchange.exchange_id == question_id), None)
+            if (original is None or not isinstance(answer := original.answer, ExchangeAnswer)
+                    or not isinstance(answer.time, datetime)):
+                return
+            if require_unread and answer.read is not AnswerRead.UNREAD:
+                return
+            answer_item = replace(original, source=Source.LIST_ANSWER, source_key=key, list_links=(),
+                                  answer=replace(answer, read=AnswerRead.UNREAD))
+            title = review_submissions.submission_title(f"Answer to #{parent.number} {question_id}: {original.question}")
+            owner = keeper if isinstance(parent.owner, the_list.UnassignedOwner) else parent.owner
+            _ = the_list.file_exchanges(source, (answer_item,), title, linked=the_list.NextNumber.AVAILABLE,
+                                        owner=owner, members=members)
+    except (OSError, ValueError) as error:
+        print(f"List answer {key}: {error}", file=sys.stderr)
+
+
+def recover_inline_answers(entries: Iterable[the_list.ScannedListRow]) -> None:
+    """File unread inline answers that have no confirmed Studio item."""
+    rows = tuple(entries)
+    confirmed: set[str] = set()
+    for row in rows:
+        for exchange in the_list.question_item_exchanges(row.item):
+            if exchange.source is not Source.LIST_ANSWER:
+                continue
+            try:
+                if the_list.confirmed_exchanges(exchange.source_key, row.destination, (exchange,)):
+                    confirmed.add(exchange.source_key)
+            except (OSError, ValueError) as error:
+                print(f"List answer {exchange.source_key}: {error}", file=sys.stderr)
+    members, zone = staff.snapshot(), user_zone()
+    for row in rows:
+        if not row.item.questions:
+            continue
+        unread = the_list.unread_answer_ids(row.item)
+        for question in row.item.questions:
+            question_id = question.question_id
+            if (question_id in unread
+                    and the_list.inline_answer_key(row.keeper, row.item.id, question_id) not in confirmed):
+                _file_inline_answer(row.keeper, row.item.id, question_id, members, zone, require_unread=True)
+
+
+def file_saved_list(keeper: staff.StaffId, item: the_list.ListItem, question_id: str) -> None:
     with review_items.after_store_write(f"{keeper}/{item.id}"):
         members = staff.snapshot()
-        _file_live(partial(_reload_list, keeper, item.id, members, user_zone()), members, f"list/{keeper}/{item.id}")
+        zone = user_zone()
+        _file_inline_answer(keeper, item.id, question_id, members, zone, require_unread=False)
+        _file_live(partial(_reload_list, keeper, item.id, members, zone), members, f"list/{keeper}/{item.id}")
 
 
 def file_saved_picture(root: Path, identity: str) -> None:
@@ -2344,7 +2400,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
         unresolved_rows.append(migration)
     blocked_rows = {the_list.destination_key(migration.destination) for migration in unresolved_rows}
     blocked_keys = {origin.source_key for migration in unresolved_rows for origin in migration.row.candidate_origins}
-    for source in Source:
+    for source in _INVENTORY_SOURCES:
         plans: list[FilingPlan] = []
         for plan in _plans((exchange for exchange in inventory.exchanges if exchange.source is source), inventory.filed):
             key = plan.exchanges[0].source_key
