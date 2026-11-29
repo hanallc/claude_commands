@@ -288,17 +288,24 @@ class MirrorSetupTests(unittest.TestCase):
                 log_backup.publish(repository, mirror, 1000)
         self.assertEqual(events, ["prepare", "push"])
 
-    def test_a_stopped_hourly_run_alerts_and_fails(self) -> None:
-        def stopped(_arguments: list[str]) -> int:
+    def test_a_late_hourly_run_alerts_once_and_finishes(self) -> None:
+        finished: list[int] = []
+
+        def late(_arguments: list[str]) -> int:
             os.kill(os.getpid(), signal.SIGTERM)
-            raise AssertionError("SIGTERM did not stop the run")
+            os.kill(os.getpid(), signal.SIGTERM)
+            finished.append(status)
+            return status
 
         before = signal.getsignal(signal.SIGTERM)
-        with (patch.object(log_backup, "run", side_effect=stopped), patch.object(log_backup, "alert_failure") as alert,
-              redirect_stderr(io.StringIO())):
-            self.assertEqual(log_backup.main(["--hourly"]), 1)
-        alert.assert_called_once_with()
-        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        for status in (0, 1):
+            finished.clear()
+            with (self.subTest(status=status), patch.object(log_backup, "run", side_effect=late),
+                  patch.object(log_backup, "alert_failure") as alert, redirect_stderr(io.StringIO())):
+                self.assertEqual(log_backup.main(["--hourly"]), 1)
+                alert.assert_called_once_with()
+                self.assertEqual(finished, [status])
+                self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
     def test_the_failure_alert_follows_the_config_and_a_config_fault_keeps_the_failure(self) -> None:
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):

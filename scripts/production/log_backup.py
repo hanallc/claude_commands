@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from types import FrameType
-from typing import NoReturn
 from enum import Enum
 
 from scripts.agents import remote
@@ -358,29 +357,28 @@ def alert_failure() -> None:
         print(f"log_backup: the failure alert did not send: exit {result.returncode}", file=sys.stderr)
 
 
-class Stopped(Exception):
-    """The notifier stopped the hourly run at its time limit."""
-
-
-def _stop(_signal: int, _frame: FrameType | None) -> NoReturn:
-    raise Stopped
-
-
 def main(arguments: list[str]) -> int:
-    hourly = arguments == ["--hourly"]
-    previous = signal.signal(signal.SIGTERM, _stop) if hourly else signal.SIG_DFL
+    if arguments != ["--hourly"]:
+        return run(arguments)
+    late = False
+
+    def time_limit(_signal: int, _frame: FrameType | None) -> None:
+        # The notifier sends TERM at its time limit and waits. Alert now and let the run finish:
+        # a killed git or ssh step can leave a lock or a half-made checkout for the next run.
+        nonlocal late
+        if not late:
+            late = True
+            print("log_backup: the run passed the notifier time limit", file=sys.stderr, flush=True)
+            alert_failure()
+
+    previous = signal.signal(signal.SIGTERM, time_limit)
     try:
         failed = run(arguments)
-    except Stopped:
-        # subprocess.run ends its child when the exception passes through it.
-        print("log_backup: the notifier stopped the run at its time limit", file=sys.stderr)
-        failed = 1
     finally:
-        if hourly:
-            _ = signal.signal(signal.SIGTERM, previous)
-    if failed and hourly:
+        _ = signal.signal(signal.SIGTERM, previous)
+    if failed and not late:
         alert_failure()
-    return failed
+    return int(failed != 0 or late)
 
 
 def run(arguments: list[str]) -> int:
