@@ -49,13 +49,15 @@ Standalone named module tests use the same default targets as full gates.
 Direct gates can use natedev or `mac-linux`.
 The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
+The controller writes a gate record for a full-suite guest request in the `mac-linux` folder of Buildlog.
+The record includes module times and Mac load at the start and end.
 A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 A gate that does not request placement uses natedev.
 
-The AWS scaler is not registered yet. The current registry supplies natedev and mac-linux to Claude gates.
+The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-linux and natedev to Claude gates, in that order.
 The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
 If setup fails, the next guest placement request retries it. Other targets remain available.
 To register a scaler, include its name in `targets` and set `kind.<name>=scaler`.
@@ -198,7 +200,8 @@ Lint repairs run on natedev, including under `lint --mac`. The one exception is 
 | build | build | build |
 | final | check, nextest | check, test |
 
-Linux targets permit only kinds listed in their settings.
+Verify refuses plain Linux SSH offload.
+Hana check and clippy steps use the Hana control transport.
 Remote builds print `binary: <target>:<path>`.
 An unpinned final keeps the local clean-tree and compiler checks and can save a pass.
 A pinned final runs both steps on its target and keeps the clean-tree check.
@@ -547,7 +550,7 @@ Record lookup returns `Registered`, `NotRegistered` or `UnreadableRecord(reason)
 
 Holders create `.claude-busy` and use a shared flock for the whole run. Judges and dry runs do not create the mark. 
 The affected gate takes the shared lock after it accepts the prepared copy.
-The merge gate takes the shared lock before tests start.
+The integrate job takes the shared lock before tests start.
 The tmp sweep takes an exclusive lock on existing busy marks without waiting before it lists a copy.
 The floor sweep also checks existing busy marks before it lists build output.
 Scratch end records task completion and keeps the folders.
@@ -800,7 +803,7 @@ Remote launch signals use `find_mac_runner_pid` and the rules in [Mac step offlo
 
 ## Cargo token ownership and wait holders
 
-`config/direct.conf` supplies `VERIFY_TOKEN_HOLD_SECONDS` and `VERIFY_TOKEN_RENEW_SECONDS`.
+`config/direct.conf` supplies `verify_token_hold_seconds` and `verify_token_renew_seconds`.
 The shipped values are 3600 and 60 seconds.
 The renewal interval cannot exceed one third of the lease.
 `start_token_renewer` and `stop_token_renewer` maintain one renewer while a step command runs.

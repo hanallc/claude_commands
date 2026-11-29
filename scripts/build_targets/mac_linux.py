@@ -32,22 +32,33 @@ import stat
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 from threading import Thread
-from time import monotonic, sleep, time
+from time import monotonic, sleep, time, time_ns
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, final
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from scripts.aws_target import gate_box, ledger
 from scripts.build_queue import execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
+from scripts.build_targets.gate_targets import (
+    SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
+)
+from scripts.buildlog import machine_facts, store
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start
 from scripts.mac_test import claim_state, eligibility
+from scripts.mac_test.claim_state import (
+    FULL_BUNDLE_RETRY_SUFFIX as FULL_BUNDLE_RETRY_SUFFIX,
+    PLACED_GUEST_ATTEMPT_PREFIX,
+    placed_guest_attempt as _placed_guest_attempt,
+)
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import (
     AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection,
 )
+from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
 
 if TYPE_CHECKING:
@@ -61,7 +72,6 @@ GUEST_CLAIM_TARGET = eligibility.MAC_LINUX_CLAIM_TARGET
 ORIGIN_MAIN = 'refs/remotes/origin/main'
 RUNNER_PATH = 'scripts/build_targets/mac_linux.py'
 BOOTSTRAP_DIR = '.git/mac-linux'
-SSH_CONNECT_TIMEOUT_SECONDS = 8
 CONNECT_ATTEMPTS = 3
 # Give the guest port forward time to accept a new connection.
 CONNECT_RETRY_SECONDS = 1
@@ -71,7 +81,13 @@ INNER_CONNECT_STATUS = 254
 GUEST_ACCEPTED = 'mac-linux command accepted'
 INNER_CONNECT_ERROR = re.compile(
     r'ssh: connect to host [^\s]+ port [0-9]+: Connection (?:reset by peer|refused)\r?\n?')
-SSH_OPTIONS = ('-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no')
+SSH_CONNECT_ERROR = re.compile(
+    r'^ssh: (?:connect to host \S+ port [0-9]+: |Could not resolve hostname )'
+    + r'|^(?:Connection timed out during banner exchange'
+    + r'|(?:banner exchange: Connection to \S+ port [0-9]+: |kex_exchange_identification: (?:(?:read|write): )?)'
+    + r'(?:Broken pipe|Operation timed out|Connection (?:closed by remote host|reset by peer|timed out)))\r?$',
+    re.MULTILINE,
+)
 # Allow time for setup, cleanup, and result transfer.
 TRANSFER_ALLOWANCE_SECONDS = 120
 GUEST_REF_TIMEOUT_SECONDS = 30
@@ -86,9 +102,6 @@ RUN_LOCK_FD = 9
 # number comes after it.
 RUN_COPY = '--run-copy'
 ARM_RECORD_PREFIX = 'mac-linux-armed'
-# The guest keeps placed arm and refusal records after the armed deadline.
-PLACED_GUEST_ATTEMPT_PREFIX = 'gate-'
-FULL_BUNDLE_RETRY_SUFFIX = '-full'
 # The guest prints this line, with the attempt, before it starts the argv of a command request.
 RUN_START = 'mac-linux run start'
 GUEST_PROGRESS = 'mac-linux progress '
@@ -246,7 +259,20 @@ def mac_linux_reservation(repo: Path, work: SuiteMode | StepJob,
     """Take the Mac repository claim for the guest route."""
     from scripts.build_queue import mac_run
 
-    return mac_run.held(repo, GUEST_CLAIM_TARGET, work, gate_job)
+    return mac_run.held(repo, GUEST_CLAIM_TARGET, work, gate_job, keep_claim_on_error=_retain_guest_claim)
+
+
+def _retain_guest_claim(error: BaseException) -> bool:
+    return isinstance(error, (GuestOutage, GuestEndSaveFailed))
+
+
+def save_lost_guest_fence(claim: claim_state.ClaimIdentity, record_guest_end: claim_state.GuestEndRecordWrite) -> bool:
+    """Protect the exact claim until the guest end record is durable."""
+    pid = os.getpid()
+    start = process_start.process_start(pid)
+    return isinstance(start, process_start.Started) and claim_state.save_lost_mac_fence(
+        claim_state.state_paths(GUEST_CLAIM_TARGET), claim, claim_state.ClaimProcessOwner(pid, start.start),
+        record_guest_end=record_guest_end)
 
 
 def consume_launch_permission(launch: GuestLaunchRecovery,
@@ -257,7 +283,6 @@ def consume_launch_permission(launch: GuestLaunchRecovery,
     If the reply is lost, the gate stops before it sends the arm command.
     """
     from scripts.build_queue import admission_client, admission_protocol as wire, placement
-    from scripts.buildlog import store
 
     gate_holder, = launch.holders
     destination = assignment.destination
@@ -274,7 +299,36 @@ def consume_launch_permission(launch: GuestLaunchRecovery,
         if isinstance(permission.permission, placement.PermissionConsumed):
             raise GuestPermissionUnknown(reason, reference)
         raise GuestTookNoRun(reason)
-    return reference
+    return permission.claim
+
+
+class MacLoadReading(TypedDict):
+    state: Literal['read']
+    load: float
+    cpus: int
+    written: float
+
+
+class MacLoadAbsent(TypedDict):
+    state: Literal['absent']
+    reason: str
+
+
+@dataclass(frozen=True)
+class GuestGateSample:
+    at: float
+    mac_load: MacLoadReading | MacLoadAbsent
+
+
+@dataclass(frozen=True)
+class GuestGateSamples:
+    start: GuestGateSample
+    end: GuestGateSample
+
+
+@dataclass(frozen=True)
+class GuestGateSamplesUnavailable:
+    """The controller did not observe both ends of the guest stream."""
 
 
 @dataclass
@@ -288,10 +342,12 @@ class GuestGateDispatch:
     arm_requested: bool = False
     start_folder_payload: bytes = b''
     folder_start_reports: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
+    samples: GuestGateSamples | GuestGateSamplesUnavailable = GuestGateSamplesUnavailable()
+    end_unproven: GuestEndUnproven | None = None
 
 
 class GuestRunRequest(TypedDict):
-    """The fields of each guest request: the attempt, the commit to copy and the unit that owns the copy."""
+    """Each guest request names the attempt, the source commit, and the copy owner."""
     attempt: str
     commit: str
     tree: str
@@ -586,6 +642,7 @@ def inner_connect_failure[Output: (bytes, str)](
 
 def retry_guest_connect[Output: (bytes, str)](
     run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *, bundle_stream: bool = False,
+    on_refusal: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[Output]:
     """Retry only when the inner SSH client could not connect."""
     diagnostic = ''
@@ -596,21 +653,58 @@ def retry_guest_connect[Output: (bytes, str)](
         diagnostic = inner_connect_failure(reply, bundle_stream=bundle_stream)
         if not diagnostic:
             return reply
+        if on_refusal is not None:
+            on_refusal()
         if attempts == CONNECT_ATTEMPTS or deadline - monotonic() <= CONNECT_RETRY_SECONDS:
             break
         sleep(CONNECT_RETRY_SECONDS)
     if not attempts:
         raise GuestConnectAttemptsFailed('the guest connect deadline expired before SSH')
     suffix = 'attempt' if attempts == 1 else 'attempts'
-    raise GuestConnectAttemptsFailed(f'{diagnostic} after {attempts} connect {suffix}')
+    raise GuestConnectionFailed(f'{diagnostic} after {attempts} connect {suffix}')
 
 
 def run_guest_ssh(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+    environment = guest_ssh_environment()
+    environment['LC_ALL'] = 'C'
     return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
-                          timeout=timeout, check=False, env=guest_ssh_environment())
+                          timeout=timeout, check=False, env=environment)
 
 
-def read_guest_main(settings: GuestSettings) -> GuestMain | EmptyGuestMain:
+def ssh_could_not_connect(reply: subprocess.CompletedProcess[str]) -> bool:
+    return (reply.returncode == 255 and not reply.stdout
+            and SSH_CONNECT_ERROR.search(reply.stderr) is not None)
+
+
+def record_guest_probe_failure(error: BaseException) -> None:
+    from scripts.mac_test import offload
+
+    try:
+        delay = conf.read('mac_test').number('unreachable_backoff_s')
+        offload.write_backoff(time() + delay, TARGET, strict=True)
+    except (conf.Unusable, OSError) as backoff_error:
+        error.add_note(f'Cannot record the {TARGET} backoff: {backoff_error}')
+
+
+@contextmanager
+def guest_probe() -> Generator[None]:
+    """Use the same backoff for placement and background recovery."""
+    from scripts.mac_test import offload
+
+    started_ns = time_ns()
+    if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
+        raise GuestUnavailable('guest unreachable during retry backoff')
+    try:
+        yield
+    except GuestConnectionFailed as error:
+        record_guest_probe_failure(error)
+        raise
+    else:
+        with suppress(OSError):
+            offload.record_reachable(TARGET, probe_started_ns=started_ns)
+
+
+def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
@@ -620,16 +714,19 @@ if [ -f "$checkout/.git/HEAD" ]; then
     git -C "$checkout" rev-parse --verify --quiet refs/heads/main || test "$?" -eq 1
 fi'''
     command = settings.command(shell)
-    reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
-                                monotonic() + settings.unreachable_wait_seconds)
-    if reply.returncode:
-        raise GuestUnavailable(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
-    commit = reply.stdout.strip()
-    if not commit:
-        return EmptyGuestMain()
-    if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit) is None:
-        raise GuestUnavailable('the guest main probe returned an invalid commit ID')
-    return GuestMain(commit)
+    deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
+    with guest_probe():
+        reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
+                                    deadline)
+        if reply.returncode:
+            failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
+            raise failure(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
+        commit = reply.stdout.strip()
+        if not commit:
+            return EmptyGuestMain()
+        if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit) is None:
+            raise GuestUnavailable('the guest main probe returned an invalid commit ID')
+        return GuestMain(commit)
 
 
 class ArmedGuestAttemptRecord(TypedDict):
@@ -677,7 +774,11 @@ class GuestPermissionUnknown(GuestTookNoRun):
 
 
 class GuestConnectAttemptsFailed(GuestTookNoRun):
-    """The inner SSH connection failed before the guest received a command."""
+    """The command did not connect before its deadline."""
+
+
+class GuestConnectionFailed(GuestConnectAttemptsFailed):
+    """An SSH client could not connect to one of the hosts."""
 
 
 @dataclass(frozen=True)
@@ -699,6 +800,28 @@ class GuestEndUnproven(GuestUnavailable):
         super().__init__(message)
         self.armed: ArmedGuestAttempt = armed
         self.retry_before_settlement: bool = retry_before_settlement
+
+
+class GuestLossCandidate(GuestEndUnproven):
+    """The guest missed the outage deadline and its fence still needs a save."""
+
+    def __init__(self, message: str, armed: ArmedGuestAttempt, outage_since: float) -> None:
+        super().__init__(message, armed)
+        self.outage_since: float = outage_since
+
+
+class GuestOutage(GuestEndUnproven):
+    """The guest missed the outage deadline and the route saved its fence."""
+
+    def __init__(self, message: str, armed: ArmedGuestAttempt, outage_since: float,
+                 saved_claim: claim_state.ClaimIdentity) -> None:
+        super().__init__(message, armed)
+        self.outage_since: float = outage_since
+        self.saved_claim: claim_state.ClaimIdentity = saved_claim
+
+
+class GuestEndSaveFailed(GuestEndUnproven):
+    """The route could not save the state of an unproven guest end."""
 
 
 GUEST_ARM_RECORDS = '''\
@@ -1077,7 +1200,24 @@ class GuestEndPending:
 
 
 @dataclass(frozen=True)
-class GuestEndConnectPending(GuestEndPending):
+class GuestEndAnsweredPending(GuestEndPending):
+    """The cleanup command answered without end proof."""
+
+
+@dataclass(frozen=True)
+class GuestEndLocalFailure(GuestEndPending):
+    """A local error stopped the end proof request."""
+
+
+@dataclass(frozen=True)
+class GuestEndTransportPending(GuestEndPending):
+    """An SSH client reported a transport failure during cleanup."""
+
+    keepalive_expired: bool = False
+
+
+@dataclass(frozen=True)
+class GuestEndConnectPending(GuestEndTransportPending):
     """The inner SSH client could not connect for this proof request."""
 
 
@@ -1086,11 +1226,21 @@ class GuestNotStartedProven:
     """The guest received no arm command or recorded a refusal before it armed."""
 
 
+def run_guest_end_probe(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+    with guest_probe():
+        reply = run_guest_ssh(command, timeout)
+        if ssh_could_not_connect(reply) or inner_connect_failure(reply):
+            raise GuestConnectionFailed(reply.stderr.strip())
+        if reply.returncode == 255:
+            raise GuestUnavailable(reply.stderr.strip() or 'cleanup SSH exited 255')
+        return reply
+
+
 def recover_guest_launch(settings: GuestSettings, attempt: str) -> GuestEndProven | GuestNotStartedProven | GuestEndPending:
     command = guest_arm_command(settings, attempt, 'recover')
     try:
-        reply = run_guest_ssh(command, GUEST_CLEANUP_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as error:
+        reply = run_guest_end_probe(command, GUEST_CLEANUP_TIMEOUT_SECONDS)
+    except (GuestUnavailable, OSError, subprocess.TimeoutExpired) as error:
         return GuestEndPending(str(error) or type(error).__name__)
     if reply.returncode == 0 and reply.stdout == 'not started\n':
         return GuestNotStartedProven()
@@ -1101,6 +1251,12 @@ def recover_guest_launch(settings: GuestSettings, attempt: str) -> GuestEndProve
 
 def prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt, *,
                     proof_deadline: float = math.inf) -> GuestEndProven | GuestEndPending:
+    return _prove_guest_end(settings, armed, run_guest_ssh, proof_deadline=proof_deadline)
+
+
+def _prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt,
+                     run: Callable[[tuple[str, ...], float], subprocess.CompletedProcess[str]], *,
+                     proof_deadline: float = math.inf) -> GuestEndProven | GuestEndPending:
     if settings.guest_user != armed.guest_user:
         # The run lock lives in the armed account's checkout; another account cannot prove its end.
         return GuestEndPending(f'The guest account changed from {armed.guest_user} to {settings.guest_user}.')
@@ -1109,16 +1265,29 @@ def prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt, *,
         now = monotonic()
         if now >= proof_deadline:
             return GuestEndPending('The proof deadline expired before cleanup SSH.')
-        reply = run_guest_ssh(command, min(GUEST_CLEANUP_TIMEOUT_SECONDS, settings.unreachable_wait_seconds,
-                                           proof_deadline - now))
-    except (OSError, subprocess.TimeoutExpired) as error:
+        reply = run(command, min(GUEST_CLEANUP_TIMEOUT_SECONDS, settings.unreachable_wait_seconds, proof_deadline - now))
+    except OSError as error:
+        return GuestEndLocalFailure(str(error) or type(error).__name__)
+    except subprocess.TimeoutExpired as error:
+        diagnostics = error.stderr.decode(errors='replace') if isinstance(error.stderr, bytes) else error.stderr
+        if isinstance(diagnostics, str) and any(map(eligibility.ssh_local_error, diagnostics.splitlines())):
+            return GuestEndLocalFailure(diagnostics.strip())
         return GuestEndPending(str(error) or type(error).__name__)
-    if diagnostic := inner_connect_failure(reply):
-        return GuestEndConnectPending(diagnostic)
+    except GuestUnavailable as error:
+        return GuestEndPending(str(error) or type(error).__name__)
     if reply.returncode == 0 and reply.stdout.strip() == 'ended':
         return GuestEndProven()
     reason = reply.stderr.strip() or f'cleanup SSH exited {reply.returncode}'
-    return GuestEndPending(reason)
+    diagnostics = reply.stderr.splitlines()
+    if reply.returncode and any(map(eligibility.ssh_local_error, diagnostics)):
+        return GuestEndLocalFailure(reason)
+    if diagnostic := inner_connect_failure(reply):
+        return GuestEndConnectPending(diagnostic)
+    if reply.returncode == 255 and not reply.stdout:
+        if any(map(eligibility.ssh_transport_failed, diagnostics)):
+            return GuestEndTransportPending(reason, any(map(eligibility.ssh_keepalive_expired, diagnostics)))
+        return GuestEndPending(reason)
+    return GuestEndAnsweredPending(reason)
 
 
 def prove_kept_guest_end(armed: ArmedGuestAttempt) -> GuestEndProven | GuestEndPending:
@@ -1127,59 +1296,77 @@ def prove_kept_guest_end(armed: ArmedGuestAttempt) -> GuestEndProven | GuestEndP
         settings = read_settings(conf.read('build_targets'))
     except (GuestUnavailable, OSError, ValueError) as error:
         return GuestEndPending(str(error) or type(error).__name__)
-    return prove_guest_end(settings, armed)
+    return _prove_guest_end(settings, armed, run_guest_end_probe)
 
 
 @dataclass
 class GuestEndWait:
     """Ask the guest for proof that the run ended, until it gives it or the unreachable wait expires.
 
-    The wait starts at the first request. A call after an interrupt continues with the same deadline.
+    The first miss sets the outage deadline. A call after an interrupt keeps that deadline.
     """
 
     settings: GuestSettings
     armed: ArmedGuestAttempt
-    deadline: float | None = None
+    outage: eligibility.MacOutageWindow | None = None
+    deadline: float = math.inf
     retry: bool = False
     proven: bool = False
     first_failure: str = ''
+    local_failure: GuestEndLocalFailure | None = None
     connect_attempts: int = 0
 
     def run(self) -> None:
-        while not self.proven:
+        while not self.proven and self.local_failure is None:
             now = monotonic()
-            if self.deadline is None:
+            if self.deadline == math.inf:
                 self.deadline = now + self.settings.unreachable_wait_seconds
-            remaining = self.deadline - now
+            deadline = self.outage.deadline if self.outage is not None else self.deadline
+            remaining = deadline - now
             if remaining <= 0:
                 return
             if self.retry:
                 short_retry = 0 < self.connect_attempts < CONNECT_ATTEMPTS
                 pause = CONNECT_RETRY_SECONDS if short_retry else SSH_CONNECT_TIMEOUT_SECONDS
                 sleep(min(pause, remaining))
-                if monotonic() >= self.deadline:
+                if monotonic() >= deadline:
                     return
                 if not short_retry:
                     self.connect_attempts = 0
             self.retry = True
             self.connect_attempts += 1
-            proof = prove_guest_end(self.settings, self.armed, proof_deadline=self.deadline)
+            probe_started, probe_at = monotonic(), time()
+            proof = prove_guest_end(self.settings, self.armed, proof_deadline=deadline)
             if not isinstance(proof, GuestEndConnectPending):
                 self.connect_attempts = 0
-            if monotonic() >= self.deadline:
+            if isinstance(proof, GuestEndLocalFailure):
+                self.local_failure = proof
+                return
+            if isinstance(proof, (GuestEndProven, GuestEndAnsweredPending)):
+                self.outage = None
+            elif isinstance(proof, GuestEndTransportPending) and self.outage is None:
+                at, started = (time(), monotonic()) if proof.keepalive_expired else (probe_at, probe_started)
+                self.outage = eligibility.mac_outage_window(self.settings.unreachable_wait_seconds, at, started,
+                                                            keepalive_expired=proof.keepalive_expired)
+                deadline = self.outage.deadline
+            if monotonic() >= deadline:
                 return
             if isinstance(proof, GuestEndProven):
                 self.proven = True
             elif not self.first_failure:
                 self.first_failure = proof.detail
 
-    def unreachable(self, *, retry_before_settlement: bool = False) -> GuestEndUnproven:
+    def unreachable(self, *, retry_before_settlement: bool = False,
+                    loss: eligibility.MacOutageWindow | None = None) -> GuestEndUnproven:
         guest = self.settings.ssh_hops[-1]
-        error = GuestEndUnproven(f'guest unreachable: {guest} did not confirm the run ended '
-                                 + f'within {self.settings.unreachable_wait_seconds} seconds ({target_config.UNREACHABLE_WAIT_KEY})',
-                                 self.armed, retry_before_settlement=retry_before_settlement)
+        detail = (f'guest unreachable: {guest} did not confirm the run ended '
+                  + f'within {self.settings.unreachable_wait_seconds} seconds ({target_config.UNREACHABLE_WAIT_KEY})')
+        error = (GuestLossCandidate(detail, self.armed, loss.outage_since) if loss is not None
+                 else GuestEndUnproven(detail, self.armed, retry_before_settlement=retry_before_settlement))
         if self.first_failure:
             error.add_note(f'First cleanup failure: {self.first_failure}')
+        if self.local_failure is not None:
+            error.add_note(self.local_failure.detail)
         return error
 
     def cleanup_detail(self) -> str:
@@ -1228,9 +1415,14 @@ class BundleSend:
 
 
 @dataclass(frozen=True)
+class BundleSizeUnavailable:
+    """The stream gave no usable bundle byte count."""
+
+
+@dataclass(frozen=True)
 class GuestReply:
     result: str
-    bundle_bytes: int
+    bundle_bytes: int | BundleSizeUnavailable
     bundle_form: BundleForm
     bundle_reason: BundleReason
     stream_report: str
@@ -1337,8 +1529,10 @@ exec 3>&1
 size=$(
     exec 4>&1
     linked_ssh "$@" >&3
-) || exit "$?"
-printf '\\n%s\\n' "$size"
+)
+status=$?
+if [ -n "$size" ] || [ "$status" -eq 0 ]; then printf '\\n%s\\n' "$size"; fi
+exit "$status"
 '''
 
 
@@ -1458,11 +1652,14 @@ def _append_guest_end(dispatch: GuestGateDispatch, evidence: GuestEndProven | Gu
 
 def _write_guest_end(key: str, claim: str,
                      evidence: GuestEndProven | GuestNotStartedProven | ArmedGuestAttempt,
-                     detail: str) -> None:
+                     detail: str, *, outage: GuestLossCandidate | None = None) -> None:
     row: dict[str, object] = {'attempt': key, 'claim': claim, 'detail': detail, 'written_at': time()}
     if isinstance(evidence, ArmedGuestAttempt):
         row['result'] = 'unproven'
         row['armed'] = evidence.to_record()
+        if outage is not None:
+            row['outage'] = 'GUEST_END_UNPROVEN'
+            row['outage_since'] = outage.outage_since
     else:
         row['result'] = 'proven' if isinstance(evidence, GuestEndProven) else 'not started'
     _append_guest_end_row(row)
@@ -1526,10 +1723,6 @@ class GuestLaunchRecovery:
 @dataclass(frozen=True)
 class GuestLaunchUnrecorded:
     """Recovery has no journal entry for the attempt."""
-
-
-def _placed_guest_attempt(key: str) -> str:
-    return PLACED_GUEST_ATTEMPT_PREFIX + hashlib.sha256(key.encode()).hexdigest()
 
 
 def _record_guest_launch(assignment: PlacementAssignment, claim: claim_state.ClaimIdentity,
@@ -1673,7 +1866,9 @@ def reconcile_unproven(episode: str, attempt: int) -> None:
         from scripts.aws_target import cloud_gate
 
         overrides = [f'--setenv={key}={os.environ[key]}'
-                     for key in ('CONF_DIR', 'BUILD_TARGETS_STATE_DIR', 'PATH') if key in os.environ]
+                     for key in ('CONF_DIR', 'PATH') if key in os.environ]
+        if 'BUILD_TARGETS_STATE_DIR' in os.environ:
+            overrides.append(f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
         command = ['systemd-run', '--user', '--no-block', '--collect', '--unit=' + unit,
                    '--property=UMask=0077', '--working-directory=' + str(Path(__file__).resolve().parents[2]),
                    *overrides, sys.executable, '-m', 'scripts.build_targets.mac_linux',
@@ -1720,16 +1915,20 @@ def reconcile_guest_end(episode: str, attempt: int) -> None:
 
 
 def settle_guest_dispatch(dispatch: GuestGateDispatch, result: AttemptCompleted | NoTerminalReport) -> None:
-    """Save the end proof before reporting the result."""
+    """Report the verdict with the saved cleanup state."""
     from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement
     from scripts.build_queue import admission_wire as status_wire
 
-    try:
-        _append_guest_end(dispatch, GuestEndProven(), 'The guest confirmed the run ended')
-    except (OSError, ValueError) as error:
-        with suppress(OSError, ValueError):
-            print(f'Mac Linux guest settlement report failed: {error}', file=sys.stderr, flush=True)
-        return
+    if dispatch.end_unproven is None:
+        try:
+            _append_guest_end(dispatch, GuestEndProven(), 'The guest confirmed the run ended')
+        except (OSError, ValueError) as error:
+            with suppress(OSError, ValueError):
+                print(f'Mac Linux guest settlement report failed: {error}', file=sys.stderr, flush=True)
+            return
+        path = placement.DispatchPathSettled()
+    else:
+        path = placement.DispatchPathPending(str(dispatch.end_unproven))
 
     started = dispatch.started
     if started is None or isinstance(result, placement.NoTerminalReport):
@@ -1743,8 +1942,8 @@ def settle_guest_dispatch(dispatch: GuestGateDispatch, result: AttemptCompleted 
 
     def send(deadline: float, timeout: float) -> None:
         request = wire.ExecutionReport(admission_client.request_id(), assignment, dispatch.claim,
-            execution_identity.ObservedExecution(execution), result,
-            placement.DispatchPathSettled(), code_version=admission_client.LOADED_ADMISSION_CODE_VERSION)
+            execution_identity.ObservedExecution(execution), result, path,
+            code_version=admission_client.LOADED_ADMISSION_CODE_VERSION)
         reply = send_guest_execution(request, deadline=deadline, timeout=timeout)
         if (reply.assignment != assignment or reply.reason
                 or not isinstance(reply.permission, placement.PermissionConsumed)
@@ -1787,7 +1986,7 @@ def start_guest_report(armed: ArmedGuestAttempt, dispatch: GuestGateDispatch, tr
     def send(deadline: float, timeout: float) -> None:
         report_guest_start(armed, dispatch, deadline=deadline, timeout=timeout, folder_payload=folder_payload)
 
-    # A Folder report can run through stream processing and cleanup. Collect it before reporting completion.
+    # Collect the Folder report after the stream ends and before the completion report.
     _start_guest_queue_report(send, transfer_deadline, dispatch.folder_start_reports if folder_payload else reports,
                               warn_guest_report, collect_in_background=bool(folder_payload))
 
@@ -1871,6 +2070,28 @@ def ssh_connect_timeout(remaining: float) -> int:
     return max(1, min(SSH_CONNECT_TIMEOUT_SECONDS, int(remaining)))
 
 
+def read_mac_gate_load(at: float) -> MacLoadReading | MacLoadAbsent:
+    """Use the saved Mac reading and its existing freshness limit."""
+    try:
+        saved = machine_facts.read_facts(machine_facts.state_path())
+    except (OverflowError, RuntimeError):
+        saved = machine_facts.FactsUnread.VALUE
+    if isinstance(saved, machine_facts.FactsUnread):
+        return {'state': 'absent', 'reason': 'The machine facts file is missing or invalid.'}
+    written = saved['written']
+    if at - written > machine_facts.STALE_SECONDS:
+        return {'state': 'absent', 'reason': 'The machine facts reading is stale.'}
+    mac = saved['machines'].get('mac')
+    if mac is None or mac['state'] != 'read' or mac['load'] is None or mac['cpus'] is None:
+        return {'state': 'absent', 'reason': 'The Mac load or CPU count is unavailable.'}
+    return {'state': 'read', 'load': mac['load'], 'cpus': mac['cpus'], 'written': written}
+
+
+def sample_guest_gate() -> GuestGateSample:
+    at = time()
+    return GuestGateSample(at, read_mac_gate_load(at))
+
+
 def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, timeout: int,
                              armed: ArmedGuestAttempt, dispatch: GuestGateDispatch,
                              reports: ExitStack, *, connect_deadline: float = math.inf) -> tuple[bytes, bytes]:
@@ -1893,10 +2114,10 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
     reply_line = bytearray()
     progress = cloud_gate.ModuleProgress()
     last_counter: progress_profile.ProgressCounter | progress_profile.NoCounter = progress_profile.NoCounter()
-    started = False
+    start_sample: GuestGateSample | None = None
 
-    def observe_guest(line: bytes) -> None:
-        nonlocal connected, deadline, payload, started
+    def observe_guest(line: bytes) -> GuestGateSample | None:
+        nonlocal connected, deadline, payload
         line = line.rstrip(b'\r')
         if not connected and budget_sent and line == accepted_line:
             now = monotonic()
@@ -1906,12 +2127,13 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                 payload = b'\n' + bootstrap
                 if not stream_input.closed:
                     _ = ready.register(input_fd, EVENT_WRITE)
-        if not connected or started or (line != start_line and not line.startswith(start_line + b' ')):
-            return
-        started = True
+        if not connected or (line != start_line and not line.startswith(start_line + b' ')):
+            return None
         dispatch.started = armed
         dispatch.start_folder_payload = line[len(start_line) + 1:]
+        sample = sample_guest_gate()
         start_guest_report(armed, dispatch, deadline, reports, folder_payload=dispatch.start_folder_payload)
+        return sample
 
     def read_reply(data: bytes) -> None:
         nonlocal last_counter
@@ -1977,15 +2199,15 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                     data = os.read(key.fd, 65536)
                     if not data:
                         _ = ready.unregister(key.fd)
-                        if key.fd == error_fd and parsed < len(stderr):
-                            observe_guest(bytes(stderr[parsed:]))
+                        if key.fd == error_fd and start_sample is None and parsed < len(stderr):
+                            start_sample = observe_guest(bytes(stderr[parsed:]))
                     elif key.fd == output_fd:
                         read_reply(data)
                     else:
                         offset = len(stderr)
                         stderr.extend(data)
-                        while not (connected and started) and (line_end := stderr.find(b'\n', offset)) >= 0:
-                            observe_guest(bytes(stderr[parsed:line_end]))
+                        while start_sample is None and (line_end := stderr.find(b'\n', offset)) >= 0:
+                            start_sample = observe_guest(bytes(stderr[parsed:line_end]))
                             parsed = offset = line_end + 1
         _ = stream.wait(timeout=max(0, deadline - monotonic()))
     except subprocess.TimeoutExpired as error:
@@ -1995,6 +2217,8 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
             detail = stream_diagnostic(bytes(stderr))
             raise GuestTookNoRun(f'The guest SSH connect deadline expired before command acceptance: {detail}') from error
         raise
+    if start_sample is not None:
+        dispatch.samples = GuestGateSamples(start_sample, sample_guest_gate())
     return bytes(stdout + reply_line), bytes(stderr)
 
 
@@ -2036,13 +2260,22 @@ def stream_arguments(settings: GuestSettings, shell: str, prefix: str, send: Bun
 
 
 def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, request: GuestRequest,
-               prefix: str, bundle: FullBundle | DeltaBundle, dispatch: GuestGateDispatch) -> GuestReply:
+               prefix: str, bundle: FullBundle | DeltaBundle, dispatch: GuestGateDispatch) -> MacLinuxGateRun:
     bootstrap = runner_bootstrap(request)
     send = bundle_send(repo, source, bundle, prefix)
     armed: ArmedGuestAttempt | None = None
     end: GuestEndWait | None = None
     stream: subprocess.CompletedProcess[bytes] | None = None
+    verdict: MacLinuxGateRun | MissingGuestVerdict | MalformedGuestVerdict = MissingGuestVerdict()
+    transfer_allows_outage = True
+    cleanup_failed_locally = False
     first_error: BaseException | None = None
+    connection_wait: eligibility.MacOutageWindow | None = None
+    refusals: list[eligibility.MacOutageWindow] = []
+
+    def record_refusal() -> None:
+        if not refusals:
+            refusals.append(eligibility.mac_outage_window(settings.unreachable_wait_seconds, time(), monotonic()))
 
     while True:
         try:
@@ -2068,7 +2301,9 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
                             acceptance = shlex.quote(f'{GUEST_ACCEPTED} {armed.attempt}')
                             shell = f"printf '%s\\n' {acceptance} >&2\n"
                             shell += run_shell(settings, source, len(bootstrap), armed)
-                            connect_deadline = monotonic() + settings.unreachable_wait_seconds
+                            connection_wait = eligibility.mac_outage_window(settings.unreachable_wait_seconds,
+                                                                            time(), monotonic())
+                            connect_deadline = connection_wait.deadline
 
                             def send_stream(remaining: float) -> subprocess.CompletedProcess[bytes]:
                                 arguments = stream_arguments(
@@ -2078,14 +2313,44 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
                                     repo, arguments, bootstrap, settings.transfer_timeout_seconds, link,
                                     armed_for_stream, dispatch, connect_deadline=connect_deadline)
 
-                            stream = retry_guest_connect(send_stream, connect_deadline, bundle_stream=True)
+                            stream = retry_guest_connect(send_stream, connect_deadline, bundle_stream=True,
+                                                         on_refusal=record_refusal)
                     if end is None:
                         end = GuestEndWait(settings, armed)
+                        cause = first_error.__cause__ if first_error is not None else None
+                        transfer_allows_outage = (first_error is None or isinstance(first_error, GuestConnectAttemptsFailed)
+                                                  or isinstance(cause, subprocess.TimeoutExpired))
+                        observed = stream
+                        if observed is None and isinstance(cause, subprocess.TimeoutExpired):
+                            observed = subprocess.CompletedProcess([], 1,
+                                cause.stdout if isinstance(cause.stdout, bytes) else b'',
+                                cause.stderr if isinstance(cause.stderr, bytes) else b'')
+                        if observed is not None:
+                            verdict = validated_stream_verdict(observed, request, source, send, len(bootstrap),
+                                                               tests_started=dispatch.started == armed)
+                        diagnostics = observed.stderr.decode(errors='replace').splitlines() if observed is not None else []
+                        accepted = dispatch.started == armed or f'{GUEST_ACCEPTED} {armed.attempt}' in diagnostics
+                        transport_failed = (stream is not None and stream.returncode == 255
+                                            and any(map(eligibility.ssh_transport_failed, diagnostics)))
+                        if any(map(eligibility.ssh_local_error, diagnostics)) or (
+                                stream is not None and stream.returncode and not accepted and not transport_failed):
+                            transfer_allows_outage = False
+                        elif refusals and not accepted:
+                            end.outage, = refusals
+                        elif transport_failed:
+                            keepalive = any(map(eligibility.ssh_keepalive_expired, diagnostics))
+                            end.outage = eligibility.mac_outage_window(settings.unreachable_wait_seconds,
+                                time(), monotonic(), keepalive_expired=keepalive)
+                        elif (connection_wait is not None and isinstance(first_error, GuestTookNoRun)
+                              and isinstance(cause, subprocess.TimeoutExpired)):
+                            end.deadline = connection_wait.deadline
                     end.run()
                     break
                 except BaseException as error:
                     if armed is None:
                         raise
+                    if end is not None:
+                        cleanup_failed_locally = True
                     # Report the first interrupt even if the transfer failed before it.
                     first_error = first_raised(first_error, error)
             break
@@ -2096,25 +2361,88 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
             first_error = first_raised(first_error, error)
 
     assert end is not None
+    if end.proven:
+        dispatch.settled = True
+    if isinstance(verdict, MacLinuxGateRun) and (first_error is None or isinstance(first_error, Exception)):
+        if not end.proven:
+            dispatch.end_unproven = end.unreachable()
+        return verdict
     if not end.proven:
         retry_before_settlement = (dispatch.started is None
             and (stream is None or run_start_line(request['attempt']).encode() not in stream.stderr.splitlines())
             and (first_error is None or isinstance(first_error, GuestTookNoRun | GuestNotLocked)))
-        error = end.unreachable(retry_before_settlement=retry_before_settlement)
+        outage = end.outage
+        loss = (outage if isinstance(verdict, MissingGuestVerdict) and transfer_allows_outage
+                and not cleanup_failed_locally and end.local_failure is None and not retry_before_settlement
+                and outage is not None and monotonic() >= outage.deadline else None)
+        error = end.unreachable(retry_before_settlement=retry_before_settlement, loss=loss)
+        if isinstance(verdict, MalformedGuestVerdict):
+            error.add_note(str(verdict.error))
         if stream is not None and stream.returncode:
             error.add_note(stream_report(stream))
-        if first_error is not None and isinstance(first_error.__cause__, subprocess.TimeoutExpired):
+        if first_error is not None:
             error.add_note(str(first_error))
         raise error
 
-    dispatch.settled = True
     cleanup_detail = end.cleanup_detail()
+    if first_error is not None and not isinstance(first_error, Exception):
+        first_error.add_note(cleanup_detail)
+        raise first_error
+    if isinstance(verdict, MalformedGuestVerdict):
+        verdict.error.add_note(cleanup_detail)
+        raise verdict.error
     if first_error is not None:
         first_error.add_note(cleanup_detail)
         raise first_error
     assert stream is not None
-    return stream_reply(stream, request['attempt'], len(bootstrap), send, cleanup_detail,
-                        tests_started=dispatch.started == end.armed)
+    reply = stream_reply(stream, request['attempt'], len(bootstrap), send, cleanup_detail,
+                         tests_started=dispatch.started == end.armed)
+    return completed_run(reply, request, source)
+
+
+class MissingGuestVerdict:
+    """The stream delivered no verdict bytes."""
+
+
+@dataclass(frozen=True)
+class MalformedGuestVerdict:
+    """The stream delivered an unusable verdict."""
+
+    error: GuestUnavailable
+
+
+def validated_stream_verdict(stream: subprocess.CompletedProcess[bytes], request: GuestRequest, source: CandidateSource,
+                             send: BundleSend, bootstrap_bytes: int, *, tests_started: bool
+                             ) -> MacLinuxGateRun | MissingGuestVerdict | MalformedGuestVerdict:
+    """Read a complete verdict even when the stream failed after its delivery."""
+    result, verdict_end, tail = stream.stdout.partition(b'\n')
+    count = tail.removeprefix(b'\n').removesuffix(b'\n').strip(b' \t\r')
+    if not result.strip() and (not tail.strip() or count.isdigit()):
+        return MissingGuestVerdict()
+    if not result.lstrip().startswith(b'{'):
+        detail = stream_report(stream)
+        if not stream.returncode or result.strip().isdigit():
+            last_line = stream.stdout.decode(errors='replace').rstrip().rpartition('\n')[2]
+            detail = f'the guest stream gave no byte count ({last_line[-200:]!r}); {detail}'
+        return MalformedGuestVerdict(guest_failure(tests_started, detail))
+    if not verdict_end:
+        return MalformedGuestVerdict(guest_failure(tests_started,
+            f'The guest reply is incomplete. {stream_report(stream)}'))
+    bundle_bytes: int | BundleSizeUnavailable = BundleSizeUnavailable()
+    if tail.endswith(b'\n') and count.isdigit():
+        try:
+            size = int(count) - bootstrap_bytes
+        except ValueError:
+            pass
+        else:
+            if size >= 0:
+                bundle_bytes = size
+    reply = GuestReply(result.decode(errors='replace'), bundle_bytes, send.form, send.reason,
+                       stream_report(stream), tests_started)
+    try:
+        return completed_run(reply, request, source)
+    except GuestUnavailable as error:
+        return MalformedGuestVerdict(error)
 
 
 def stream_reply(stream: subprocess.CompletedProcess[bytes], attempt: str, bootstrap_bytes: int, send: BundleSend,
@@ -2156,24 +2484,15 @@ def guest_failure(tests_started: bool, reason: str) -> GuestUnavailable:
     return (GuestResultUnavailable if tests_started else GuestTookNoRun)(reason)
 
 
-def guest_probe_failure(probe: str, error: Exception) -> GuestTookNoRun:
-    from scripts.mac_test import offload
-
-    refused = GuestTookNoRun(f'the guest {probe} probe failed: {error}')
-    try:
-        delay = conf.read('mac_test').number('unreachable_backoff_s')
-        offload.write_backoff(time() + delay, TARGET, strict=True)
-    except (conf.Unusable, OSError) as backoff_error:
-        refused.add_note(f'Cannot record the {TARGET} backoff: {backoff_error}')
-    return refused
-
-
 def guest_bundle(repo: Path, settings: GuestSettings) -> FullBundle | DeltaBundle:
     """Probe the guest main commit and omit the history already on the guest."""
     try:
         guest = read_guest_main(settings)
     except (GuestUnavailable, OSError, subprocess.SubprocessError) as error:
-        raise guest_probe_failure('main', error) from error
+        refused = GuestTookNoRun(f'the guest main probe failed: {error}')
+        for note in cast(list[str], getattr(error, '__notes__', [])):
+            refused.add_note(note)
+        raise refused from error
     if isinstance(guest, EmptyGuestMain):
         return FullBundle(BundleReason.FIRST_RUN)
     if subprocess.run(['git', 'cat-file', '-e', f'{guest.commit}^{{commit}}'], cwd=repo,
@@ -2183,7 +2502,7 @@ def guest_bundle(repo: Path, settings: GuestSettings) -> FullBundle | DeltaBundl
 
 
 def transfer_source(repo: Path, settings: GuestSettings, source: CandidateSource, request: GuestRequest,
-                    dispatch: GuestGateDispatch) -> GuestReply:
+                    dispatch: GuestGateDispatch) -> MacLinuxGateRun:
     bundle = guest_bundle(repo, settings)
     with bundle_refs(repo, source, request['attempt']) as prefix:
         return run_remote(repo, settings, source, request, prefix, bundle, dispatch)
@@ -2339,7 +2658,7 @@ def wait_for_start(process: subprocess.Popen[bytes], attempt: str) -> None:
 class MacLinuxGateRun(GateRun):
     """Keep the bundle details and the skip counts from the guest."""
 
-    bundle_bytes: int
+    bundle_bytes: int | BundleSizeUnavailable
     bundle_form: BundleForm
     bundle_reason: BundleReason
     module_skips: dict[str, int]
@@ -2377,6 +2696,42 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 
 
+def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest, run: MacLinuxGateRun,
+                      samples: GuestGateSamples) -> None:
+    """Write the guest verdict and module times to the controller's Buildlog."""
+    try:
+        at = samples.start.at
+        row = gate_box.completion_record(run, request['attempt'], source.commit, source.tree, TARGET, at,
+                                         samples.end.at, request['mode'])
+        # The guest uses a fixed time limit. Keep its rows out of the shared time limit history.
+        _ = row.pop('vcpus')
+        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection='full',
+                   reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
+                   max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
+                   mac_load_end=samples.end.mac_load)
+        executions = gate_box.execution_records(run)
+        suite_spans: dict[str, gate_record.WallClockSpan] = {}
+        for execution in executions:
+            span = execution.wall_clock
+            if not isinstance(span, gate_record.WallClockSpan) or span.ended_at < span.started_at:
+                continue
+            previous = suite_spans.get(execution.suite, span)
+            suite_spans[execution.suite] = gate_record.WallClockSpan(
+                min(previous.started_at, span.started_at), max(previous.ended_at, span.ended_at))
+        suites: list[gate_record.SuiteRun] = []
+        for suite in cast(list[gate_record.SuiteRun], row['suites']):
+            if suite['suite'] in suite_spans:
+                span = suite_spans[suite['suite']]
+                suite['wall_s'] = span.ended_at - span.started_at
+                suites.append(suite)
+        row['suites'] = suites
+        gate_record.keep_failure_logs(ledger.text(row, 'id'), TARGET, at,
+                                      cast(list[gate_record.ModuleRun], row['modules']), executions)
+        store.append_line(store.host_file(TARGET, at), row)
+    except Exception as error:
+        gate_record.report_not_written(error)
+
+
 def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float | None,
           selected: AllModules | TreeSelection, gate_job: StepJob | GateJobNotRecorded,
           assignment: PlacementAssignment, type_dirs: Sequence[str] = ()) -> GateRun | GuestNotStarted | GuestGateBlocked | str:
@@ -2386,9 +2741,9 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
     A None module limit uses the configured full-run limit.
     """
     from scripts.aws_target import cloud_gate
-    from scripts.build_queue import mac_run, placement
-    from scripts.build_queue.admission_client import step_identity
+    from scripts.build_queue import admission_records, mac_run, placement
     from scripts.build_queue.execution_identity import attempt_key
+    from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
     from scripts.production import gate
 
     dispatch: GuestGateDispatch | None = None
@@ -2400,6 +2755,64 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
         assert launch is not None
         saved, launch = launch, None
         _release_guest_launch(saved)
+
+    def save_unproven(claim: claim_state.ClaimIdentity, dispatch: GuestGateDispatch,
+                      error: GuestEndUnproven) -> GuestEndUnproven:
+        nonlocal launch
+        end_record = claim_state.GuestEndRecordIdentity(
+            attempt_key(dispatch.assignment.episode, dispatch.assignment.attempt), dispatch.claim.claim_id)
+
+        def write_end(outage: GuestLossCandidate | None = None) -> None:
+            try:
+                _write_guest_end(end_record.attempt_key, end_record.claim_id, error.armed, str(error), outage=outage)
+            except OSError as journal_error:
+                failure = GuestEndSaveFailed(str(error), error.armed)
+                failure.add_note(f'Cannot save the Mac Linux guest end: {journal_error}')
+                raise failure from journal_error
+
+        fence_failure = ''
+        result: GuestEndUnproven
+        try:
+            if not isinstance(error, GuestLossCandidate):
+                write_end()
+                return error
+            try:
+                saved = save_lost_guest_fence(claim, claim_state.GuestEndRecordWrite(end_record, lambda: write_end(error)))
+            except (OSError, ValueError) as fence_error:
+                fence_failure = f'Cannot save the lost Mac Linux claim: {fence_error}'
+                saved = False
+            if saved:
+                result = GuestOutage(str(error), error.armed, error.outage_since, claim)
+            else:
+                fence_failure = fence_failure or 'Cannot save the exact lost Mac Linux claim'
+                write_end()
+                result = GuestEndSaveFailed(str(error), error.armed)
+                result.add_note(fence_failure)
+        except GuestEndSaveFailed as failure:
+            if fence_failure:
+                failure.add_note(fence_failure)
+            result = failure
+        finally:
+            # Keep the launch record if the end record save fails.
+            launch = None
+        for note in cast(list[str], getattr(error, '__notes__', [])):
+            result.add_note(note)
+        return result
+
+    @contextmanager
+    def reservation() -> Generator[claim_state.ClaimIdentity]:
+        with mac_linux_reservation(repo, mode, gate_job) as claim:
+            try:
+                yield claim
+            except GuestEndUnproven as error:
+                if dispatch is not None:
+                    recorded = save_unproven(claim, dispatch, error)
+                    if recorded is not error:
+                        raise recorded from error
+                raise
+            else:
+                if dispatch is not None and dispatch.end_unproven is not None:
+                    dispatch.end_unproven = save_unproven(claim, dispatch, dispatch.end_unproven)
 
     def refused(reason: str, *, uncertain_claim: ProviderClaimReference | None = None,
                 lock_refused: bool = False) -> GuestNotStarted | GuestGateBlocked:
@@ -2447,9 +2860,15 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
         repo = repo.resolve()
         unit = gate_job.unit if isinstance(gate_job, StepJob) else ''
         if not unit:
-            unit = step_identity(mode.value, str(repo)).unit
-        if not unit:
-            raise GuestUnavailable('the gate has no owner unit for a numbered copy')
+            owner = admission_records.request_owner(str(repo))
+            unit = owner.unit
+            if not unit:
+                if (isinstance(owner, admission_records.OwnerNotGiven)
+                        or (owner.name == UNKNOWN_CALLER and not owner.session_id)):
+                    raise GuestUnavailable('the gate has no owner unit for a numbered copy')
+                name = owner.session_id if owner.name == UNKNOWN_CALLER else owner.name
+                # Staff names cannot be canonical UUIDs.
+                unit = str(uuid5(NAMESPACE_URL, f'{TARGET}:gate-copy-owner:{name}'))
         source = candidate_source(repo, selected)
         relative_type_dirs = [(repo / name).resolve().relative_to(repo).as_posix() for name in type_dirs]
         guest_attempt = _placed_guest_attempt(attempt_key(assignment.episode, assignment.attempt))
@@ -2461,32 +2880,33 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=run_time_limit_seconds,
                                jobs=settings.jobs, unit=unit)
         try:
-            with mac_linux_reservation(repo, mode, gate_job) as claim:
+            with reservation() as claim:
                 try:
                     identity = read_guest_checkout(settings, repo)
                 except (GuestUnavailable, OSError, subprocess.SubprocessError) as error:
-                    raise guest_probe_failure('checkout', error) from error
+                    checkout_failure = GuestTookNoRun(f'the guest checkout probe failed: {error}')
+                    record_guest_probe_failure(checkout_failure)
+                    raise checkout_failure from error
                 settings = replace(settings, checkout_identity=identity)
                 launch = _record_guest_launch(assignment, claim, settings)
                 dispatch = GuestGateDispatch(assignment, consume_launch_permission(launch, assignment))
-                reply = transfer_source(repo, settings, source, request, dispatch)
-                run = completed_run(reply, request, source)
+                run = transfer_source(repo, settings, source, request, dispatch)
         except GuestMissingPrerequisite:
             if dispatch is None:
                 raise
             request = request.copy()
             request['attempt'] = guest_attempt + FULL_BUNDLE_RETRY_SUFFIX
-            with (mac_linux_reservation(repo, mode, gate_job),
-                  bundle_refs(repo, source, request['attempt']) as prefix):
-                reply = run_remote(repo, settings, source, request, prefix,
-                                   FullBundle(BundleReason.GUEST_LACKS_PREREQUISITE), dispatch)
-                run = completed_run(reply, request, source)
+            with (reservation(), bundle_refs(repo, source, request['attempt']) as prefix):
+                run = run_remote(repo, settings, source, request, prefix,
+                                 FullBundle(BundleReason.GUEST_LACKS_PREREQUISITE), dispatch)
         status = 0 if run.passed else next((job.returncode for job in run.jobs if job.returncode), 1)
         checkout_changed = (gate.checked_git(repo, 'rev-parse', 'HEAD') != source.head
                             or cloud_gate.working_tree(repo)[0] != source.tree)
         completion = placement.AttemptCompleted((status or 1) if checkout_changed else status)
         if checkout_changed:
             return GuestGateBlocked('the checkout changed during the guest run')
+        if isinstance(selected, AllModules) and isinstance(dispatch.samples, GuestGateSamples):
+            record_guest_gate(repo, source, request, run, dispatch.samples)
         return run
     except mac_run.MacRunRefused as error:
         return refused(str(error))
@@ -2496,22 +2916,10 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                        uncertain_claim=error.claim if isinstance(error, GuestPermissionUnknown) else None,
                        lock_refused=isinstance(error, GuestNotLocked))
     except GuestEndUnproven as error:
-        if dispatch is not None:
-            try:
-                _append_guest_end(dispatch, error.armed, str(error))
-                launch = None
-            except OSError as journal_error:
-                error.add_note(f'Cannot save the Mac Linux guest end: {journal_error}')
-                try:
-                    release_launch()
-                except OSError as release_error:
-                    detail = f'{error}. Cannot save the Mac Linux guest end: {journal_error}.'
-                    return GuestGateBlocked(f'{detail} Cannot release the Mac Linux launch holder: {release_error}')
-            else:
-                if error.retry_before_settlement and dispatch.started is None:
-                    notes = cast(list[str], getattr(error, '__notes__', []))
-                    return GuestNotStarted(' '.join((str(error), *notes)), settlement_required=True,
-                                           retry_before_settlement=True)
+        if error.retry_before_settlement and dispatch is not None and dispatch.started is None:
+            notes = cast(list[str], getattr(error, '__notes__', []))
+            return GuestNotStarted(' '.join((str(error), *notes)), settlement_required=True,
+                                   retry_before_settlement=True)
         raise
     except GuestResultUnavailable as error:
         notes = cast(list[str], getattr(error, '__notes__', []))
@@ -2523,7 +2931,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
             return GuestGateBlocked(detail) if dispatch.arm_requested else refused(detail)
         return f'{TARGET}: {detail}'
     finally:
-        if dispatch is not None and dispatch.settled:
+        if dispatch is not None and (dispatch.settled or dispatch.end_unproven is not None):
             settle_guest_dispatch(dispatch, completion)
         if launch is not None and (dispatch is None or not dispatch.settled):
             try:
@@ -2826,6 +3234,72 @@ def run_limited(tmp: Path, argv: Sequence[str], copy: Path, environment: dict[st
         os.close(status_read)
 
 
+def _copy_guest_fact_cache(source: Path, target: Path) -> None:
+    """Replace the target with a complete copy of the cache."""
+    with TemporaryDirectory(dir=target.parent) as folder:
+        temporary = Path(folder) / target.name
+        _ = shutil.copyfile(source, temporary)
+        os.replace(temporary, target)
+
+
+def _publish_guest_fact_cache(source: Path, kept: Path, original: os.stat_result | None) -> None:
+    """Publish a changed run cache while holding the kept cache lock."""
+    try:
+        try:
+            current = source.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(current.st_mode):
+            return
+        if original is not None and (current.st_ino, current.st_size, current.st_mtime_ns) == (
+                original.st_ino, original.st_size, original.st_mtime_ns):
+            return
+        # The limited command can replace a parent folder with a link.
+        if source.resolve(strict=True) != source:
+            return
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        with kept.with_suffix('.lock').open('ab') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            _copy_guest_fact_cache(source, kept)
+    except OSError as error:
+        print(f'Guest fact cache copy out failed: {error}', file=sys.stderr)
+
+
+@contextmanager
+def _guest_fact_cache(repository: str, environment: Mapping[str, str]) -> Generator[None]:
+    """Copy the kept facts into the run and publish its new snapshot when the run ends."""
+    if 'GATE_STATE_DIR' in environment:
+        print('Guest fact cache is off because GATE_STATE_DIR is set.', file=sys.stderr)
+        yield
+        return
+
+    from scripts.production import affected_modules, land_runs
+
+    state = Path(land_runs.DEFAULT_STATE_DIR)
+    home = Path(environment['HOME'])
+    source = home.joinpath(*state.parts[1:], affected_modules.FACT_CACHE_NAME)
+    with ExitStack() as lease:
+        try:
+            if source.resolve() != source:
+                raise ValueError('The run cache path contains a link.')
+            main = lease.enter_context(build_folders.leased_build_folder(build_folders.MainOutput(repository)))
+            build_folders.mark_folder_use(main)
+            kept = main / state.name / source.name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            if kept.exists():
+                _copy_guest_fact_cache(kept, source)
+            original = None
+            with suppress(FileNotFoundError):
+                original = source.stat()
+            _ = lease.callback(_publish_guest_fact_cache, source, kept, original)
+        except (OSError, ValueError) as error:
+            print(f'Guest fact cache copy in failed: {error}', file=sys.stderr)
+        yield
+
+
 def run_guest(request_path: Path) -> int:
     """Take a numbered copy, then run the gate or the argv of the request in it."""
     from scripts.lib import build_copies
@@ -2859,7 +3333,8 @@ def run_guest(request_path: Path) -> int:
                 refusal = command_refusal(copy.path, command, request['checked'], environment['PATH'])
                 if refusal:
                     return refuse_run(refusal, request['attempt'])
-                return run_limited(tmp, command, copy.path, environment, request['attempt'])
+                with _guest_fact_cache(copy.repository, environment):
+                    return run_limited(tmp, command, copy.path, environment, request['attempt'])
             if request['type_dirs']:
                 environment['GATE_STATE_DIR'] = str(runtime / 'gate-state')
             environment['MAC_LINUX_GUEST_HOME'] = str(Path.home())

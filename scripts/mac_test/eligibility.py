@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 from pathlib import Path
 import time
 from typing import Literal, NewType, cast
@@ -212,6 +213,46 @@ def server_alive_options(unreachable_wait_s: int) -> tuple[str, ...]:
     """The SSH keepalive options: a session with no answer ends after the unreachable wait, on each route."""
     count = math.ceil(unreachable_wait_s / SERVER_ALIVE_INTERVAL_SECONDS)
     return ("-o", f"ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECONDS}", "-o", f"ServerAliveCountMax={count}")
+
+
+@dataclass(frozen=True)
+class MacOutageWindow:
+    """The first missed answer and the local deadline for the same outage."""
+
+    outage_since: float
+    deadline: float
+
+
+def mac_outage_window(seconds: int, at: float, now: float, *, keepalive_expired: bool = False) -> MacOutageWindow:
+    """Use the unanswered SSH keepalives as elapsed time in the outage wait."""
+    elapsed = (math.ceil(seconds / SERVER_ALIVE_INTERVAL_SECONDS) * SERVER_ALIVE_INTERVAL_SECONDS
+               if keepalive_expired else 0)
+    return MacOutageWindow(at - elapsed, now + seconds - elapsed)
+
+
+def ssh_keepalive_expired(line: str) -> bool:
+    return re.fullmatch(r"Timeout, server .+ not responding[.]?", line) is not None
+
+
+def ssh_local_error(line: str) -> bool:
+    """Recognize SSH errors that do not prove a missed answer."""
+    return re.search(
+        r"(?:^|: )(?:[Bb]ad configuration option|[Bb]ad owner or permissions|"
+        + r"[Cc]an't open user config file|[Cc]ould not resolve hostname|[Pp]ermission denied)\b"
+        + r"|^Host key verification failed\.", line) is not None
+
+
+def ssh_transport_failed(line: str) -> bool:
+    """Recognize transport diagnostics from the SSH client."""
+    return ssh_keepalive_expired(line) or re.fullmatch(
+        r"(?:ssh: connect to host \S+ port [0-9]+: |"
+        + r"(?:client_loop: send disconnect|kex_exchange_identification(?:: (?:read|write))?|"
+        + r"banner exchange: Connection to \S+ port [0-9]+): )"
+        + r"(?:Connection (?:closed by remote host|reset by peer|timed out|refused)|"
+        + r"Broken pipe|Operation timed out|No route to host|Network is unreachable)"
+        + r"|Connection (?:to \S+ closed by remote host|closed by (?:remote host|\S+ port [0-9]+)|"
+        + r"reset by \S+ port [0-9]+|timed out during banner exchange)\.?"
+        + r"|Read from remote host \S+: Connection reset by peer", line) is not None
 
 
 def config_path() -> Path:
@@ -461,29 +502,19 @@ def linux_only_policy(config: OffloadConfig | conf.ConfigRead, repository: Known
     return repository
 
 
-_LINUX_STEP_KINDS = frozenset({'test', 'check', 'doc', 'lint', 'example', 'build'})
+LINUX_SSH_OFFLOAD_REFUSED = "target does not permit this command"
 
 
 def configured_step_policy(config: OffloadConfig | conf.ConfigRead, platform: target_config.Platform,
                            repository: RepositoryIdentity, repo_root: Path, package: str,
                            kind: str) -> KnownRepository | IneligibleMacStep:
     """Read the repository policy for a fixed candidate or a live probe."""
+    if not target_config.uses_legacy_mac_layout(platform):
+        return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
     if isinstance(repository, UnknownRepository):
         return IneligibleMacStep("repo")
-    if target_config.uses_legacy_mac_layout(platform):
-        return linux_only_policy(config, repository, repo_root, package, kind)
-    kinds = (comma_values(config.values.get("kinds", "")) if isinstance(config, OffloadConfig)
-             else config.value("kinds", _configured_linux_kinds, default=set(), allow_blank=True))
-    if not all(step in _LINUX_STEP_KINDS and step in kinds for step in remote_step_kinds(kind)):
-        return IneligibleMacStep("target does not permit this command")
-    return repository
+    return linux_only_policy(config, repository, repo_root, package, kind)
 
-
-def _configured_linux_kinds(value: str) -> set[str]:
-    kinds = comma_values(value)
-    if kinds - _LINUX_STEP_KINDS:
-        raise ValueError("expected Linux step kinds")
-    return kinds
 
 def remote_step_kinds(kind: str) -> tuple[str, ...]:
     """Return the kinds that a command must run on its pinned target."""
@@ -506,19 +537,18 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
                          | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY
                          ) -> KnownRepository | IneligibleMacStep:
     """Share repository, package/workspace and backoff rules with eligible --kind."""
+    platform = configured_ssh_target(target).platform if target else "macos"
+    if not target_config.uses_legacy_mac_layout(platform):
+        return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
     enabled = config.enabled if isinstance(config, OffloadConfig) else config.value("offload", conf.on_off)
     if not enabled:
         return IneligibleMacStep("off")
-    platform = configured_ssh_target(target).platform if target else "macos"
-    if platform == "macos":
-        if isinstance(mac_repository, claim_state.ResolveMacRepository):
-            mac_repository = claim_state.mac_repository_identity(str(repo_root))
-        if isinstance(mac_repository, claim_state.WholeMacScope):
-            return IneligibleMacStep("repo")
-        repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
-    else:
-        repository = repository_identity(repo_root)
-    policy = configured_step_policy(config, platform, repository, repo_root, package, kind or verb_kind(verb))
+    if isinstance(mac_repository, claim_state.ResolveMacRepository):
+        mac_repository = claim_state.mac_repository_identity(str(repo_root))
+    if isinstance(mac_repository, claim_state.WholeMacScope):
+        return IneligibleMacStep("repo")
+    repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
+    policy = linux_only_policy(config, repository, repo_root, package, kind or verb_kind(verb))
     if isinstance(policy, IneligibleMacStep):
         return policy
     return backoff_eligibility(policy, target, backoff)

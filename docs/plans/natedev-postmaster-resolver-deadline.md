@@ -16,7 +16,7 @@
   - `config/send.conf` — send.py time budgets (`delivery_timeout`, `check_timeout`, and others).
 - **Test lanes:** `scripts/message/test_send.py`, `scripts/message/test_roster.py`, `scripts/message/test_send_delivery.py`, and the `test_*.py` beside any other changed file.
 - **Build:** none.
-- **Test:** `~/.claude/scripts/lib/py ~/.claude/scripts/production/targeted_test.py --repo <worktree>` (`--module <suite/module>` while iterating).
+- **Test:** `~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py --affected --repo <worktree>` (`--module <suite/module>` for a named module).
 - **Lint:** `basedpyright` on each changed Python file: zero errors, zero warnings.
 - **Invariants:**
   - A lookup that cannot prove the recipient still fails with its current reason; a fix never sends to a guessed recipient.
@@ -101,7 +101,7 @@ List item 180 (producer morty). Design: `/session/postmaster/run/1965ff92-8600-4
 1. **Ask.** Add `review.py texts --ask --id <id>`. It prints each rendered example, as `texts` does, with no reviewer call. It writes one ask record per herdr pane (`HERDR_PANE_ID`): text id, `push_texts.fingerprint(entry)`, session id (`CLAUDE_CODE_SESSION_ID`), time. A new ask replaces the old one. Outside herdr, or with no session id, it refuses with exit 2 and a clear reason. Put the state under the notify state folder (`NOTIFY_STATE_DIR`, default `~/.local/state/notify`): `text-asks/<pane>.json`, `text-approvals/<id>-<fingerprint>.json`.
 2. **Answer decision.** New module `scripts/notify/text_asks.py` with one entry function for the prompt hook: `answer(session_id, pane, prompt, source_typed, now) -> outcome`. In order:
    a. If no ask file exists for the pane, return at once. This is the only cost for every other prompt: one stat call.
-   b. Refuse unless the prompt source is TYPED (the caller passes it), the ask's session is this session, and the ask is younger than the new key `TEXT_ASK_MINUTES` in `config/notify.conf` (follow that file's comment style; read through `scripts.lib.conf`).
+   b. Refuse unless the prompt source is TYPED (the caller passes it), the ask's session is this session, and the ask is younger than the new key `text_ask_minutes` in `config/notify.conf` (follow that file's comment style; read through `scripts.lib.conf`).
    c. Refuse if `script_prompts.typed_by_script(pane, prompt)` matches.
    d. Refuse unless `herdr pane get <pane>` reports `focused: true` and its `agent_session.value` equals the session id. Any herdr error refuses.
    e. Words: accept when the first word is yes, go, ok, approve or approved (case-insensitive, punctuation ignored), and no negation appears anywhere (not, n't, no, don't, never). Any other answer leaves the ask open and records nothing.
@@ -124,5 +124,5 @@ List item 180 (producer morty). Design: `/session/postmaster/run/1965ff92-8600-4
 **Files:** `scripts/notify/review.py`, `scripts/notify/test_review.py`, `scripts/notify/text_asks.py` (new), `scripts/notify/test_text_asks.py` (new), `scripts/herdr/herdr.py` and its test module, `scripts/lib/script_prompts.py` and its test module (only if needed), `config/notify.conf`, `docs/as-built/message-clarity.md`.
 
 **Acceptance gate:**
-- `targeted_test.py --repo <worktree>` passes, except a red that also fails on the base commit.
+- Run `gate.py --affected --repo <worktree>`. A failure is acceptable if it also fails on the base commit.
 - basedpyright reports zero errors, zero warnings and zero notes on each changed Python file.

@@ -27,6 +27,12 @@ machines at once, then commits it on main and pulls the Mac, without a test or
 release cycle. Moving an unchanged value from code
 to config needs no approval and does not use `/tune`.
 
+## waits.conf
+
+Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Choose a kind or a size from the file.
+Use an `[own]` key only when its comment explains the separate limit.
+
 ## machines.conf
 
 `aliases` lists the workstation SSH aliases.
@@ -81,7 +87,7 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`merge_gate.conf` links to `gate.conf` for running gates; chunk 6 removes the link.
+`merge_gate.conf` links to `gate.conf`.
 
 `nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
 `off` disables both pushes. The user can remove this push later.
@@ -277,7 +283,7 @@ Linux-only packages, and Mac nextest exclusions. A repository needs a
 `linux_only.<repo>` key, even when its value is empty, before tests can run on
 the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture folder in tests.
 
-`abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on Mac and Linux targets.
+`abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on the Mac.
 
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
@@ -303,14 +309,11 @@ Cloud gates use `cloud_gate.conf` and `gate-deployment.json`; they do not depend
 `host=aws-build` names the Tailscale SSH host. `region` selects the AWS region.
 The controller reads the instance ID from `deployment.json`.
 `credentials_profile=build-scaler` names the user's AWS CLI profile. This file contains no credential.
-`kinds=test,check,doc,lint,example,build` permits tests, checks, docs, lint judgments, examples, and builds.
-A build or final uses AWS only when a flag pins the command.
 An empty `ci_repo` disables GitHub calls.
 
 `monthly_limit_usd` and `daily_limit_usd` are the user's spending limits. `aws_target.conf` holds each value on one line.
 The AWS Budget must read `monthly_limit_usd`. Code must never raise either limit.
 The spending reserve and maximum drain time come from `limit_reserve_usd` and `drain_max_minutes`.
-Each repository budget stays within the 32 GiB build budget.
 The fixed and hourly costs are estimates from the design's queue replay.
 
 Cloud gates use `~/.claude/config/aws_target.conf` for the account money check, regardless of the checkout's `CONF_DIR`.
@@ -520,8 +523,7 @@ A retained `.linux-run.json` marker includes boot identity. Recovery preserves n
 
 Commands read the SSH, retry, storage, hold and claim settings from this file.
 Block and claim settings use the same units as `mac_test.conf`.
-`build_budget_gib`, `target_budget_gib` and `free_floor_gib` use GiB.
-`target_budget_gib.<repo>` sets the storage budget for one repository.
+`free_floor_gib` uses GiB.
 
 Configured SSH targets use `~/.local/state/build-targets/<target>/` for claims, locks, blocks and retry records.
 The Mac retains `~/.local/state/mac-test/` and its existing fixture overrides.
@@ -536,7 +538,6 @@ The origin name does not change legacy Mac mirror or claim paths.
 Origins with the same repository name take turns on the Mac.
 Each SSH target permits one claim per repository.
 Mac and mac-linux work share this limit.
-Linux runs use the first mirror and its `target` folder.
 Cleanup uses the saved mirror for each old numbered claim.
 Takeover retries require cleanup until the owner releases the claim.
 Another worktree of the same repository can take over a lost run.
@@ -547,6 +548,13 @@ The configured platform selects the mirror layout.
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
+
+`notices.<machine>` controls the phone push when that machine does not answer.
+Set `notices.mac=off` to disable the Mac push.
+The allowed values are `on` and `off`.
+The default is `on`.
+`off` stops a new push only. A push that was already sent can repeat until its alert clears.
+The machine watch ignores keys for machines outside its target list.
 
 `unreachable_wait_seconds` is one value for every machine that the queue sends a run to.
 A run on a machine that does not answer for this many seconds ends as failed with the reason `unreachable`.
@@ -594,7 +602,7 @@ Rsync replaces complete files and preserves this host's append files.
 | --- | --- | --- |
 | `output_folder` | `~/.local/share/review-links/h7uj5c` | Publish `memory_live.html` and `memory.json` in this folder. |
 | `interval_seconds` | `3` | Set the interval between readings and the page refresh interval. |
-| `history_days` | `7` | Show this many days of build history and top costs; at least `TOP_COST_RECENT_DAYS`. |
+| `history_days` | `7` | Show this many days of build history and top costs; at least `top_cost_recent_days`. |
 | `swap_rows` | `6` | Show this many of the largest swap users; one line sums the rest. |
 | `report_refresh_seconds` | `300` | Read the history charts and top costs again after this many seconds. |
 | `remote_memory_light` / `remote_memory_dark` | `#626a78` / `#a0a8b6` | Color memory bars that do not count against natedev. |
@@ -610,10 +618,10 @@ The service retains the last successful reading when the admission service does 
 
 ## test_times.conf
 
-`SLOW_TEST_S` sets the minimum gate test time retained in the build log.
-`NEXTEST_SLOW_TEST_S` sets the recording threshold for nextest rows.
+`slow_test_s` sets the minimum gate test time retained in the build log.
+`nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
-`TOP_RUNS` sets the number of recent gate runs used to rank each module by its median CPU time.
+`top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.
 
@@ -621,14 +629,14 @@ Callers read these settings through `scripts/lib/conf.py` at each use.
 
 The `/unit:direct` tuning file: the convergence limits — how many automatic
 fix rounds one phase runs before the gate remarks on how it is going — plus
-the progress-report interval. `MIN_REPAIR_BUDGET` is the floor every phase gets
+the progress-report interval. `min_repair_budget` is the floor every phase gets
 regardless of finding count (3);
-`REPAIR_ROUNDS_PER_FINDING` scales the budget above that floor from the first
-round's gating count (0.5, so 8 findings buy 4 rounds); `RUNAWAY_ROUNDS` is the
+`repair_rounds_per_finding` scales the budget above that floor from the first
+round's gating count (0.5, so 8 findings buy 4 rounds); `runaway_rounds` is the
 hard ceiling (5). The rest bound the other patterns worth reporting:
-`MAX_FIX_ATTEMPTS`, `MAX_REOPENS`, `STALLED_ROUNDS`,
-`MAX_CONSECUTIVE_SAME_KIND_PASSES`, `MAX_REVIEW_CANCELLATIONS`.
-Set `STALLED_ROUNDS` to at least 2. The stall check uses the last two charged rounds.
+`max_fix_attempts`, `max_reopens`, `stalled_rounds`,
+`max_consecutive_same_kind_passes`, `max_review_cancellations`.
+Set `stalled_rounds` to at least 2. The stall check uses the last two charged rounds.
 
 **None of these stops a phase.** `findings.py gate` answers `converged` or
 `dispatch` and nothing else; a limit that trips names itself in the verdict's
@@ -636,7 +644,7 @@ Set `STALLED_ROUNDS` to at least 2. The stall check uses the last two charged ro
 agent says something, not when it halts — the decision to stop is the user's,
 made from what gets reported.
 
-`UNIT_PROGRESS_INTERVAL_SECONDS` sets the Codex poll timeout, per
+`unit_progress_interval_seconds` sets the Codex poll timeout, per
 `<CodexDispatchWait/>` in `docs/direct/codex_dispatch_wait.md`; Codex requires a positive
 integer. It is 3600, one hour (user, 2026-10-10). Unit reports come only when
 someone asks (2026-10-19): no notifier instance or timer sends them.
@@ -649,14 +657,14 @@ the command. `CONF_DIR` selects the fixture folder in tests.
 
 The test environment policy has three keys:
 
-- `VERIFY_RESULT_ENV_NAMES` names exported values that change test results.
+- `verify_result_env_names` names exported values that change test results.
   The default names are `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`, `CI`, `TZ`, and `LANG`.
   The locale names are `LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, and `LC_TIME`.
   The list also includes `LC_ADDRESS`, `LC_IDENTIFICATION`, `LC_MEASUREMENT`, `LC_NAME`, `LC_PAPER`, and `LC_TELEPHONE`.
-- `VERIFY_RESULT_ENV_PREFIXES` selects exported values by prefix.
+- `verify_result_env_prefixes` selects exported values by prefix.
   The default prefixes are `HANA_`, `WGPU_`, `BEVY_`, `INSTA_`, and `TRACE_`.
   `LC_TERMINAL` and `LC_TERMINAL_VERSION` do not enter the key.
-- `VERIFY_TEST_FIXED_ENV` sets terminal values for each test, including the test step of `final`.
+- `verify_test_fixed_env` sets terminal values for each test, including the test step of `final`.
   The defaults are `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=verify`, `COLUMNS=80`, and `LINES=24`.
 
 `scripts/direct/result_environment.py` reads these keys through `conf.read` at use.
@@ -714,48 +722,6 @@ MCP server definitions for reference when setting up Claude Code on a new machin
 ## orphans_expected.json
 
 Files that the `/orphans` command should ignore when checking for unreferenced scripts and configs. Lists scripts and config files that are intentionally not referenced by any command.
-
-## Linux development shells
-
-Linux SSH targets use the admission repository name for `devshell.<repo>`, `skip.<repo>`, and `target_budget_gib.<repo>`.
-The source directory name still selects the legacy Mac mirror and claim.
-`kinds=test,check,doc,lint,example,build` permits tests, checks, docs, lint judgments, examples, and builds on Linux targets.
-
-`devshell` selects the default shell. `devshell.hana=ci` selects Hana's CI shell.
-`shell_cache` gives the cache path relative to the remote home.
-`shell_timeout_s` bounds shell evaluation.
-The Linux probe first checks SSH within `probe_timeout_s`.
-Its shell probe then permits `shell_timeout_s` plus `probe_timeout_s` for evaluation and the probe reply.
-The SSH connection still uses `connect_timeout_s`.
-This adds one short SSH call per Linux probe.
-The runner hashes `flake.nix`, `flake.lock`, `nix/` paths, file contents, and the selector.
-It evaluates only this small copy. It publishes exports after successful evaluation.
-An unchanged shell key reuses exports while their referenced Nix store paths exist.
-Missing store paths force a new evaluation. Each claimed slot retains its own warm build folder.
-
-`parity.rustc`, `parity.nextest`, `parity.mend`, and `parity.scripts_commit` can pin the public tool versions and script commit.
-An empty pin uses the sender's version. A mismatch prevents execution.
-`aws_target.conf` sets `version_pin_file=nixos hosts/aws-build.nix`.
-A version refusal names each mismatched tool, both versions, and this file.
-The verify output and the step attempt record keep this reason.
-The sender transfers every tracked file under `scripts/` and `config/` before the probe.
-It checks their contents and commit before and after transfer. A dirty script set prevents execution.
-Source transfers include untracked files and omit ignored paths, Git metadata, and the target folder.
-Directory transfers delete removed source files from warm mirrors.
-The probe checks disk capacity, the script commit, and tool versions inside the selected shell.
-The runner checks tool versions again before execution. A mismatch permits local fallback without a test result.
-The local trust rules must permit shell evaluation before the sender claims Linux capacity.
-`build_budget_gib` bounds the repository build folder budgets on disk.
-After each step, the runner uses the existing lint budget sweep on the selected build folder.
-The sweep removes the least recently used output and keeps the remaining output warm.
-Only a disk floor violation removes the whole folder.
-The runner adds no size scan beside the sweep. Explicit build folders must remain inside the claimed slot.
-The `.linux-run.json` marker identifies the runner and its process group before shell evaluation starts.
-Cleanup checks the runner's process start time and the token inherited by its children.
-Cleanup ignores zombies and retains ownership when it cannot inspect a live process.
-Remaining children report `mac_cleanup=unconfirmed`. The sender confirms their termination before it releases the claim.
-Disk cleanup failures retain the separate `mac_cleanup=1` result.
-`leftover_timeout_s` bounds cleanup confirmation. Failed confirmation retains the claim.
 
 ## dev_shell.conf
 

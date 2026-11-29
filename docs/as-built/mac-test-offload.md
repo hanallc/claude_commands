@@ -2,7 +2,7 @@
 
 ## What it is
 
-`verify.sh test` tries the first free eligible build target: the Mac first; a Mac pass or failure ends the call. It waits when every eligible target is held or full. The Mac takes one claim per repository: a hana run and a cargo-liner run can share it, two runs of one repository never do. A block is the Mac's hold: it admits its holder session's own claims and refuses other sessions' new claims for every repository, turns off hana's CI use of the Mac, names skipped macOS runs on release, and sends its holder one free message when existing work ends. Expiry attempts to remove the block; a failed CI restore leaves it in force. A claim whose Mac has run nothing for 15 minutes is released and its holder told. Each offloaded run removes the mirror's build output afterwards only when the Mac is below its free-space floor. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and detailed Mac step tables.
+`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and blocks other sessions' new claims. It disables hana's Mac CI and reports skipped runs when the hold ends. A failed CI restore keeps the hold active. The Mac releases an inactive claim after 15 minutes and tells its holder. After an offloaded run, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
 
 Converted verify steps execute only at the destination assigned by the queue.
 The queue preserves configured target order.
@@ -129,9 +129,15 @@ The Mac Linux route uses `mac_run.held` to claim a repository on the Mac.
 A Mac block or an active claim for the repository can refuse the claim.
 The route returns `GuestNotStarted` with the refusal reason before any upload or retry backoff.
 The route releases the claim when the guest proves the run ended.
-The current API also releases the claim at `unreachable_wait_seconds` (`build_targets.conf`) if the guest cannot prove the run ended.
+The route shares one outage deadline across the stream and end checks.
+`unreachable_wait_seconds` (600 s in `config/build_targets.conf`) sets the outage budget from the first missed answer.
+A valid guest verdict supplies the result even when the stream byte count is unavailable.
+An expired outage with no verdict can produce `GuestOutage`.
+On an outage, the route stages the exact fence, syncs the guest journal, publishes the fence, and then reports `GuestOutage`.
+If the journal write fails on that path, the staged fence keeps the claim.
+On the ordinary `GuestEndSaveFailed` path, the route keeps the claim and stages no fence.
+A claim writer can retire that claim after the owner exits and the journal has durable proof for the exact attempt and claim.
 The guest run lock still refuses another guest run until the first run ends.
-When the proof wait expires, the gate returns status 80 after it records the holder's release.
 The default root is `~/.local/state/build-targets`. The `BUILD_TARGETS_STATE_DIR` setting can supply a different root.
 The admission service creates each missing directory at startup and on reload.
 It syncs each directory entry from the state root up to the home directory, or to the filesystem root for paths outside home.
@@ -181,7 +187,6 @@ The recovery path records at most one warning per attempt under `mac-linux/end-p
 
 natedev holds the SSH input open for the whole run.
 When the natedev process ends by any signal, the guest sees its input end and kills the run group, which frees the run lock.
-Item 191 B3 will keep the Mac claim until proof and bind the claim identity to the guest attempt.
 
 The Mac Linux route records the HEAD commit of the natedev runner's Git tree.
 It checks the index and worktree under `scripts/` against that commit.
@@ -213,6 +218,9 @@ If `bwrap` is missing, the route declines before it sends the source.
 ### State, lock and block — `scripts/mac_test/mac_test.py`
 
 - An `argparse` CLI (`claim`, `release`, `free-now`, `block`, `unblock`, `status`, `watch`, `watch-claim`, `off-on-purpose`) over a state directory, `MAC_TEST_STATE_DIR` (default `~/.local/state/mac-test/`). Installed scripts refuse to run with `MAC_TEST_STATE_DIR` set; tests set it for a checkout's scripts. Records are written to a temp name, then `os.replace`. `state_paths()` names the files; `read_block(path) -> NoMacBlock | PendingMacBlock | ActiveMacBlock` decodes `block.json` and raises `ValueError` on a file it cannot decode. Both are importable with no side effects.
+- Both watchers forward a state root only when the caller sets its override.
+  Guest recovery and assigned GPU services use the same rule.
+  `target_config` supplies the absolute root. The launchers pass it through `systemd-run --setenv`.
 - Four locks: `state.lock` covers `claim`, `release` and each claim watcher read and write, and never waits on `gh`, ssh or a message; `control.lock` covers `block`, `unblock`, `status` and each block watcher pass; `watch.lock` keeps one block watcher (a `systemd-run --user --collect` unit named `mac-test-watch-<pid>`) at a time; `claim_watch.lock` keeps one claim watcher (`mac-test-claim-watch-<pid>`) at a time.
 - **Claim files and scopes.** `claims/<repo>.json` holds one repository's claim; `run.json` holds a claim whose worktree is in no repository. `claim_scope(worktree)` names the repository through `offload.repository_identity` (`sweep.repo_name`, the folder holding the shared repository directory), else `WHOLE_MAC`: `ClaimScope = RepositoryScope(name) | WholeMacScope`, and `claim_path(paths, scope)` maps it to its file. `scopes_overlap` is true when either side is the whole Mac or both name the same repository. `read_claims(paths) -> tuple[HeldClaim(scope, path, record), ...]` reads every file, oldest `since` first; a `claims/<repo>.json` scope comes from its file name, a `run.json` scope from its worktree, so a machine-wide `run.json` from an older install covers the repository its worktree is in, or every repository when that worktree is in none. A file it cannot read raises `ClaimStateUnreadable(path)`, a `StateReadError`. `live_claims` removes each claim whose owner ended and returns the rest. A cleanup releases a claim only through `claim_state.cleanup_scope_matches`: a `run.json` claim with a relative worktree and no `repo_name` keeps its whole-Mac scope for admission but matches no cleanup. When the owner of such a kept claim ends, no tool releases it; a person releases it with `mac_test.py release --pid <pid> --claim-id <id> --episode <episode> --attempt <attempt>`, with the values from `run.json`.
 Each claim records `claim_id`, `episode`, `attempt`, `submitting_session`, `pid`, `proc_start`, job details, worktree, and queue time.
@@ -226,6 +234,10 @@ A cleanup takeover updates the current holder and session but preserves original
 It grants no new execution permission.
 Release compares the exact claim identity.
 A PID alone cannot release another attempt.
+Lost claim retirement also checks the saved owner's start time and the mirror fence identity.
+A claim writer can finish a saved retirement under `state.lock` after the saved owner exits.
+The native Mac fence keeps the mirror protected after retirement.
+The watcher clears it after it confirms the exact run ended on the saved Mac.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
@@ -466,33 +478,12 @@ The runner uses `rsync -rlp --safe-links` and publishes the completed copy throu
 Files return to `~/.local/state/mac-test/fetched/<call id>/<folder>`. Existing destinations are refused. A failure or signal removes the partial copy.
 A fetch result adds `fetch=fetched|missing|too_large|failed|not_run` to the result file.
 
-After a Linux run reports completion, natedev releases the repository claim before it calls `buildlog.sync.sync_target(target)`.
-The exchange selects one configured peer and preserves the host paths from `sync.hosts.<target>`.
-AWS rows arrive under `~/.local/state/buildlog/aws-build/` on natedev.
-The Linux runner uses `BUILDLOG_SYNC=1` to finish the local recorder write before it reports completion.
-This setting controls the recorder write; the box starts no connection.
-
-The exchange uses the existing sync lock without waiting for another exchange.
-A paused sync or a target without a host mapping causes no exchange.
-The exchange uses `sync.connect_timeout_s`, `sync.reach_timeout_s`, and `sync.rsync_timeout_s` from `config/build_targets.conf`.
-A failed exchange prints one line and leaves the hourly sync to retry.
-The run keeps its result and its measured duration before the exchange.
-The Mac keeps its existing hourly sync path.
-
-Tool parity uses one form for the sender, the probe, execution, and refusal messages.
-The normalizer strips each version line and joins nonempty lines with one space.
-This includes all lines from `cargo nextest --version`.
-
 Linux cleanup reads the real UID from `/proc/<pid>/status` before it reads process ownership evidence.
 It excludes processes from other users.
 Cleanup excludes processes that started before the recorded run and ancestors of the checking process.
 It also excludes direct children of another user, except children of PID 1.
 Slot processes keep their user, but an orphan can acquire PID 1 as its parent.
 Other same-user processes with unreadable evidence keep the slot busy.
-
-`verify-linux` steps use the repository claim and build budget for admission.
-They do not contact natedev's admission service or obey natedev's hold.
-The controller still checks spending before AWS admission.
 
 A missing completion marker reports the runner exit status when available.
 It does not prove a link failure.
@@ -546,16 +537,29 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The runner prints `mac_test: running on the Mac (macOS, host <host>); tree copied in <N> s`.
   Nextest exit 4 becomes `NoTestMatchedOnMac` and runner exit 75.
   The runner prints `mac_test: no test matched on the Mac; running on natedev instead`.
-- **Abandoned compiler sessions.** Before a build on a Mac or Linux target, the step removes old abandoned compiler sessions and their locks.
+- **Abandoned compiler sessions.** Before a build on the Mac, the step removes old abandoned compiler sessions and their locks.
   It removes them only from its own mirror's default build folder.
   `abandoned_session_minutes` sets the minimum age.
   The bounded walk skips `deps`, `build`, `.fingerprint`, and `examples`.
   It preserves recent sessions and finished sessions.
   A Mac step skips this removal when it has an explicit `--target-dir`.
-  A Linux step skips this removal when `--target-dir` selects another folder.
-  A Linux step checks tool versions before this removal.
   A missing target or a failed removal does not stop the build.
-- **Cleanup.** After `echo mac_exit=$?` the remote command runs a cleanup step whatever the tests returned. When the verb arguments name `--target-dir` (or `--target-dir=`), it prints `mac_cleanup=skipped`. Otherwise it reads free GiB with `df -g "$HOME"`: below `free_floor_gib` it runs `rm -rf -- "$HOME"/.local/state/mac-test/mirror/<repo>/target` and prints `mac_cleanup=0` or the `rm` status; at or above the floor, or when `df` gives no number, it prints `mac_cleanup=kept` and the output stays for the next run. That path is the only thing it removes.
+- **Cleanup.** The remote command trims the mirror target after it reports the verdict.
+  A custom `--target-dir` produces `mac_cleanup=skipped`. A request that fetches output keeps the mirror target.
+  The trim uses `mac_budget_gib.<repo>` or the default `mac_budget_gib`.
+  It holds the exclusive mirror lease and uses the shared removal guard.
+  It removes Cargo groups and loose files in `deps`, `build`, `.fingerprint`, and `incremental` by access time.
+  It checks for open files before each removal. It removes the oldest output first and keeps the target directory.
+  The `mac_trim` marker gives the status, elapsed seconds, budget result, remaining size in KiB, and budget in GiB.
+  The reader treats the marker as diagnostic text.
+  Its final `detail` field contains up to 240 printable ASCII bytes from the last nonblank trim output line.
+  The command removes a trailing carriage return before it selects that line.
+  The command replaces each run of nonprintable bytes with a space.
+  If the line exceeds 240 bytes, the command keeps the first 119 bytes and the last 118 bytes with `...` between them.
+  Refusals put the cause before the path and format both on one line.
+  A `recent_minutes` error starts with the setting and the cause, followed by the configuration path.
+  If the trim succeeds and the size exceeds the budget, the command sets status 1.
+  If the trim gave no detail, the new status has the detail `output above budget after trim`.
 - **Nextest output.** The Mac saves both output streams in a private file under `~/.local/state/mac-test/logs`.
   After success, the runner sends the full output and deletes the file.
   After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
@@ -566,10 +570,11 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The reader holds a shared lock until the copy ends.
   The sweep checks for open files with `lsof`.
   It takes an exclusive lock before it lists a log.
-  If the log writer cannot start nextest, the runner reports a setup failure.
-- `stream_mac_run` holds a `mac_exit=<n>` marker with a status from 0 to 255.
-  Later ordinary output invalidates the held marker.
-  A held marker supplies the command verdict even if SSH ends with an error.
+  If the log writer cannot start nextest, the runner reports a setup failure with a keyed and a legacy `mac_nextest_setup=failed` marker.
+- The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
+  `stream_mac_run` requires the matching key for a native verdict.
+  The reader gives a valid verdict priority, followed by a malformed verdict, a local SSH error, and transport loss.
+  Legacy readers still use the unkeyed marker and clear it on later ordinary output.
   `parse_cleanup` records a missing, malformed, or out-of-range cleanup marker as `CleanupUnconfirmed`.
   `ReportedMacStatus` holds the verdict and the cleanup state.
 - A cleanup timeout preserves the verdict and records unconfirmed cleanup.
@@ -584,7 +589,6 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The runner checks remote leftovers and releases its claim only after it confirms their end.
   The exit status is 128 plus the signal number.
   A signal during the claim lets that call answer before cleanup.
-  A missing `mac_exit=<n>` becomes `LostMacRun`, unless `mirror-use` reports a busy refusal.
   A busy refusal becomes `BusyMacDecline` and writes the repository's mirror refusal time.
   `mirror-use` forwards the start fence descriptor with its mirror lease descriptors.
   A build child can keep the fence locked after the run wrapper exits.
@@ -593,6 +597,13 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The claim watcher uses `ALL_MIRRORS` for the host activity check and the saved mirror for the read-only release check.
   The command selector uses `pgrep` for mirror command paths.
   The working-directory selector uses `lsof` and `awk`.
+
+  Mac control scripts quote each mirror path component separately.
+  The copy command quotes each relative path component on all targets.
+  Leased child processes receive plain paths so the selector can count them.
+  The probe child receives a hex path because it can run outside a claim while the watcher checks the same mirror.
+  Rsync requires its own claim, and a kept claim blocks new claims for that repository during observation.
+
   The stopped-work check includes processes with the exact start fence file open on descriptor 8 in the leftover count.
   The fence check supplies PIDs only to the count.
   The mirror command and working-directory selectors supply PIDs to TERM and KILL.
@@ -610,9 +621,12 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It returns `LeftoversEnded`, `LeftoversRemain`, or `LeftoverCheckFailed`.
   A failed check or a remaining process keeps the remote claim.
 
-- Every ssh call takes `ssh_options(config)`: `BatchMode=yes`, `ConnectTimeout`, `ServerAliveInterval=15`, and
-  `ServerAliveCountMax` = `unreachable_wait_seconds` (`build_targets.conf`) / 15, rounded up. A session with no answer
-  for that wait ends, and the routed run ends as lost.
+- `ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
+  It sets `ServerAliveCountMax` from `unreachable_wait_seconds` divided by 15, rounded up.
+  The native route uses one outage budget, `unreachable_wait_seconds` (600 s in `config/build_targets.conf`), from the first missed answer.
+  Time spent on unanswered keepalives counts toward that budget.
+  Reconnect checks use the same deadline and read the verdict for the original attempt.
+  A missed deadline with no verdict yields `MacRunOutage` only after the route saves the exact claim fence.
 
 ### `verify.sh test` — `scripts/direct/verify.sh`
 
@@ -642,12 +656,12 @@ The runner refuses `PATH`, `HOME`, `MACOSX_DEPLOYMENT_TARGET`, `RUSTFLAGS` and `
 It also refuses prefixes `BUILDLOG_`, `LINT_`, `CARGO_`, `RUSTC`, `NEXTEST_`, `DYLD_`, `MAC_TEST_` and `VERIFY_` there.
 The fetch folder must be git-ignored and relative to the mirror root. Empty, `.` and `..` path parts are refused.
 One trailing slash is removed. Tests must write to that root-relative folder, even when nextest runs them inside a package folder.
-Each test uses the terminal values from `VERIFY_TEST_FIXED_ENV` in `config/direct.conf`.
+Each test uses the terminal values from `verify_test_fixed_env` in `config/direct.conf`.
 The defaults are `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=verify`, `COLUMNS=80`, and `LINES=24`.
 The rule includes local tests and the test step of `final`.
 Test keys hold configured fixed values, instead of the caller's terminal values.
 
-`result_environment.py` reads `VERIFY_RESULT_ENV_NAMES`, `VERIFY_RESULT_ENV_PREFIXES`, and `VERIFY_TEST_FIXED_ENV` from `config/direct.conf` at use.
+`result_environment.py` reads `verify_result_env_names`, `verify_result_env_prefixes`, and `verify_test_fixed_env` from `config/direct.conf` at use.
 The selected name defaults include `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`, `CI`, `TZ`, `LANG`, and the configured `LC_` categories.
 `LC_TERMINAL` and `LC_TERMINAL_VERSION` are excluded.
 The prefix defaults are `HANA_`, `WGPU_`, `BEVY_`, `INSTA_`, and `TRACE_`.
@@ -701,6 +715,8 @@ The saved script name identifies the callback.
 The current callback invokes the installed Mac gate script to stop the attempt.
 It checks the saved checkout path even if the attempt folder is absent.
 For older inline checkouts without a journal, it checks for test processes before removal.
+Cleanup checks the disk device and mount before it makes one detach attempt per gate image.
+A failed detach reports the error and keeps the gate folder.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
 
@@ -770,15 +786,19 @@ A new block writes one `hold_event` `began`; record removal in `expire_block` or
 `fetch_retention_days` sets the retention period for completed and partial fetch folders (default 14 days).
 Both values use the existing configuration reader.
 
-`offload=on`; `host=mac`; `free_floor_gib=100`; `mac_budget_gib=24` and `mac_budget_gib.hana=56` (size limits of each mirror's build folder, not memory); `linux_only.hana=hana_video,hana_clerestory`; `linux_only.cargo-liner=`, `linux_only.bevy_brp=` and `linux_only..claude=` (empty: each key sends that repository to the Mac); `mac_skip.hana=test(world_panel_words_match_drawn_pixels)`; `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow=ci.yml`, `ci_job=macOS: Compile and Test`; `gh_timeout_s`, `block_hours`, `block_max_hours`, `block_warn_minutes`; `claim_idle_minutes=15`, `claim_poll_seconds=60`. `leftover_timeout_s` is not set, so the leftover check uses 10 s. `free_floor_gib` serves both the probe's disk decline and the cleanup's keep-or-remove test. A repository needs a `linux_only.<repo>` key, even empty, before it runs on the Mac. `MAC_TEST_CONFIG` selects another file.
+`offload=on` enables runs on `host=mac`. The probe requires `free_floor_gib=100`. The floor sweep targets `sweep_floor_gib=150`. The default output budget is `mac_budget_gib=24`, and `mac_budget_gib.hana=56` is the hana budget. The floor sweep requires a `cull_idle_hours` value of at least 48.
+
+Each repository needs a `linux_only.<repo>` key to use the Mac. An empty value sends all supported packages to the Mac. `linux_only.hana=hana_video,hana_clerestory` names two Linux-only packages. `mac_skip.hana=test(world_panel_words_match_drawn_pixels)` skips one test on the Mac.
+
+The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow=ci.yml`, and `ci_job=macOS: Compile and Test`. The hold settings include `gh_timeout_s`, `block_hours`, `block_max_hours`, and `block_warn_minutes`. The claim watcher uses `claim_idle_minutes=15` and `claim_poll_seconds=60`. The leftover check uses 10 seconds when `leftover_timeout_s` is absent. `MAC_TEST_CONFIG` selects another file.
 
 ## Invariants
 
 - Mac trouble other than the tests' own result permits local fallback only when natedev is eligible and not held; otherwise routing waits. The reach and resource probes are bounded by their timeout.
 - Before CI either machine answers a test. A Mac pass writes a pass record marked `host=mac`, which every call but `--local` reuses.
-- A printed `mac_exit=<n>` followed by nothing but `mac_cleanup=` markers is the result of a finished test even if ssh failed afterward. With no such line, a run is lost; reach and control checks require their own `rc=<n>` answer.
+- A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
-- On the Mac the feature writes and removes only under `~/.local/state/mac-test/`. The cleanup removes nothing but the mirror's `target` folder, and only below `free_floor_gib`; `/tmp` and the user's clones are never touched. Only step records are written there; call records are written on natedev only.
+- The Mac stores its mirrors under `mirror_root`. The floor sweep can also remove Cargo output under `~/build`. It keeps the source checkouts and their target links. The Mac writes step records. Natedev writes call records.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
   The watcher releases a kept claim when its saved mirror is empty and its exact fence settles, or when the Mac idle rule permits release.
 - One live claim can hold a repository. A whole-Mac claim in `run.json` excludes all other claims.
@@ -817,6 +837,7 @@ An idle claim watcher releases unused claims and tells the holder.
 An unreachable Mac keeps a remote claim until cleanup can confirm that its work ended.
 
 The disk floor preserves useful build output while enough free space remains.
+Before item 372, the floor sweep and `sweep.reclaim` only listed Mac build folders. The only Mac removal was an `rm -rf` of the whole target at run end when free space was below 40 GiB. Item 372 added the guarded removal that the floor sweep does now.
 A Mac copy can finish a local compiling test earlier.
 A new non-copy job can preempt that copy to preserve normal routing priority.
 
@@ -831,17 +852,13 @@ It also carries the repository scope.
 `request_mirror` uses this supplied session without another lookup.
 Busy refusals can name the unit director's session.
 
-`offload.py` requests Mac, Linux, and AWS mirrors through `copies.py`.
+`offload.py` requests Mac mirrors through `copies.py`.
 Each SSH target permits one claim per repository.
 Native Mac and mac-linux work share this limit.
-On Linux targets, the sender publishes mirror ownership after admission succeeds.
-Failed admission preserves the mirror owner.
 The reader keeps the saved file and fence for each old numbered claim.
 An old live claim holds the repository.
 When a local owner ends, the reader releases its local claim.
 For each remote claim, the runner checks the saved mirror before release.
-New Linux claims use the first mirror.
-The runner takes the saved assignment's mirror lease before it adopts a Linux reservation.
 
 The Terminal launcher enters the numbered copy before it checks its per-run token.
 Cleanup removes the token before `stop-checkout` scans the copy.
@@ -917,9 +934,30 @@ Existing waits keep their place on natedev until then.
 ### Disk floor recovery
 
 `ensure_mac_disk_floor` returns `MacDiskReady`, `SweepShort`, or `SweepFailed`.
-Below the required floor, it runs one shared floor sweep and reads free space again.
+Below the required floor, it runs one shared floor sweep.
+The disk probe reads free space without creating a mirror.
+The offload reads free space again after the sweep ends. It logs sweep errors and uses the new reading for admission.
 The per-host `floor-sweep-<host>.lock` serializes sweeps.
 A direct caller that finds a running sweep waits for its result.
+The sweep uses a dedicated SSH terminal. The terminal sends `SIGHUP` when the SSH connection closes.
+Natedev uses the full `floor_sweep_timeout_s` for SSH.
+Natedev reserves the smaller of half that timeout and the sum of its `connect_timeout_s` and `probe_timeout_s`.
+It sends the resulting deadline as a Unix time when it starts SSH.
+The Mac supervisor uses the time that remains at startup. It skips the sweep if the deadline has passed.
+This deadline relies on the two clocks agreeing. The reserve estimates time for SSH setup and the reply.
+Slow setup, clock differences, or a transport failure can prevent natedev from receiving the result in time.
+On disconnect or timeout, the supervisor stops the sweep process group and waits for the sweep process to exit.
+The supervisor sends a cleanup record after the worker exits. It also sends one if the deadline passed before startup.
+If `SIGKILL` ends the worker, the supervisor exits with status 137 and sends no record.
+Natedev reports an unsuccessful sweep without that record as unconfirmed cleanup.
+Natedev also reports unconfirmed cleanup if SSH times out, loses the connection, or leaves no result.
+An SSH retry waits for `floor.lock` within its deadline before it reads claims.
+A standalone sweep skips an occupied floor lock and returns status 0.
+The sweep publishes a complete review file with an atomic rename.
+A later publication removes temporary files from writers that have exited.
+Both scans report a temporary file removal error and continue with publication, including when the list path stays the same.
+If the rename succeeds and the directory sync fails, a later publication by the same list keeps that path. A new SSH attempt starts a new list with a new path.
+Floor rows require manual review. The removal command refuses those rows.
 The evidence worker reads disk space and saved mirror processes in one SSH command per Mac probe cycle.
 The same command reports setup for each required mirror.
 Each step requires a successful setup result for its mirror.
@@ -930,7 +968,22 @@ The worker checks repository policy, session, and claim scope for each key.
 The worker reports pending disk recovery while a separate thread runs the sweep.
 The Mac stays excluded during recovery even when a probe reports enough free space.
 When the sweep ends, the worker probes all subscribed Mac keys again.
-The sweep holds no admission or claim lock during removal.
+The sweep holds no admission or claim lock while it lists output.
+
+The sweep orders repositories by the latest file modification time or saved mirror run time.
+File access times set the order of groups within a trim.
+Build output in a numbered copy contributes to its repository's age.
+It visits the oldest repository first.
+A repository with any output used in the last `cull_idle_hours` keeps all of its target directories.
+The sweep trims its Cargo groups to the repository budget while free space remains below `sweep_floor_gib`.
+A repository idle for longer than `cull_idle_hours` can lose its whole mirror target and Cargo output folders under `~/build`.
+The guard checks each selected entry and its parents. It refuses mount crossings, symbolic links in the path, and source trees.
+It unlinks nested symbolic links without following them.
+The sweep checks free space after each group or whole folder and succeeds when it reaches the floor.
+After the sweep, the offload checks free space against its admission minimum.
+The SSH attempt record confirms cleanup only after a successful receiver check.
+`--dry-run` lists the candidates. The Natedev floor still publishes a manual review list.
+
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
 It builds the reply under the lock and prints after the lock closes.
 It exits without reading stdin.
@@ -938,17 +991,35 @@ It exits without reading stdin.
 A lost SSH session cannot retain the state lock while the sweep runs.
 An unavailable or unreadable claim reply protects all output.
 
-`mirror_sweep_leases()` reports acquired leases separately from busy mirrors.
-The sweep keeps busy mirrors and holds acquired leases through removal.
-For output outside those leases, it reads claims again immediately before each removal group.
-A new claim or an unreadable reply keeps that output.
-Cargo locks, scratch busy locks, and process checks retain their existing roles.
+The sweep takes a repository's mirror leases for one removal group at a time.
+It skips a repository with a busy lease.
+It reads local and natedev claims again under the lease before each removal.
+The source copy, remote steps, artifact reads, fix reads, and post-fetch cleanup take the shared repository lease.
+The per-run trim converts the same lease to exclusive before removing output.
+The trim keeps the output if another process holds the shared lease.
+The trim restores the shared lease before the caller measures the remaining output.
+Mirror removal and recovery of an interrupted removal also require the exclusive lease.
+Hand-made Mac commands take the same lease before copying and again before running.
+The Mac queue uses the resolved working directory on the Mac to select the lease.
+The queued probe uses one deadline for all mirror waits.
+The probe reads an existing mirror marker before it starts the setup helper.
+The probe caps setup waits at half the admission waiting pass interval.
+The SSH limit adds that wait to the configured probe timeout.
+The numbered copy takes the lease before allocation and holds it through release.
+Copy readers also pass the lease descriptor to child processes.
+A shared holder waits only for an exclusive sweep and reports the bounded wait.
+Before whole-folder removal, the sweep discovers numbered copies and mirrors again under the lease. It checks their latest build times.
+When that check changes a repository's age, the sweep puts the repository in its new place in the order.
+After each whole-folder removal, the sweep reads the remaining repository ages again if free space is below the floor.
+The sweep also holds folder and Cargo locks during removal.
+It checks for open files immediately before each group or whole folder removal.
+An unreadable claim or process check keeps the output.
+The alert still measures folders under the configured alert roots.
 
 | Path class | Protection during removal |
 | --- | --- |
-| Mirror build units, orphan files, and whole targets | The sweep holds the Mac-side mirror lease. |
-| Registered mirror clones outside the mirror root | The sweep holds their registered Mac-side mirror leases. |
-| Marked gate caches and other output outside acquired leases | The sweep reads claims again before each removal group and retains existing output locks. |
+| Mac mirror targets | The per-run trim and the floor sweep hold the mirror lease exclusive during removal. |
+| Cargo output under `~/build` | The floor sweep checks claims and holds existing folder and Cargo locks. |
 | `mirror-remove` payload, metadata, and removal authority | `local_mirror_lease` covers the operation; the record lock serializes metadata changes. |
 | A registered task clone's parent folder | An outside mirror lease survives parent removal and blocks concurrent `mirror-use`. No parent busy lock applies. |
 | `mirror-receive` cleanup of interrupted removal | The mirror lease and record lock cover the old payload and metadata. |

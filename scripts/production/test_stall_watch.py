@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import ClassVar, cast, override
 from zoneinfo import ZoneInfo
 
-from scripts.agents import detached_runs
+from scripts.agents import detached_run_record, detached_runs
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
@@ -269,11 +269,11 @@ class StallWatchTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(stall_watch, "WATCH_DEFAULTS", defaults))
         configuration = {
             "build_targets": "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n",
-            "production": "# range: 0..\nPROMPT_ALERT_SECONDS=60\n",
+            "production": "# range: 0..\nprompt_alert_seconds=60\n",
             "rca": "# range: 0.001..\nsend_seconds=300\n",
-            "staff": ("# range: 0.001..\nOPERATION_LOCK_SECONDS=30\n# range: 0.001..\nREMOTE_SECONDS=20\n"
-                      + f"PRODUCER_WORKSPACE=producers\nPRODUCER_FOLDER_ROOT={self.root / 'producers'}\n"),
-            "shutdown": "# range: 5e-324..\nSTART_SECONDS=20\n# range: 5e-324..\nSTAY_SECONDS=10\n",
+            "staff": ("# range: 0.001..\noperation_lock_seconds=30\n# range: 0.001..\nremote_seconds=20\n"
+                      + f"producer_workspace=producers\nproducer_folder_root={self.root / 'producers'}\n"),
+            "shutdown": "# range: 5e-324..\nstart_seconds=20\n# range: 5e-324..\nstay_seconds=10\n",
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
@@ -368,11 +368,11 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         path = self.root / "production.conf"
         self.environment["CONF_DIR"] = str(self.root)
         self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
-        _ = path.write_text("# range: 0..\nPROMPT_ALERT_SECONDS=120\n")
+        _ = path.write_text("# range: 0..\nprompt_alert_seconds=120\n")
         self.assertEqual(self.tick(START).returncode, 0)
         self.assertEqual(self.tick(START + 60).returncode, 0)
         self.assertEqual(self.sent(), [])
-        _ = path.write_text("# range: 0..\nPROMPT_ALERT_SECONDS=30\n")
+        _ = path.write_text("# range: 0..\nprompt_alert_seconds=30\n")
         self.assertEqual(self.tick(START + 61).returncode, 0)
         self.assertTrue(any(item.get("to") == "user" for item in self.sent()))
 
@@ -2870,9 +2870,9 @@ runpy.run_path(str(script), run_name='__main__')
         director = next(row for row in staff.find(kind="unit")
                         if row.current_session == unit_session("unit-one"))
         pane_worker = fixture_member("worker", name="test", parent=director.id)
-        live_records: dict[tuple[Path, str], list[detached_runs.RunRecord]] = {}
+        live_records: dict[tuple[Path, str], list[detached_run_record.RunRecord]] = {}
 
-        def read_live_runs(runs: Path, worker: str) -> list[detached_runs.RunRecord]:
+        def read_live_runs(runs: Path, worker: str) -> list[detached_run_record.RunRecord]:
             return live_records.get((runs, worker), [])
 
         cases = (
@@ -2907,7 +2907,7 @@ runpy.run_path(str(script), run_name='__main__')
                 detached_folder = held_folder / "detached_runs"
                 if detached_status:
                     detached_folder.mkdir(parents=True, exist_ok=True)
-                    record: detached_runs.RunRecord = {
+                    record: detached_run_record.RunRecord = {
                         "run_id": "worker-test", "status": "running" if detached_status == "running" else "finished",
                         "session_dir": str(detached_folder.parent), "worker": pane_worker.name,
                         "staff_id": pane_worker.id, "label": "worker tests", "command": ["test"],

@@ -138,7 +138,7 @@ import sys
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -151,9 +151,10 @@ from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
 from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
+from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
 from scripts.lib import conf, models_registry, process_start
-from scripts.lib.atomic_file import write_bytes_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
 from scripts.message import review_hold, send_budget
@@ -188,13 +189,12 @@ from scripts.notify import silence  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefused, ActionRequired, ActionUnstated,
-                         UserAction, NoActionRequired, action_conflicts, first_line, named_places, parse_user_action,
-                         SessionLine, split_session, session_prefix, typed_texts)  # noqa: E402
+                         UserAction, NoActionRequired, action_conflicts, named_places, notification_header, notification_message,
+                         parse_user_action, SessionLine, split_session, session_prefix, typed_texts)  # noqa: E402
 
-STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
+STATE = review_hold.message_state_directory()
 CLAUDE = Path.home() / ".local" / "bin" / "claude"
 SESSIONS = Path.home() / ".claude" / "sessions"
-USER = "user"
 USER_CHANNEL = Path(__file__).resolve().parent.parent / "notify" / "pushover.py"
 # On the remote host: its own interpreter shim and copy of this script.
 REMOTE = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py"'
@@ -241,19 +241,10 @@ SESSION_TEMPLATES = {
     PAID_CREDITS_QUEUED_TEXT: ("an account now spends paid credits and the user queued a workers move; workers wait for"
                                + " the move, never go to Claude. " + PAID_CREDITS_QUEUED_CALL),
     NEEDS_GO_TEXT: "a session is stopped until the user types a go in its pane. " + NEEDS_GO_CALL,
-    rca.STARTED_TEXT: ("a unit starts to fix the cause of a permission stop or refusal. Sent by rca.py start;"
-                       + " sessions run rca.py, not this: " + rca.CALL + " start <id> --owner <unit>"),
-    rca.FIXED_TEXT: ("the fix merged; that permission does not stop or refuse the session again. Sent by rca.py fixed;"
-                     + " sessions run rca.py, not this: " + rca.CALL
-                     + ' fixed <id> --cause "<cause>" --fix "<fix>" --commit <sha>'),
-    rca.REWRITTEN_TEXT: ("the push review's rewrite of a fixed text it refused twice. Sent by rca.py fixed;"
-                         + " sessions run rca.py, not this."),
     "nate.adhoc": "an update the user asked for with /nate adhoc; see /nate.",
 }
 AUTO_MODE_REPORT = re.compile(r"\bauto[\s-]mode\b", re.IGNORECASE)
 AUTO_MODE_REFUSAL = re.compile(r"\b(refused|denied|stopped)\b", re.IGNORECASE)
-# The rca.py pushes describe permission stops or refusals. A cause can name an auto-mode refusal.
-RCA_TEXTS = frozenset({rca.STARTED_TEXT, rca.FIXED_TEXT, rca.REWRITTEN_TEXT})
 AUTO_MODE_HELD = ("not sent: this push reports an auto-mode refusal. Send it with the auto_mode.refused template: "
                   + AUTO_MODE_CALL)
 PERMISSION_MODE = "auto"
@@ -462,6 +453,9 @@ class PendingDelivery(TypedDict):
     clearing: NotRequired[Emergency]
     recipient: NotRequired[QueuedClaudeMailbox | SavedRelayProcess]
     postmaster: NotRequired[PostmasterReservation]
+    codex_pane_unconfirmed: NotRequired[Literal[True]]
+    codex_pane_expires_at: NotRequired[str | None]
+    codex_pane_logical_recipient: NotRequired[str]
     once_per_key: NotRequired[bool]
 
 
@@ -751,7 +745,7 @@ class FailedPush:
     @property
     def message(self) -> str:
         session, body = split_session(self.body)
-        return first_line(self.action, session) + "\n" + body
+        return notification_message(self.action, body, session)
 
     @property
     def text(self) -> str:
@@ -935,6 +929,10 @@ class CodexPaneRecipient:
     address: str
     place: HerdrPlace
     thread_id: str
+
+    @property
+    def claim_recipient(self) -> StableRecipient:
+        return StableRecipient(f"codex:{self.thread_id}")
 
 
 @dataclass(frozen=True)
@@ -1181,31 +1179,31 @@ def as_str(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-@contextmanager
-def locked() -> Generator[None]:
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / ".lock", "w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+def locked() -> AbstractContextManager[None]:
+    return review_hold.lock_message_state(STATE)
 
 
 def write_key_states(states: KeyStates) -> None:
     """Replace and sync the key records before their next external step."""
-    write_atomic(STATE / "keys.json", json.dumps(states, indent=2, sort_keys=True) + "\n")
+    review_hold.write_message_keys(STATE, states)
 
 
-def read_key_states() -> KeyStates:
+def read_key_states(*, require_readable: bool = False) -> KeyStates:
     try:
         return cast(KeyStates, json.loads((STATE / "keys.json").read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        if require_readable:
+            raise
         return {}
 
 
 @contextmanager
-def key_states() -> Generator[KeyStates]:
+def key_states(*, require_readable: bool = False) -> Generator[KeyStates]:
     """The key states, under the lock, written back on exit when changed."""
     with locked():
-        states = read_key_states()
+        states = read_key_states(require_readable=require_readable)
         before = json.dumps(states, sort_keys=True)
         yield states
         if json.dumps(states, sort_keys=True) != before:
@@ -1751,14 +1749,15 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
 
 
 @contextmanager
-def delivery_turn(message: Message, *, once: bool = False) -> Generator[bool]:
-    """Lock the key alone for a once-per-key send, or the key and recipient for other sends."""
+def delivery_turn(message: Message, *, once: bool = False, codex_pane: bool = False) -> Generator[bool]:
+    """Lock a key, a key and logical recipient, or a key and pane."""
     if message.key is None:
         yield True
         return
     directory = STATE / "delivery-locks"
     directory.mkdir(parents=True, exist_ok=True)
-    identity = json.dumps([message.key] if once else [message.key, message.to])
+    identity = json.dumps(["codex-pane", message.key, message.to] if codex_pane
+                          else [message.key] if once else [message.key, message.to])
     path = directory / (hashlib.sha256(identity.encode()).hexdigest() + ".lock")
     with path.open("a") as lock:
         try:
@@ -1850,28 +1849,39 @@ def remote_once_receipt(destination: OnceRemoteDestination, key: str) -> bool:
             and result.header.detail == ONCE_ACCEPTED)
 
 
-def confirmed_skip(message: Message, repeat: timedelta | None, at: datetime, *,
-                   live: bool = False, aliases: tuple[str, ...] = ()) -> str | None:
-    """Read prior acceptance under a delivery turn; a lock alone never means sent."""
+def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, *,
+                      live: bool = False, aliases: tuple[str, ...] = ()) -> ClaimGranted | RepeatAccepted | RepeatPending:
+    """Read prior delivery evidence before the next transport attempt."""
     if message.key is None:
-        return None
+        return ClaimGranted()
     with key_states() as states:
         state = states.get(message.key, {"last": {}})
         if "acknowledged" in state:
-            return acknowledged_skip_reason(message.key, state["acknowledged"])
+            return RepeatAccepted(acknowledged_skip_reason(message.key, state["acknowledged"]))
+        addresses = (message.to, *aliases)
+        pending = pending_deliveries(state)
+        if codex_pane_unconfirmed(pending, addresses, at, repeat):
+            return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
         if repeat is not None:
-            pending = pending_deliveries(state)
-            for address in dict.fromkeys((message.to, *aliases)):
+            for address in dict.fromkeys(addresses):
                 last = state["last"].get(address)
                 attempt = pending.get(address)
                 if last is None or attempt is not None and attempt["started"] == last:
                     continue
                 if at - datetime.fromisoformat(last) < repeat:
                     if live:
-                        return still_live(message.key, message.sender, datetime.fromisoformat(last), repeat)
+                        return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat))
                     minutes = repeat.total_seconds() / 60
-                    return f"key {message.key!r} last sent to {address} at {last}, inside its {minutes:g}-minute window"
-    return None
+                    return RepeatAccepted(
+                        f"key {message.key!r} last sent to {address} at {last}, inside its {minutes:g}-minute window")
+    return ClaimGranted()
+
+
+def confirmed_skip(message: Message, repeat: timedelta | None, at: datetime, *,
+                   live: bool = False, aliases: tuple[str, ...] = ()) -> str | None:
+    """Return the reason when an earlier delivery has confirmed acceptance."""
+    evidence = recorded_delivery(message, repeat, at, live=live, aliases=aliases)
+    return evidence.reason if isinstance(evidence, RepeatAccepted) else None
 
 
 def record_acceptance(message: Message, at: datetime) -> None:
@@ -1883,20 +1893,7 @@ def record_acceptance(message: Message, at: datetime) -> None:
 
 
 def record_released_acceptances(held: tuple[review_hold.ReviewMessage, ...], fallback_recipient: str, at: float) -> None:
-    """Start the repeat window for each held key when the list reaches the recipient."""
-    keyed = [(item.key, item.key_recipient or fallback_recipient) for item in held if item.key]
-    if not keyed:
-        return
-    accepted_at = datetime.fromtimestamp(at, timezone.utc)
-    with key_states() as states:
-        for key, address in keyed:
-            state = states.setdefault(key, {"last": {}})
-            last = state["last"].get(address)
-            if last is None or datetime.fromisoformat(last) < accepted_at:
-                state["last"][address] = accepted_at.isoformat()
-        for item in held:
-            if item.key and item.once_per_key:
-                states[item.key]["once_accepted"] = True
+    review_hold.record_released_acceptances(held, fallback_recipient, at, directory=STATE)
 
 
 @dataclass(frozen=True)
@@ -1914,6 +1911,29 @@ class RepeatAccepted:
 class RepeatPending:
     """An earlier attempt has not confirmed acceptance."""
     reason: str
+
+
+class RepeatCodexPanePending(RepeatPending):
+    """The previous prompt may already be in the Codex pane."""
+
+
+CODEX_PANE_UNCONFIRMED = "Codex pane delivery is unconfirmed"
+
+
+def codex_pane_unconfirmed(pending: dict[str, PendingDelivery], addresses: tuple[str, ...],
+                           at: datetime, repeat: timedelta | None) -> bool:
+    for address, attempt in pending.items():
+        if not attempt.get("codex_pane_unconfirmed"):
+            continue
+        if address not in addresses and attempt.get("codex_pane_logical_recipient") not in addresses:
+            continue
+        if "codex_pane_expires_at" in attempt:
+            expires = attempt["codex_pane_expires_at"]
+            if expires is None or at < datetime.fromisoformat(expires):
+                return True
+        elif attempt.get("once_per_key") or repeat is None or at < datetime.fromisoformat(attempt["started"]) + repeat:
+            return True
+    return False
 
 
 def pending_deliveries(state: KeyState) -> dict[str, PendingDelivery]:
@@ -2245,17 +2265,21 @@ def _finish_clearing(state: KeyState) -> None:
 def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None, at: datetime, *,
           delivery_limit: float,
           legacy_aliases: tuple[str, ...] = (), live: bool = False, postmaster_recipient: str = "",
-          clears_when: str = "", posted_on: str = "", emergency: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
+          clears_when: str = "", posted_on: str = "", emergency: bool = False,
+          codex_pane_attempt: PendingDelivery | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Check acceptance before recording an attempt under the stable recipient.
 
     The lock prevents overlapping sends with one key from both sending.
-    Known transport aliases contribute timestamps only to the window check.
+    Check known transport aliases for earlier attempts.
     With `live`, the window is the lifetime of an emergency push.
     """
     if message.key is None:
         return ClaimGranted()
-    with key_states() as states:
+    addresses = (recipient.value, *legacy_aliases)
+    with key_states(require_readable=codex_pane_attempt is not None) as states:
         state: KeyState = states.get(message.key, {"last": {}})
+        if codex_pane_attempt is not None and message.once_per_key and (state.get("once_accepted") or state.get("once_confirmed")):
+            return RepeatAccepted(ONCE_ACCEPTED)
         _finish_clearing(state)
         for alias in (postmaster_recipient, recipient.value, *legacy_aliases):
             recorded = postmaster_claim(states, message.key, alias, review_delivery=message.review_delivery)
@@ -2264,7 +2288,9 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         if "acknowledged" in state:
             return RepeatAccepted(acknowledged_skip_reason(message.key, state["acknowledged"]))
         pending = pending_deliveries(state)
-        for alias in (recipient.value, *legacy_aliases):
+        if codex_pane_unconfirmed(pending, addresses, at, repeat):
+            return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
+        for alias in addresses:
             attempt = pending.get(alias)
             if attempt is None or "owner_pid" not in attempt or attempt["started"] != state["last"].get(alias):
                 continue
@@ -2274,14 +2300,20 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if "pending" in state:
                 _ = state["pending"].pop(alias, None)
         # An abandoned delivery must not block a window with no end.
-        timestamps = [state["last"][alias] for alias in (recipient.value, *legacy_aliases)
-                      if alias in state["last"]
-                      and not (alias in pending and pending[alias]["started"] == state["last"][alias]
-                               and at - datetime.fromisoformat(state["last"][alias])
-                               >= timedelta(seconds=pending[alias]["limit_seconds"]))]
+        timestamps: list[str] = []
+        for alias in addresses:
+            timestamp = state["last"].get(alias)
+            if timestamp is None:
+                continue
+            earlier = pending.get(alias)
+            if earlier is not None and earlier["started"] == timestamp and (
+                    earlier.get("codex_pane_unconfirmed")
+                    or at - datetime.fromisoformat(timestamp) >= timedelta(seconds=earlier["limit_seconds"])):
+                continue
+            timestamps.append(timestamp)
         last = max(timestamps, key=datetime.fromisoformat) if timestamps else None
         unaccepted = any(alias in pending and pending[alias]["started"] == last
-                         for alias in (recipient.value, *legacy_aliases)) if last is not None else False
+                         and not pending[alias].get("codex_pane_unconfirmed") for alias in addresses)
         pending_reason = f"key {message.key!r}: an earlier send to {recipient.value} is pending; not yet accepted"
         if last is not None and message.key.startswith("github.keys_cold:"):
             if unaccepted:
@@ -2294,7 +2326,8 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
                 return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat))
             minutes = repeat.total_seconds() / 60
             return RepeatAccepted(f"key {message.key!r} last sent to {recipient.value} at {last}, inside its {minutes:g}-minute window")
-        attempt = PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit)
+        attempt = (codex_pane_attempt if codex_pane_attempt is not None
+                   else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
             attempt["recipient"] = _attempt_record(message.claude_attempt)
         accepted_before = state["last"].get(recipient.value)
@@ -2344,6 +2377,33 @@ def accept_sent(key: str, to: str, at: datetime, *, delivered: bool = True) -> N
         state = states.get(key)
         if state is not None:
             _finish_clearing(state)
+
+
+def _settle_codex_pane_claim(key: str, recipient: StableRecipient, attempt: PendingDelivery, *, confirmed: bool) -> bool:
+    """Save the confirmation or restore the claim if it is missing."""
+    with key_states(require_readable=True) as states:
+        state = states.setdefault(key, {"last": {}})
+        address = recipient.value
+        pending = state.get("pending", {})
+        started = attempt["started"]
+        if pending.get(address) != attempt or state["last"].get(address) != started:
+            if address in state["last"] or address in pending:
+                return False
+            state["last"][address] = started
+            pending[address] = attempt
+            state["pending"] = pending
+        if confirmed:
+            del pending[address]
+            if not pending:
+                del state["pending"]
+            if "codex_pane_logical_recipient" in attempt:
+                logical_recipient = attempt["codex_pane_logical_recipient"]
+                last = state["last"].get(logical_recipient)
+                if last is None or datetime.fromisoformat(last) < datetime.fromisoformat(started):
+                    state["last"][logical_recipient] = started
+            if attempt.get("once_per_key"):
+                state["once_accepted"] = True
+    return confirmed
 
 
 def user_emergency_key(sender: str, title: str) -> str:
@@ -3177,12 +3237,12 @@ def _staff_recipient_match(
     """Match staff references and resolve unit aliases when requested."""
     from scripts.message import roster
 
-    if target.startswith("staff:"):
-        return _checked_staff_recipient(target, membership.by_id(staff.StaffId(target[6:])))
-    if target.startswith("session:"):
-        return _checked_staff_recipient(target, _conversation_staff_owner(target[8:], membership))
+    if target.startswith(STAFF_PREFIX):
+        return _checked_staff_recipient(target, membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX))))
+    if target.startswith(SESSION_PREFIX):
+        return _checked_staff_recipient(target, _conversation_staff_owner(target.removeprefix(SESSION_PREFIX), membership))
     reference = target
-    if target.startswith("worker:"):
+    if target.startswith(WORKER_PREFIX):
         for entry in observed:
             if isinstance(entry.reach, roster.Messageable) and entry.reach.address == target:
                 if isinstance(entry.thread, roster.CodexThread):
@@ -3190,7 +3250,7 @@ def _staff_recipient_match(
                 elif isinstance(entry.session, roster.ClaudeSession):
                     reference = entry.session.session_id
         if reference == target:
-            path = target.removeprefix("worker:")
+            path = target.removeprefix(WORKER_PREFIX)
             if len(path.split("/")) == 2:
                 sender = _sender_staff_row(membership)
                 ancestor = sender if isinstance(sender, staff.StaffRow) else None
@@ -3201,19 +3261,19 @@ def _staff_recipient_match(
             member = membership.by_path(path)
             if member is not None and member.kind == "worker":
                 return member
-    if target.startswith("uds:"):
+    if target.startswith(SOCKET_PREFIX):
         record = next((record for record in records
                        if f"uds:{record['messagingSocketPath']}" == target), None)
         if record is not None:
             return _checked_staff_recipient(target, _conversation_staff_owner(record["sessionId"], membership))
         reference = socket_sender(target, {})
-    elif target.startswith("codex:"):
-        reference = target[6:]
+    elif target.startswith(CODEX_PREFIX):
+        reference = target.removeprefix(CODEX_PREFIX)
     identity = staff.StaffId(reference)
     member = membership.rows_by_id.get(identity) or membership.by_current_session(reference)
     if member is not None:
         return member
-    if target.startswith(("codex:", "worker:")) or not reference:
+    if target.startswith((CODEX_PREFIX, WORKER_PREFIX)) or not reference:
         return _checked_staff_recipient(target, membership.by_id(identity)) if reference else NoStaffRecipient()
 
     def normalized_name(value: str) -> str:
@@ -4565,6 +4625,8 @@ def deliver_codex(
     *,
     selection: RecipientSelection,
     review_recipient: str = "",
+    pane_repeat: timedelta | None = None,
+    pane_aliases: tuple[str, ...] = (),
 ) -> Result:
     text = agent_text(message)
     if isinstance(selection, FixedStaffLookup):
@@ -4572,13 +4634,8 @@ def deliver_codex(
         if isinstance(current, RecipientLookupFailed):
             return Result("failed", current.reason)
     if isinstance(recipient, CodexPaneRecipient):
-        try:
-            _prompt_pane(recipient.place, text, target=recipient.thread_id, timeout=timeout)
-            return Result("sent", f"{recipient.address} at {recipient.place.session}:{recipient.place.pane}")
-        except (herdr_types.HerdrFailure, OSError) as error:
-            if message.once_per_key:
-                return UncertainRelayDelivery("failed", str(error))
-            return Result("failed", str(error))
+        return _deliver_codex_pane(message, recipient, text, timeout, repeat=pane_repeat,
+                                   logical_recipient=review_recipient, aliases=pane_aliases)
     if (message.review_delivery or message.once_per_key) and message.key is not None:
         digest = hashlib.sha256(json.dumps((message.key, review_recipient)).encode()).hexdigest()
         queued = codex_daemon.queue(recipient.daemon, recipient.thread_id, text, timeout=timeout,
@@ -4594,6 +4651,72 @@ def deliver_codex(
             return UncertainRelayDelivery("failed", f"timed out after {queued.seconds:g} s")
         return Result("failed", f"timed out after {queued.seconds:g} s")
     return Result("failed", queued.reason)
+
+
+def _deliver_codex_pane(message: Message, recipient: CodexPaneRecipient, text: str, timeout: float, *,
+                        repeat: timedelta | None, logical_recipient: str, aliases: tuple[str, ...]) -> Result:
+    # Keep the pane reserved while the prompt can still change the key record.
+    with delivery_turn(replace(message, to=recipient.claim_recipient.value), codex_pane=True) as acquired:
+        if not acquired:
+            return Result("pending", CODEX_PANE_UNCONFIRMED)
+        return _submit_codex_pane(message, recipient, text, timeout, repeat=repeat,
+                                  logical_recipient=logical_recipient, aliases=aliases)
+
+
+def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: datetime, error: Exception) -> Result:
+    try:
+        forget_sent(key, recipient.value, started)
+    except OSError as release_error:
+        return Result("failed", f"{error}. Cannot release the Codex pane claim: {release_error}")
+    return Result("failed", str(error))
+
+
+def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: str, timeout: float, *,
+                       repeat: timedelta | None, logical_recipient: str, aliases: tuple[str, ...]) -> Result:
+    """Save the key claim before the pane can receive the prompt."""
+    from scripts.herdr import herdr
+
+    key = message.key
+    identity = recipient.claim_recipient
+    started = now()
+    expires = None if repeat is None else (started + repeat).isoformat()
+    attempt = PendingDelivery(started=started.isoformat(), limit_seconds=timeout, codex_pane_unconfirmed=True,
+                              codex_pane_expires_at=expires)
+    if message.once_per_key:
+        attempt["once_per_key"] = True
+    if logical_recipient:
+        attempt["codex_pane_logical_recipient"] = logical_recipient
+    try:
+        reservation = claim(message, identity, repeat, started, delivery_limit=timeout,
+                            postmaster_recipient=identity.value, legacy_aliases=(logical_recipient, *aliases),
+                            codex_pane_attempt=attempt)
+    except (OSError, ValueError) as error:
+        if key is not None and isinstance(error, AtomicDurabilityUnconfirmed):
+            return _release_codex_pane_claim(key, identity, started, error)
+        return Result("pending", f"Cannot verify the Codex pane delivery record: {error}")
+    if isinstance(reservation, RepeatAccepted):
+        return Result("skipped", reservation.reason)
+    if isinstance(reservation, RepeatPending):
+        return Result("pending", reservation.reason)
+    confirmation_error = ""
+    try:
+        _prompt_pane(recipient.place, text, target=recipient.thread_id, timeout=timeout)
+    except (herdr_types.HerdrFailure, OSError) as error:
+        if key is None:
+            return Result("failed", str(error))
+        if isinstance(error, herdr.HerdrCommandNotStarted):
+            return _release_codex_pane_claim(key, identity, started, error)
+        confirmation_error = str(error) or CODEX_PANE_UNCONFIRMED
+    if key is not None:
+        try:
+            accepted = _settle_codex_pane_claim(key, identity, attempt, confirmed=not confirmation_error)
+        except (OSError, ValueError) as error:
+            return Result("pending", f"Cannot save the Codex pane acceptance: {error}")
+        if confirmation_error:
+            return Result("pending", f"{CODEX_PANE_UNCONFIRMED}: {confirmation_error}")
+        if not accepted:
+            return Result("pending", "The Codex pane claim changed before acceptance could be saved.")
+    return Result("sent", f"{recipient.address} at {recipient.place.session}:{recipient.place.pane}")
 
 
 def action_arguments(action: UserAction) -> list[str]:
@@ -4988,7 +5111,7 @@ def reviewed_waits(options: Options) -> Options:
     outcome = review.review(draft, False, limit=waits_review_seconds(), text_id=AUTO_MODE_TEXT)
     if isinstance(outcome, review.Approved):
         return options
-    header = first_line(draft.action, draft.session)
+    header = notification_header(draft.action, draft.session)
     if outcome.failures and all(failure.quote and (failure.quote in draft.title or failure.quote in header)
                                 for failure in outcome.failures):
         return options
@@ -5037,7 +5160,7 @@ def wrong_template(options: Options, shown: str) -> str | None:
     if options.to != USER or options.user_asked:
         return None
     registered_text = bool(options.text_id) and not push_texts.agent_written(options.text_id)
-    if options.text_id != AUTO_MODE_TEXT and options.text_id not in RCA_TEXTS and reports_auto_mode_refusal(shown):
+    if options.text_id != AUTO_MODE_TEXT and reports_auto_mode_refusal(shown):
         return AUTO_MODE_HELD
     if not registered_text and PAID_CREDITS_REPORT.search(shown) is not None:
         return PAID_CREDITS_HELD
@@ -5432,6 +5555,8 @@ def once_relay_status(key: str) -> ClaimGranted | RepeatAccepted | RepeatPending
         for address, attempt in pending_deliveries(states.get(key, {"last": {}})).items():
             if not attempt.get("once_per_key"):
                 continue
+            if attempt.get("codex_pane_unconfirmed"):
+                return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
             prior = postmaster_claim(states, key, address)
             if isinstance(prior, RepeatAccepted):
                 return prior
@@ -5494,8 +5619,14 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float) -
     """Submit text and require the selected pane to start a turn."""
     from scripts.herdr import herdr
 
-    herdr.Herdr(place.session).prompt(
-        place.pane, text, target=target, proof=herdr.SubmitStarts(int(timeout * 1000)))
+    submission = herdr.TrackedPromptSubmission(lambda: None)
+    try:
+        herdr.Herdr(place.session).prompt(
+            place.pane, text, target=target, proof=herdr.SubmitStarts(int(timeout * 1000)), on_submission=submission)
+    except (herdr_types.HerdrFailure, OSError) as error:
+        if not submission.may_have_submitted:
+            raise herdr.HerdrCommandNotStarted(str(error)) from error
+        raise
 
 
 @dataclass(frozen=True)
@@ -5954,6 +6085,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     stable = (StableRecipient(options.recipient_identity.name)
               if isinstance(options.recipient_identity, LogicalRecipientIdentity) else attempt_recipient)
     legacy_aliases = () if typed_recipient else (destination, stable.value)
+    pane_aliases: tuple[str, ...] = ()
+    if isinstance(route, CodexPaneRecipient):
+        pane_aliases = (*legacy_aliases, attempt_recipient.value,
+                        *(staff_queue_key(row.id) for row in membership.rows if row.current_session == route.thread_id))
     order = new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER
     # An emergency push repeats on the phone until the user acknowledges it, it is retired, or it
     # expires: with no --repeat-minutes, a send with its key inside that lifetime is skipped.
@@ -5974,10 +6109,12 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         recorded = _legacy_staff_reservation(key, recipient)
     if not isinstance(recorded, ClaimGranted):
         claim_result = recorded
-    elif unproved_claude or (isinstance(options.recipient_identity, LogicalRecipientIdentity) and not emergency):
-        aliases = legacy_aliases if unproved_claude else (postmaster_identity.to,)
-        skip = None if refused or held is not None else confirmed_skip(identity, window, started, live=live, aliases=aliases)
-        claim_result = RepeatAccepted(skip) if skip is not None else ClaimGranted()
+    elif (unproved_claude or isinstance(route, CodexPaneRecipient)
+          or isinstance(options.recipient_identity, LogicalRecipientIdentity) and not emergency):
+        aliases = ((route.claim_recipient.value, *pane_aliases) if isinstance(route, CodexPaneRecipient)
+                   else legacy_aliases if unproved_claude else (postmaster_identity.to,))
+        claim_result = (ClaimGranted() if refused or held is not None else
+                        recorded_delivery(identity, window, started, live=live, aliases=aliases))
     else:
         claim_result = ClaimGranted() if refused or held is not None else claim(
             message, attempt_recipient, window, started, delivery_limit=send_budget.seconds(options.timeout) if emergency else options.timeout,
@@ -6027,6 +6164,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             new_message_result = Result("skipped", claim_result.reason)
     elif isinstance(claim_result, RepeatUnconfirmed):
         new_message_result = UnconfirmedPostmasterDelivery("failed", claim_result.reason)
+    elif isinstance(claim_result, RepeatCodexPanePending):
+        new_message_result = Result("pending", claim_result.reason)
     elif isinstance(claim_result, RepeatPending):
         new_message_result = Result("retry" if options.review_delivery else "pending", claim_result.reason)
     elif guarded.held:
@@ -6078,7 +6217,15 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                           silence_policy=options.silence_policy, user_asked=options.user_asked)
             if options.text_id == AUTO_MODE_TEXT and result.outcome in ("sent", "kept"):
                 _ = rca.open_case(refusal_report(options), defer_owner=True)
-        elif isinstance(route, (CodexSessionRecipient, CodexPaneRecipient)):
+        elif isinstance(route, CodexPaneRecipient):
+            named_staff = (isinstance(member, staff.StaffRow)
+                           and not options.to.startswith((CODEX_PREFIX, SESSION_PREFIX)))
+            logical_recipient = (stable.value if named_staff or isinstance(options.recipient_identity, LogicalRecipientIdentity)
+                                 else "")
+            result = deliver_codex(message, route, options.timeout, selection=options.selection,
+                                   review_recipient=logical_recipient,
+                                   pane_repeat=window, pane_aliases=pane_aliases)
+        elif isinstance(route, CodexSessionRecipient):
             result = deliver_codex(message, route, options.timeout, selection=options.selection,
                                    review_recipient=stable.value)
         elif isinstance(route, QueuedStaffRecipient):
@@ -6249,12 +6396,13 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         for address in addresses:
             _ = remove_queued_key(address, message.key, recipient=attempt_recipient, order=order,
                                   membership=membership)
-    if isinstance(options.recipient_identity, LogicalRecipientIdentity) and not emergency:
+    if (isinstance(options.recipient_identity, LogicalRecipientIdentity) and not emergency
+            and not isinstance(route, CodexPaneRecipient)):
         if (not refused and held is None and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, RecordedDeliveryAcceptance)
                 and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
             record_acceptance(identity, started)
-    else:
+    elif not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.
         # Other queued or kept messages retain their claims until delivery.
         if (key is not None and not refused and not unproved_claude and held is None
@@ -6297,7 +6445,7 @@ def repeat_notice_owner(sender: str) -> str:
     """Follow staff parents to the sender's showrunner."""
     membership = staff.snapshot()
     member = resolve_staff_recipient(sender, membership)
-    if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and member.kind == "producer":
+    if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and member.kind in ("producer", "session"):
         return rca.owner_address("")
     if isinstance(member, RecipientLookupFailed):
         usage_error(member.reason)
@@ -6355,7 +6503,7 @@ def main(argv: list[str]) -> int:
         _ = Path(marker).write_text("real sender refused\n")
         print("REFUSED: real scripts/message/send.py is forbidden in tests", file=sys.stderr)
         return 1
-    user_target = "--to=user" in argv or any(left == "--to" and right == USER for left, right in zip(argv, argv[1:]))
+    user_target = f"--to={USER}" in argv or any(left == "--to" and right == USER for left, right in zip(argv, argv[1:]))
     has_template = "--text-id" in argv or any(value.startswith("--text-id=") and value != "--text-id=" for value in argv)
     if user_target and not has_template and argv[:1] != ["retire"]:
         print("REFUSED: " + push_texts.TEMPLATE_REQUIRED)

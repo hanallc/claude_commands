@@ -29,15 +29,18 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue import cloud_progress
 from scripts.build_queue.admission_wire import CloudGroup, Owner
+from scripts.agents import remote
+from scripts.lib import origin_deletion
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
-from scripts.production import gate
+from scripts.production import gate, staff
+from scripts.production.staff_test_support import fixture_member
 from scripts.lib.process_group import send_process_group
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -49,9 +52,9 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
         'packages=git python3 cargo rustc rustup cargo-nextest uv curl openssh rsync gnupg ripgrep jq '
         + 'gcc pkg-config tmux taplo zsh bash gh sqlite chromium nodejs util-linux bubblewrap\n')
     _ = (root / 'test_times.conf').write_text(
-        f'# range: 0..\nSLOW_TEST_S={slow_test_s}\n'
-        + '# whole: 1..\nGATE_FAILURE_LOG_KIB=64\n'
-        + '# whole: 1..\nTOP_RUNS=5\n')
+        f'# range: 0..\nslow_test_s={slow_test_s}\n'
+        + '# whole: 1..\ngate_failure_log_kib=64\n'
+        + '# whole: 1..\ntop_runs=5\n')
 
 
 @final
@@ -61,11 +64,11 @@ class GuestTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         install_aws_fixture_settings(root)
         write_guest_config(root)
-        _ = (root / 'gate.conf').write_text('# range: 1..\nGATE_TIME_LIMIT_FACTOR=1.5\n')
+        _ = (root / 'gate.conf').write_text('# range: 1..\ngate_time_limit_factor=1.5\n')
         _ = (root / 'buildlog.conf').write_text(
-            '# range: 0..\nINDEX_UNUSED_DAYS=2\n'
-            + '# range: 0..\nINDEX_TOUCH_MINUTES=60\n'
-            + '# whole: 1..\nINDEX_SPILL_PAGES=65536\n')
+            '# range: 0..\nindex_unused_days=2\n'
+            + '# range: 0..\nindex_touch_minutes=60\n'
+            + '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
             f'roots.system={root}\nroots.gate={root}\nroots.build={root / "build"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'
@@ -376,8 +379,12 @@ class PairedTrialTests(CostFixture):
         super().setUp()
         _ = self.settings.write_text(self.settings.read_text().replace('region=us-east-1', 'region=us-east-2'))
         _ = self.enterContext(mock.patch.object(trial, 'account_settings_path', return_value=self.settings))
+        record = self.root / 'staff.json'
+        _ = record.write_text('{"schema": 2, "rows": []}')
         # clear=True drops the caller's GIT_* variables, such as GIT_DIR or GIT_INDEX_FILE.
-        self.enterContext(mock.patch.dict(os.environ, fixture_git_environment(self.root), clear=True))
+        self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_git_environment(self.root), 'STAFF_FILE': str(record), 'GIT_ALLOW_PROTOCOL': 'file',
+        }, clear=True))
         shipped = Path(__file__).resolve().parents[2]
         self.repo = self.root / 'repo'
         self.repo.mkdir()
@@ -602,6 +609,11 @@ class Sample(unittest.TestCase):
         }
         for name in expired | preserved:
             _ = trial.checked_git(self.repo, 'push', str(self.origin), self.base + ':refs/heads/' + name)
+        kept = next(name for name in expired if name.endswith('-base'))
+        expired.remove(kept)
+        doc = self.root / 'protected-sweep.md'
+        _ = doc.write_text(f'- **Merge branch:** {kept}\n')
+        _ = fixture_member('showrunner', name='sweep-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
         before = self.remote_branches()
         expected = {ref: commit for ref, commit in before.items() if ref.removeprefix('refs/heads/') not in expired}
 
@@ -659,23 +671,33 @@ class Sample(unittest.TestCase):
         _ = trial.checked_git(self.repo, 'push', str(self.origin), self.base + ':' + branch)
         before = self.remote_branches()
         git = trial.checked_git
+        delete = origin_deletion.delete
         for failure in ('list', 'delete'):
             with self.subTest(failure=failure):
                 def refuse_sweep(repo: Path, *arguments: str) -> str:
                     listing = arguments[0] == 'ls-remote' and arguments[-1] == 'refs/heads/gate-trial-*'
-                    deleting = arguments[0] == 'push' and '--delete' in arguments and arguments[-1] == branch
-                    if (failure == 'list' and listing) or (failure == 'delete' and deleting):
+                    if failure == 'list' and listing:
                         raise subprocess.CalledProcessError(1, ['git', *arguments])
                     return git(repo, *arguments)
 
+                def refuse_delete(repo: Path, destination: str, ref: str, expected: str, *, timeout: float
+                                  ) -> origin_deletion.Deleted | origin_deletion.Absent | origin_deletion.Kept:
+                    if failure == 'delete' and ref == branch:
+                        self.assertEqual(expected, self.base)
+                        return origin_deletion.Kept('fixture deletion failed', origin_deletion.RetentionCause.GIT_FAILURE)
+                    return delete(repo, destination, ref, expected, timeout=timeout)
+
                 errors = StringIO()
                 with (mock.patch.object(trial, 'checked_git', side_effect=refuse_sweep),
+                      mock.patch.object(origin_deletion, 'delete', side_effect=refuse_delete),
                       mock.patch.object(time, 'time', return_value=now),
                       mock.patch.object(trial, 'paired_service', return_value=0) as service,
                       redirect_stderr(errors)):
                     self.assertEqual(self.invoke_trial(), 0)
                 service.assert_called_once()
-                self.assertEqual(errors.getvalue().splitlines(), ['paired trial: could not sweep old branches for gate-trial'])
+                notice = ('paired trial: could not sweep old branches for gate-trial' if failure == 'list'
+                          else f'paired trial: kept {branch}: fixture deletion failed')
+                self.assertEqual(errors.getvalue().splitlines(), [notice])
                 self.assertEqual(self.remote_branches(), before)
 
     def test_interrupted_service_deletes_both_trial_branches(self) -> None:
@@ -874,26 +896,35 @@ else:
         self.assertEqual(self.remote_branches(), branches)
 
     def test_delete_failure_names_branch_once_and_keeps_trial_status(self) -> None:
-        git = trial.checked_git
-        for status in (0, 7):
-            with self.subTest(status=status):
+        delete = origin_deletion.delete
+        for status, protected in ((0, False), (7, False), (0, True)):
+            with self.subTest(status=status, protected=protected):
                 branches = self.remote_branches()
-                refused: list[str] = []
+                retained: list[str] = []
 
-                def refuse_delete(repo: Path, *arguments: str) -> str:
-                    if arguments[0] == 'push' and '--delete' in arguments and arguments[-1].endswith('-base'):
-                        refused.append(arguments[-1])
-                        raise subprocess.CalledProcessError(1, ['git', *arguments])
-                    return git(repo, *arguments)
+                def service(_command: Sequence[str], _unit: str) -> int:
+                    branch, = (ref for ref in self.remote_branches().keys() - branches.keys() if ref.endswith('-base'))
+                    retained.append(branch)
+                    if protected:
+                        doc = self.root / 'protected-trial.md'
+                        _ = doc.write_text(f"- **Merge branch:** {branch.removeprefix('refs/heads/')}\n")
+                        _ = fixture_member('showrunner', name='trial-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+                    return status
+
+                def refuse_delete(repo: Path, destination: str, ref: str, expected: str, *, timeout: float = 30
+                                  ) -> origin_deletion.Deleted | origin_deletion.Absent | origin_deletion.Kept:
+                    if not protected and retained == [ref]:
+                        return origin_deletion.Kept('fixture deletion failed', origin_deletion.RetentionCause.GIT_FAILURE)
+                    return delete(repo, destination, ref, expected, timeout=timeout)
 
                 errors = StringIO()
-                with (mock.patch.object(trial, 'checked_git', side_effect=refuse_delete),
-                      mock.patch.object(trial, 'paired_service', return_value=status), redirect_stderr(errors)):
+                with (mock.patch.object(origin_deletion, 'delete', side_effect=refuse_delete),
+                      mock.patch.object(trial, 'paired_service', side_effect=service), redirect_stderr(errors)):
                     self.assertEqual(self.invoke_trial(), status)
-                self.assertEqual(len(refused), 1)
-                self.assertEqual(errors.getvalue().splitlines(), [
-                    'paired trial: could not delete branch ' + refused[0].removeprefix('refs/heads/')])
-                self.assertEqual(self.remote_branches(), {**branches, refused[0]: self.base})
+                self.assertEqual(len(retained), 1)
+                reason = 'trial-protection uses this production merge branch' if protected else 'fixture deletion failed'
+                self.assertEqual(errors.getvalue().splitlines(), [f'paired trial: kept {retained[0]}: {reason}'])
+                self.assertEqual(self.remote_branches(), {**branches, retained[0]: self.base})
 
     def test_module_validation_rejects_duplicate_missing_and_traversal(self) -> None:
         for modules in (('fixture/test_sample.py',) * 2, ('fixture/missing.py',), ('../test_sample.py',), ('/fixture/test_sample.py',)):
@@ -931,7 +962,8 @@ else:
         with self.assertRaises(ValueError):
             trial.validate_paired_result(row, request, 'i-other')
 
-    def guest(self, *, limit: float | None = None) -> tuple[dict[str, object], list[dict[str, object]]]:
+    def guest(self, *, limit: float | None = None, private: bool = False, missing_package: bool = False
+              ) -> tuple[dict[str, object], list[dict[str, object]]]:
         from scripts.aws_target import gate_box, cloud_gate
         box = self.root / 'box'
         box.mkdir()
@@ -939,9 +971,23 @@ else:
         guest_delivery_margin_s = 60
         request = trial.module_request(self.request(), 'fixture/test_sample.py', 'attempt', int(time.time()) + guest_deadline_s)
         request['module_time_limit_s'] = guest_deadline_s if limit is None else limit
+        links: dict[str, object] = {'production': True, 'step': 'size', 'log': 'log', 'result': 'result',
+                                    'instance_type': 'm7a.8xlarge'}
+        if private:
+            request.update(source_form=gate_source.SOURCE_FORM, origin_main=self.base,
+                           origin_main_tree=gate_source.git(self.repo, 'rev-parse', self.base + '^{tree}'),
+                           clone_url='https://github.com/denied')
+            gate_source.archive(self.repo, box, (self.base, self.changed))
+            archive = box / gate_source.SOURCE_ARCHIVE
+            links.update(commit=request['commit'], tree=request['tree'],
+                         source='package', source_sha256=gate_source.archive_sha256(archive))
+            if missing_package:
+                archive.unlink()
+                links['boot_error'] = 'boot-error'
+            else:
+                _ = archive.rename(box / 'package')
         cloud_gate.save(box / 'request.json', request)
-        cloud_gate.save(box / 'links.json', {'production': True, 'step': 'size', 'log': 'log', 'result': 'result',
-                                           'instance_type': 'm7a.8xlarge'})
+        cloud_gate.save(box / 'links.json', links)
         tools = self.root / 'tools'
         tools.mkdir()
         curl = tools / 'curl'
@@ -949,10 +995,29 @@ else:
 import json, pathlib, sys
 config = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])
 name = json.loads(config.read_text().partition('= ')[2])
-pathlib.Path({str(box)!r}, 'uploaded-' + name).write_bytes(sys.stdin.buffer.read())
+root = pathlib.Path({str(box)!r})
+if '--data-binary' in sys.argv:
+    (root / ('uploaded-' + name)).write_bytes(sys.stdin.buffer.read())
+else:
+    source = root / name
+    if not source.is_file():
+        print('404', end='')
+        raise SystemExit(22)
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(source.read_bytes())
 print('200', end='')
 ''')
         curl.chmod(0o755)
+        if private:
+            git_path = shutil.which('git')
+            assert git_path is not None
+            git = tools / 'git'
+            _ = git.write_text(f'''#!{sys.executable}
+import os, sys
+if any('github.com' in item or '://' in item for item in sys.argv[1:]):
+    raise SystemExit('The fixture denies network Git')
+os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
+''')
+            git.chmod(0o755)
         _ = (box / 'guest.py').write_text(gate_box.GUEST)
         trace = self.root / 'trace.jsonl'
         # The guest selects the candidate checkout after it clones the source.
@@ -961,9 +1026,141 @@ print('200', end='')
             env={**os.environ, 'GATE_BOX_DIR': str(box), 'PAIRED_TRACE': str(trace),
                  'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'HOME': str(box)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        reply = cloud_gate.read(box / 'uploaded-result')
+        if missing_package:
+            self.assertFalse((box / 'uploaded-result').exists())
+        reply = cloud_gate.read(box / ('uploaded-boot-error' if missing_package else 'uploaded-result'))
         traces = [ledger.mapping(cast(object, json.loads(line))) for line in trace.read_text().splitlines()] if trace.exists() else []
         return reply, traces
+
+    def test_private_paired_guest_runs_both_revisions_without_network_git(self) -> None:
+        reply, traces = self.guest(private=True)
+        self.assertEqual(reply['verdict'], 'pass', reply)
+        self.assertEqual(len(traces), 8)
+        self.assertEqual(trial.checked_git(self.root / 'box/base', 'rev-parse', 'HEAD'), self.base)
+        self.assertEqual(trial.checked_git(self.root / 'box/changed', 'rev-parse', 'HEAD'), self.changed)
+        for variant in ('base', 'changed'):
+            checkout = self.root / 'box' / variant
+            self.assertTrue((checkout / '.git/index').is_file())
+            self.assertEqual(trial.checked_git(checkout, 'rev-parse', 'refs/remotes/origin/main'), self.base)
+
+    def test_private_guest_boot_error_names_the_missing_package_and_http_status(self) -> None:
+        reply, traces = self.guest(private=True, missing_package=True)
+        self.assertEqual(reply['verdict'], 'error')
+        self.assertEqual(reply['error'], 'GuestSourceRejected: GET source failed (curl exit 22, HTTP 404)')
+        self.assertEqual(traces, [])
+
+    def test_paired_trial_prepares_one_package_without_remote_branch_commands(self) -> None:
+        _ = trial.checked_git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+        previous = self.remote_branches()
+        cloud_gate.save(self.state / 'gate-deployment.json', {'template': 'fixture',
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
+        with (mock.patch.object(trial, 'sweep_trial_branches', side_effect=AssertionError('remote branch sweep')),
+              mock.patch.object(trial, 'delete_trial_branches', side_effect=AssertionError('remote branch deletion')),
+              mock.patch.object(trial, 'paired_service', return_value=0) as service):
+            status = trial.paired_main(['--base', self.base, '--changed', self.changed, '--repo', str(self.repo),
+                                      '--modules', 'fixture/test_sample.py'], self.state)
+            self.assertEqual(status, 0)
+        service.assert_called_once()
+        self.assertEqual(self.remote_branches(), previous)
+        folder, = (self.state / 'paired-trials').iterdir()
+        request_path, = folder.glob('*/request.json')
+        request = cloud_gate.read(request_path)
+        self.assertEqual(request['source_form'], gate_source.SOURCE_FORM)
+        self.assertEqual(request['origin_main'], self.base)
+        archive = folder / gate_source.SOURCE_ARCHIVE
+        self.assertEqual(tuple(folder.rglob('*.pack')), (archive,))
+        self.assertEqual(archive.read_bytes()[:4], b'PACK')
+
+    def test_failed_paired_submission_discards_only_the_unowned_package(self) -> None:
+        _ = trial.checked_git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+        cloud_gate.save(self.state / 'gate-deployment.json', {'template': 'fixture',
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
+        tools = self.root / 'systemd-bin'
+        tools.mkdir()
+        systemctl = tools / 'systemctl'
+        _ = systemctl.write_text('''#!/bin/sh
+set -eu
+test "$1 $2" = '--user show'
+test "$3" = "$TRIAL_UNIT"
+test "$4" = '--property=LoadState,ActiveState,ControlGroup,Job'
+printf '%s\\n' "$TRIAL_SERVICE_STATE"
+''')
+        systemctl.chmod(0o700)
+        arguments = ['--base', self.base, '--changed', self.changed, '--repo', str(self.repo),
+                     '--modules', 'fixture/test_sample.py']
+        book = ledger.CostLedger(self.state)
+        now = 1700000000
+        for hold in ('unowned', 'service', 'booking'):
+            with self.subTest(hold=hold), mock.patch.dict(os.environ, {
+                    'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+                    'TRIAL_SERVICE_STATE': ('LoadState=loaded\nActiveState=active\nControlGroup=/trial\nJob='
+                                            if hold == 'service' else 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob='),
+            }):
+                def refuse(command: Sequence[str]) -> int:
+                    folder = Path(command[command.index('--paired-worker') + 1])
+                    self.assertTrue((folder / gate_source.SOURCE_ARCHIVE).is_file())
+                    os.environ['TRIAL_UNIT'] = 'cloud-paired-trial-' + folder.name
+                    if hold == 'booking':
+                        request, = folder.glob('*/request.json')
+                        book.record_inventory(ledger.ResourceInventory(now,
+                            (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+                        book.observe(ledger.InstanceObservation(now, 'stopped', 'fixture'))
+                        reservation = ledger.GateReservation(request.parent.name, now, now + 60, Decimal('.8'), Decimal('.02'))
+                        self.assertIsInstance(book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+                    return 1
+
+                with mock.patch.object(subprocess, 'call', side_effect=refuse) as start:
+                    self.assertEqual(trial.paired_main(arguments, self.state), 1)
+                start.assert_called_once()
+                folder = self.state / 'paired-trials' / os.environ['TRIAL_UNIT'].removeprefix('cloud-paired-trial-')
+                self.assertEqual((folder / gate_source.SOURCE_ARCHIVE).is_file(), hold != 'unowned')
+                self.assertEqual(len(tuple(folder.glob('*/request.json'))), 1)
+
+    def test_sweep_removes_expired_unowned_pack_after_the_user_bus_returns(self) -> None:
+        now = 1700000000
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(now, (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+        book.observe(ledger.InstanceObservation(now, 'stopped', 'fixture'))
+        reservation = ledger.GateReservation('booking', now, now + 120, Decimal('.8'), Decimal('.02'))
+        self.assertIsInstance(book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+        root = self.state / 'paired-trials'
+        current = root / 'current'
+        current.mkdir(parents=True)
+        packages: dict[str, Path] = {}
+        for state in ('unowned', 'active', 'booking', 'unexpired'):
+            folder = root / state
+            module = folder / state
+            module.mkdir(parents=True)
+            cloud_gate.save(module / 'request.json', {'attempt': state, 'expires': now + (1 if state == 'unexpired' else -1)})
+            packages[state] = folder / gate_source.SOURCE_ARCHIVE
+            _ = packages[state].write_bytes(b'PACK')
+
+        calls: list[str] = []
+        bus_available = False
+
+        def show(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(list(arguments[:3]), ['systemctl', '--user', 'show'])
+            unit = arguments[3]
+            calls.append(unit)
+            if not bus_available:
+                return subprocess.CompletedProcess(arguments, 1, '', 'Failed to connect to bus')
+            fields = ('LoadState=loaded\nActiveState=active\nControlGroup=/trial\nJob=\n'
+                      if unit == 'cloud-paired-trial-active' else
+                      'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=\n')
+            return subprocess.CompletedProcess(arguments, 0, fields, '')
+
+        aws = mock.Mock(side_effect=AssertionError('The sweep must use only local evidence'))
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=aws), book,
+            self.settings, current / 'reservation', clock=lambda: now)
+        with mock.patch.object(subprocess, 'run', side_effect=show):
+            trial.discard_unowned_trial_archive(root / 'unowned', self.state)
+            self.assertTrue(all(path.is_file() for path in packages.values()))
+            bus_available = True
+            trial.sweep_trial_resources(current, worker)
+        self.assertEqual(calls, ['cloud-paired-trial-' + name for name in ('unowned', 'active', 'booking', 'unowned')])
+        self.assertEqual({name for name, path in packages.items() if path.is_file()}, {'active', 'booking', 'unexpired'})
+        self.assertTrue((root / 'unowned' / 'unowned' / 'request.json').is_file())
+        aws.assert_not_called()
 
     def test_local_guest_uses_two_trees_alternating_isolated_processes(self) -> None:
         reply, traces = self.guest()
