@@ -4421,6 +4421,11 @@ def _noted_labels() -> set[str]:
     }
 
 
+def claude_status_labels() -> frozenset[str]:
+    """List the Claude labels on the Accounts page without checking sign-in."""
+    return frozenset(_noted_labels() | {named.label for named in _existing_named_accounts()})
+
+
 def account_statuses() -> list[AccountStatus]:
     """Inspect numbered folders and show noted accounts not yet set up."""
     statuses: list[AccountStatus] = []
@@ -4848,6 +4853,9 @@ class StatusRow:
     codex_weekly_freshness: CodexWeeklyFreshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
     stored_weekly_reset: datetime | NoResetKnown = field(default_factory=NoResetKnown)
     credit_read_at: datetime | StatusUnavailable = field(default_factory=StatusUnavailable)
+    claude_credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = field(
+        default_factory=agent_accounts.NoClaudeCreditReading)
+    claude_credit_use: agent_accounts.CreditUseSetting = field(default_factory=agent_accounts.CreditsOff)
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -5199,6 +5207,15 @@ def _credit_reading(
     return StoredCreditStatus(in_use, left, read_at)
 
 
+def _claude_credit_reading(usage: usage_store.StoredUsage, now: datetime, *, account_config: conf.ConfigRead
+                           ) -> agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading:
+    credits = usage.get("claude_credits")
+    if credits is not None and (at := _stored_time(credits["at"])) is not None:
+        if not _reading_is_old(at, now, account_config=account_config):
+            return usage_store.stored_claude_credit_usage(credits)
+    return agent_accounts.NoClaudeCreditReading()
+
+
 @dataclass(frozen=True)
 class CodexUsageAssessment:
     """Work readiness and weekly freshness from the same saved usage."""
@@ -5241,11 +5258,13 @@ def _status_row(
     resets: datetime | StatusUnavailable = StatusUnavailable()
     stored_weekly_reset: datetime | NoResetKnown = NoResetKnown()
     credits = StoredCreditStatus(NO_VALUE, StatusUnavailable())
+    claude_credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = agent_accounts.NoClaudeCreditReading()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
     fable_left: float | StatusUnavailable = StatusUnavailable()
     codex_readiness: agent_accounts.CodexWorkReadiness = agent_accounts.CodexWorkUnknown("no stored Codex reading")
     codex_weekly_freshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
     credits_setting = agent_accounts.codex_credits_setting(status.label) if tool == "codex" else agent_accounts.CreditsOff()
+    claude_credit_use = (agent_accounts.claude_credits_setting(status.label) if tool == "claude" else agent_accounts.CreditsOff())
     login = status.login if status.is_set_up and status.account_is_safe_to_inspect else ""
     if login:
         read_at = _read_at(usage) or StatusUnavailable()
@@ -5269,8 +5288,10 @@ def _status_row(
                 codex_usage = _assess_stored_codex_usage(held, now, credits_setting, account_config=account_config)
                 codex_readiness = codex_usage.work_readiness
                 codex_weekly_freshness = codex_usage.weekly_freshness
-            elif (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
-                fable_left = fable["left"]
+            else:
+                claude_credits = _claude_credit_reading(held, now, account_config=account_config)
+                if (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
+                    fable_left = fable["left"]
     return StatusRow(status.label, tool, status.folder, login, roles,
         weekly, resets, credits.balance, credits.in_use,
         isinstance(credits_setting, agent_accounts.CreditsOn),
@@ -5281,7 +5302,7 @@ def _status_row(
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
         fable_left_percent=fable_left, codex_work_readiness=codex_readiness,
         codex_weekly_freshness=codex_weekly_freshness, stored_weekly_reset=stored_weekly_reset,
-        credit_read_at=credits.observed_at)
+        credit_read_at=credits.observed_at, claude_credits=claude_credits, claude_credit_use=claude_credit_use)
 
 
 def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:

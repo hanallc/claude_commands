@@ -15005,9 +15005,12 @@ addEventListener('DOMContentLoaded', async () => {
     def test_accounts_post_calls_the_credit_save_with_both_fields(self) -> None:
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts_page, "save_credit_use", return_value=accounts_page.Saved()) as save):
-            status, content = self.post(accounts_page.PAGE_PATH, "credit_account=codex2&credit_use=off")
-        self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
-        save.assert_called_once_with("codex2", "off")
+            for label in ("claude1", "codex2"):
+                with self.subTest(label=label):
+                    status, content = self.post(accounts_page.PAGE_PATH, f"credit_account={label}&credit_use=off")
+                    self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+                    save.assert_called_once_with(label, "off")
+                    save.reset_mock()
 
     def test_accounts_post_returns_live_credit_use_after_a_tune_failure(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):

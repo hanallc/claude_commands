@@ -147,6 +147,11 @@ Credits are a number, `"unlimited"`, or null.
 Claude has null credits and `use_credits: false`.
 Codex `use_credits` is true only when `codex_credit_accounts` in `config/accounts.conf` names the account.
 
+On the console Accounts page, Claude credits show the USD balance or, when available, the spend and limit.
+Set `claude_credit_accounts` in `config/accounts.conf` to `all` or to a space-separated list of labels.
+The default is `all`. Use `none` for an empty list.
+The Enabled switch changes this setting for one account.
+
 The JSON has no login or folder fields. `--json` cannot be combined with `--detail`.
 
 The accounts board orders its columns as account, left, role, busy, idle, paused, exited, total, resets, credits, enabled.

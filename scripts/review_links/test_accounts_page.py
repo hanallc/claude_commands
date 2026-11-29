@@ -17,6 +17,7 @@ import json
 import os
 import re
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -41,10 +42,10 @@ from scripts.review_links import accounts_page, console_theme, console_tune, new
 from scripts.review_links.server_test_support import started_review_server
 from scripts.whoami import account, agent_accounts, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
-from scripts.whoami.credit_accounts_test_support import hold_credit_accounts
+from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\n"
+ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -95,10 +96,12 @@ def sort_reading() -> accounts.StatusReading:
     return accounts.StatusReading((
         replace(status_row("claude2"), roles=("producers", "showrunners"), weekly_left_percent=10,
                 role_counts=(accounts.RoleSessionCounts(2, 2, 0, 1), accounts.RoleSessionCounts(2, 2, 1, 10)),
-                resets_at=AT + timedelta(days=9), credits=1200.2, selected_roles=("showrunners",)),
+                resets_at=AT + timedelta(days=9), selected_roles=("showrunners",),
+                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, 1200.2)),
         replace(status_row("claude1"), roles=("workers", "units"), weekly_left_percent=10,
                 role_counts=(accounts.RoleSessionCounts(1, 10, 0, 5), accounts.RoleSessionCounts(2, 1, 12, 0)),
-                resets_at=AT + timedelta(days=9, hours=1), credits=1200.1, selected_roles=("units",)),
+                resets_at=AT + timedelta(days=9, hours=1), selected_roles=("units",),
+                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, 1200.1)),
         replace(status_row("claude3"), roles=(), role_counts=(), weekly_left_percent=accounts.StatusUnavailable("fixture"),
                 resets_at=accounts.StatusUnavailable(), credits=accounts.StatusUnavailable()),
         replace(status_row("codex1"), tool="codex", roles=("producers",), weekly_left_percent=0,
@@ -1489,26 +1492,47 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             with self.subTest(key=key):
                 self.assertEqual(roles_order[key], order)
 
-    def test_the_enabled_column_shows_codex_credit_switches_and_claude_text(self) -> None:
-        readings = (status_row("claude1"), replace(status_row("codex1"), tool="codex"),
+    def test_the_enabled_column_shows_claude_and_codex_credit_switches(self) -> None:
+        readings = (replace(status_row("claude1"), claude_credit_use=agent_accounts.CreditsOn()),
+                    replace(status_row("codex1"), tool="codex"),
                     replace(status_row("codex2"), tool="codex", use_credits=True),
-                    replace(status_row("~/.codex4"), tool="codex"))
+                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"))
         markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
-        for label, state in (("codex1", "false"), ("codex2", "true")):
+        for label, state in (("claude1", "true"), ("claude2", "false"), ("codex1", "false"), ("codex2", "true")):
             with self.subTest(label=label):
                 row = re.search(rf'<tr[^>]*data-account-row="{label}">(.+?)</tr>', markup, re.S)
                 assert row is not None
                 self.assertTrue(row[1].endswith(
                     f'<td class="left"><button type="button" class="credit-switch" role="switch" aria-checked="{state}" '
                     + f'aria-label="Credit use for {label}" data-credit-account="{label}"></button></td>'))
-        claude = re.search(r'<tr[^>]*data-account-row="claude1">(.+?)</tr>', markup, re.S)
-        assert claude is not None
-        self.assertTrue(claude[1].endswith('<td class="left"><span class="default"></span></td>'))
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
         self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
         order = rendered_sort_orders(markup, "accounts")["enabled"]
-        self.assertLess(order.index(2), order.index(1))
+        labels = re.findall(r'data-account-row="([^"]+)"', markup)
+        for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
+            self.assertLess(order.index(labels.index(enabled)), order.index(labels.index(disabled)))
+
+    def test_claude_credit_cells_use_the_stored_balance_or_spend(self) -> None:
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        login = "fixture@example.invalid"
+        status = accounts.AccountStatus("~/.claude1", self.review_root / ".claude1", True, True, True,
+                                        "claude1", login, "", (), (), accounts.McpServerDifferences())
+        for case in CLAUDE_CREDIT_CASES:
+            with self.subTest(case=case.name):
+                credits = agent_accounts.claude_credit_usage(case.response)
+                weekly = agent_accounts.Quota("Weekly", 100, AT + timedelta(days=1))
+                usage_store.save([agent_accounts.Report("Claude", email=login, quotas=[weekly], claude_credits=credits)], AT)
+                recorded = usage_store.load()[usage_store.key("Claude", login)]
+                row = make_row(status, recorded, AT, ())
+                self.assertEqual(row.claude_credit_use, agent_accounts.CreditsOn())
+                markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
+                self.assertEqual(cells[12], case.cell)
+                self.assertIn("The weekly quota is used up.", cells[6])
+                stale = make_row(status, recorded, AT + timedelta(minutes=11), ())
+                self.assertEqual(stale.claude_credits, agent_accounts.NoClaudeCreditReading())
 
     def test_the_credit_switch_shows_pending_success_and_failure(self) -> None:
         reading = sort_reading()
@@ -3069,14 +3093,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     def test_credit_use_save_sends_one_account_change_to_tune(self) -> None:
         with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex1", "codex2"))),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
               patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run):
-            for label, on in (("codex1", "on"), ("codex2", "off")):
+            for label, on in (("codex1", "on"), ("codex2", "off"), ("claude1", "off"), ("claude2", "on")):
                 with self.subTest(label=label, state=on):
                     self.assertEqual(accounts_page.save_credit_use(label, on), accounts_page.Saved())
-                    run.assert_called_once_with((*console_tune.TUNE, "accounts", "codex_credit_accounts", on,
+                    run.assert_called_once_with((*console_tune.CREDIT_USE, label, on,
                         "--why", "The user switched credit use on the console Accounts page.",
-                        "--user-words", f"{label} credit use {on} with the switch on the console Accounts page",
-                        "--credit-use-for", label),
+                        "--user-words", f"{label} credit use {on} with the switch on the console Accounts page"),
                         capture_output=True, text=True, check=False)
                     run.reset_mock()
 
@@ -3126,6 +3150,44 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(calls, ["read", "write"] * 5 + ["read"])
 
+    def test_claude_credit_switch_saves_all_and_explicit_lists(self) -> None:
+        config = conf.path("accounts")
+        journal = live_settings.journal_path()
+        arguments = ["--why", "Fixture reason.", "--user-words", "Fixture approval."]
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
+              patch.object(platform, "system", return_value="Linux"),
+              patch.object(live_settings, "start_readers", return_value=[]),
+              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
+              patch.object(live_settings, "publish", return_value=[]) as publish,
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess.")),
+              redirect_stdout(StringIO())):
+            for label in ("claude1", "claude2", "claude3"):
+                self.assertEqual(agent_accounts.claude_credits_setting(label), agent_accounts.CreditsOn())
+            self.assertEqual(console_tune.main(["claude1", "on", *arguments]), 0)
+            self.assertFalse(journal.exists())
+            for order, label, state, expected in ((1, "claude1", "off", "claude2"),
+                    (2, "claude2", "off", "none"), (3, "claude1", "on", "claude1")):
+                with self.subTest(label=label, state=state):
+                    self.assertEqual(console_tune.main([label, state, *arguments]), 0)
+                    self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), expected)
+                    self.assertEqual(agent_accounts.claude_credits_setting(label),
+                                     agent_accounts.CreditsOn() if state == "on" else agent_accounts.CreditsOff())
+                    mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
+            self.assertEqual(mac.call_count, 3)
+            self.assertEqual(publish.call_count, 4)
+        self.assertEqual(conf.read("accounts").text("codex_credit_accounts"), "codex2")
+
+    def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
+        args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]
+        with (patch.object(platform, "system", return_value="Darwin"),
+              patch.object(main_publish, "forward", return_value=0) as forward,
+              patch.object(tune, "change", side_effect=AssertionError("The Mac must forward the Save.")),
+              patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh"})):
+            self.assertEqual(console_tune.main(args), 0)
+        forward.assert_called_once_with("review_links/console_tune.py", args, label="tune", ssh_program="fixture-ssh")
+
     def test_tune_publishes_the_staged_credit_list_and_skips_an_unchanged_list(self) -> None:
         args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
                                          credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
@@ -3163,6 +3225,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     def test_credit_use_save_refuses_unnamed_and_other_invalid_accounts(self) -> None:
         with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2", "~/.codex4"))),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude2",))),
               patch.object(subprocess, "run") as run):
             for label, on in (("~/.codex4", "on"), ("codex99", "on"), ("claude1", "on"), ("codex2", "yes"),
                               ("codex 2", "on"), ("codex2 codex1", "on")):
@@ -3181,6 +3244,18 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(subprocess, "run", side_effect=fail_after_change)):
             self.assertEqual(accounts_page.save_credit_use("codex2", "on"),
                              accounts_page.CreditUseSaveFailed("tune: fixture failure", agent_accounts.CreditsOn()))
+
+    def test_claude_credit_save_reports_the_live_list_after_tune_fails(self) -> None:
+        config = conf.path("accounts")
+
+        def fail_after_change(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            _ = write_config_fixture(config, "claude_credit_accounts=claude2\n")
+            return subprocess.CompletedProcess((), 2, "", "tune: fixture failure\n")
+
+        with (patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
+              patch.object(subprocess, "run", side_effect=fail_after_change)):
+            self.assertEqual(accounts_page.save_credit_use("claude1", "off"),
+                             accounts_page.CreditUseSaveFailed("tune: fixture failure", agent_accounts.CreditsOff()))
 
     def test_color_save_refuses_a_catalog_model_with_a_known_host_suffix(self) -> None:
         config = Path(os.environ["CONF_DIR"])

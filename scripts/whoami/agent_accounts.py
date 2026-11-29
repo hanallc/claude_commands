@@ -33,10 +33,11 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
-from enum import Enum
+from decimal import Decimal, DecimalException
+from enum import Enum, StrEnum
 from importlib import import_module
 from pathlib import Path
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Iterator, Mapping
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
@@ -94,7 +95,8 @@ class CreditsOff:
     """Only this account's included allowance may pay for work."""
 
 
-CodexCreditsSetting = CreditsOn | CreditsOff
+CreditUseSetting = CreditsOn | CreditsOff
+CodexCreditsSetting = CreditUseSetting
 
 
 def codex_credit_accounts() -> frozenset[str]:
@@ -105,6 +107,42 @@ def codex_credit_accounts() -> frozenset[str]:
 def codex_credits_setting(label: str) -> CodexCreditsSetting:
     """An account not named in codex_credit_accounts uses only its included allowance."""
     return CreditsOn() if label in codex_credit_accounts() else CreditsOff()
+
+
+def claude_credits_setting(label: str) -> CreditUseSetting:
+    """Read whether the local setting allows the Claude account to use credits."""
+    value = conf.read("accounts").value("claude_credit_accounts", str, default="all")
+    return CreditsOn() if value == "all" or label in value.split() else CreditsOff()
+
+
+class ClaudeProviderCreditUse(StrEnum):
+    """Credit use reported by Claude."""
+
+    ENABLED = "enabled"
+    DISABLED = "disabled"
+    UNKNOWN = "unknown"
+
+
+class ClaudeCreditAmountUnavailable(Enum):
+    UNAVAILABLE = "unavailable"
+
+
+ClaudeCreditAmount = float | ClaudeCreditAmountUnavailable
+
+
+@dataclass(frozen=True)
+class ClaudeCreditUsage:
+    """Claude's reported credit use and amounts in USD."""
+
+    provider_use: ClaudeProviderCreditUse
+    balance_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+    spent_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+    limit_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+@dataclass(frozen=True)
+class NoClaudeCreditReading:
+    """No Claude credit observation is available."""
 
 
 @dataclass(frozen=True)
@@ -396,6 +434,7 @@ class Report:
     # Codex credits that carry work past the weekly allowance: whole credits, "unlimited", or "null"
     # when the rate limits were read and report none. None means they were not read.
     credit_balance: str | None = None
+    claude_credits: ClaudeCreditUsage | NoClaudeCreditReading = field(default_factory=NoClaudeCreditReading, kw_only=True)
     source: ClaudeDirectorySource | CodexHomeSource | AccountSourceUnspecified = field(default_factory=AccountSourceUnspecified)
     codex_startup: CodexStartupStatus = field(default_factory=NoCodexStartupFailure)
     weekly_read_skip: StaleTokenSkip | NoWeeklyReadSkip = field(default_factory=NoWeeklyReadSkip)
@@ -821,6 +860,68 @@ def claude_five_hour(usage: dict[str, object]) -> Quota | None:
     return Quota("5-hour", window.get("utilization"), parse_reset(window.get("resets_at")))
 
 
+def claude_usd_number(value: object) -> ClaudeCreditAmount:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+    try:
+        amount = float(value)
+    except OverflowError:
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+    return amount if math.isfinite(amount) and amount >= 0 else ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+def _claude_fields(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _claude_usd_minor(value: object, currency: object, exponent: object) -> ClaudeCreditAmount:
+    if (not isinstance(currency, str) or currency.upper() != "USD" or type(exponent) is not int or exponent < 0
+            or isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0):
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+    try:
+        return claude_usd_number(float(Decimal(str(value)).scaleb(-exponent)))
+    except (DecimalException, OverflowError, ValueError):
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+def _claude_spend_amount(value: object, currency: object) -> ClaudeCreditAmount:
+    if isinstance(value, dict):
+        money = cast(dict[str, object], value)
+        minor = money.get("amount_minor")
+        if type(minor) is not int:
+            return ClaudeCreditAmountUnavailable.UNAVAILABLE
+        return _claude_usd_minor(minor, money.get("currency"), money.get("exponent"))
+    if isinstance(currency, str) and currency.upper() == "USD":
+        return claude_usd_number(value)
+    return ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage | NoClaudeCreditReading:
+    """Decode credit fields from the same response as the usage windows."""
+    spend = _claude_fields(usage.get("spend"))
+    extra = _claude_fields(usage.get("extra_usage"))
+    if "spend" not in usage and "extra_usage" not in usage:
+        return NoClaudeCreditReading()
+    enabled = spend.get("enabled")
+    if not isinstance(enabled, bool):
+        enabled = extra.get("is_enabled")
+    provider_use = (ClaudeProviderCreditUse.ENABLED if enabled is True else ClaudeProviderCreditUse.DISABLED
+                    if enabled is False else ClaudeProviderCreditUse.UNKNOWN)
+    extra_currency = extra.get("currency", "USD")
+    currency = spend.get("currency", extra_currency)
+    balance = _claude_spend_amount(spend.get("balance"), currency)
+    used = _claude_spend_amount(spend.get("used"), currency)
+    limit = _claude_spend_amount(spend.get("limit"), currency)
+    if isinstance(limit, ClaudeCreditAmountUnavailable):
+        limit = _claude_spend_amount(spend.get("cap"), currency)
+    places = extra.get("decimal_places", 2)
+    if isinstance(used, ClaudeCreditAmountUnavailable):
+        used = _claude_usd_minor(extra.get("used_credits"), extra_currency, places)
+    if isinstance(limit, ClaudeCreditAmountUnavailable):
+        limit = _claude_usd_minor(extra.get("monthly_limit"), extra_currency, places)
+    return ClaudeCreditUsage(provider_use, balance, used, limit)
+
+
 def _checked_claude_usage_reset(value: object) -> datetime | None:
     if value is None:
         return None
@@ -948,6 +1049,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.quotas = quotas
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
+        report.claude_credits = claude_credit_usage(usage)
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):

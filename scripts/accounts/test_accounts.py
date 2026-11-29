@@ -130,7 +130,10 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
                 and bool(receiver.args) and isinstance(receiver.args[0], ast.Constant)
                 and receiver.args[0].value == "accounts")
         if configured:
-            readers.setdefault(node.args[0].value, set()).add(node.func.attr)
+            kind = node.func.attr
+            if kind == "value" and len(node.args) == 2 and isinstance(node.args[1], ast.Name) and node.args[1].id == "str":
+                kind = "text"
+            readers.setdefault(node.args[0].value, set()).add(kind)
     return readers
 
 

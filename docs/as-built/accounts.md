@@ -772,7 +772,14 @@ If a reading has no reset time, Clear keeps the last reset time in the account's
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
 The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
-The Enabled column has a switch for each configured Codex account.
+The Enabled column has a switch for each numbered Claude or Codex account.
+The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
+The default `all` enables every Claude account.
+If you turn off one account while `all` is set, the save lists the remaining enabled accounts.
+Use `none` for an empty list.
+The Credits column shows Claude's reported USD balance.
+If Claude reports credit use on and supplies no balance, the column shows spend against the reported limit.
+The column shows a dash when no such reading is available.
 Select the switch or press Space or Enter when it has focus to change credit use.
 The switch shows the requested state while the save runs.
 If a save fails, the switch shows the live state when the server can read it.

@@ -23,6 +23,7 @@ from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami.note_file import InvalidAccountLabel
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
@@ -37,7 +38,7 @@ class CreditUseSaveFailed:
     """The tune failure and the live credit use read after it."""
 
     reason: str
-    live: agent_accounts.CodexCreditsSetting | conf.UnavailableValue
+    live: agent_accounts.CreditUseSetting | conf.UnavailableValue
 
 
 @dataclass(frozen=True)
@@ -241,22 +242,27 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
 
 
 def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
-    """Save credit use for one Codex account on the page."""
+    """Save credit use for one account on the page."""
     if on not in ("on", "off"):
         return Refused("Use on or off for credit use.")
+    account = live_settings.credit_use_account(label)
+    if isinstance(account, InvalidAccountLabel):
+        return Refused("The page has no account with that label.")
+    known_labels, read_setting = ((accounts.claude_status_labels, agent_accounts.claude_credits_setting)
+                                  if account.tool == "claude" else
+                                  (accounts.codex_status_labels, agent_accounts.codex_credits_setting))
     try:
-        if not live_settings.is_codex_credit_label(label) or label not in accounts.codex_status_labels():
-            return Refused("The page has no Codex account with that label.")
+        if label not in known_labels():
+            return Refused("The page has no account with that label.")
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
-    result = console_tune.publish_setting("accounts", "codex_credit_accounts", on,
+    result = console_tune.publish_credit_use(label, on,
         why="The user switched credit use on the console Accounts page.",
-        user_words=f"{label} credit use {on} with the switch on the console Accounts page",
-        arguments=("--credit-use-for", label))
+        user_words=f"{label} credit use {on} with the switch on the console Accounts page")
     if isinstance(result, Saved):
         return result
     try:
-        live = agent_accounts.codex_credits_setting(label)
+        live = read_setting(label)
     except (OSError, ValueError) as error:
         return CreditUseSaveFailed(result.reason, conf.UnavailableValue(" ".join(str(error).split())))
     return CreditUseSaveFailed(result.reason, live)
@@ -593,11 +599,22 @@ def _account_login_title(login: str) -> str:
     return login or fallback
 
 
-def _credit_switch(row: accounts.StatusRow) -> str:
-    label = html.escape(row.label, quote=True)
-    checked = "true" if row.use_credits else "false"
+def _credit_switch(label: str, on: bool) -> str:
+    label = html.escape(label, quote=True)
+    checked = "true" if on else "false"
     return (f'<button type="button" class="credit-switch" role="switch" aria-checked="{checked}" '
             f'aria-label="Credit use for {label}" data-credit-account="{label}"></button>')
+
+
+def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
+    if isinstance(credits, agent_accounts.ClaudeCreditUsage):
+        if not isinstance(credits.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+            return f"${credits.balance_usd:,.2f}"
+        if (credits.provider_use is agent_accounts.ClaudeProviderCreditUse.ENABLED
+                and not isinstance(credits.spent_usd, agent_accounts.ClaudeCreditAmountUnavailable)
+                and not isinstance(credits.limit_usd, agent_accounts.ClaudeCreditAmountUnavailable)):
+            return f"${credits.spent_usd:,.2f} / ${credits.limit_usd:,.2f}"
+    return "—"
 
 
 def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zone: tzinfo) -> str:
@@ -686,7 +703,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             if row.tool == "claude" else DASH if reset_count is None else str(reset_count))
         current, reset = accounts.weekly_rate_reading(row)
         empty_title = ""
-        if (row.use_credits and row.weekly_left_percent == 0
+        if (row.tool == "codex" and row.use_credits and row.weekly_left_percent == 0
                 and run_out.is_current_weekly_reading(current, now, reset)):
             credit = run_out.credit_forecast(rate_inputs.history.credits.get(label, []), _current_credits(row),
                                            now, lookback=rate_inputs.lookback)
@@ -708,15 +725,23 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         empty_text = _empty_cell(empty, reading.zone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
+        credit_balance = row.credits
+        credit_use = row.use_credits
+        if row.tool == "claude":
+            claude_credits = row.claude_credits
+            credit_use = isinstance(row.claude_credit_use, agent_accounts.CreditsOn)
+            credit_balance = (claude_credits.balance_usd if isinstance(claude_credits, agent_accounts.ClaudeCreditUsage)
+                              and not isinstance(claude_credits.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable)
+                              else accounts.StatusUnavailable())
         account_values: SortValues = {
             "account": label.casefold(),
             "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
             "Fable left": fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
-            "credits": float("inf") if row.credits == "unlimited" else
-            row.credits if isinstance(row.credits, (int, float)) else None,
-            "enabled": 1 if row.use_credits else None,
+            "credits": float("inf") if credit_balance == "unlimited" else
+            credit_balance if isinstance(credit_balance, (int, float)) else None,
+            "enabled": 1 if credit_use else None,
         }
         if row.tool == "claude":
             color = accounts.account_color(labels[label].get("color", ""))
@@ -729,12 +754,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
         )
-        enabled = (_credit_switch(row) if row.tool == "codex" and live_settings.is_codex_credit_label(label)
+        enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
+        credits = _claude_credit_cell(row.claude_credits) if row.tool == "claude" else _spans(cells["credits"])
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
         account_end = (_cell(reset_text, "right")
-                       + _cell(reset_count_text, "right") + _cell(_spans(cells["credits"]), "right")
+                       + _cell(reset_count_text, "right") + _cell(credits, "right")
                        + _cell(enabled))
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
