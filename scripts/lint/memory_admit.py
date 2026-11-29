@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal, NotRequired, Protocol, TypedDict, cast
 from itertools import chain
 
-from scripts.build_queue import admission_records as records, placement, progress_profile as progress, snapshot_codec as codec, step_estimator
+from scripts.build_queue import admission_records as records, placement, progress_profile as progress, remote_use, snapshot_codec as codec, step_estimator
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, ServiceJobState, ScopeActivityReader, ScopeProcesses,
     SESSION_KEYS, environment_values)
@@ -2807,7 +2807,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         targets.extend((progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                        Path(str(sidecar) + ".cloud.json"), sidecar))
+                        remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar))
     require_shared_state_write(Path(__file__), "lint/memory_admit.py", *targets)
     recovering = "finalization" in row
     if not recovering:
@@ -2888,7 +2888,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         for sample in (progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                       Path(str(sidecar) + ".cloud.json"), sidecar):
+                       remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar):
             try:
                 sample.unlink(missing_ok=True)
             except PermissionError:
