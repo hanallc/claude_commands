@@ -172,6 +172,43 @@ with os.fdopen(os.dup(int(sys.argv[sys.argv.index("--caller-fd") + 1])), "rb") a
     return script
 
 
+def run_in_process(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run the queue command in this process; the results match a child run of the same command.
+
+    Descriptors 1 and 2 go to private files for the run, so the output of each child process is kept too.
+    """
+    with ExitStack() as stack:
+        files = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(2)]
+        streams = [stack.enter_context(open(file.fileno(), "w", encoding="utf-8", buffering=1, closefd=False))
+                   for file in files]
+        _ = sys.stdout.flush()
+        _ = sys.stderr.flush()
+        saved = [os.dup(1), os.dup(2)]
+        try:
+            _ = os.dup2(files[0].fileno(), 1)
+            _ = os.dup2(files[1].fileno(), 2)
+            with (mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(streams[0]),
+                  redirect_stderr(streams[1])):
+                try:
+                    status = mac_queue_run.main(command[3:])
+                except SystemExit as error:
+                    if isinstance(error.code, str):
+                        print(error.code, file=sys.stderr)
+                    status = error.code if isinstance(error.code, int) else 1 if error.code is not None else 0
+                streams[0].flush()
+                streams[1].flush()
+        finally:
+            _ = os.dup2(saved[0], 1)
+            _ = os.dup2(saved[1], 2)
+            os.close(saved[0])
+            os.close(saved[1])
+        output: list[str] = []
+        for file in files:
+            _ = file.seek(0)
+            output.append(file.read().decode())
+    return subprocess.CompletedProcess(command, status, output[0], output[1])
+
+
 def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], caller: BinaryIO,
                       *, queue_group: bool = False) -> None:
     """Close the caller pipe so the queue can stop and reap its watcher."""
@@ -247,8 +284,7 @@ class QueueRunTests(unittest.TestCase):
             block = Path(environment["MAC_TEST_STATE_DIR"]) / "block.json"
             block.parent.mkdir()
             self.write_block(block)
-            result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True, text=True,
-                                    timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(self.command(root, "run"), environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["Mac output", "mac_exit=0"])
             self.assertTrue(block.is_file())
@@ -533,8 +569,7 @@ if sys.argv[1] == "prepare":
     def test_run_starts_without_a_mac_block(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            result = subprocess.run(self.command(root, "run"), env=queue_fixture(root),
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(self.command(root, "run"), queue_fixture(root))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["Mac output", "mac_exit=0"])
             self.assertTrue((root / "remote").is_file())
@@ -633,13 +668,17 @@ with Path(sys.argv[2]).open() as lock:
             for status, queue_refuses, return_fails in cases:
                 with (self.subTest(kind=kind, status=status, queue_refuses=queue_refuses, return_fails=return_fails),
                       tempfile.TemporaryDirectory() as temporary):
-                    self.check_returned_placement(Path(temporary), kind, status, queue_refuses, return_fails)
+                    # One child run keeps the command line path; the other cases run the same main in this process.
+                    child = (kind, status, queue_refuses, return_fails) == ("shot", 0, False, False)
+                    self.check_returned_placement(Path(temporary), kind, status, queue_refuses, return_fails, child=child)
 
-    def check_returned_placement(self, root: Path, kind: str, status: int, queue_refuses: bool, return_fails: bool) -> None:
+    def check_returned_placement(self, root: Path, kind: str, status: int, queue_refuses: bool, return_fails: bool,
+                                 *, child: bool) -> None:
         environment = {**queue_fixture(root), "FAKE_MAC_STATUS": str(status),
                        "FAKE_QUEUE_REFUSE": "1" if queue_refuses else "0", "FAKE_RETURN_FAIL": "1" if return_fails else "0"}
-        result = subprocess.run(self.command(root, kind), capture_output=True, text=True, env=environment,
-                                timeout=TEST_HANG_GUARD_SECS)
+        command = self.command(root, kind)
+        result = (subprocess.run(command, capture_output=True, text=True, env=environment, timeout=TEST_HANG_GUARD_SECS)
+                  if child else run_in_process(command, environment))
         self.assertEqual(result.returncode, status or (1 if return_fails else 0), result.stdout + result.stderr)
         events = self.events(root)
         # A Mac placement has no local grant, so each run returns it with a cancel.
@@ -674,8 +713,7 @@ with Path(sys.argv[2]).open() as lock:
             environment = {**queue_fixture(root), "FAKE_QUEUE_BUSY": "1"}
             command = self.command(root, "run")
             command.insert(command.index("--"), "--no-wait")
-            result = subprocess.run(command, capture_output=True, text=True, env=environment,
-                                    timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(command, environment)
             self.assertEqual(result.returncode, mac_queue_run.MAC_BUSY_STATUS, result.stdout + result.stderr)
             self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
             self.assertFalse((root / "remote").exists())
@@ -978,8 +1016,7 @@ else:
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment, command = self.smoke_fixture(root, "true")
-                result = subprocess.run(command, env={**environment, "FAKE_MAC_STATUS": str(status)},
-                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                result = run_in_process(command, {**environment, "FAKE_MAC_STATUS": str(status)})
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 self.assertTrue((root / "cleanup").exists())
                 self.assertTrue((root / "input_closed").exists())
@@ -989,8 +1026,7 @@ else:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             environment, command = self.smoke_fixture(root, "print mac_exit=0; exit 7")
-            result = subprocess.run(command, env=environment, capture_output=True, text=True,
-                                    timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(command, environment)
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
             self.assertIn("mac_exit=0", result.stdout.splitlines())
             self.assertTrue((root / "status-read").exists())
@@ -1008,8 +1044,7 @@ else:
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment, command = self.smoke_fixture(root, "true")
-                result = subprocess.run(command, env={**environment, "FAKE_SMOKE_FILE": status},
-                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                result = run_in_process(command, {**environment, "FAKE_SMOKE_FILE": status})
                 self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
                 self.assertIn("no valid final status", result.stderr)
                 self.assertTrue((root / "status-read").exists())
@@ -1022,8 +1057,7 @@ else:
             gate = root / "gate"
             os.mkfifo(gate)
             environment, command = self.smoke_fixture(root, "print work-ready; cat " + shlex.quote(str(gate)))
-            result = subprocess.run(command, env={**environment, "FAKE_SMOKE_DROP": "1"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(command, {**environment, "FAKE_SMOKE_DROP": "1"})
             self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
             self.assertIn("the ready line is missing", result.stderr)
             self.assertTrue((root / "remote_cleanup").exists())
@@ -1060,8 +1094,7 @@ else:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             environment, command = self.smoke_fixture(root, "true")
-            result = subprocess.run(command, env={**environment, "FAKE_SMOKE_DROP": "ready"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(command, {**environment, "FAKE_SMOKE_DROP": "ready"})
             self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
             self.assertTrue((root / "remote_cleanup").exists())
             self.assertFalse((root / "status-read").exists())
@@ -1076,8 +1109,7 @@ else:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             environment, command = self.smoke_fixture(root, "true")
-            result = subprocess.run(command, env={**environment, "FAKE_SMOKE_LEASE_STATUS": "19"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(command, {**environment, "FAKE_SMOKE_LEASE_STATUS": "19"})
             self.assertEqual(result.returncode, 19, result.stdout + result.stderr)
             self.assertEqual((root / "worker-exit").read_text(), "0")
             self.assertFalse((root / "early-status").exists())
@@ -1090,8 +1122,7 @@ else:
             environment, command = self.smoke_fixture(root, "true")
             _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.5\n")
             os.mkfifo(root / "status-gate")
-            result = subprocess.run(command, env={**environment, "FAKE_STATUS_STALL": "1"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_process(command, {**environment, "FAKE_STATUS_STALL": "1"})
             self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
             self.assertIn("status read timed out after 0.5 seconds", result.stderr)
             self.assertTrue((root / "status-read").exists())
