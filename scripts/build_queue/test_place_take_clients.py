@@ -17,7 +17,7 @@ from scripts.build_queue.admission_test_support import (
     AdmissionFixture, Exchange, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes,
 )
 from scripts.build_queue.admission_wire import REPLACED_REASON
-from scripts.build_queue.test_placement import local_candidate, placement_request
+from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.lib import build_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.message.session_send_test_support import forbid_real_sender

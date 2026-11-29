@@ -67,6 +67,13 @@ SWING_REPORTS: tuple[tuple[int, int], ...] = ((86, 15), (82, 20), (78, 40), (84,
 SUMMARY_HEADER = ["Scope", "%", "Elapsed", "ETA", "Unchanged", "ETA low", "ETA high"]
 
 
+def setUpModule() -> None:
+    """Remove the runner's own session: a dispatch would read its live transcript for the director model."""
+    unittest.enterModuleContext(patch.dict(os.environ))
+    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+        _ = os.environ.pop(key, None)
+
+
 def recorder_parser() -> argparse.ArgumentParser:
     builder = vars(progress_history).get("_build_parser")
     if not callable(builder):

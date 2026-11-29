@@ -15,7 +15,7 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records, execution_identity, head_stall, placement, queue_snapshot
 from scripts.build_queue.admission_service import QueueHeadAnchor, QueuePin, QueueRowAnchor
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate,
     placement_request, publish_candidate,
 )
@@ -629,7 +629,7 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(fixture.server.queue_pins, (QueuePin(last, QueueRowAnchor(hidden)),))
 
     def test_a_waiting_mac_linux_copy_counts_for_the_kept_place_after_a_move(self) -> None:
-        from scripts.build_queue.test_placement import mac_linux_candidate, mac_linux_fixture
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, mac_linux_fixture
 
         with AdmissionFixture(private=True) as fixture:
             backoff = mac_linux_fixture(fixture)

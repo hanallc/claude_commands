@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
 from scripts.lib import conf, conf_fixture
+from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
 if TYPE_CHECKING:
@@ -64,7 +65,10 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     existing = path.read_text() if path.exists() else ""
     lines = fixture_config_lines(source, existing, overrides)
     path.parent.mkdir(parents=True, exist_ok=True)
-    return path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    text = "\n".join(lines) + "\n"
+    # A fixture service can read the file at any time, so a reader sees the old file or the new one.
+    atomic_sample(path, text)
+    return len(text)
 
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
