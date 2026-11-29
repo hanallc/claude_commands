@@ -1,5 +1,6 @@
 {
   "accounts": {
+    "codex_credit_accounts": 38,
     "login_sitting_interval_days": 25
   },
   "aws_target": {
