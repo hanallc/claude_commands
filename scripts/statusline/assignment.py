@@ -117,7 +117,9 @@ def read_adhoc(session_id: str) -> RenderRead[str]:
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
         from scripts.statusline import adhoc_items
 
-        path = Path.home() / ".local/state/adhoc_review" / session_id
+        from scripts.message import review_hold
+
+        path = review_hold.count_file(session_id)
         sources.watch(path)
         try:
             value = adhoc_items.read_row(path)

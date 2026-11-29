@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -37,6 +38,23 @@ class ReviewHoldTests(unittest.TestCase):
 
     def open_review(self, session: str, at: float) -> None:
         review_hold.set_count(session, 3, at, self.fail, record_keys=review_hold_delivery.record_keys)
+
+    def test_a_clear_keeps_the_count_and_the_held_messages(self) -> None:
+        native, later = "native-before-clear", "native-after-clear"
+        self.open_review(native, RELEASE_AT - 60)
+        message = review_hold.ReviewMessage("Sender", RELEASE_AT - 30, "Kept message.")
+        self.assertTrue(review_hold.keep_native_message(native, message))
+        rows = {native: SimpleNamespace(id="fixed-staff-id"), later: SimpleNamespace(id="fixed-staff-id")}
+        with mock.patch("scripts.production.staff.local_by_current_session", side_effect=rows.get):
+            root = Path(os.environ["HOME"]) / ".local/state/adhoc_review"
+            self.assertEqual(review_hold.count_file(native), root / "fixed-staff-id")
+            self.assertFalse((root / native).exists())
+            self.assertFalse((root / ".holds" / (native + ".json")).exists())
+            self.assertIn("Kept message.", (root / ".holds" / "fixed-staff-id.json").read_text(encoding="utf-8"))
+            for session in (native, later):
+                with self.subTest(session=session):
+                    self.assertEqual(review_hold.item_count(session), 3)
+            self.assertEqual(review_hold.count_file("other-session"), root / "other-session")
 
     def test_end_now_uses_the_idle_release(self) -> None:
         idle_session = "idle-review"

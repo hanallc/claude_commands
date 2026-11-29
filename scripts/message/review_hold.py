@@ -171,15 +171,56 @@ class AlreadyKeptForReview:
     """A held message already owns this key."""
 
 
-def _count_file(session: str) -> Path:
+# Each file of one review: the count, then the hold state, the held messages, the lock and the last prompt.
+_HOLD_SUFFIXES = (".json", ".held.md", ".lock", ".prompt")
+
+
+def _review_root() -> Path:
+    return Path.home() / ".local/state/adhoc_review"
+
+
+def _staff_key(session: str) -> str:
+    """The fixed staff id of a native session id, so a /clear keeps the count and the holds."""
+    from scripts.production import staff
+
+    try:
+        row = staff.local_by_current_session(session)
+    except (OSError, ValueError, staff.StaffRefused):
+        return session
+    return session if row is None else str(row.id)
+
+
+def _migrate(root: Path, native: str, key: str) -> None:
+    """Move the files that a native session id still names to its staff id, once."""
+    holds = root / ".holds"
+    if not (root / native).exists() and not (holds / (native + ".json")).exists():
+        return
+    holds.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (holds / ".migrate.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (root / key).exists() or (holds / (key + ".json")).exists():
+            return
+        for old, new in ((root / native, root / key),
+                         *((holds / (native + suffix), holds / (key + suffix)) for suffix in _HOLD_SUFFIXES)):
+            if old.exists():
+                os.replace(old, new)
+
+
+def count_file(session: str) -> Path:
+    """The count file of a review, named by the staff id of the session."""
     if not session or Path(session).name != session or session.startswith("."):
         raise ValueError("invalid review session ID")
-    return Path.home() / ".local/state/adhoc_review" / session
+    root = _review_root()
+    key = _staff_key(session)
+    if key != session:
+        _migrate(root, session, key)
+    return root / key
+
 
 
 def item_count(session: str) -> int:
     try:
-        return _read_count(_count_file(session))
+        return _read_count(count_file(session))
     except ValueError:
         return 0
 
@@ -202,7 +243,7 @@ def _held_file(count: Path) -> Path:
 
 def held_file(session: str) -> Path:
     """The file that receives this session's released review messages."""
-    return _held_file(_count_file(session))
+    return _held_file(count_file(session))
 
 
 @contextmanager
@@ -266,7 +307,7 @@ def _write_state(path: Path, state: ReviewState) -> None:
 
 def kept_once(key: str) -> bool:
     """Recover acceptance if a sender stopped after saving the review message."""
-    directory = _state_file(_count_file("lookup")).parent
+    directory = _review_root() / ".holds"
     for path in directory.glob("*.json"):
         try:
             state = _read_state(directory.parent / path.stem, path)
@@ -292,7 +333,7 @@ def _hold_open(count: Path, state: ReviewState, at: float, settings: conf.Config
 def keep_native_message(session: str, message: ReviewMessage) -> bool:
     if message.text.startswith(URGENT_PREFIX):
         return False
-    count = _count_file(session)
+    count = count_file(session)
     if _carries_held_notice(message.text, _held_file(count)):
         return False
     path = _state_file(count)
@@ -441,7 +482,7 @@ def _file_release(count: Path, batch: ReleasedMessages, at: float, *, batch_only
 
 def file_release(session: str, batch: ReleasedMessages, at: float, *, batch_only: bool) -> str:
     """Append the batch's held part to the session's held messages file before its notice goes out."""
-    return _file_release(_count_file(session), batch, at, batch_only=batch_only)
+    return _file_release(count_file(session), batch, at, batch_only=batch_only)
 
 
 def _end_review(path: Path, state: ReviewState) -> ReviewState:
@@ -522,7 +563,7 @@ def _emit_saved(count: Path, path: Path, held: tuple[ReviewMessage, ...], at: fl
 
 def set_count(session: str, remaining: int, at: float, emit: Callable[[str], None], *,
               record_keys: RecordReleasedKeys) -> None:
-    count = _count_file(session)
+    count = count_file(session)
     path = _state_file(count)
     with ExitStack() as delivery:
         with _locked(path):
@@ -546,7 +587,7 @@ def set_count(session: str, remaining: int, at: float, emit: Callable[[str], Non
 
 def record_user_prompt(session: str, at: float, emit: Callable[[str], None], *,
                        record_keys: RecordReleasedKeys) -> None:
-    count = _count_file(session)
+    count = count_file(session)
     path = _state_file(count)
     with ExitStack() as delivery:
         with _locked(path):
@@ -582,7 +623,7 @@ def deliver_if_disabled(session: str, at: float, emit: Callable[[str], None], *,
 
 def _deliver_saved(session: str, at: float, emit: Callable[[str], None], record_keys: RecordReleasedKeys, *,
                    end_now: bool = False) -> None:
-    count = _count_file(session)
+    count = count_file(session)
     path = _state_file(count)
     notice = "No review hold is open."
     if not (path.exists() or (end_now and count.exists())):
@@ -611,7 +652,7 @@ def _deliver_saved(session: str, at: float, emit: Callable[[str], None], record_
 @contextmanager
 def pending_release(session: str, *, record_keys: RecordReleasedKeys) -> Generator[ReleasedMessages]:
     """Take a release that had to wait for a sender to settle."""
-    count = _count_file(session)
+    count = count_file(session)
     path = _state_file(count)
     held: tuple[ReviewMessage, ...] = ()
     with ExitStack() as delivery:
@@ -627,7 +668,7 @@ def pending_release(session: str, *, record_keys: RecordReleasedKeys) -> Generat
 @contextmanager
 def route(session: str, message: ReviewMessage, *, urgent: bool,
           record_keys: RecordReleasedKeys, include_new: bool = True) -> Generator[OpenReview | AlreadyKeptForReview | ReleasedMessages]:
-    count = _count_file(session)
+    count = count_file(session)
     path = _state_file(count)
     if count.exists() or path.exists():
         with ExitStack() as delivery:
