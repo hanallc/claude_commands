@@ -165,7 +165,7 @@ class ProducerQuestionTests(RegistrationFixture):
         calls: list[str] = []
         keys: list[str] = []
 
-        def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str) -> None:
+        def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str, **_options: str) -> None:
             del name
             alert = "delivery needs attention" in message
             target = runner if alert else self.producer

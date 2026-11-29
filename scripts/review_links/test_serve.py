@@ -4614,7 +4614,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             if recipient == fail_notice_for:
                 return send_result.UnconfirmedSendOutcome(), "The result is uncertain."
             if attempt in delivered:
-                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", "", "")), ""
+                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+                    "skipped", "postmaster confirmed delivery of entry fixture", "")), ""
             notices.append(recipient)
             delivered.add(attempt)
             return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), ""
