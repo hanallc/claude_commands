@@ -2051,10 +2051,10 @@ def _review_table(path: Path, lines: list[str], section: str, *,
     """Decode one review table and refuse rows with missing or extra cells."""
     columns, first, end = _table(path, lines, section)
     result: list[dict[str, str]] = []
-    for number, line in enumerate(lines[first:end], first + 1):
+    for line in lines[first:end]:
         cells = _cells(line)
         if len(cells) != len(columns):
-            identity = cells[0] if cells else f"line {number}"
+            identity = cells[0] if cells else line.rstrip()
             error = ChangeReviewError(f"{path}: {identity} has the wrong number of cells")
             if skipped_row is None:
                 raise error

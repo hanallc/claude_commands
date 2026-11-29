@@ -357,6 +357,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(console.for_you_payload(), {
             "available": True, "count": 0, "entries": [], "stale": True, "partial": True,
             "kept_parts": (for_you.ForYouCountPart.REBUILD_REQUESTS,),
+            "unavailable": ["rebuild needs"],
         })
 
     def test_mac_status_line_reads_the_partial_count(self) -> None:

@@ -397,7 +397,8 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                   *, document: Path | None = None, strict: bool = False,
                   include_history: bool = True, require_document: bool = True,
                   require_existing_document: bool = False, sources: list[Path] | None = None,
-                  review_scan: bool = False) -> tuple[Path, ...]:
+                  review_scan: bool = False,
+                  history_unavailable: Callable[[Exception], None] | None = None) -> tuple[Path, ...]:
     """Return current and former store roots. Use stored_paths to include their archives."""
     configured_roots = tuple(current)
     roots = list(configured_roots)
@@ -445,9 +446,11 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                         roots.extend(historical_issue_folders(document, sources=sources, review_scan=review_scan))
                         if owner and legacy_document_path(document) != document:
                             roots.extend(_backup_issue_folders(owner, document, sources, review_scan=review_scan))
-                except (OSError, UnicodeError, git_files.MissingReferencedGitDirectory):
-                    if review_scan or strict and require_document:
+                except (OSError, UnicodeError, git_files.MissingReferencedGitDirectory) as error:
+                    if review_scan or strict and require_document and history_unavailable is None:
                         raise
+                    if history_unavailable is not None:
+                        history_unavailable(error)
     resolved: dict[Path, None] = {}
     for path in roots:
         try:

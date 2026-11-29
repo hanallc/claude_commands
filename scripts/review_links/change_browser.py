@@ -228,8 +228,10 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     changes = [by_key[key] for key in orders[""]]
     changes.extend(item for item in by_key.values() if not item.waiting)
     questions: list[WaitingQuestion] = []
-    items = review_items.question_items(routing.record, tuple(routing.document_lines), zone=user_zone(), sources=sources,
-                                        states=(review_items.ReviewState.OPEN,), kinds=(review_items.ReviewType.QUESTION,))
+    document_lines = routing.document_lines
+    items = review_items.question_items(routing.record, tuple(document_lines), zone=user_zone(), sources=sources,
+                                        states=(review_items.ReviewState.OPEN,), kinds=(review_items.ReviewType.QUESTION,),
+                                        document_lines=document_lines)
     for item in items:
         source = item.source
         if not isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):

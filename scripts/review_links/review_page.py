@@ -1053,8 +1053,6 @@ def legacy_url(path: str, query: str) -> str:
                        'question' if path.endswith('questions.html') or filters.get('type') == 'questions' else 'change')
     if filters['type'] == 'investigation':
         filters['legacy'] = 'investigation'
-    elif filters['type'] == 'change':
-        filters['legacy'] = 'change'
     return PAGE_PATH + '?' + urlencode(filters)
 
 
@@ -3588,7 +3586,8 @@ document.addEventListener('review-item-created',event=>{
  });
 });
 function followItemLink(options){
- const legacy=new URLSearchParams(location.search).get('legacy');
+ const query=new URLSearchParams(location.search);
+ const legacy=query.get('legacy') || (query.get('type')==='change' ? 'change' : '');
  const legacyKey=view.itemLinkKey();
  if((legacy==='change' || legacy==='investigation') && legacyKey && !index.has(legacyKey)){
   const params=recordPlaceParams();

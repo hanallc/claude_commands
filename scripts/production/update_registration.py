@@ -1257,10 +1257,7 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         if not isinstance(raw, dict):
             raise RegistrationFailure("questions", f"{path}: invalid question registration")
         fields = cast(dict[str, object], raw)
-        try:
-            parsed, = parse_outstanding_entries([fields], path)
-        except (InputError, ValueError) as error:
-            raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
+        parsed, = parse_outstanding_entries([fields], path)
         item = cast(OutstandingItem, cast(object, fields))
         asker = item.get("asked_by", "")
         if not asker or asker != issue.value("asked_by"):
@@ -2639,12 +2636,12 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
                          ) -> tuple[QuestionRecord, delivery_state.NoQuestion | delivery_state.OpenQuestion |
                                     delivery_state.AnsweredQuestion]:
     identity = _numbered_question_id(record)
-    if identity:
-        current = read_question_record(record.path, record.owner)
-        if current.owner != record.owner or _numbered_question_id(current) != identity:
-            raise RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
-    else:
-        current = _current_legacy_question(record)
+    try:
+        current = read_question_record(record.path, record.owner) if identity else _current_legacy_question(record)
+    except (InputError, ValueError) as error:
+        raise RegistrationFailure("questions", f"{record.path}: invalid question registration: {error}") from error
+    if identity and (current.owner != record.owner or _numbered_question_id(current) != identity):
+        raise RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
     if current.status != "open":
         raise RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
     delivery = change_routing.delivery_path(change_routing.review_root(), current.path, current.path.stem)

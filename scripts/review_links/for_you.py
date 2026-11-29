@@ -326,7 +326,10 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
         confirmed = _confirmed_open_actions.get(folder)
         fallback = MissingCountPart() if confirmed is None else KeptCountPart(confirmed)
         try:
-            records = store.list(watch=watch.watch if watch is not None else None, skipped=skip)
+            if watch is not None and skipped_action is None:
+                records = store.list(watch=watch.watch)
+            else:
+                records = store.list(watch=watch.watch if watch is not None else None, skipped=skip)
         except (OSError, ValueError, RecursionError) as error:
             unavailable.append(UnavailableSource("actions", str(error)))
             return (), fallback

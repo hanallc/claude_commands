@@ -152,6 +152,8 @@ class ActionStore:
                 records.append(record)
             except (OSError, ValueError, TypeError, RecursionError) as error:
                 if skipped is None:
+                    if isinstance(error, RecursionError):
+                        raise
                     raise ActionStoreError(f"{path.name}: {error}") from error
                 skipped(path, error)
         return tuple(sorted(records, key=lambda record: (record.created_at, record.key)))

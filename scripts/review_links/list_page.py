@@ -1136,10 +1136,19 @@ def has_all_linked_reviews(item: the_list.ListItem, reviews: ReviewRecords) -> b
     return all(identity in reviews for identity in item.reviews)
 
 
-def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot,
-                        sources: review_items.ReviewSourceStamps | None = None) -> list[review_items.ReviewItem]:
-    """Read the Review records without assigning IDs to legacy questions."""
-    return review_items.read(root, members=members, sources=sources)
+class LinkedReviewRecords(list[review_items.ReviewItem]):
+    """The readable Review records and their unavailable sources."""
+
+    def __init__(self, records: Iterable[review_items.ReviewItem], sources: review_items.ReviewSourceStamps) -> None:
+        super().__init__(records)
+        self.notices: dict[tuple[Path, str], str] = sources.notices
+
+
+def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot) -> list[review_items.ReviewItem]:
+    """Read the linked records without applying the Review page order."""
+    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    records = review_items.read(root, members=members, sources=sources, queue_order=False)
+    return LinkedReviewRecords(records, sources)
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
@@ -1147,7 +1156,10 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
                    sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
     if (records is LinkedReviewRead.FROM_DISK
             or (not defer_missing and any(not has_all_linked_reviews(item, records) for item in items))):
-        return {review.key: review for review in read_linked_reviews(root, members=members, sources=sources)}
+        reviews = read_linked_reviews(root, members=members)
+        if sources is not None and isinstance(reviews, LinkedReviewRecords):
+            sources.notices.update(reviews.notices)
+        return {review.key: review for review in reviews}
     return records
 
 
@@ -2402,7 +2414,7 @@ def recover_pending(ledger: Path) -> None:
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
-def change_counts(sources: review_items.ReviewSourceStamps) -> dict[str, int]:
+def change_counts(sources: review_items.ReviewSourceStamps | None = None) -> dict[str, int]:
     """Count each Changes page tab from one read of the global lists."""
     folder = change_review.lists_directory()
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}

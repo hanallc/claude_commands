@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -109,6 +109,12 @@ class ReviewSourceStamps(list[Path]):
 @lru_cache(maxsize=4096)
 def log_source_failure(_store: Path, reason: str) -> None:
     logging.getLogger(__name__).warning('Review source: %s', reason)
+
+
+def history_notice(path: Path | None, sources: list[Path] | None) -> Callable[[Exception], None] | None:
+    if isinstance(sources, ReviewSourceStamps) and path is not None:
+        return lambda error: sources.skipped(path, 'folder history', error)
+    return None
 
 
 @contextmanager
@@ -662,8 +668,10 @@ def read_change_list(path: Path, sources: list[Path] | None, *, include_reviewed
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(path, row, error)
 
-    return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
-                                        skipped_row=skipped if selected_row or isinstance(sources, ReviewSourceStamps) else None)
+    if selected_row or isinstance(sources, ReviewSourceStamps):
+        return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
+                                             skipped_row=skipped)
+    return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners)
 
 
 def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, document: Path | None = None,
@@ -893,7 +901,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    states: tuple[ReviewState, ...] = REVIEW_STATES,
                    kinds: tuple[ReviewType, ...] = QUESTION_TYPES,
                    owner_options: dict[staff.StaffId, str] | None = None,
-                   selection: ReviewSelection = ALL_RECORDS) -> list[ReviewItem]:
+                   selection: ReviewSelection = ALL_RECORDS,
+                   document_lines: Mapping[Path, list[str]] | None = None) -> list[ReviewItem]:
     identities = update_registration.QuestionStaff.for_record(members)
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
@@ -925,12 +934,14 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         current: tuple[Path, ...] = ()
         if document is not None:
             with guard_source(document, sources, skip=(FileNotFoundError,)):
-                folder = update_registration.question_folder(document, identities)
+                lines = None if document_lines is None else document_lines.get(document)
+                folder = update_registration.question_folder(document, identities, lines=lines)
                 if isinstance(folder, update_registration.QuestionFolder):
                     current = (folder.path,)
         with guard_source(location, sources, skip=(FileNotFoundError,)):
             for folder in record_store.known_folders(record_store.RecordKind.QUESTION, identity, current,
-                                                     document=document, strict=sources is not None, sources=sources):
+                                                     document=document, strict=sources is not None, sources=sources,
+                                                     history_unavailable=history_notice(location, sources)):
                 scopes.setdefault(folder, []).append(identity)
 
     if isinstance(selection, ExactReviewRecord):
@@ -1322,7 +1333,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                             current = (configured,)
             with guard_source(doc if doc is not None else state_root(), sources):
                 for folder in record_store.known_folders(record_store.RecordKind.PROPOSAL, owner, current, document=doc,
-                                                         strict=sources is not None, sources=sources):
+                                                         strict=sources is not None, sources=sources,
+                                                         history_unavailable=history_notice(doc, sources)):
                     folders.setdefault(folder, []).append(scope)
         for folder, owners in folders.items():
             for path in store_paths((folder,), sources):
@@ -1587,7 +1599,9 @@ def read_current(root: Path, item: ReviewItem, members: staff.StaffSnapshot) -> 
         return read_sent_proposal(selection, source.record, members)
     kinds = QUESTION_TYPES if item.type in QUESTION_TYPES else (item.type,)
     try:
-        records = project(root, members, kinds, REVIEW_STATES, None, [], selection, user_zone())
+        sources: list[Path] = []
+        zone = user_zone()
+        records = ordered(project(root, members, kinds, REVIEW_STATES, None, sources, selection, zone), sources, zone)
     except FileNotFoundError:
         records = []
     for record in records:
@@ -1629,12 +1643,13 @@ def ordered(items: list[ReviewItem], sources: list[Path] | None, zone: ZoneInfo)
     """Apply queue pins and moves before combining the records."""
     states: dict[str, urgency.QueueState] = {}
     for queue in dict.fromkeys(name for item in items for name in (item.queue, 'next-'+item.owner)):
-        states[queue] = urgency.QueueState()
         with guard_source(urgency.queue_state_path(queue), sources):
             states[queue] = urgency.read_queue_state(queue, strict=sources is not None)
     entries: list[urgency.Entry[ReviewItem]] = []
     queues: dict[str, list[urgency.Entry[ReviewItem]]] = {}
     for item in items:
+        if item.queue not in states or 'next-'+item.owner not in states:
+            continue
         with guard_source(source_path(item), sources, entry=item.key):
             normalized = normalize_times(item, zone)
             ranked_entry = entry(normalized)
@@ -1673,7 +1688,8 @@ def ordered(items: list[ReviewItem], sources: list[Path] | None, zone: ZoneInfo)
 def read(root: Path, *, members: staff.StaffSnapshot | None = None,
          kinds: tuple[ReviewType, ...] = REVIEW_TYPES, show: str = 'all',
          owner_options: dict[staff.StaffId, str] | None = None,
-         sources: list[Path] | None = None, zone: ZoneInfo | None = None, reply_target: str = '') -> list[ReviewItem]:
+         sources: list[Path] | None = None, zone: ZoneInfo | None = None, reply_target: str = '',
+         queue_order: bool = True) -> list[ReviewItem]:
     """Read each record from its existing store without another stored copy."""
     members = staff.snapshot() if members is None else members
     if reply_target:
@@ -1682,32 +1698,19 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
         except ReviewRecordMissing:
             return []
     zone = zone or user_zone()
-    with track_review_sources(sources) as tracked:
-        items = project(root, members, kinds, selected_states(show), owner_options, tracked, ALL_RECORDS, zone)
+    items = project(root, members, kinds, selected_states(show), owner_options, sources, ALL_RECORDS, zone)
+    if queue_order:
+        items = ordered(items, sources, zone)
     if open_view(show):
         now = datetime.now(zone)
         return [item for item in items if item.for_you(now)]
     return items
 
 
-@contextmanager
-def track_review_sources(sources: list[Path] | None) -> Generator[ReviewSourceStamps]:
-    if isinstance(sources, ReviewSourceStamps):
-        yield sources
-        return
-    # A caller without source stamps shows no source notice, so it files no Bug.
-    tracked = ReviewSourceStamps(None)
-    try:
-        yield tracked
-    finally:
-        if sources is not None:
-            sources.extend(tracked)
-
-
 def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, ...], states: tuple[ReviewState, ...],
             owner_options: dict[staff.StaffId, str] | None, sources: list[Path] | None,
             selection: ReviewSelection, zone: ZoneInfo) -> list[ReviewItem]:
-    """Select the requested records and apply the shared projection."""
+    """Select the requested records and apply their Later times."""
     documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                     if (doc := record_store.local_document(member)) is not None))
     items: list[ReviewItem] = []
@@ -1724,7 +1727,7 @@ def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, .
         items.extend(proposal_items(members,documents,zone=zone,states=states,owner_options=owner_options,sources=sources,include_registered=True,selection=selection))
     if ReviewType.EFFICIENCY in kinds:
         items.extend(efficiency_items(members,documents,zone=zone,states=states,owner_options=owner_options,sources=sources,selection=selection))
-    return ordered(with_later(items, sources, zone=zone), sources, zone)
+    return with_later(items, sources, zone=zone)
 
 
 def read_open(root: Path) -> list[ReviewItem]:
@@ -1746,9 +1749,13 @@ def with_later(items: list[ReviewItem], sources: list[Path] | None = None, *,
         elif key in selected:
             raise error
 
-    times: dict[str, datetime] = {}
-    with guard_source(review_later.path(), sources):
+    try:
         times = review_later.times(sources, zone=zone, skipped=skip_time if sources is not None else None)
+    except (OSError, UnicodeError) as error:
+        if sources is not None:
+            raise
+        logging.getLogger(__name__).warning('Review source %s: %s', review_later.path(), error)
+        return items
     return [replace(item, times=replace(item.times, later=times.get(item.key, item.times.later)))
             if item.state != ReviewState.VALIDATING else item
             for item in items if item.key not in invalid or item.state == ReviewState.VALIDATING]
@@ -1758,10 +1765,9 @@ def read_kind(kind: ReviewType, scope: Path | staff.StaffRow, members: staff.Sta
               below: bool = False, sources: list[Path] | None = None,
               own: list[Issue] | None = None, show: str = 'all', zone: ZoneInfo | None = None) -> list[ReviewItem]:
     zone = zone or user_zone()
-    with track_review_sources(sources) as tracked:
-        items = _read_kind(kind, scope, members, below=below, sources=tracked, own=own,
-                           states=selected_states(show), zone=zone)
-        return with_later([normalize_times(item, zone) for item in items], tracked, zone=zone)
+    items = _read_kind(kind, scope, members, below=below, sources=sources, own=own,
+                       states=selected_states(show), zone=zone)
+    return with_later([normalize_times(item, zone) for item in items], sources, zone=zone)
 
 
 def _read_kind(kind: ReviewType, scope: Path | staff.StaffRow, members: staff.StaffSnapshot, *,
