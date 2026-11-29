@@ -585,6 +585,8 @@ class RowQueueNotes(CallNotes, MoveFields):
     priority_lines: NotRequired[list[str]]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
+    # The AWS region of a run on an AWS machine, as the box reported it.
+    aws_region: NotRequired[str]
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
@@ -3801,6 +3803,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                             ci=step.unit in ci_runners)}
             if step.step != HAND_MADE.step or step.assignment_target != MAC_LINUX_TARGET:
                 remote_row["run_folder"] = folder
+            if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
+                remote_row["aws_region"] = step.remote_use.region
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]

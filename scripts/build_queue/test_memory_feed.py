@@ -56,7 +56,7 @@ from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, 
 from scripts.herdr import herdr
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
-from scripts.lib import atomic_file, build_folders, conf, test_hang_guard
+from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_group import run_process_group
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
@@ -985,11 +985,14 @@ class MemoryFeedTests(unittest.TestCase):
                              memory_feed.TokenHoldersUnknown(f"unreadable steve journal · {journal_timeout}"))
 
         pool_timeout = subprocess.TimeoutExpired(str(STEVIE), 0.5)
+        # The gate shifts the committed wait, so the reason names the value it reads.
+        pool_seconds = waits.read(waits.OwnWait.STEVIE_POOL).seconds
+        pool_reason = f"Waited {pool_seconds:g} seconds for the Stevie token pool (waits.conf stevie_pool.seconds)."
         with (mock.patch.object(subprocess, "run", side_effect=pool_timeout),
               mock.patch.object(memory_feed, "stevie_output", STEVIE_OUTPUT)):
             self.assertEqual(memory_feed.token_pool(0, STEVIE), {
                 "kind": "TokenPoolUnavailable",
-                "reason": "Waited 0.5 seconds for the Stevie token pool (waits.conf stevie_pool.seconds).",
+                "reason": pool_reason,
             })
 
     def test_the_newest_steve_dump_gives_the_tokens_of_each_process(self) -> None:
@@ -1598,7 +1601,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Named targets  claude-aws only", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
 
-    def test_remote_rows_show_the_reported_vcpus_memory_use_and_pid(self) -> None:
+    def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
         from scripts.build_queue import remote_use
 
         base = captured_reading()
@@ -1610,10 +1613,11 @@ process.stdout.write($("leftover-rows").innerHTML);
             pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
             execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
             placement_candidates=candidates)
-        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now), (16, 3.0, 4242)),
+        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2"),
+                            (16, 3.0, 4242, "eu-south-2")),
                            (remote_use.RemoteUse(remote_use.UnknownVcpus(), remote_use.UnknownUse(),
-                                                 remote_use.PidNotReported(), now), (None, None, None)),
-                           (remote_use.NOT_READ, (None, None, None))):
+                                                 remote_use.PidNotReported(), now), (None, None, None, None)),
+                           (remote_use.NOT_READ, (None, None, None, None))):
             with self.subTest(use=use):
                 running = (replace(step, remote_use=use),)
                 explained = (admission_records.ExplainedRunningStep(running[0], admission_records.AdmissionTimeNotRecorded(),
@@ -1627,7 +1631,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                 (row,) = (row for row in page["walk"] if row.get("scaler_run"))
                 vcpus, used, pid = row.get("vcpus"), row.get("used"), row.get("pid")
                 self.assertEqual((vcpus if isinstance(vcpus, int) else None, used if isinstance(used, float) else None,
-                                  pid if isinstance(pid, int) else None), shown)
+                                  pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
 
     def test_guest_gate_is_starting_just_before_the_start_report_limit(self) -> None:
         page = self.guest_gate_page(unconfirmed_age=FIXTURE_GUEST_START_LIMIT - 0.001)

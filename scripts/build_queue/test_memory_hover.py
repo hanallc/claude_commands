@@ -1480,6 +1480,18 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nRuns on  natedev\n" +
                     ("" if queued else "Started by  not the queue\n") + "Uses  1.0 GiB")
 
+    def test_a_running_row_on_aws_shows_its_region_below_runs_on(self) -> None:
+        # nate, Nov 29 about 00:00 EST: "i want to see the aws region it is running in the tooltip".
+        run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
+               "reserved": 0, "counted": 1, "queued": True, "keep_text": "", "started_at": 100}
+        for machine, region, expected in (("claude-aws", "eu-south-2", "Runs on  claude-aws\nAWS region  eu-south-2\n"),
+                                          ("natedev", "", "Runs on  natedev\n")):
+            with self.subTest(machine=machine):
+                row = {**run, "machine": machine, **({"aws_region": region} if region else {})}
+                hover = cast(list[str], self.page_expression(
+                    "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
+                self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
+
     def test_cloud_hover_uses_the_table_stage_and_shows_location_and_progress(self) -> None:
         for stage, counter, expected in (
             ("testing", progress.ProgressCounter("modules", 852, 852), "Testing  852 of 852 modules"),
@@ -1616,6 +1628,30 @@ document.querySelector('#result').textContent = JSON.stringify({
                     if "wait" in row.get("class", "").split() or row.get("class") == "queue-head":
                         self.assertEqual(len(row), len(queue_headers[0]))
                     self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in row), len(headers) + 1)
+
+    def test_kept_place_rows_are_dim_and_other_rows_are_not(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the kept place style check.")
+        held = self.kept_place_row()
+        reading = {"total": 64, "read_at": 200, "walk": [], "held_places": [held],
+            "waiters": [{"name": "phases", "unit": "phases", "since": 40, "need": 2, "targets": held["targets"]},
+                        {"name": "research", "since": 60, "need": 3}]}
+        script = self.role_setup() + """
+renderWalk(__READING__);
+const opacity = selector => [...document.querySelectorAll('#walk ' + selector)].map(row => getComputedStyle(row).opacity);
+document.querySelector('#result').textContent = JSON.stringify([
+  opacity('.wrow.held'), opacity('tr.held'), opacity('.wrow.wait'), opacity('tr.wait')]);
+""".replace("__READING__", json.dumps(reading))
+        with tempfile.TemporaryDirectory(prefix="kept-place-dim-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = page_dom(chrome, page, (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(cast(list[list[str]], json.loads(output)), [["0.45"], ["0.45"], ["1", "1"], ["1", "1"]])
 
     def test_kept_place_row_has_a_number_and_leaves_the_wait_bars_in_order(self) -> None:
         unit_open = '<span class="staff-name" data-color-text="role.unit-director">'

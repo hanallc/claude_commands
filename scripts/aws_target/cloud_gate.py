@@ -385,6 +385,14 @@ def log_cloud_progress(text: str, size_vcpus: int, updated_at: float) -> cloud_p
     return cloud_progress.CloudProgress(state, size_vcpus, len(failed), updated_at, stage=stage)
 
 
+def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported]:
+    """Read the newest box memory use in bytes and the gate pid on the box from the pushed log."""
+    used: list[str] = re.findall(r' cpu_busy_percent=\S+ memory_used_bytes=(\d+)$', text, re.MULTILINE)
+    pid: list[str] = re.findall(r'^gate_pid=(\d+)$', text, re.MULTILINE)
+    return (int(used[-1]) if used else remote_use.UnknownUse(),
+            int(pid[-1]) if pid else remote_use.PidNotReported())
+
+
 @dataclass(frozen=True)
 class GateTermination:
     attempt: str
@@ -615,15 +623,16 @@ class GateWorker:
             progress_profile.publish_counter(self.sidecar, counter)
         cloud_progress.publish(self.sidecar, replace(log_cloud_progress(text, self.size_vcpus, self.clock()),
             region=self.box_region, zone=self.box_zone))
-        self.publish_use()
+        self.publish_use(text)
 
-    def publish_use(self) -> None:
-        """Give the Builds page row the box vCPU count, as a natedev row has its own.
+    def publish_use(self, log: str = '') -> None:
+        """Give the Builds page row the box vCPU count, memory use, gate pid and AWS region, as a natedev row has its own.
 
-        The box does not report its memory use or its gate pid while it runs.
+        The memory use and the pid come from the pushed box log; before the first push they are unknown.
         """
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
-        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, remote_use.UnknownUse(), remote_use.PidNotReported(), self.clock()))
+        used, pid = log_box_use(log)
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())

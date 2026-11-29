@@ -4,13 +4,16 @@ from __future__ import annotations
 import fcntl
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import BinaryIO
 from unittest.mock import patch
 
+from scripts.direct import verify_temp
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.worktree import worktree_records, worktrees
 
 
 class VerifySessionTempTests(VerifyStepRoutesFixture):
@@ -177,6 +180,26 @@ wait() {
         self.assertTrue(observed.with_suffix(".finished").exists())
         self.assert_temp_released(temporary, (self.fixture.root / "target").resolve(strict=True) / "test-runs")
         self.fixture.assert_nothing_outlives()
+
+    def test_removed_build_folder_is_made_again_from_the_record(self) -> None:
+        run, observed = self.prepare_session_test()
+        checkout = self.fixture.root.resolve()
+        output = (checkout / "target").resolve(strict=True)
+        layout = worktree_records.RecordedWorktreeOutput("test", "worktree", output)
+        record = worktree_records.WorktreeRecord(
+            1, str(checkout), "test-worktree", str(checkout), "0" * 40, "main", "test", "2026-11-29T00:00:00+00:00",
+            layout=layout, stage=worktree_records.MakeStage.DONE)
+        shutil.rmtree(output)
+        with patch.dict("os.environ", self.fixture.environment, clear=True):
+            self.assertFalse(verify_temp.restore_output(checkout))
+            worktrees.write_record(record)
+        self.instrument_cargo("    observed.write_text(str(temporary))\n")
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"verify.sh: made the removed build folder again for {checkout}", result.stderr)
+        self.assertNotIn("verify.sh: using TMPDIR", result.stderr)
+        self.assertTrue(output.is_dir())
+        self.assertEqual(Path(observed.read_text()).parent, output / "test-runs")
 
     def test_unassigned_checkout_uses_run_temp_and_a_cache_hit_needs_no_folder(self) -> None:
         run, observed = self.prepare_session_test(assigned=False)
