@@ -7,6 +7,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
 import subprocess
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import build_folders, conf, git_files
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 
 
@@ -71,6 +74,169 @@ def state_folder() -> Path:
 
 def record_file(path: Path) -> Path:
     return state_folder() / (hashlib.sha256(str(path).encode()).hexdigest() + ".json")
+
+
+class MoveStage(Enum):
+    PLANNED = "planned"
+    RELOCATED = "relocated"
+    FINISHED = "finished"
+
+
+class MoveOutput(Enum):
+    LIVE_UNIT = "live-unit"
+    RETIRED_UNIT = "retired-unit"
+
+
+@dataclass(frozen=True)
+class FolderIdentity:
+    device: int
+    inode: int
+
+    @classmethod
+    def read(cls, folder: Path) -> FolderIdentity:
+        status = folder.lstat()
+        if not stat.S_ISDIR(status.st_mode):
+            raise ValueError(f"{folder}: expected a real folder")
+        return cls(status.st_dev, status.st_ino)
+
+    def matches(self, folder: Path) -> bool:
+        try:
+            return self == FolderIdentity.read(folder)
+        except (FileNotFoundError, ValueError):
+            return False
+
+
+@dataclass(frozen=True)
+class WorktreeMove:
+    old: Path
+    new: Path
+    repo: str
+    unit: str
+    short_name: str
+    output: MoveOutput
+
+
+class MoveRecordKey(Enum):
+    """The former worktree path identifies the journal."""
+
+    FROM_FORMER_PATH = "from-former-path"
+
+
+@dataclass(frozen=True)
+class MoveJournal:
+    move: WorktreeMove
+    source: FolderIdentity
+    destination: FolderIdentity
+    copy_tag: str
+    git_entry: Path
+    clone_members: tuple[Path, ...]
+    stage: MoveStage = MoveStage.PLANNED
+    record_source: Path | MoveRecordKey = MoveRecordKey.FROM_FORMER_PATH
+    require_branch: bool = False
+
+    @property
+    def source_key(self) -> Path:
+        return self.record_source if isinstance(self.record_source, Path) else self.move.old
+
+    @property
+    def staging(self) -> Path:
+        return self.move.new.with_name(f".worktree-move-{self.copy_tag}")
+
+    @property
+    def backup(self) -> Path:
+        return self.move.old.with_name(f".worktree-move-{self.copy_tag}")
+
+
+def move_folder() -> Path:
+    return state_folder().parent / "moves"
+
+
+def move_file(path: Path) -> Path:
+    return move_folder() / record_file(path).name
+
+
+def read_move(path: Path) -> MoveJournal:
+    fields = cast(dict[str, object], json.loads(path.read_text()))
+    move = WorktreeMove(
+        Path(cast(str, fields["old"])), Path(cast(str, fields["new"])),
+        cast(str, fields["repo"]), cast(str, fields["unit"]), cast(str, fields["short_name"]),
+        MoveOutput(fields["output"]))
+    record_source = fields.get("record_source")
+    if record_source is not None and (not isinstance(record_source, str) or not Path(record_source).is_absolute()):
+        raise ValueError(f"{path}: invalid move record source")
+    require_branch = fields.get("require_branch", False)
+    if not isinstance(require_branch, bool):
+        raise ValueError(f"{path}: invalid move branch requirement")
+    journal = MoveJournal(
+        move, FolderIdentity(*cast(tuple[int, int], fields["source"])),
+        FolderIdentity(*cast(tuple[int, int], fields["destination"])), cast(str, fields["copy_tag"]),
+        Path(cast(str, fields["git_entry"])), tuple(Path(item) for item in cast(list[str], fields["clone_members"])),
+        MoveStage.RELOCATED if fields["stage"] == "linked" else MoveStage(fields["stage"]),
+        Path(record_source) if isinstance(record_source, str) else MoveRecordKey.FROM_FORMER_PATH,
+        require_branch=require_branch)
+    if path != move_file(journal.source_key) or not re.fullmatch(r"[0-9a-f]{32}|", journal.copy_tag):
+        raise ValueError(f"{path}: invalid move record")
+    return journal
+
+
+def write_move(journal: MoveJournal) -> None:
+    move = journal.move
+    fields = {
+        "old": str(move.old), "new": str(move.new), "repo": move.repo, "unit": move.unit,
+        "short_name": move.short_name, "output": move.output.value, "copy_tag": journal.copy_tag,
+        "source": (journal.source.device, journal.source.inode),
+        "destination": (journal.destination.device, journal.destination.inode),
+        "git_entry": str(journal.git_entry), "clone_members": list(map(str, journal.clone_members)),
+        "stage": journal.stage.value, "require_branch": journal.require_branch,
+    }
+    if isinstance(journal.record_source, Path):
+        fields["record_source"] = str(journal.record_source)
+    write_text_atomic(move_file(journal.source_key), json.dumps(fields, indent=2) + "\n")
+
+
+def existing_move(path: Path) -> MoveJournal | None:
+    try:
+        return read_move(move_file(path))
+    except FileNotFoundError:
+        return None
+
+
+def moved_launch_folder(folder: Path) -> Path:
+    """Use the verified destination for a saved path inside a moved checkout."""
+    if not folder.is_absolute() or ".." in folder.parts:
+        return folder
+    try:
+        for former in (folder, *folder.parents):
+            if (journal := existing_move(former)) is not None:
+                current = moved_destination(former, journal)
+                return current / folder.relative_to(former) if current is not None else folder
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return folder
+
+
+def moved_destination(former: Path, journal: MoveJournal) -> Path | None:
+    """Follow verified moves and refuse a path that has a new occupant."""
+    seen: set[Path] = set()
+    while former not in seen and journal.stage is not MoveStage.PLANNED:
+        current = journal.move.new
+        if not current.is_absolute() or ".." in current.parts:
+            return None
+        if os.path.lexists(former) and (not former.is_symlink() or former.resolve() != current.resolve()):
+            return None
+        if journal.destination.matches(current):
+            return current
+        later = existing_move(current)
+        if later is None or later.source != journal.destination:
+            return None
+        seen.add(former)
+        former, journal = current, later
+    return None
+
+
+def resolve_saved_path(path: Path) -> Path:
+    """Use the move journal when a saved path is no longer present."""
+    return moved_launch_folder(path) if path.is_absolute() and not path.exists() else path
 
 
 def read_record(path: Path) -> WorktreeRecord:
