@@ -227,14 +227,17 @@ sys.exit(status)
 '''
 
 
-# The natedev-to-Mac hop of the SSH fixture runs the command in the Mac shell. A shell starts in a few
-# milliseconds; each guest hop goes on to SSH_FIXTURE.
+# Each SSH fixture hop runs in bash, as a shell starts in a few milliseconds. The natedev-to-Mac hop runs the
+# command in the Mac shell. A guest hop runs the plain identity, probe, arm, fence and cleanup stages with the
+# checks of SSH_FIXTURE. It goes on to SSH_FIXTURE for the run stage, for a stage with a fault list, and for a
+# scenario with its own guest path, before it writes the trace.
 SSH_MAC_HOP = '''#!/usr/bin/env bash
 host=${@: -2:1}
 command=${@: -1}
-if [[ $host != fixture-mac ]]; then
-    exec __PYTHON__ -I -S -B __GUEST_HOP__ "$@"
-fi
+fail() {
+    echo "fixture SSH: $1" >&2
+    exit 1
+}
 connect_timeout=
 for argument; do
     if [[ $argument == ConnectTimeout=* ]]; then
@@ -242,13 +245,76 @@ for argument; do
         break
     fi
 done
-if [[ -z $connect_timeout ]]; then
-    echo 'fixture SSH: no ConnectTimeout option' >&2
-    exit 1
-fi
+[[ -n $connect_timeout ]] || fail 'no ConnectTimeout option'
 if [[ -n ${FIXTURE_CHECK_SIDECAR:-} && -n ${BUILDLOG_PLACEMENT_SIDECAR+set} ]]; then
-    echo 'fixture SSH: BUILDLOG_PLACEMENT_SIDECAR reached the Mac hop' >&2
-    exit 1
+    fail "BUILDLOG_PLACEMENT_SIDECAR reached the $host hop"
+fi
+if [[ $host != fixture-mac ]]; then
+    sq="'" dq='"'
+    # shlex.quote writes each quote in the text as this group, so a command with another quote is not its form.
+    group=$sq$dq$sq$dq$sq
+    prefix="bash -c $sq"
+    shell=
+    if [[ $command == "$prefix"*"$sq" ]]; then
+        quoted=${command:${#prefix}:${#command}-${#prefix}-1}
+        rest=${quoted//"$group"/}
+        [[ $rest == *"$sq"* ]] || shell=${quoted//"$group"/"$sq"}
+    fi
+    identity=
+    [[ $shell == *"printf 'checkout %s %s"* ]] && identity=1
+    stage=run
+    if [[ $shell == *'prove_end()'* ]]; then
+        stage=cleanup
+    elif [[ $shell == *'full_suffix, window, lock_name, descriptor = sys.argv[1:]'* ]]; then
+        stage=arm
+        [[ $shell == *' recover mac-linux-armed mac-linux-cancel '* ]] && stage=fence
+    elif [[ -n $shell && $shell != *'bundle unbundle -'* ]]; then
+        stage=probe
+    fi
+    case $stage in
+        probe) to_fixture=${FIXTURE_SSH_PROBE+set} ;;
+        arm) to_fixture=${FIXTURE_SSH_ARM+set} ;;
+        fence) to_fixture=${FIXTURE_SSH_FENCE+set} ;;
+        cleanup) to_fixture=${FIXTURE_SSH_CLEANUP+set} ;;
+        *) to_fixture=set ;;
+    esac
+    case $FIXTURE_GUEST_RESULT in
+        offline | main-probe-failure | missing-arm-ack | disconnect-before-copy | interrupted-before-copy)
+            to_fixture=set ;;
+    esac
+    if [[ -n $to_fixture ]]; then
+        exec __PYTHON__ -I -S -B __GUEST_HOP__ "$@"
+    fi
+    [[ $host == fixture-guest ]] || fail "the guest host is $host"
+    (( $# >= 4 )) && [[ ${@: -4:1} == -l && ${@: -3:1} == "$FIXTURE_GUEST_USER" ]] || fail 'no -l FIXTURE_GUEST_USER'
+    [[ $shell == *'checkout="$HOME/.claude"'* ]] || fail 'the guest shell sets no checkout="$HOME/.claude"'
+    others=${shell//'$HOME'/}
+    (( ${#shell} - ${#others} == 5 )) || fail 'the guest shell does not name $HOME once'
+    if [[ -z $identity ]]; then
+        echo "$stage" >> "$FIXTURE_SSH_TRACE" || exit 1
+    fi
+    export HOME=$FIXTURE_GUEST_HOME
+    if [[ -n ${FIXTURE_GUEST_PATH+set} ]]; then
+        export PATH=$FIXTURE_GUEST_PATH
+    fi
+    if [[ -n ${FIXTURE_GUEST_MACHINE+set} ]]; then
+        # The machine id goes into the shell as shlex.quote writes it.
+        machine=$FIXTURE_GUEST_MACHINE
+        if [[ -z $machine || $machine == *[!A-Za-z0-9_@%+=:,./-]* ]]; then
+            machine=$sq${machine//"$sq"/"$group"}$sq
+        fi
+        shell=${shell//'cat /etc/machine-id'/"printf %s $machine"}
+    fi
+    if [[ -z $identity && $stage == probe ]]; then
+        [[ $shell != *mkdir* ]] || fail 'a probe makes a directory'
+        if [[ -n ${FIXTURE_PROBED_MAIN+set} ]]; then
+            printf '%s\\n' "$FIXTURE_PROBED_MAIN"
+            exit 0
+        fi
+    fi
+    # The guest shell stays a child, as with SSH_FIXTURE.
+    bash -c "$shell" < /dev/null
+    exit "$?"
 fi
 export TMPDIR="${FIXTURE_SSH_TRACE%/*}" FIXTURE_MAC_CONNECT_TIMEOUT="$connect_timeout"
 stream=
