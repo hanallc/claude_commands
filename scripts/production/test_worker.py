@@ -66,8 +66,37 @@ DETACHED_FIXTURE_DEAD_PID = 2 ** 22 + 12345
 DETACHED_FIXTURE_MAX_PID = 2_147_483_647
 
 
-def launch_settings_key(args: list[str], options: dict[str, object]) -> tuple[object, ...]:
-    """Name every input of one models_config.sh launch-settings read: arguments, table, environment and files."""
+# One models_config.sh read for each set of inputs in this module. A key names every input, with each private
+# test folder written as a mark, so tests with the same inputs in different folders share one read.
+LAUNCH_SETTINGS: dict[str, subprocess.CompletedProcess[str]] = {}
+
+
+def private_folders(root: Path, environment: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    """Name the test's private folders and their marks: the test root and the staff config folder."""
+    folders = [(str(root), "<test-root>")]
+    staff_config = Path(environment.get("STAFF_CONFIG", ""))
+    if staff_config.parent.name.startswith("staff-config-"):
+        folders.append((str(staff_config.parent), "<staff-config>"))
+    return tuple(folders)
+
+
+def marked(text: str, folders: tuple[tuple[str, str], ...]) -> str:
+    for folder, mark in folders:
+        text = text.replace(folder, mark)
+    return text
+
+
+def unmarked(text: str, folders: tuple[tuple[str, str], ...]) -> str:
+    for folder, mark in folders:
+        text = text.replace(mark, folder)
+    return text
+
+
+def launch_settings_key(args: list[str], options: dict[str, object], folders: tuple[tuple[str, str], ...]) -> str:
+    """Name every input of one models_config.sh launch-settings read: arguments, table, environment and files.
+
+    A file in a private folder is named by its bytes, and any other file by its size and change time.
+    """
     environment = cast(dict[str, str], options.get("env") or os.environ)
     home = Path(environment.get("HOME", str(Path.home())))
     catalogs = Path(environment.get("CLAUDE_CONFIG_DIR", str(home / ".claude"))) / "cache/model-catalog"
@@ -76,19 +105,23 @@ def launch_settings_key(args: list[str], options: dict[str, object]) -> tuple[ob
         ("CODEX_CONFIG_FILE", ".codex/config.toml"), ("CODEX_MODELS_CACHE_FILE", ".codex/models_cache.json"),
         ("CODEX_CATALOG_SYNC_STATE_FILE", ".local/state/codex-agent-catalog-sync/last_success"),
         ("CODEX_PACER_TIER_FILE", ".local/state/codex-pacer/tier"),
-        ("MODELS_CONFIG_FILE", ".claude/config/models.conf"))]
+        ("MODELS_CONFIG_FILE", ".claude/config/models.conf"), ("STAFF_CONFIG", ".claude/config/staff.conf"))]
     files.extend(sorted(catalogs.glob("*-cc.json")))
     files.extend([Path(args[4])] + ([Path(claude)] if claude else []))
 
-    def signature(path: Path) -> tuple[str, int, int] | str:
+    def signature(path: Path) -> tuple[str, int, int] | tuple[str, str] | str:
         try:
+            if any(path.is_relative_to(folder) for folder, _ in folders):
+                return str(path), path.read_bytes().hex()
             status = path.stat()
         except OSError:
             return str(path)
         return str(path), status.st_mtime_ns, status.st_size
 
-    return (tuple(args), options.get("input"), tuple(sorted(environment.items())),
-            tuple(signature(path) for path in files))
+    key = (tuple(args), options.get("input"), tuple(sorted(environment.items())),
+           tuple(signature(path) for path in files))
+    return marked(json.dumps(key),
+                  tuple((json.dumps(folder)[1:-1], mark) for folder, mark in folders))
 
 
 @contextmanager
@@ -142,7 +175,6 @@ class DispatchAgent:
         self.after_complete: Callable[[str], None] = lambda pane: None
         self.consultation_delivery: Literal["prompt", "second wait", "never"] = "prompt"
         self.run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-        self.launch_settings: dict[tuple[object, ...], subprocess.CompletedProcess[str]] = {}
 
     def row(self, pane: str) -> staff.StaffRow:
         record = staff.snapshot()
@@ -303,10 +335,15 @@ class DispatchAgent:
 
     def run(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if args[:1] == ["bash"] and args[3:4] == ["launch-settings"]:
-            key = launch_settings_key(args, kwargs)
-            if key not in self.launch_settings:
-                self.launch_settings[key] = self.run_process(args, **kwargs)
-            return self.launch_settings[key]
+            folders = private_folders(self.fixture.root, cast(dict[str, str], kwargs.get("env") or os.environ))
+            key = launch_settings_key(args, kwargs, folders)
+            if key not in LAUNCH_SETTINGS:
+                done = self.run_process(args, **kwargs)
+                LAUNCH_SETTINGS[key] = subprocess.CompletedProcess(
+                    args, done.returncode, marked(done.stdout, folders), marked(done.stderr, folders))
+            kept = LAUNCH_SETTINGS[key]
+            return subprocess.CompletedProcess(args, kept.returncode, unmarked(kept.stdout, folders),
+                                               unmarked(kept.stderr, folders))
         if args[0] != MISSING_HERDR_BIN:
             return self.run_process(args, **kwargs)
         action, pane = args[4:6]
