@@ -1,25 +1,210 @@
 """Browser test helpers that several console page tests share."""
 from __future__ import annotations
 
+import atexit
+import base64
 import json
 import os
 import re
+import shutil
+import socket
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import cast, override
+from typing import BinaryIO, cast, override
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group
+from scripts.lib.process_group import run_process_group, stop_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links import console
 
 NO_DATA_FILE: dict[str, object] = {}
+# Headless Firefox cannot make a window narrower than this; a narrower page gets a private Firefox.
+FIREFOX_MIN_SHARED_WIDTH = 500
+FIREFOX_DEFAULT_SIZE = (1366, 768)
+
+
+def private_firefox_command(profile: Path, width: int, height: int, *, dark: bool) -> tuple[list[str], dict[str, str]]:
+    profile.mkdir()
+    if dark:
+        _ = (profile / "user.js").write_text('user_pref("ui.systemUsesDarkTheme", 1);\n')
+    command = ["firefox", "--headless", "--no-remote", "--profile", str(profile), "--window-size", f"{width},{height}"]
+    return command, {**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)}
+
+
+
+class Browser:
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        self.process: subprocess.Popen[bytes] = process
+        self.closed: bool = False
+        self.resources: ExitStack = ExitStack()
+        _ = self.resources.callback(stop_process_group, process)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.resources.close()
+
+    @contextmanager
+    def stop_on_error(self) -> Generator[None]:
+        try:
+            yield
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                error.add_note(f"Browser cleanup failed: {cleanup_error}")
+            raise
+
+
+class MarionetteFirefox(Browser):
+    """Keep Firefox open and control its private profile through Marionette."""
+
+    def __init__(self, root: Path) -> None:
+        profile = root / "firefox"
+        profile.mkdir()
+        _ = (profile / "user.js").write_text(
+            'user_pref("marionette.port", 0);\n'
+            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
+        with (root / "firefox.log").open("wb") as log:
+            process = subprocess.Popen(
+                ["firefox", "--headless", "--no-remote", "--profile", str(profile),
+                 "--marionette", "--remote-allow-system-access", "about:blank"],
+                stdout=log, stderr=log, start_new_session=True)
+        super().__init__(process)
+        with self.stop_on_error():
+            port_file = profile / "MarionetteActivePort"
+            deadline = time.monotonic() + 30
+            while not port_file.exists():
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+                time.sleep(0.02)
+            address = ("127.0.0.1", int(port_file.read_text()))
+            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
+            self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
+            _ = self.read()
+            self.sequence: int = 0
+            _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
+            initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
+            self.initial: str = initial["value"]
+
+    def read(self) -> object:
+        size = bytearray()
+        while (byte := self.stream.read(1)) != b":":
+            if not byte or not byte.isdigit():
+                raise RuntimeError("Firefox closed the Marionette connection")
+            size.extend(byte)
+        return cast(object, json.loads(self.stream.read(int(size))))
+
+    def command(self, method: str, parameters: dict[str, object] | None = None) -> object:
+        self.sequence += 1
+        message = json.dumps([0, self.sequence, method, parameters or {}]).encode()
+        self.connection.sendall(str(len(message)).encode() + b":" + message)
+        kind, sequence, error, result = cast(list[object], self.read())
+        if kind != 1 or sequence != self.sequence or error is not None:
+            raise RuntimeError(f"{method}: {error}")
+        return result
+
+    def script(self, source: str, arguments: list[object]) -> object:
+        result = cast(dict[str, object], self.command("WebDriver:ExecuteScript", {"script": source, "args": arguments}))
+        return result["value"]
+
+    @contextmanager
+    def page(self, destination: str, width: int, height: int, *, dark: bool = False,
+             reduced_motion: bool = False) -> Generator[None]:
+        with self.stop_on_error():
+            _ = self.command("Marionette:SetContext", {"value": "chrome"})
+            cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
+                "script": """
+Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
+Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
+const flags = Ci.nsIClearDataService;
+Services.clearData.deleteData(
+    flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
+    arguments[2]);
+""", "args": [int(dark), int(reduced_motion)],
+            }))
+            if cleared["value"] != 0:
+                raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
+            _ = self.command("Marionette:SetContext", {"value": "content"})
+            window = cast(dict[str, str], self.command("WebDriver:NewWindow", {"type": "tab", "focus": True}))
+            # If the switch fails, close the group to close the new tab.
+            _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
+            dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
+            _ = self.command("WebDriver:SetWindowRect", {"width": width + dimensions[0], "height": height + dimensions[1]})
+            _ = self.command("WebDriver:Navigate", {"url": destination})
+            yield
+            _ = self.command("WebDriver:CloseWindow")
+            _ = self.command("WebDriver:SwitchToWindow", {"handle": self.initial})
+
+    def screenshot(self, path: Path) -> None:
+        result = cast(dict[str, str], self.command("WebDriver:TakeScreenshot", {"full": False}))
+        _ = path.write_bytes(base64.b64decode(result["value"]))
+
+    def wait_for_load(self, destination: str) -> None:
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if self.script("""
+// The console can change the query with history.replaceState.
+const navigation = performance.getEntriesByType('navigation')[0];
+return navigation?.name.split('#', 1)[0] === arguments[0] && document.readyState === 'complete';
+""", [destination.partition("#")[0]]) is True:
+                return
+            time.sleep(0.02)
+        raise TimeoutError(f"Firefox did not load {destination}")
+
+
+class _SharedFirefox:
+    """Hold the one Firefox that the browser checks of this test process share."""
+
+    browser: MarionetteFirefox | None = None
+
+
+def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
+    browser.close()
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def shared_firefox() -> MarionetteFirefox:
+    """Return the shared Firefox; start it on first use and again after a failure closed it."""
+    browser = _SharedFirefox.browser
+    if browser is not None and not browser.closed and browser.process.poll() is None:
+        return browser
+    if browser is not None:
+        browser.close()
+    root = Path(tempfile.mkdtemp(prefix="review-links-firefox-"))
+    browser = MarionetteFirefox(root)
+    _ = atexit.register(_close_shared_firefox, browser, root)
+    _SharedFirefox.browser = browser
+    return browser
+
+
+def firefox_until_complete(destination: str, complete: threading.Event, *,
+                           window_size: tuple[int, int] = FIREFOX_DEFAULT_SIZE, dark: bool = False,
+                           timeout: float = 45) -> bool:
+    """Show the page in a clean tab of the shared Firefox until its probe sets complete; return whether it did.
+
+    Each page gets cleared cookies, storage, caches and history, so a page sees no state of an earlier page.
+    """
+    width, height = window_size
+    if width < FIREFOX_MIN_SHARED_WIDTH:
+        with tempfile.TemporaryDirectory(prefix="review-links-firefox-view-") as temporary:
+            command, environment = private_firefox_command(Path(temporary) / "profile", width, height, dark=dark)
+            run = run_process_group([*command, "--screenshot", str(Path(temporary) / "page.png"), destination],
+                                    timeout=timeout, env=environment)
+            if run.returncode:
+                raise AssertionError(run.stderr)
+        return complete.is_set()
+    browser = shared_firefox()
+    with browser.page(destination, width, height, dark=dark):
+        return complete.wait(timeout)
 UNDO_ACTION_SCRIPT = r"""
 function fixtureUndo(){
  const realFetch=window.fetch.bind(window),posts=[];
@@ -113,26 +298,15 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), BrowserProbe) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), BrowserProbe) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            profile = Path(temporary) / "profile"
-            profile.mkdir()
-            options: list[str] = []
-            environment = os.environ.copy()
-            if window_size is not None:
-                width, height = window_size
-                options.extend(("--window-size", f"{width},{height}"))
-                environment.update(MOZ_HEADLESS_WIDTH=str(width), MOZ_HEADLESS_HEIGHT=str(height))
-            if dark:
-                _ = (profile / "user.js").write_text('user_pref("ui.systemUsesDarkTheme", 1);\n')
-            run = run_process_group(["firefox", "--headless", "--no-remote", "--profile", str(profile), *options,
-                                     "--screenshot", str(Path(temporary) / "page.png"), f"http://127.0.0.1:{server.server_port}/"],
-                                    timeout=45, env=environment)
-            if run.returncode:
-                raise AssertionError(run.stderr)
+            if not firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
+                                          window_size=window_size or FIREFOX_DEFAULT_SIZE, dark=dark):
+                raise AssertionError("Firefox did not post the probe result.")
         finally:
+            complete.set()
             server.shutdown()
             thread.join(TEST_HANG_GUARD_SECS)
     return results
@@ -437,19 +611,15 @@ window.fetch=async(url,options={})=>{
     if run_probe is not None:
         run_probe(BrowserProbe, complete, f"/?page={identity}")
     else:
-        with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(('127.0.0.1', 0), BrowserProbe) as server:
+        with ThreadingHTTPServer(('127.0.0.1', 0), BrowserProbe) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
             thread.start()
             try:
-                profile = Path(temporary) / 'profile'
-                profile.mkdir()
-                done = run_process_group(['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                                          '--window-size', '1600,900',
-                                          '--screenshot', str(Path(temporary) / 'page.png'),
-                                          f'http://127.0.0.1:{server.server_port}/?page={identity}'],
-                                         timeout=45)
-                case.assertEqual(done.returncode, 0, done.stderr)
+                case.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/?page={identity}',
+                                                       complete, window_size=(1600, 900)),
+                                'Firefox did not post the status result.')
             finally:
+                complete.set()
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
     case.assertEqual(results, [[]], 'The real page loader must complete every status check.')

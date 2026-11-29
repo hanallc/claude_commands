@@ -397,38 +397,48 @@ class IndexTests(unittest.TestCase):
 
         @contextmanager
         def lock_after_another_update(root: Path) -> Generator[None]:
-            # Another caller holds the lock first, and it starts its reads after this caller's request.
-            with mock.patch.object(index, "update_lock_in", real_lock), mock.patch.object(time, "time", return_value=11.0):
+            # Another caller takes the lock after this caller's request and completes an update.
+            with mock.patch.object(index, "update_lock_in", real_lock):
                 self.assertEqual(index.update(), 1)
             with real_lock(root):
                 yield
 
-        with mock.patch.object(time, "time", return_value=10.0), \
-                mock.patch.object(index, "update_lock_in", lock_after_another_update):
+        with mock.patch.object(index, "update_lock_in", lock_after_another_update):
             self.assertEqual(index.update(), 0)
         self.assertEqual(self.ids(), ["first"])
         self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
-                         [index.index_path_in(self.root).name, "11.0"])
+                         [index.index_path_in(self.root).name, "1", "1"])
 
     def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
         self.write(self.host_file, step("first"))
+        _ = index.update()
+        name = index.index_path_in(self.root).name
+        # Another update started its reads before this caller's request and still holds the lock.
+        index.record_read_counts(self.root, index.ReadCounts(name, 2, 1))
         real_lock = index.update_lock_in
 
         @contextmanager
         def lock_after_an_earlier_update(root: Path) -> Generator[None]:
-            # Another caller starts its reads before this caller's request; a line comes after those reads.
-            with mock.patch.object(index, "update_lock_in", real_lock), mock.patch.object(time, "time", return_value=9.0):
-                _ = index.update()
+            # A line comes after the reads of that update, and then that update completes.
             self.write(self.host_file, step("first"), step("second"))
+            index.record_read_counts(root, index.ReadCounts(name, 2, 2))
             with real_lock(root):
                 yield
 
-        with mock.patch.object(time, "time", return_value=10.0), \
-                mock.patch.object(index, "update_lock_in", lock_after_an_earlier_update):
+        with mock.patch.object(index, "update_lock_in", lock_after_an_earlier_update):
             _ = index.update()
         self.assertEqual(self.ids(), ["first", "second"])
-        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
-                         [index.index_path_in(self.root).name, "10.0"])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(), [name, "3", "3"])
+
+    def test_an_update_after_a_completed_update_repairs_the_update_time_with_an_earlier_clock(self) -> None:
+        self.write(self.host_file, step("first"))
+        _ = index.update()
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as writer, writer:
+            writer.execute("UPDATE meta SET value='invalid' WHERE key='updated_at'").close()
+        # The clock reads earlier than the completed update. The update reads again and repairs the time.
+        with mock.patch.object(time, "time", return_value=5.0):
+            _ = index.update()
+        self.assertEqual(self.rows("SELECT value FROM meta WHERE key='updated_at'"), [("5.0",)])
 
     def test_reader_keeps_complete_rows_during_an_uncommitted_refresh(self) -> None:
         self.write(self.host_file, step("retained"))

@@ -1,6 +1,8 @@
 """Build complete runtime copies and Python tools inside test fixtures."""
 
 import ast
+from dataclasses import dataclass
+from functools import cache
 import importlib.util
 import os
 from pathlib import Path
@@ -38,20 +40,78 @@ def copy_with_bytecode(source: Path, destination: Path) -> None:
             _ = shutil.copy2(bytecode, target)
 
 
+@dataclass(frozen=True, slots=True)
+class RuntimeEntry:
+    """Describe one runtime file with the source facts that each copy reuses."""
+
+    relative: str
+    parent: str
+    config: bool
+    conf: bool
+    python: bool
+    folder_link: bool
+
+
+@cache
+def runtime_entries() -> tuple[RuntimeEntry, ...]:
+    """Read the source facts of the runtime files once for each process."""
+    entries: list[RuntimeEntry] = []
+    for relative in runtime_files():
+        source = SOURCE / relative
+        config = relative.parts[0] == "config"
+        entries.append(RuntimeEntry(str(relative), str(relative.parent), config, config and relative.suffix == ".conf",
+                                    relative.suffix == ".py", source.is_symlink() and source.is_dir()))
+    return tuple(entries)
+
+
+def make_folders(folder: str, made: set[str], new: set[str]) -> None:
+    """Make a folder and its parents, and record each folder that this call made."""
+    if folder in made:
+        return
+    if not os.path.isdir(folder):
+        make_folders(os.path.dirname(folder), made, new)
+        os.mkdir(folder)
+        new.add(folder)
+    made.add(folder)
+
+
+def copy_file(source: str, destination: str) -> None:
+    """Copy file data and status, the same result as shutil.copy2 to a new path."""
+    with open(source, "rb") as reader, open(destination, "wb") as writer:
+        _ = writer.write(reader.read())
+    shutil.copystat(source, destination)
+
+
 def copy_runtime(checkout: Path, *, configuration: bool = True) -> None:
     """Copy missing runtime files and keep the fixture's existing tools."""
     from scripts.lint.memory_test_support import copy_config_file_fixture
 
-    for relative in runtime_files():
-        if not configuration and relative.parts[0] == "config":
+    root = os.fspath(checkout)
+    source_root = os.fspath(SOURCE)
+    made: set[str] = set()
+    # A folder that this call made holds only files that this call copied.
+    new: set[str] = set()
+    for entry in runtime_entries():
+        if not configuration and entry.config:
             continue
-        destination = checkout / relative
-        if not destination.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if relative.parts[0] == "config" and relative.suffix == ".conf":
-                _ = copy_config_file_fixture(SOURCE / relative, destination)
-            else:
-                copy_with_bytecode(SOURCE / relative, destination)
+        destination = os.path.join(root, entry.relative)
+        parent = os.path.join(root, entry.parent)
+        if parent not in new and os.path.exists(destination):
+            continue
+        make_folders(parent, made, new)
+        source = os.path.join(source_root, entry.relative)
+        if entry.conf:
+            _ = copy_config_file_fixture(Path(source), Path(destination))
+        elif entry.folder_link:
+            os.symlink(os.readlink(source), destination, target_is_directory=True)
+        else:
+            copy_file(source, destination)
+            if entry.python:
+                bytecode = importlib.util.cache_from_source(source)
+                if os.path.exists(bytecode):
+                    target = importlib.util.cache_from_source(destination)
+                    make_folders(os.path.dirname(target), made, new)
+                    copy_file(bytecode, target)
 
 
 def copy_startup(checkout: Path) -> None:

@@ -4021,8 +4021,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         rows = queue_view.cloud_rows(model)
         with staff.supplied_snapshot(staff_display.members):
             cloud_labels = model.cloud_labels
-        cloud_slots_used = sum(isinstance(row.wait, admission_records.ReadyForAdmission)
-            or isinstance(row.wait.state, ReservedCloudSlot) for row in rows)
+        # The service count also holds runs on a scaler target, which have no cloud row.
+        cloud_slots_used = max(parsed.cloud_slots_used, sum(isinstance(row.wait, admission_records.ReadyForAdmission)
+            or isinstance(row.wait.state, ReservedCloudSlot) for row in rows))
         interval = queue_view.cloud_push_interval()
         for cloud in rows:
             information = queue_view.cloud_work(cloud, explanation.now, parsed.cloud_gate_stale_pushes, interval)

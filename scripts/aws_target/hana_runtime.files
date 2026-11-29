@@ -23,6 +23,7 @@ scripts/build_queue/placement.py
 scripts/build_queue/program_start.py
 scripts/build_queue/progress_profile.py
 scripts/build_queue/queue_place.py
+scripts/build_queue/remote_use.py
 scripts/build_queue/scope_activity.py
 scripts/build_queue/queue_wait.py
 scripts/build_queue/snapshot_codec.py
@@ -53,6 +54,7 @@ scripts/lib/build_copies.py
 scripts/lib/build_steps.py
 scripts/lib/cancellation.py
 scripts/lib/cargo_output.py
+scripts/lib/command_locks.py
 scripts/lib/conf.py
 scripts/lib/conf_reads.py
 scripts/lib/copy_record.py
