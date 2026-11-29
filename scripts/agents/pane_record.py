@@ -266,8 +266,10 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
     if remote_control:
         arguments.extend(("--remote-control", name) if name else ("--remote-control",))
     arguments.extend(settings.arguments())
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     for directory in plugins:
-        arguments.extend(("--plugin-dir", directory))
+        arguments.extend(("--plugin-dir", str(resolve_saved_path(Path(directory)))))
     arguments.extend(("--settings", '{"disableAgentView": true}'))
     return arguments
 

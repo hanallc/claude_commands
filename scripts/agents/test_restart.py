@@ -5170,6 +5170,26 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertCountEqual(self.launches, [(row.name, herdr.NewTab("saved", row.name)) for row in self.rows])
         self.assertEqual(self.running, {str(row.current_session) for row in self.rows})
 
+    def test_restart_scopes_legacy_link_cleanup_to_the_translated_folder(self) -> None:
+        from scripts.worktree import worktrees
+
+        machine = remote.local_machine()
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        row = replace(self.rows[0], worktree=staff.PresentWorktree(machine, old))
+        record = staff.StaffSnapshot((row,))
+        self.running.clear()
+        shutdown_record.save([str(row.id)])
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(restart, "start_row", return_value="w1:p0"),
+              patch.object(worktrees, "moved_launch_folder", return_value=new) as resolve,
+              patch.object(worktrees, "old_worktree_links", return_value=()) as links):
+            self.assertEqual(restart.restart(), 0)
+        resolve.assert_called_once_with(old)
+        links.assert_called_once_with(remove_unused=True,
+                                      scope=worktrees.RestartedWorktrees(frozenset({new.resolve()})))
+
     def test_inventory_keeps_sessions_with_unknown_staff_folders(self) -> None:
         for session in (unit("unknown"), worker_session("unknown-worker", owner=None)):
             for record in (staff.StaffSnapshot(()), staff.StaffSnapshot((
