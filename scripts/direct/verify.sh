@@ -1810,12 +1810,18 @@ wait_for_verify_child() {
 }
 
 wait_for_verify_step_group() {
+    local status
     while [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; do
         (
             eval "exec $VERIFY_SESSION_TEMP_FD<&-"
             exec "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" wait-group "$1"
         ) &
-        if wait_for_verify_child "$!"; then return 0; fi
+        status=0
+        wait_for_verify_child "$!" || status=$?
+        # A signal stops only the helper, so start it again. A helper error ends the wait.
+        (( status > 128 )) && continue
+        (( status == 0 )) || printf 'verify.sh: the step group wait for group %s failed with status %s\n' "$1" "$status" >&2
+        return "$status"
     done
 }
 
@@ -4925,7 +4931,8 @@ stop_verify_step() {
         "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$step_pid" "$1" 2>/dev/null || { [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$step_pid" >&2; }
         release_token || true
         wait_for_verify_child "$step_pid" 2>/dev/null || true
-        wait_for_verify_step_group "$step_pid"
+        # Cleanup goes on after a failed group wait. The exit status reports the failure.
+        wait_for_verify_step_group "$step_pid" || EXIT_STATUS=$?
         RUN_STEP_PID=""
     fi
 }
