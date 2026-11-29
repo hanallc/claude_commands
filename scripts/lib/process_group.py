@@ -86,9 +86,35 @@ def _kill_fixture_pidfd(descriptor: int) -> None:
         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
 
 
+def _register_darwin_fixture_cleanup(cleanup: ExitStack, pids: Iterable[int]) -> None:
+    from scripts.message import darwin_test_processes as darwin
+
+    owner = os.getpid()
+    identities = [identity for pid in pids if type(pid) is int and pid > 1 and pid != owner
+                  and (identity := darwin.identity(pid)) is not None]
+    if not identities:
+        return
+    table = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid="], text=True, timeout=5)
+    parents: dict[int, int] = {}
+    for line in table.splitlines():
+        pid, parent = map(int, line.split())
+        parents[pid] = parent
+    for identity in identities:
+        pid = identity.pid
+        seen = {pid}
+        while (parent := parents.get(pid, 0)) > 1 and parent not in seen:
+            if parent == owner:
+                current = darwin.identity(identity.pid)
+                if current is not None and current.unique_id == identity.unique_id:
+                    _ = cleanup.callback(darwin.signal_identity, identity, signal.SIGKILL)
+                break
+            seen.add(parent)
+            pid = parent
+
+
 @contextmanager
-def fixture_pidfd_cleanup(pids: Iterable[int]) -> Generator[None]:
-    """Stop the original fixture processes through Linux pidfds."""
+def fixture_process_cleanup(pids: Iterable[int]) -> Generator[None]:
+    """Stop the original fixture processes through their verified identities."""
     with ExitStack() as cleanup:
         if sys.platform == "linux":
             for pid in pids:
@@ -98,6 +124,8 @@ def fixture_pidfd_cleanup(pids: Iterable[int]) -> Generator[None]:
                     continue
                 _ = cleanup.callback(os.close, descriptor)
                 _ = cleanup.callback(_kill_fixture_pidfd, descriptor)
+        elif sys.platform == "darwin":
+            _register_darwin_fixture_cleanup(cleanup, pids)
         yield
 
 

@@ -31,6 +31,7 @@ from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment
+from scripts.message import darwin_test_processes as darwin
 
 
 def shell_without_redirections(line: str) -> str:
@@ -250,11 +251,27 @@ class DescendantSignalTests(unittest.TestCase):
             subprocess.Popen(["sleep", "60"]) as leader,
             subprocess.Popen(["sleep", "60"]) as survivor,
         ):
-            with process_group.fixture_pidfd_cleanup((leader.pid, survivor.pid)):
+            with process_group.fixture_process_cleanup((leader.pid, survivor.pid)):
                 leader.terminate()
                 self.assertEqual(leader.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGTERM)
                 self.assertIsNone(survivor.poll())
             self.assertEqual(survivor.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
+
+    def test_darwin_cleanup_signals_only_verified_descendants(self) -> None:
+        owner = os.getpid()
+        leader, child, foreign, reused = range(owner + 1, owner + 5)
+        descendant = darwin.OwnedProcessIdentity(child, unique_id=10, version=1)
+        other = darwin.OwnedProcessIdentity(foreign, unique_id=11, version=1)
+        before = darwin.OwnedProcessIdentity(reused, unique_id=12, version=1)
+        after = darwin.OwnedProcessIdentity(reused, unique_id=13, version=1)
+        table = f"{leader} {owner}\n{child} {leader}\n{foreign} 1\n{reused} {leader}\n"
+        with (patch.object(sys, "platform", "darwin"),
+              patch.object(subprocess, "check_output", return_value=table),
+              patch.object(darwin, "identity", side_effect=(descendant, other, before, descendant, after)),
+              patch.object(darwin, "signal_identity") as send):
+            with process_group.fixture_process_cleanup((child, foreign, reused)):
+                send.assert_not_called()
+            send.assert_called_once_with(descendant, signal.SIGKILL)
 
     def test_signals_a_grandchild_through_a_pidfd(self) -> None:
         if sys.platform != "linux":

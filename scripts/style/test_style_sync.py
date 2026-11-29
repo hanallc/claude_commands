@@ -25,7 +25,7 @@ from types import ModuleType
 from typing import ClassVar, TypedDict, cast, final, override
 from unittest import mock
 
-from scripts.lib.process_group import fixture_pidfd_cleanup, open_descendant_pidfd, signal_descendant
+from scripts.lib.process_group import fixture_process_cleanup, open_descendant_pidfd, signal_descendant
 from scripts.style import style_sync
 from scripts.style import lint_dir, style_plan
 from scripts.style.style_child_test_support import unqueued_style_children
@@ -1268,7 +1268,7 @@ subprocess.Popen = launch_keeper_fixture
             pids = self.root / "background-verifier-child"
             self.wait_for_lint_marker(caller, pids)
             child, group = (int(pid) for pid in pids.read_text().split())
-            self.enterContext(fixture_pidfd_cleanup((child, group)))
+            self.enterContext(fixture_process_cleanup((child, group)))
             # Start the bound after the verifier starts. The checkout can take longer.
             stdout, stderr = caller.communicate(timeout=15)
         self.assertEqual(caller.returncode, 1, stderr)
@@ -1332,7 +1332,7 @@ subprocess.Popen = launch_keeper_fixture
                 with self.lint_driver(verify) as process:
                     self.wait_for_lint_marker(process, pids)
                     child, grandchild = (int(pid) for pid in pids.read_text().split())
-                    self.enterContext(fixture_pidfd_cleanup((child, grandchild)))
+                    self.enterContext(fixture_process_cleanup((child, grandchild)))
                     self.assertEqual(build_folders.build_folder_state(self.standing_target().parent), "held")
                     process.send_signal(signum)
                     self.assertEqual(process.wait(timeout=STOP_BOUND_SECS), -signum)
@@ -1372,7 +1372,7 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
             self.wait_for_lint_marker(process, verifier_pid)
             verifier, child = (int(pid) for pid in verifier_pid.read_text().split())
             group = os.getpgid(verifier)
-            self.enterContext(fixture_pidfd_cleanup((verifier, child)))
+            self.enterContext(fixture_process_cleanup((verifier, child)))
             if sys.platform == "linux":
                 signal_descendant(verifier, signal.SIGSTOP)
             else:
@@ -1423,7 +1423,7 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
             self.wait_for_lint_marker(process, launched)
             group = int(launched.read_text())
             self.wait_for_lint_marker(process, started)
-            self.enterContext(fixture_pidfd_cleanup((group, int(started.read_text()))))
+            self.enterContext(fixture_process_cleanup((group, int(started.read_text()))))
             self.assertTrue(group_running(group))
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)

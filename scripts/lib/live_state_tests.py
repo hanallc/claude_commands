@@ -211,7 +211,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/direct/test_verify_token_renew.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a rejected renewal.", (
-        (331, "test_renew_requires_the_matching_holder_pid",
+        (333, "test_renew_requires_the_matching_holder_pid",
          'wrong = self.board(board, "renew", "same", "cargo", "--pid", str(os.getppid()), "--hold", "30")'),
     )),
     *kept_sites("scripts/direct/test_verify_tree_cancel_lint.py", Access.PROCESS, Effect.READ,
@@ -245,9 +245,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the status of a child that the process group fixture started.", (
-        (317, "test_a_finished_command_returns_at_once_and_leaves_no_child",
+        (334, "test_a_finished_command_returns_at_once_and_leaves_no_child",
          'state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,'),
-        (317, "test_a_timeout_stops_the_command_and_its_child",
+        (334, "test_a_timeout_stops_the_command_and_its_child",
          'state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,'),
     )),
     *kept_sites("scripts/lib/test_testing_folders.py", Access.TEMPORARY, Effect.READ,
@@ -435,7 +435,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the caller's parent PID to check the signal refusal.", (
-        (288, "test_refuses_the_callers_parent",
+        (305, "test_refuses_the_callers_parent",
          'parent = os.getppid()'),
     )),
     *kept_sites("scripts/mac_test/test_failed_probe_mark.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
@@ -622,6 +622,17 @@ def literal_origin(text: str) -> Origins:
                 return frozenset()
             return frozenset({origin})
     return frozenset()
+
+
+def joined_path_origins(base: Origins, suffix: str) -> Origins:
+    if posixpath.isabs(suffix):
+        return literal_origin(suffix)
+    if Origin.OWNED_PROC in base and ".." in suffix.split("/"):
+        base = (base - {Origin.OWNED_PROC}) | {Origin.PROC}
+    normalized = posixpath.normpath(suffix)
+    if normalized == ".." or normalized.startswith("../"):
+        return base - {Origin.PRIVATE}
+    return base
 
 
 def keyword(call: ast.Call, name: str, position: int) -> ast.expr | None:
@@ -901,8 +912,8 @@ class TestCaseScan:
                     right and right <= {Origin.PID, Origin.SELF_PID}):
                 return frozenset({Origin.OWNED_PROC})
             destination = string(node.right)
-            if Origin.OWNED_PROC in left and ".." in destination.split("/"):
-                left = (left - {Origin.OWNED_PROC}) | {Origin.PROC}
+            if isinstance(node.op, ast.Div) and destination:
+                return joined_path_origins(left | right, destination) - PROCESS_ORIGINS
             return (left | right) - PROCESS_ORIGINS
         if isinstance(node, ast.JoinedStr):
             if len(node.values) == 1:
@@ -945,7 +956,7 @@ class TestCaseScan:
         if api in frame.isolation.patched:
             return frame.isolation.patched[api]
         if api == "Path.home":
-            return frozenset({Origin.PRIVATE if Access.HOME in frame.isolation.covered else Origin.HOME})
+            return self.environment_path("HOME", frame)
         if target in {"os.getenv", "os.environ.get"} and node.args:
             return self.environment_path(string(node.args[0]), frame)
         if api in {"tempfile.gettempdir", "build_folders.inherited_temporary_parent"}:
@@ -1059,7 +1070,12 @@ class TestCaseScan:
         if self.context_entry(node.func, frame) or last in {"cast", "ExplicitBuildParent", "LinkedEditableRepository",
                     "RemoteEditableRepository", "UniqueBuildFolder", "StableOwnerFolder", "BuildFolderSpec"}:
             return frozenset[Origin]().union(*(self.value(arg, frame) for arg in (*node.args, *(item.value for item in node.keywords))))
-        if isinstance(node.func, ast.Attribute) and last in {"resolve", "absolute", "expanduser", "joinpath",
+        if isinstance(node.func, ast.Attribute) and last == "joinpath":
+            origins = self.value(node.func.value, frame)
+            for part in node.args:
+                origins = joined_path_origins(origins, string(part))
+            return origins
+        if isinstance(node.func, ast.Attribute) and last in {"resolve", "absolute", "expanduser",
                                                            "with_name", "with_suffix", "with_stem", "expand"}:
             return self.value(node.func.value, frame)
         return frozenset()
@@ -1292,7 +1308,9 @@ class TestCaseScan:
             receiver = assigned_to or dotted(expression)
             case_fixture(name.rpartition(".")[2], frame, receiver)
             if name == "scripts.review_links.test_review_submissions.ReviewSubmissionTests":
-                frame.isolation.covered.update({Access.CONFIG, Access.HOME, Access.STAFF, Access.STATE})
+                frame.isolation.covered.update({Access.CONFIG, Access.STAFF, Access.STATE})
+                home = SavedPath(frozenset({Origin.PRIVATE}), f"{receiver}.root")
+                self.environment_override("HOME", home, frame)
                 if receiver:
                     frame.paths[f"{receiver}.root"] = frozenset({Origin.PRIVATE})
             if name == "scripts.build_targets.test_ssh_eligibility.SshEligibilityTests":
@@ -1730,6 +1748,11 @@ class TestCaseScan:
         return False
 
     def bind_assignment(self, target: ast.expr, expression: ast.expr, frame: Frame) -> None:
+        if isinstance(target, ast.Subscript) and string(target.slice) in ENVIRONMENT_PATH_NAMES:
+            name = dotted(target.value)
+            if (mapping := frame.bindings.get(name)) is not None and self.source.target(target.value) != "os.environ":
+                updated = self.save_binding(ast.Dict(keys=[None, target.slice], values=[mapping, expression]), frame)
+                frame.bindings.update({alias: updated for alias, bound in frame.bindings.items() if bound is mapping})
         if name := dotted(target):
             frame.bindings[name] = self.save_binding(expression, frame)
             if (isinstance(expression, ast.Call)
