@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -57,6 +57,41 @@ DIRECTOR_SHELL_PID = 51_001
 DESKTOP_SHELL_PID = 51_004
 CURRENT_PROCESS_START = "current-process-start"
 REAL_HERDR_RUN_PROGRAM = herdr.run_program
+# The ps stand-in reads one "pid ppid comm" line for each process from SHUTDOWN_TEST_PARENT_ROWS.
+# An unknown pid has parent 1 and command "unknown". Only the ppid= and comm= formats print.
+PS_STAND_IN = """pid= formats= previous=
+for argument do
+    [ "$previous" = -o ] && formats="$formats,$argument"
+    previous=$argument pid=$argument
+done
+parent=1 command=unknown
+while read -r row_pid row_parent row_command; do
+    if [ "$row_pid" = "$pid" ]; then
+        parent=$row_parent command=$row_command
+        break
+    fi
+done <<ROWS
+$SHUTDOWN_TEST_PARENT_ROWS
+ROWS
+case "$formats" in
+    *ppid=*) case "$formats" in *comm=*) echo "$parent $command" ;; *) echo "$parent" ;; esac ;;
+    *comm=*) echo "$command" ;;
+esac
+"""
+
+
+def parent_rows_text(rows: Mapping[str, Sequence[object]]) -> str:
+    """Return the ps stand-in rows as one "pid ppid comm" line for each process."""
+    return "".join(f"{pid} {parent} {command}\n" for pid, (parent, command) in rows.items())
+
+
+def read_parent_rows(text: str) -> dict[str, list[object]]:
+    """Read the rows that parent_rows_text wrote."""
+    rows: dict[str, list[object]] = {}
+    for line in text.splitlines():
+        pid, parent, command = line.split(" ")
+        rows[pid] = [int(parent), command]
+    return rows
 
 
 def replay_herdr_commands(test: unittest.TestCase) -> None:
@@ -712,26 +747,9 @@ class InventoryTests(ShutdownTestCase):
             str(DESKTOP_SHELL_PID): [51_005, "zsh"],
             "51005": [1, "ghostty"],
         }
-        self.write_executable(
-            "ps",
-            """import json
-import os
-import sys
-
-rows = json.loads(os.environ["SHUTDOWN_TEST_PARENT_ROWS"])
-pid = sys.argv[-1]
-row = rows.get(pid, [1, "unknown"])
-formats = [sys.argv[index + 1] for index, token in enumerate(sys.argv[:-1]) if token == "-o"]
-joined = ",".join(formats)
-if "ppid=" in joined and "comm=" in joined:
-    print(f"{row[0]} {row[1]}")
-elif "ppid=" in joined:
-    print(row[0])
-elif "comm=" in joined:
-    print(row[1])
-""",
-        )
-        os.environ["SHUTDOWN_TEST_PARENT_ROWS"] = json.dumps(parent_rows)
+        # A shell stand-in starts in about 1 ms; a Python one costs about 20 ms for each ps call.
+        self.write_executable("ps", PS_STAND_IN, interpreter="/bin/sh")
+        os.environ["SHUTDOWN_TEST_PARENT_ROWS"] = parent_rows_text(parent_rows)
         self.write_executable("kdotool", "exit 1\n", interpreter="/bin/sh")
 
     def write_session(
@@ -1094,7 +1112,7 @@ elif "comm=" in joined:
 
     def test_ghostty_supervisor_identity_is_discovered_with_cached_desktops(self) -> None:
         supervisor_pid = 99_999_999
-        rows = cast(dict[str, list[object]], json.loads(os.environ["SHUTDOWN_TEST_PARENT_ROWS"]))
+        rows = read_parent_rows(os.environ["SHUTDOWN_TEST_PARENT_ROWS"])
         rows[str(self.director_pid)] = [supervisor_pid, "claude"]
         rows[str(supervisor_pid)] = [DIRECTOR_SHELL_PID, "python3"]
         read_bytes = Path.read_bytes
@@ -1106,7 +1124,7 @@ elif "comm=" in joined:
         for refresh in (True, False):
             with (
                 self.subTest(refresh=refresh),
-                patch.dict(os.environ, {"SHUTDOWN_TEST_PARENT_ROWS": json.dumps(rows)}),
+                patch.dict(os.environ, {"SHUTDOWN_TEST_PARENT_ROWS": parent_rows_text(rows)}),
                 patch.object(Path, "read_bytes", autospec=True, side_effect=cmdline),
             ):
                 found = inventory.inventory(TARGET_LOGIN, only=frozenset({DIRECTOR_ID}))
