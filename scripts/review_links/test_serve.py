@@ -11266,7 +11266,7 @@ addEventListener('DOMContentLoaded', async () => {
         intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
         save_cleanup = change_review.PendingVerdictCleanup.save
 
-        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '') -> None:
+        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '', **_options: bool) -> None:
             if 'feature log failed' in message:
                 if 'already dropped' in message:
                     self.assertTrue(key)

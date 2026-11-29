@@ -5093,7 +5093,8 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="not works", feedback="Keep these words")), status)
         self.assertIsInstance(delivery, change_page.MessageDelivery)
 
-        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "") -> None:
+        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "",
+                          **_options: bool) -> None:
             if "delivery needs attention" in message:
                 self.assertTrue(key)
                 raise SystemExit("server stopped")
