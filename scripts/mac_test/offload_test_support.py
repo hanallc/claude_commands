@@ -688,7 +688,9 @@ raise SystemExit(offload.main())
         start_new_session: bool = False,
         runner_options: tuple[str, ...] = (),
         call_id: str = "call-signal",
+        direct_placement: bool = False,
     ) -> subprocess.Popen[str]:
+        """Start a command; with direct_placement the child asks for its own placement and its owner ends with it."""
         self.result_path.unlink(missing_ok=True)
         arguments = [
             str(SCRIPT.resolve().parents[1] / "lib/py"),
@@ -703,7 +705,9 @@ raise SystemExit(offload.main())
             "--result",
             str(self.result_path),
             *runner_options,
-            # The child asks for its own placement, so the placement owner ends with it, as a real coordinator does.
+            *(() if direct_placement else self.assignment_options(
+                self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
+                environment={**self.environment, **(extra or {})})),
             "--",
             *nextest_arguments,
         ]

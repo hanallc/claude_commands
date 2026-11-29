@@ -5797,7 +5797,9 @@ class LostMacPlacementTests(unittest.TestCase):
             first = placement_request(fixture, since=now - 2, session=OwningSession("first-launch"))
             first = replace(first, constraints=replace(first.constraints,
                 candidates=(*first.constraints.candidates, local_candidate(fixture))))
-            second = placement_request(fixture, since=now - 1, session=OwningSession("second-launch"))
+            # Two runs hold the Mac at once only in separate repositories (List 519).
+            second = placement_request(fixture, since=now - 1, session=OwningSession("second-launch"),
+                                       scope=RepositoryScope("other"))
             first_auth = authorize_mac(fixture, first)
             fixture.clock.advance(1)
             second_auth = authorize_mac(fixture, second)
@@ -6102,7 +6104,9 @@ class LostMacPlacementTests(unittest.TestCase):
             fixture.hold_starts()
             now = fixture.clock.now()
             first = placement_request(fixture, since=now - 1, session=OwningSession("first-launch"))
-            second = placement_request(fixture, since=now - 2, session=OwningSession("second-launch"))
+            # Two runs hold the Mac at once only in separate repositories (List 519).
+            second = placement_request(fixture, since=now - 2, session=OwningSession("second-launch"),
+                                       scope=RepositoryScope("other"))
             first_auth = authorize_mac(fixture, first)
             fixture.clock.advance(1)
             second_auth = authorize_mac(fixture, second)
@@ -6148,7 +6152,8 @@ class LostMacPlacementTests(unittest.TestCase):
             authorized = authorize_mac(fixture, running)
             outage_since = fixture.clock.now()
             fixture.clock.advance(memory_test_support.UNREACHABLE_WAIT_FIXTURE_SECONDS)
-            waiting = placement_request(fixture, session=OwningSession("unused-offer"))
+            # The running repository stays held, so the offer goes to another repository (List 519).
+            waiting = placement_request(fixture, session=OwningSession("unused-offer"), scope=RepositoryScope("other"))
             _ = publish_candidate(fixture, waiting)
             offer = assignment_for(fixture, waiting)
             claim = adopt_assignment(fixture, waiting, offer)
