@@ -9,6 +9,7 @@ import json
 import os
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,12 +48,16 @@ def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *, n
         "owner_staff_id": row.id, "open_phases": [{"id": phase, "status": "active"}]}))
 
 
-def isolate_fixture_git(test: unittest.TestCase, root: Path) -> None:
-    """Use the fixture Git environment for direct commands and their children."""
+def fixture_git_patch(root: Path) -> contextlib.AbstractContextManager[object]:
+    """Patch in the fixture Git environment for direct commands and their children."""
     # Stop repository discovery at the fixture root, even when TMPDIR sits inside a checkout.
     environment = {**fixture_git_environment(root), "GIT_CEILING_DIRECTORIES": str(root.resolve().parent)}
-    _ = test.enterContext(cast(contextlib.AbstractContextManager[object],
-                               mock.patch.dict(os.environ, environment, clear=True)))
+    return cast(contextlib.AbstractContextManager[object], mock.patch.dict(os.environ, environment, clear=True))
+
+
+def isolate_fixture_git(test: unittest.TestCase, root: Path) -> None:
+    """Use the fixture Git environment for direct commands and their children."""
+    _ = test.enterContext(fixture_git_patch(root))
 
 
 def model_worktree_environment(root: Path, configuration: Path) -> dict[str, str]:
@@ -67,10 +72,15 @@ def model_worktree_environment(root: Path, configuration: Path) -> dict[str, str
                              + "# range: 0.001..\nlocks.probe_retry_seconds=0.01\n")
     copies = configuration / "copies.conf"
     _ = copies.write_text("# range: 0.001..\ngit_timeout_seconds=30\n")
-    templates = root / "git-templates"
-    templates.mkdir()
-    return {"HOME": str(root), "TMPDIR": str(root), "CONF_DIR": str(configuration), "COPIES_CONFIG": str(copies),
-            "WORKTREES_STATE_DIR": str(root / "worktree-records"), "GIT_TEMPLATE_DIR": str(templates)}
+    (root / "git-templates").mkdir()
+    return model_worktree_variables(root, configuration)
+
+
+def model_worktree_variables(root: Path, configuration: Path) -> dict[str, str]:
+    """Name the private roots and records that model_worktree_environment wrote."""
+    return {"HOME": str(root), "TMPDIR": str(root), "CONF_DIR": str(configuration),
+            "COPIES_CONFIG": str(configuration / "copies.conf"),
+            "WORKTREES_STATE_DIR": str(root / "worktree-records"), "GIT_TEMPLATE_DIR": str(root / "git-templates")}
 
 
 def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
@@ -88,26 +98,44 @@ class WorktreeAttributionTests(unittest.TestCase):
     main: Path = Path()
     first: Path = Path()
     second: Path = Path()
+    case: Path = Path()
+    template: Path = Path()
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Make the repository and its two model worktrees once; each test gets a copy at the same path."""
+        folder = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        cls.case = folder / "case"
+        cls.template = folder / "template"
+        cls.case.mkdir()
+        main = cls.case / "rust" / "fixture"
+        with fixture_git_patch(cls.case), mock.patch.dict(
+                os.environ, model_worktree_environment(cls.case, cls.case / "config")):
+            main.mkdir(parents=True)
+            for command in (
+                ["init", "-q", "-b", "main"],
+                ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "-q", "--allow-empty", "-m", "base"],
+            ):
+                _ = subprocess.run(["git", "-C", str(main), *command], check=True, capture_output=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
+            cls.first = make_fixture_worktree(main, "reservation", "home")
+            cls.second = make_fixture_worktree(main, "reservation", "p2")
+        (cls.case / "run").mkdir()
+        _ = cls.case.rename(cls.template)
 
     @override
     def setUp(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = self.case
+        # Git records absolute paths, so the copy goes back to the path where the template was made.
+        _ = shutil.copytree(self.template, root, symlinks=True)
+        self.addCleanup(shutil.rmtree, root)
         isolate_fixture_git(self, root)
         self.session = root / "run"
-        self.session.mkdir()
         self.main = root / "rust" / "fixture"
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
-                                   mock.patch.dict(os.environ, model_worktree_environment(root, root / "config"))))
-        self.main.mkdir(parents=True)
-        for command in (
-            ["init", "-q", "-b", "main"],
-            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-             "commit", "-q", "--allow-empty", "-m", "base"],
-        ):
-            _ = subprocess.run(["git", "-C", str(self.main), *command], check=True, capture_output=True,
-                               timeout=TEST_HANG_GUARD_SECS)
-        self.first = make_fixture_worktree(self.main, "reservation", "home")
-        self.second = make_fixture_worktree(self.main, "reservation", "p2")
+                                   mock.patch.dict(os.environ, model_worktree_variables(root, root / "config"))))
         record_unit(self, self.session, self.first, "1")
 
     def phases(self, worktrees: dict[str, Path]) -> list[phase_reservation.OpenPhase]:
@@ -1331,31 +1359,52 @@ class PhaseRepairTests(unittest.TestCase):
     session: Path = Path()
     directory: Path = Path()
     environment: dict[str, str] = {}
+    case: Path = Path()
+    template: Path = Path()
+    home: Path = Path()
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Make the repository, its home worktree and the fake tools once; each test gets a copy at the same path."""
+        folder = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="phase repair "))).resolve()
+        cls.case = folder / "case"
+        cls.template = folder / "template"
+        cls.case.mkdir()
+        main = cls.case / "rust" / "fixture"
+        with fixture_git_patch(cls.case), mock.patch.dict(
+                os.environ, model_worktree_environment(cls.case, cls.case / "config")):
+            main.mkdir(parents=True)
+            _ = subprocess.run(["git", "-C", str(main), "init", "-q"], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(main), "-c", "user.name=Test",
+                                "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "base"],
+                               check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+            cls.home = make_fixture_worktree(main, "reservation", "home")
+        binary = cls.case / "bin"
+        binary.mkdir()
+        for name, source in (("cargo-berth", REPAIR_BERTH), ("bash", REPAIR_BOARD_POST)):
+            script = binary / name
+            _ = script.write_text(source.replace("__PYTHON__", sys.executable))
+            script.chmod(0o755)
+        _ = cls.case.rename(cls.template)
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="phase repair "))).resolve()
+        self.root = self.case
+        # Git records absolute paths, so the copy goes back to the path where the template was made.
+        _ = shutil.copytree(self.template, self.root, symlinks=True)
+        self.addCleanup(shutil.rmtree, self.root)
         isolate_fixture_git(self, self.root)
-        model = model_worktree_environment(self.root, self.root / "config")
+        model = model_worktree_variables(self.root, self.root / "config")
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object], mock.patch.dict(os.environ, model)))
         self.main = self.root / "rust" / "fixture"
-        self.main.mkdir(parents=True)
-        _ = subprocess.run(["git", "-C", str(self.main), "init", "-q"], check=True, capture_output=True)
-        _ = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=Test",
-                            "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "base"],
-                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-        self.repo = make_fixture_worktree(self.main, "reservation", "home")
+        self.repo = self.home
         self.session = self.root / "unit session"
         self.directory = phase_reservation.phase_directory(self.session, "34h")
         self.directory.mkdir(parents=True)
         record_unit(self, self.session, self.repo, "34h")
         _ = (self.directory / phase_reservation.BASELINE_FILE).write_text("a" * 40 + "\n")
         binary = self.root / "bin"
-        binary.mkdir()
-        for name, source in (("cargo-berth", REPAIR_BERTH), ("bash", REPAIR_BOARD_POST)):
-            script = binary / name
-            _ = script.write_text(source.replace("__PYTHON__", sys.executable))
-            script.chmod(0o755)
         self.environment = {**os.environ, "PATH": str(binary) + os.pathsep + os.environ.get("PATH", ""),
                             "CLAUDE_CODE_SESSION_ID": DIRECTOR_SESSION,
                             "REPAIR_BERTH_LOG": str(self.root / "berth.log"),
