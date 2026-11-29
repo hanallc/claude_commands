@@ -6330,7 +6330,7 @@ class MacOrderTests(unittest.TestCase):
         def publish_after_selection(queued: list[wire.PlacementRequest]
                                     ) -> dict[tuple[str, placement.PlacementDestination], float]:
             shared = share_readings(queued)
-            worker.publish(reading)
+            worker.publish(reading, worker.clock.monotonic())
             return shared
 
         with mock.patch.object(fixture.server, "_newer_remote_free_readings", side_effect=publish_after_selection):
