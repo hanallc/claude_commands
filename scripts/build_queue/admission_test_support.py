@@ -47,6 +47,7 @@ from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.fsync_test_support import fsync_skipped
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
@@ -434,6 +435,8 @@ class AdmissionFixture(ExitStack):
             raise unittest.SkipTest("admission service needs Linux pidfd and cgroup v2")
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
+            # The fixture folder is removed at the end, so a sync to disk only costs time.
+            _ = self.enter_context(fsync_skipped())
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
             self.temporary: Path = self.root / "tmp"
             self.temporary.mkdir(parents=True, exist_ok=True)
