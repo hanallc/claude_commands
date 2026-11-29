@@ -3634,6 +3634,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             (keeper,) = fields.get("keeper", [])
             (park_request,) = fields.get("park-request", [""])
             (not_fixed_request,) = fields.get("not-fixed-request", [""])
+            (tell_request,) = fields.get("tell-request", [""])
+            (check,) = fields.get("delivery", [""])
+            if tell_request and check:
+                server.await_item_delivery(check)
             tag_removal: list_page.TagRemoval | list_page.NoTagRemoval = list_page.NoTagRemoval.CHECK_CURRENT_TAGS
             if "tag-removal-request" in fields:
                 (request,) = fields["tag-removal-request"]
@@ -3646,6 +3650,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                        not_fixed_request=not_fixed_request,
                                                        review_records=server.list_review_records(),
                                                        top_priority=list_page.TopPriority.SHOWN, tag_removal=tag_removal)
+                if tell_request and check:
+                    delivery = list_page.ListFeedbackDelivery(staff.StaffId(keeper), identity, tell_request)
+                    result = words_delivery_result(list_page.words_delivery_status(delivery))
+                else:
+                    result = {}
         except ValueError as error:
             self.browser_failure(400, "The List item is unavailable.", error)
         except OSError as error:
@@ -3653,7 +3662,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             if park_request and current["item_state"] == the_list.ItemState.CLOSED:
                 server.clear_staff_snapshot()
-            self.json_response(200, current)
+            self.json_response(200, {**current, **result})
 
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""

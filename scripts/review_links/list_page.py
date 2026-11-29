@@ -21,10 +21,11 @@ from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsp
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import investigation, list_exchange
+from scripts.message import send_result
+from scripts.production import investigation, list_exchange, unrouted_alert
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
@@ -480,7 +481,8 @@ def log_field_html(field: str, value: object, today: datetime, names: staff_name
 
 
 def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
-                   fields: Mapping[str, object], evidence_id: str, keeper: staff.StaffId) -> str:
+                   fields: Mapping[str, object], evidence_id: str, record: ListRecord) -> str:
+    keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
@@ -508,7 +510,8 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
-        if content.action_words_unconfirmed:
+        if content.action_words_unconfirmed or (content.action == "tell" and content.state == "sent"
+                                                and not tell_confirmed(keeper, record.item.id, content)):
             label = "Feedback delivery unconfirmed to"
         recipients = " and ".join(names.html(identity, owner_name(names.members, identity))
                                   for identity in content.recipient_ids(keeper))
@@ -578,7 +581,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         if isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
             answer_entries[content.question_id] = change
         elif not the_list.is_page_request_receipt(change):
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper)
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record)
             rows.append((change.time, markup))
             if ("://" in markup or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
                     and "://" in content.ask.why):
@@ -994,10 +997,7 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
 class TellDelivery(NamedTuple):
     feedback: the_list.PageFeedback
     time: datetime
-
-    @property
-    def delivered(self) -> bool:
-        return self.feedback.state == "sent" and not self.feedback.action_words_unconfirmed
+    delivered: bool
 
     def note(self, keeper: staff.StaffId, names: staff_names.StaffNames, today: datetime) -> str:
         identity = self.feedback.recipient_id(keeper)
@@ -1015,9 +1015,23 @@ class NoCurrentTell(Enum):
     ABSENT = "no Tell since the last update"
 
 
-def current_tell(item: the_list.ListItem) -> TellDelivery | NoCurrentTell:
+def tell_proof_path(keeper: staff.StaffId, identity: str, request: str) -> Path:
+    digest = hashlib.sha256(request.encode()).hexdigest()
+    return the_list.folder(keeper) / f".tell-delivered-{identity}-{digest}"
+
+
+def tell_confirmed(keeper: staff.StaffId, identity: str, feedback: the_list.PageFeedback) -> bool:
+    if feedback.state != "sent" or feedback.action_words_unconfirmed:
+        return False
+    try:
+        return tell_proof_path(keeper, identity, feedback.request).is_file()
+    except OSError:
+        return False
+
+
+def current_tell(keeper: staff.StaffId, item: the_list.ListItem) -> TellDelivery | NoCurrentTell:
     """Read the latest Tell and its result since the last producer update."""
-    results: dict[str, TellDelivery] = {}
+    results: dict[str, tuple[the_list.PageFeedback, datetime]] = {}
     for entry in reversed(item.log):
         if the_list.source_without_clock(entry.source).partition(" via ")[0].casefold() != "nate":
             break
@@ -1025,8 +1039,9 @@ def current_tell(item: the_list.ListItem) -> TellDelivery | NoCurrentTell:
         if entry.source != the_list.PAGE_SOURCE or not isinstance(feedback, the_list.PageFeedback) or feedback.action != "tell":
             continue
         if feedback.state == "pending":
-            return results.get(feedback.request, TellDelivery(feedback, entry.time))
-        _ = results.setdefault(feedback.request, TellDelivery(feedback, entry.time))
+            saved, moment = results.get(feedback.request, (feedback, entry.time))
+            return TellDelivery(saved, moment, tell_confirmed(keeper, item.id, saved))
+        _ = results.setdefault(feedback.request, (feedback, entry.time))
     return NoCurrentTell.ABSENT
 
 
@@ -1858,7 +1873,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     open_ask = bool(the_list.answerable_asks(item, members))
-    tell = current_tell(item)
+    tell = current_tell(owner, item)
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
@@ -2186,7 +2201,8 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
 def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.DeliveryOutcome:
     item = the_list.load(delivery.keeper, delivery.identity)
     notice = the_list.feedback_requests(item).get(delivery.request)
-    if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed:
+    if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed and (
+            notice.action != "tell" or tell_confirmed(delivery.keeper, item.id, notice)):
         return change_page.DeliveryConfirmed()
     if notice is not None and notice.state == "alerted":
         return change_page.FailedDelivery(delivery.request, the_list.folder(delivery.keeper) / f"{item.id}.md",
@@ -2456,6 +2472,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 with status.locked():
                     status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
         if not failures:
+            if feedback.action == "tell":
+                atomic_file.write_text_atomic(tell_proof_path(delivery.keeper, item.id, feedback.request), "sent\n")
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
@@ -2471,6 +2489,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     if not attempted:
         item = the_list.load(delivery.keeper, delivery.identity)
         feedback = the_list.feedback_requests(item).get(delivery.request)
+        if feedback is not None and feedback.action == "tell" and tell_confirmed(delivery.keeper, item.id, feedback):
+            return change_page.DeliveryConfirmed()
         if feedback is not None and (
                 feedback.action in ("action-words", "scheduled-assignee", the_list.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
@@ -2574,12 +2594,38 @@ def saved_go_words(root: Path, ledger: Path, body: str) -> str:
 
 def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     entry = go_ledger.read(ledger, go_id)
-    pending = tuple(recipient for recipient, sent in entry["sent"].items() if not sent)
-    if not pending and not entry.get("words_unconfirmed"):
+    pending = {recipient for recipient, sent in entry["sent"].items() if not sent}
+    pending.update(entry.get("words_unconfirmed", ()))
+    if not pending:
         return change_page.DeliveryConfirmed()
     if any(entry["reported"].get(recipient, False) for recipient in pending):
         return change_page.FailedDelivery(go_id, ledger, entry["item"], "The Go has an undelivered recipient.")
     return change_page.DeliveryUnconfirmed()
+
+
+def send_go_alert(failure: change_page.DeliveryFailure, tries: int, *, source: Path, row: str,
+                  message: str, owners: tuple[staff.StaffRow, ...], go_id: str) -> bool:
+    """Report delivery only when the transport confirms that a showrunner has the alert."""
+    if not owners:
+        print(f"review-links delivery {row}: {failure.error}; no separate showrunner for the alert", file=sys.stderr)
+        return False
+    alert = change_page.delivery_failure_alert(failure, tries, source, row, message, "List Go needs attention")
+    key = change_page.review_delivery_key(source, row, go_id, purpose=f"alert:{failure.recipient}")
+    for owner in owners:
+        try:
+            result, _ = unrouted_alert.message_outcome(
+                f"session:{owner.current_session}", change_page.SENDER, alert,
+                *change_page.review_send_options(key, owner.id))
+        except change_page.SEND_ERRORS as error:
+            print(f"review-links delivery alert {row}: {error}", file=sys.stderr)
+            continue
+        if isinstance(result, send_result.ConfirmedSendOutcome):
+            header = result.header
+            detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+            if header.outcome == "sent" or (header.outcome == "skipped"
+                                             and detail.startswith("postmaster confirmed delivery of entry ")):
+                return True
+    return False
 
 
 def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
@@ -2600,7 +2646,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     pending = tuple(staff.StaffId(recipient) for recipient, sent in entry["sent"].items() if not sent)
     words_unconfirmed = entry.get("words_unconfirmed", ())
     retrying_words = tuple(staff.StaffId(recipient) for recipient in words_unconfirmed) if retry_words else ()
-    recipients = (*pending, *retrying_words)
+    recipients = tuple(dict.fromkeys((*pending, *retrying_words)))
     if found is None:
         return change_page.DeliveryUnconfirmed()
     if not recipients:
@@ -2643,20 +2689,19 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         deliver(ListFeedbackDelivery(keeper, item.id, next_step))
     # Report each failed recipient to nate once per Go; a resend at a later start reports nothing new.
     new = [failure for failure in failures
-           if failure.recipient in pending and not entry["reported"].get(str(failure.recipient), False)]
+           if failure.recipient in recipients and not entry["reported"].get(str(failure.recipient), False)]
     if not new:
         if failures:
             return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
         if not set((*pending, *words_unconfirmed)) <= set(sent):
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()
-    owners = tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in pending)
+    owners = tuple(owner for owner in alert_showrunners(item, members) if owner.id not in recipients)
     reported: list[staff.StaffId] = []
     for failure in new:
         if isinstance(failure.recipient, change_page.MissingRecipient):
             continue
-        if change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
-                                               recipients=owners, attempt=go_id, title="List Go needs attention"):
+        if send_go_alert(failure, tries, source=source, row=item.id, message=message, owners=owners, go_id=go_id):
             _ = the_list.log_go_not_delivered(keeper, item.id, go_id, failure.recipient)
             reported.append(failure.recipient)
     if reported:
@@ -2981,7 +3026,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                       else the_list.question_visibility(entry.keeper, entry.item, status))
         unread_answers = the_list.unread_answer_ids(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
-        tell = current_tell(entry.item)
+        tell = current_tell(entry.keeper, entry.item)
         chip = list_chip(entry.item.state, parked=parked, open_question=open_question, open_ask=open_ask,
                          open_followup=the_list.has_open_followup(entry.item),
                          report=isinstance(entry.item.report, the_list.ListReport),
@@ -3026,7 +3071,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
                 open_question=False, open_ask=False, visibility=the_list.QuestionAttention(), unread_answers=frozenset(),
                 schedule=the_list.NoSchedule.UNSET, mark=TopPriorityMark.HIDDEN, routing=routing,
-                selected_tags=selection.tags, tell=current_tell(entry.item), hidden=True,
+                selected_tags=selection.tags, tell=current_tell(entry.keeper, entry.item), hidden=True,
                 linked_items=linked_items_html(entry, linked_records)))
     shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
              for chip in ListChip]
@@ -3864,7 +3909,7 @@ function clearItemPriorityDisplay(item,keeper){
  rowIn(content,item.dataset.key)?.querySelector('.list-top-mark')?.remove();
 }
 function listOverlayBlocksRefresh(){
- return activeListCard && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
+ return activeListCard && !activeListCard.tellSettled && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
 }
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
@@ -5202,6 +5247,11 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
+    if(action==='tell' && view.checkTellDelivery && result.delivery_pending && result.delivery){
+     const delivery=await view.checkTellDelivery(request,data,result.delivery);
+     if(!currentRequest()) return;
+     result={...result,...delivery};
+    }
     view.startDeliveryWindow(request,result);
     let revision=result.detail_revision,text=result.detail_html ?? result.waiting_details_html;
     if(typeof text!=='string' && ('delivery_pending' in result || revision || result.detail_unavailable)){
@@ -6020,6 +6070,21 @@ function listOverlayView(item){
   openCard:()=>{},
   startDeliveryWindow:()=>{},
   deliveryRequest:()=>null,
+  checkTellDelivery:async(saved,data,delivery)=>{
+   const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),
+    'tell-request':data.get('request'),delivery});
+   try{
+    const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+    if(response.ok) return {...await response.json(),delivery_pending:false};
+   }catch(_){}
+   finally{
+    if(current() && request===saved){
+     activeListCard.tellSettled=true;
+     refreshNeeded=true;
+    }
+   }
+   return {delivery_pending:false,send_failure:'The sender has not confirmed delivery.'};
+  },
   settled:()=>Promise.resolve(),
   rowSettled:()=>Promise.resolve(),
   showDraftCopy:()=>{},
@@ -6054,6 +6119,7 @@ function showListCard(link,key){
  listOverlay.scrollTop=0;
  card.item=null;
  card.view=null;
+ card.tellSettled=false;
  reviewTitle.textContent=link.textContent;
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);

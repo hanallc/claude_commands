@@ -2158,6 +2158,10 @@ The Go ledger marks each failed recipient as reported after the sender confirms 
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+The sender saves a delivery receipt next to the List record after it confirms a Tell.
+Only a Tell with this receipt can put the item in Producer answering.
+An older Tell without a receipt shows delivery as unconfirmed.
+With Undo off, an open linked card checks the Tell result and refreshes the Studio after the check.
 Console words use the urgent send route, so they pass a session's review hold.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
 A question send that stays unconfirmed retries later.

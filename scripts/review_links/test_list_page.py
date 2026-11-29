@@ -1743,6 +1743,33 @@ if(example.filterOn){
 """, add_item=False, reduced_motion=True, open_number=2)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_tell_shows_the_delivery_result_with_undo_off(self) -> None:
+        target = self.add("Check the linked result", the_list.ItemState.PAUSED, number=1)
+        source = self.add("Read the first result", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(change_page, "send_to_staff", return_value=None) as send,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const item=dialog.querySelector('[data-list-item]');
+ const form=recordDetails(item).querySelector('[data-feedback-form]');
+ form.elements.words.value='The linked result is ready.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+ await Promise.race([until(()=>item.dataset.tellDelivered==='true' && row(1).dataset.tellDelivered==='true'),
+  new Promise(resolve=>setTimeout(resolve,2500))]);
+ check(dialog.open && item.dataset.tellDelivered==='true','The linked card shows confirmed Tell delivery.');
+ check(item.querySelector('[data-tell-delivery-note]')?.textContent.includes('has your words'),
+  'The linked card names the recipient after delivery.');
+ check(!recordDetails(item).querySelector('[data-send-status]').textContent.includes('Delivery pending.'),
+  'The status clears after the delivery check.');
+ check(row(1).dataset.tellDelivered==='true','The row refreshes while the linked card is open.');
+""")
+        send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_receives_deferred_review_content(self) -> None:
         target = self.add("Check the linked result", number=1)
         target = the_list.link(MORTY.id, target.id, ("sdlc/C1",), source="morty")
@@ -6035,7 +6062,7 @@ frame.addEventListener('load',async()=>{
         ]
         log = self.legacy_log(*(
             "- 2026-11-16 18:10:00+00:00 Feedback to morty: " + row + " — nate via List" for row in rows))
-        for label in ("Feedback for morty", "Feedback sent to morty", "Feedback could not reach morty"):
+        for label in ("Feedback for morty", "Feedback delivery unconfirmed to morty", "Feedback could not reach morty"):
             self.assertIn(label, without_role_colors(log))
         self.assertEqual(log.count("Read the <strong>result</strong> &lt;today&gt;."), 3)
         self.assertNotIn("&quot;request&quot;", log)
@@ -15166,7 +15193,7 @@ async function until(condition,message){
                     failed = transport is not None
                     with (patch.object(change_page, "send_to_staff",
                                        return_value=transport, side_effect=error) as send,
-                          patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
+                          patch.object(list_page, "send_go_alert", return_value=alert_ok) as alert):
                         _ = list_page.deliver_go(root, go_id)
                     recipients = (OWNER.id, MORTY.id)
                     self.assertEqual([attempt.args[0] for attempt in send.call_args_list],
@@ -15197,10 +15224,13 @@ async function until(condition,message){
         def deliver() -> None:
             self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.FailedDelivery)
 
+        pending = send_result.UnconfirmedSendOutcome()
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         with (patch.object(list_page, "alert_showrunners", return_value=(OTHER,)),
+              patch.object(unrouted_alert, "message_outcome", side_effect=[
+                  (pending, ""), (sent, ""), (sent, "")]) as alert,
               patch.object(change_page, "send_to_staff", side_effect=[
-                  "pending", OSError("Offline."), "pending", None,
-                  OSError("Still offline."), None, None]) as send):
+                  "pending", OSError("Offline."), OSError("Still offline."), None])):
             deliver()
             first = go_ledger.read(root, go_id)
             self.assertEqual(first["sent"], {OWNER.id: False, MORTY.id: False})
@@ -15209,9 +15239,8 @@ async function until(condition,message){
         last = go_ledger.read(root, go_id)
         self.assertEqual(last["sent"], {OWNER.id: False, MORTY.id: True})
         self.assertEqual(last["reported"], {OWNER.id: True, MORTY.id: True})
-        alerts = [call for call in send.call_args_list if call.kwargs.get("purpose") == "alert"]
-        self.assertEqual(len(alerts), 3)
-        self.assertEqual(alerts[0].kwargs["key"], alerts[-1].kwargs["key"])
+        first_alert, _other_alert, retry = alert.call_args_list
+        self.assertEqual(first_alert.args[3:], retry.args[3:])
         reported = [entry.what.recipient for entry in the_list.load(MORTY.id, item.id).log
                     if isinstance(entry.what, the_list.GoNotDelivered)]
         self.assertEqual(reported, [MORTY.id, OWNER.id])
@@ -15382,6 +15411,22 @@ async function until(condition,message){
         self.assertIn("--urgent", command)
         self.assertIn("--review-delivery", command)
         self.assertEqual(command[command.index("--to") + 1], f"session:{MORTY.current_session}")
+
+    def test_a_legacy_sent_tell_without_proof_stays_unconfirmed(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        root = self.root / "reviews"
+        item = self.add("Check this task", the_list.ItemState.PAUSED)
+        fields = self.fields(item, "tell", words="Check the result.")
+        _ = list_page.submit(root, urlencode(fields))
+        the_list.deliver_feedback(MORTY.id, item.id, fields["request"],
+                                  lambda _item, notice: replace(notice, state="sent"))
+        saved = list_page.saved_action_state(MORTY.id, item.id)
+        self.assertFalse(saved["tell_delivered"])
+        self.assertIn("unconfirmed", saved["tell_note_html"])
+        html = list_page.render(root, include_counts=False).decode()
+        self.assertRegex(html, r'id="filter-show-producer-answering"[^>]*data-filter-count="0"')
+        self.assertRegex(html, r'id="filter-show-blocked"[^>]*data-filter-count="1"')
+        self.assertIn("Feedback delivery unconfirmed to", html)
 
     def test_delivered_tell_shows_the_recipient_and_changes_the_chip_until_an_update(self) -> None:
         _ = self.studio_avatars(DWIGHT.id)
