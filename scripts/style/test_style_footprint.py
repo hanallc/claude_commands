@@ -64,7 +64,14 @@ class StyleFootprintTests(unittest.TestCase):
     def commit(self) -> str:
         _ = self.git("add", "--all")
         _ = self.git("commit", "--allow-empty", "-qm", "Fixture change")
-        return self.git("rev-parse", "HEAD")
+        return self.loose_head()
+
+    def loose_head(self) -> str:
+        """Read the commit that HEAD names from the loose ref file a fixture commit writes."""
+        head = (self.repo / ".git/HEAD").read_text().strip()
+        if not head.startswith("ref: "):
+            return head
+        return (self.repo / ".git" / head.removeprefix("ref: ")).read_text().strip()
 
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         output, errors = io.StringIO(), io.StringIO()
