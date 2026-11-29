@@ -40,8 +40,9 @@ class GoalCardPromptTests(StaffTestCase):
             "CONVERSATION_PAUSE_NOW_EPOCH": "1000",
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             "HERDR_PANE_ID": "goal-fixture-pane",
-            "AUTO_SILENCE_COMMAND": "true",
         })))
+        # A typed prompt records activity in every session: keep it off the live auto silence state.
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.object(HOOK, "_record_activity")))
 
     @cached_property
     def producer(self) -> staff.StaffRow:

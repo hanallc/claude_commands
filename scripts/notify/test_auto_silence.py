@@ -310,7 +310,7 @@ class AutoSilenceTests(unittest.TestCase):
             self.assertEqual(auto_silence.main(argv[1:], self.runner, "Linux", sender=self.sender,
                                                deliver=self.deliver, clock=lambda: self.now), 0)
         self.assertIsNone(silence.read_state())
-        self.assertEqual((self.events()[-1]["event"], self.events()[-1]["session_id"]), ("end", "morty-session"))
+        self.assertEqual([event["session_id"] for event in self.events() if event["event"] == "end"], ["morty-session"])
 
     def test_the_loop_timer_tick_keeps_auto_silence(self) -> None:
         self.silence_on()
