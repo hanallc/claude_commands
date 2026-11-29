@@ -187,6 +187,31 @@ def remove_finding_anchor_schema(connection: sqlite3.Connection) -> None:
     _ = connection.execute("ALTER TABLE held_findings DROP COLUMN followed_from_commit")
 
 
+def seeded_ledger_init(seed: Path) -> Callable[..., None]:
+    """Copy a migrated empty ledger to where a writable ledger would create a new one.
+
+    The seed holds the bytes that the migrations write to a new database, so the ledger opens the same schema.
+    """
+    create = cast(Callable[..., None], style_ledger.Ledger.__init__)
+    migrations = dict(style_ledger.MIGRATIONS)
+
+    def init(ledger: style_ledger.Ledger, repo: Path, database: Path, **options: object) -> None:
+        writable = options.get("access", style_ledger.LedgerAccess.READ_WRITE) == style_ledger.LedgerAccess.READ_WRITE
+        if writable and style_ledger.MIGRATIONS == migrations and not database.exists():
+            database.parent.mkdir(parents=True, exist_ok=True)
+            staged = database.with_name(f".{database.name}.seed")
+            _ = shutil.copyfile(seed, staged)
+            try:
+                os.link(staged, database)
+            except FileExistsError:
+                pass
+            finally:
+                staged.unlink()
+        create(ledger, repo, database, **options)
+
+    return init
+
+
 class LedgerTestCase(unittest.TestCase):
     root: Path = Path()
 
@@ -204,6 +229,7 @@ class LedgerTestCase(unittest.TestCase):
     template_repo: Path = Path()
     template_tip: str = ""
     staff_seed: ClassVar[str] = ""
+    ledger_seed: ClassVar[Path] = Path()
 
     @classmethod
     @override
@@ -232,6 +258,8 @@ class LedgerTestCase(unittest.TestCase):
         cls.template_tip = fixture.commit("Create workspace")
         with style_staff_fixture(cls.template_repo.parent, cls.template_repo):
             cls.staff_seed = (cls.template_repo.parent / "staff.json").read_text(encoding="utf-8")
+        cls.ledger_seed = cls.template_repo.parent / "ledger-seed.sqlite"
+        style_ledger.Ledger(cls.template_repo, cls.ledger_seed).close()
 
     @override
     def setUp(self) -> None:
@@ -257,6 +285,7 @@ class LedgerTestCase(unittest.TestCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(
