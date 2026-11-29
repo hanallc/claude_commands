@@ -141,6 +141,13 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 
 These destinations describe jobs, not new worker roles.
 Existing wrappers retain their production rules.
+
+A push to main has one route: `scripts/lib/py scripts/lib/land_main.py --checkout <checkout> --commit <sha>`.
+`land_main.py` holds the main push lock, runs the behavior check, and pushes only a fast-forward.
+Then it runs the repository's `.claude/config/post_push.sh`.
+`merge_checkpoint.py` and `scripts/validate_and_push/push_direct.sh` land main through `land_main.py`; use them where they apply.
+Never order a raw `git push` to main.
+
 Run Hana smoke with `copies.py run --repo <integration> --commit <sha> -- bash <absolute-smoke-script> . <sha> <absolute-log>`.
 </MergeDispatch>
 
