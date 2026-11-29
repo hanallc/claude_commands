@@ -57,6 +57,43 @@ class ScalerChildTests(unittest.TestCase):
         finally:
             child.close()
 
+    def test_spending_child_uses_a_rewritten_ledger(self) -> None:
+        import os
+        from decimal import Decimal
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+
+        from scripts.aws_target import ledger
+        from scripts.aws_target.ledger_test_support import install_aws_fixture_settings, numeric_settings
+        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.lint.memory_test_support import config_environment
+
+        now = 1768471200
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / 'aws_target.conf'
+            install_aws_fixture_settings(root)
+            numeric_settings(settings, {'daily_limit_usd': '1', 'limit_reserve_usd': '0'})
+            book = ledger.CostLedger(root / 'aws')
+            book.record_inventory(ledger.ResourceInventory(now - 3600, (), 'fixture', builder_removed=True))
+            book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
+            with mock.patch.dict(os.environ, {
+                    **config_environment(root), 'AWS_TARGET_CONFIG': str(settings), 'BUILD_TARGETS_STATE_DIR': str(root)}):
+                child = ScalerChild(__name__)
+                try:
+                    expected = aws_gate_spending((), now)
+                    self.assertEqual(expected, placement.AllowedHost())
+                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), expected)
+                    with book.transaction() as state:
+                        state.gate_reservations.append(ledger.GateReservation('open', now, now + 3600,
+                            Decimal(2), Decimal(0), instance_type='c7a.4xlarge'))
+                    expected = aws_gate_spending((), now)
+                    self.assertEqual(expected, placement.TemporaryExclusion('daily_limit'))
+                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), expected)
+                finally:
+                    child.close()
+
     def test_status_reads_answer_in_time_while_the_aws_reading_runs(self) -> None:
         from scripts.build_queue import admission_client as client
         from scripts.build_queue.admission_test_support import AdmissionFixture
