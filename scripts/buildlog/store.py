@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import BinaryIO, TypedDict, cast
 
 
+# The version of every build-log row.
+RECORD_VERSION = 1
 UNKNOWN_IDENTITY = "unknown"
 CI_DIR = "ci"
 # Every AWS gate box records into one place, so the history counts AWS as one machine.

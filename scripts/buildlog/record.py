@@ -53,11 +53,16 @@ try:
 except FileNotFoundError:
     pass
 
+import sys
+if __name__ == "__main__" and sys.argv[1:2] == ["hold-event"]:
+    # A hold-event start loads only its writer and store, not the step recorder below.
+    from scripts.buildlog import hold_event as _hold_event
+    sys.exit(_hold_event.main(sys.argv[2:]))
+
 import fcntl
 import json
 import math
 import os
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -82,6 +87,7 @@ from scripts.lib.test_phase import (
 )
 
 from scripts.buildlog import cgroup_capture, parse, store, step_context
+from scripts.buildlog.hold_event import HoldEventRecord as HoldEventRecord, hold_event as hold_event
 from scripts.buildlog.repository import (
     GIT_TIMEOUT_S as GIT_TIMEOUT_S,
     MANIFEST_IDENTITY_PREFIX,
@@ -100,7 +106,7 @@ if TYPE_CHECKING:
 __all__ = ["_target_hosts"]
 
 
-RECORD_VERSION = 1
+RECORD_VERSION = store.RECORD_VERSION
 TARGET_DIR_UNSET = "unset"
 RUSTC_TIMEOUT_S = 10
 LEDGER = Path.home() / ".local/state/verify/events.jsonl"
@@ -1364,19 +1370,6 @@ def call(args: list[str]) -> None:
     write_call(time.time() - float(elapsed or 0), fields, os.environ.get("BUILDLOG_CALL_ID"))
 
 
-class HoldEventRecord(TypedDict):
-    kind: str
-    v: int
-    at: str
-    host: str
-    target: str
-    event: str
-    hold_key: str
-    holder: str
-    reason: str
-    until: str
-
-
 class SshAttempt(TypedDict):
     reason: NotRequired[str]
     call_id: str
@@ -1445,32 +1438,6 @@ def read_attempt_results(target: str) -> tuple[AttemptResult, ...]:
             if key not in latest or latest[key].evidence_at <= at:
                 latest[key] = result
     return tuple(latest[key] for key in sorted(latest))
-
-def hold_event(args: list[str]) -> None:
-    from scripts.build_targets.target_config import SshTarget, read_targets
-
-    event, target, key, holder, reason, at = args[:6]
-    if event not in ("began", "ended") or len(args) not in (6, 7):
-        raise ValueError("invalid hold-event arguments")
-    if target not in ("mac", "natedev"):
-        if not any(item.name == target and isinstance(item, SshTarget) for item in read_targets()):
-            raise ValueError(f"unknown SSH hold target: {target}")
-    instant = datetime.fromisoformat(at)
-    if instant.utcoffset() is None:
-        raise ValueError("hold-event at needs an offset")
-    until = args[6] if len(args) == 7 else ""
-    if until and datetime.fromisoformat(until).utcoffset() is None:
-        raise ValueError("hold-event until needs an offset")
-    host = store.host_name()
-    record: HoldEventRecord = {
-        "kind": "hold_event", "v": RECORD_VERSION,
-        "at": instant.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"),
-        "host": host, "target": target, "event": event, "hold_key": key,
-        "holder": holder, "reason": reason, "until": until,
-    }
-    store.append_line(store.host_file(host, instant.timestamp()), record)
-
-
 
 
 def queue_priority(action: Literal["set", "clear"], unit: str,

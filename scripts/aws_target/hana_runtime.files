@@ -34,6 +34,7 @@ scripts/build_targets/gate_targets.py
 scripts/build_targets/target_config.py
 scripts/buildlog/__init__.py
 scripts/buildlog/cgroup_capture.py
+scripts/buildlog/hold_event.py
 scripts/buildlog/index.py
 scripts/buildlog/parse.py
 scripts/buildlog/record.py
