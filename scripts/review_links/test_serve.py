@@ -12507,14 +12507,16 @@ addEventListener('DOMContentLoaded', async () => {
                     response = cast(dict[str, str], json.loads(body))
                     self.assertEqual(response["state"], "saved")
                     self.assertNotIn("Make top priority", response["detail_html"])
+                    link = html.escape(list_page.item_link(morty.id, item.number))
+                    top_link = (f'<a class="list-top-link" data-record-jump href="{link}">'
+                                + f'#{item.number} {item.title}</a>')
+                    self.assertIn(top_link, response.get("top_bands_html", ""))
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertNotIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
                     page = self.request(studio_page.PAGE_PATH).body.decode()
                     self.assertIn('<span class="list-top-mark" role="img" aria-label="Top priority"', page)
-                    link = html.escape(list_page.item_link(morty.id, item.number))
-                    self.assertIn(f'<a class="list-top-link" data-record-jump href="{link}">'
-                                  + f'#{item.number} {item.title}</a>', page)
+                    self.assertIn(top_link, page)
 
     def studio_clear_form(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
         query = urlencode({"item-state": item.id, "keeper": keeper})

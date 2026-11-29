@@ -1767,6 +1767,7 @@ class SavedActionState(TypedDict):
     eta_short: NotRequired[str]
     eta_full: NotRequired[str]
     eta_sort: NotRequired[tuple[int, float | str]]
+    top_bands_html: NotRequired[str]
     tags: NotRequired[list[str]]
     removed_tags: NotRequired[list[str]]
 
@@ -1793,6 +1794,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
+                 include_top_bands: bool = False,
                  read_closed_detail: bool = False) -> SavedActionState:
     zone = user_zone()
     today = the_list.now()
@@ -1822,6 +1824,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "open_ask": str(open_ask).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(unread_answers)).lower()}
+    if include_top_bands:
+        saved["top_bands_html"] = current_top_bands(members, local_today)
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
@@ -2198,7 +2202,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
-                             include_detail=not edits_tags, top_priority=top_priority)
+                             include_detail=not edits_tags, top_priority=top_priority,
+                             include_top_bands=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -2861,6 +2866,13 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
              f'{SELECTED_PRODUCER}:not([data-filter-value="all"])) [data-top-band="none"]{{display:flex}}')
     return ('<div class="list-top-bands"><style>' + rules + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
+
+
+def current_top_bands(members: staff.StaffSnapshot, today: datetime) -> str:
+    """Render the priority bands after a save."""
+    top_items = (entry for entry in records()
+                 if top_priority_mark(TopPriority.SHOWN, members, entry.item) is TopPriorityMark.TOP_ITEM)
+    return top_bands(top_items, today, staff_names.StaffNames(members))
 
 
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
@@ -3802,12 +3814,24 @@ const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
 const clearsAwaitingSnapshot=new Set();
+const topSavesDuringSend=new Set();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
 function listRequestSignal(){
  return AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000);
 }
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
+}
+function showSavedTopBands(result){
+ const bands=content.querySelector('[data-top-band]')?.parentElement;
+ if(!bands || typeof result.top_bands_html!=='string') return;
+ const active=document.activeElement;
+ const link=listOwnsFocus() && bands.contains(active) ? active.closest('a') : null;
+ bands.outerHTML=result.top_bands_html;
+ if(link){
+  const matching=[...content.querySelectorAll('[data-top-band] a')].find(next=>next.hash===link.hash);
+  (matching?.getClientRects().length ? matching : content.querySelector('#list-search')).focus({preventScroll:true});
+ }
 }
 function clearItemPriorityDisplay(item,keeper){
  const target=keeper+'/L'+item.dataset.number;
@@ -4808,6 +4832,34 @@ function bindFeedbackForm(form,view=tableView){
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
   const identity=request=>{form.elements.request.value=request.request;form.elements.token.value=request.token;};
+  const topButton=form.querySelector('button[value=top]');
+  const activeTopButton=()=>view.openItem?.dataset.key===key ?
+   recordDetails(view.openItem)?.querySelector('button[value=top]') : null;
+  if(topButton && topSavesDuringSend.has(key)) topButton.disabled=true;
+  async function saveTopDuringSend(button){
+   const request=newRequest(),data=new URLSearchParams(new FormData(form));
+   data.set('action','top');data.set('words','');data.set('until','');
+   data.set('request',request.request);data.set('token',request.token);
+   topSavesDuringSend.add(key);button.disabled=true;
+   startListSave();
+   try{
+    const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
+    const result=await response.json();
+    if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
+    showSavedTopBands(result);
+    button.remove();activeTopButton()?.remove();
+   }catch(error){
+    if(!closedKeys.has(key) && !clearsAwaitingSnapshot.has(key)){
+     button.disabled=false;
+     const active=activeTopButton();
+     if(active) active.disabled=false;
+    }
+    showActionFailure(notice,error.message);
+   }finally{
+    topSavesDuringSend.delete(key);saving--;
+    refreshAfterListSave(true);
+   }
+  }
   let retiredDraft=false;
   const retainDraft=()=>{
    const latest=drafts.get(key);
@@ -4868,9 +4920,14 @@ function bindFeedbackForm(form,view=tableView){
    const current=recordFromDetail(form);
    const closedRead=closedKeys.has(key) && event.submitter?.value==='read' && current?.dataset.questionItem!==undefined;
    if((closedKeys.has(key) && !closedRead) || clearsAwaitingSnapshot.has(key) ||
-    !view.canSubmit(form,formKey) || current!==view.openItem || cardSubmitBlocked(form,view.rowFading(key))) return;
-   if(item!==current){item=current;confirmed=confirmation();}
+    !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    const submitter=event.submitter,buttonAction=submitter?.value || 'tell';
+   if(buttonAction==='top'){
+    if(submitter.disabled || topSavesDuringSend.has(key)) return;
+    if(form.dataset.sending){void saveTopDuringSend(submitter);return;}
+   }
+   if(cardSubmitBlocked(form)) return;
+   if(item!==current){item=current;confirmed=confirmation();}
    const parkForDelivery=buttonAction==='park-until-delivered',preset=Boolean(submitter?.dataset.laterPreset);
    const parks=buttonAction==='park' || parkForDelivery || preset;
    const action=buttonAction==='park' && scheduleEditor?.words() ? 'schedule'
@@ -4990,6 +5047,7 @@ function bindFeedbackForm(form,view=tableView){
    let restoreLink;
    const submission=view.preserveRecordRowTop(()=>{
     setCardSubmitting(form,true,recordDetails(item));
+    if(topButton && !changesPriority) topButton.disabled=topSavesDuringSend.has(key);
     showActionFailure(notice);
     if(action==='remove' && schedule?.scope!=='this'){
      item.dataset.state='Closed';
@@ -5116,6 +5174,7 @@ function bindFeedbackForm(form,view=tableView){
     saved=true;
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
+    if(action==='top') showSavedTopBands(result);
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -5299,6 +5358,8 @@ function bindFeedbackForm(form,view=tableView){
        delete form.dataset.sending;
        controls.querySelectorAll('button').forEach(button=>button.disabled=true);
       }else setCardSubmitting(form,false,controls);
+      const top=controls.querySelector('button[value=top]');
+      if(top && topSavesDuringSend.has(key)) top.disabled=true;
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale){
