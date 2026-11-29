@@ -167,10 +167,11 @@ def complete(arguments, attempt):
     same_path = any(claim.path in before and claim.record["pid"] == os.getpid() for claim in after)
 
 def capture(arguments, deadline=offload.NO_COMMAND_TIME_LIMIT):
-    if len(arguments) > 2 and arguments[2] == "release":
+    if len(arguments) > 2 and arguments[2] in ("release", "give-back"):
         parsed = mac_test.parser().parse_args(arguments[2:], namespace=mac_test.CliArguments())
-        actions.append("release")
-        return offload.CommandOutput(mac_test.command_release(parsed, mac_test.state_paths(parsed.target)), "", "")
+        actions.append(arguments[2])
+        command = mac_test.command_release if arguments[2] == "release" else mac_test.command_give_back
+        return offload.CommandOutput(command(parsed, mac_test.state_paths(parsed.target)), "", "")
     versions = {("rustc", "-V"): "rustc fixture",
                 ("cargo", "nextest", "--version"): "nextest fixture",
                 ("cargo", "mend", "--version"): "mend fixture"}
