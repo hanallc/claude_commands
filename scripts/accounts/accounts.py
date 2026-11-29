@@ -5808,6 +5808,16 @@ def _status_workers_account() -> CodexWorkersAccount:
     return selected_workers
 
 
+def codex_status_labels() -> frozenset[str]:
+    """List the labels that the stored status board shows for Codex."""
+    with role_map.stored_role_map():
+        try:
+            workers_home = _status_workers_account().home
+        except AccountsError:
+            workers_home = accounts_home() / ".codex"
+        return frozenset(status.label for status in codex_statuses(workers_home))
+
+
 def _read_status(source: UsageSource, *, detail: bool, include_models: bool = False,
                  account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StatusReading:
     """One table row per account folder, then one line for each thing wrong in a folder.

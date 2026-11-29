@@ -8885,6 +8885,22 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
             clear.assert_called_once_with("producers", next_moves.FIRST_GROUP_POSITION)
 
+    def test_accounts_post_calls_the_credit_save_with_both_fields(self) -> None:
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "save_credit_use", return_value=accounts_page.Saved()) as save):
+            status, content = self.post(accounts_page.PAGE_PATH, "credit_account=codex2&credit_use=off")
+        self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+        save.assert_called_once_with("codex2", "off")
+
+    def test_accounts_post_refuses_a_mixed_credit_and_color_request(self) -> None:
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "save_credit_use") as credit, patch.object(accounts_page, "save_color") as color):
+            status, content = self.post(accounts_page.PAGE_PATH,
+                "credit_account=codex2&credit_use=off&key=account.codex2&value=%23123456")
+        self.assertEqual((status, json.loads(content)), (400, {"reason": "Send one Accounts action with its required fields."}))
+        credit.assert_not_called()
+        color.assert_not_called()
+
     def test_accounts_color_rejects_an_unpublished_host_before_tune(self) -> None:
         tune = Mock(return_value=subprocess.CompletedProcess((), 0, "", ""))
         body = "key=role.worker&value=%23af875f"

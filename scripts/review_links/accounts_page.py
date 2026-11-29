@@ -13,13 +13,14 @@ from pathlib import Path
 from statistics import median
 import subprocess
 import sys
+from threading import Lock
 import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import accounts, next_moves, role_activity
 from scripts.lib import atomic_file, conf, file_lock, waiting_rows
 from scripts.review_links import change_page, console_theme, page_frame, review_link
-from scripts.whoami import mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
@@ -29,6 +30,7 @@ PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
 CHILD = (str(Path(__file__).resolve().parents[1] / "lib/py"), "-m", "scripts.review_links.accounts_page")
 TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
         str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
+_credit_use_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -238,10 +240,14 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
+    return _tune_setting("statusline", key, value,
+        why="The user chose this color with the Accounts page color chooser.",
+        user_words=f"{key} set to {value} with Save on the console Accounts page")
+
+
+def _tune_setting(file: str, key: str, value: str, *, why: str, user_words: str) -> Saved | SaveFailed:
     try:
-        done = subprocess.run((*TUNE, "statusline", key, value,
-            "--why", "The user chose this color with the Accounts page color chooser.",
-            "--user-words", f"{key} set to {value} with Save on the console Accounts page"),
+        done = subprocess.run((*TUNE, file, key, value, "--why", why, "--user-words", user_words),
             capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
@@ -249,6 +255,27 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         lines = done.stderr.strip().splitlines()
         return SaveFailed(" ".join(lines[-1].split()) if lines else f"Tune exited {done.returncode}.")
     return Saved()
+
+
+def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed:
+    """Save credit use for one Codex account on the page."""
+    if on not in ("on", "off"):
+        return Refused("Use on or off for credit use.")
+    if label == "none" or label.split() != [label]:
+        return Refused("The credit setting requires one account label.")
+    with _credit_use_lock:
+        try:
+            if label not in accounts.codex_status_labels():
+                return Refused("The page has no Codex account with that label.")
+            current = agent_accounts.codex_credit_accounts()
+        except (OSError, ValueError) as error:
+            return SaveFailed(" ".join(str(error).split()))
+        updated = current | {label} if on == "on" else current - {label}
+        if updated == current:
+            return Saved()
+        return _tune_setting("accounts", "codex_credit_accounts", " ".join(sorted(updated)) or "none",
+            why="The user switched credit use on the console Accounts page.",
+            user_words=f"{label} credit use {on} with the switch on the console Accounts page")
 
 
 def save_next_move(group: str, target: str) -> Saved | Refused | SaveFailed:
@@ -493,6 +520,13 @@ def _pair_tint(colors: Mapping[str, str]) -> str:
     return f' style="background:color-mix(in srgb,{color.css} {PAIR_TINT_PERCENT}%,transparent)"'
 
 
+def _credit_switch(row: accounts.StatusRow) -> str:
+    label = html.escape(row.label, quote=True)
+    checked = "true" if row.use_credits else "false"
+    return (f'<button type="button" class="credit-switch" role="switch" aria-checked="{checked}" '
+            f'aria-label="Credit use for {label}" data-credit-account="{label}"></button>')
+
+
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str]) -> str:
@@ -548,8 +582,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right")
             + _cell(f"{rate:.1f}%" if rate is not None else no_rate, "right") + _cell(empty_text)
         )
-        account_end = (_cell(_spans(cells["resets"]), "right") + _cell(_spans(cells["credits"]), "right")
-                       + _cell(_spans(cells["enabled"])))
+        enabled = _credit_switch(row) if row.tool == "codex" else _spans(cells["enabled"])
+        account_end = _cell(_spans(cells["resets"]), "right") + _cell(_spans(cells["credits"]), "right") + _cell(enabled)
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
             visible_role = [span for span in spans if span["text"] != " ✓"] if spans[0]["text"] != "spare" else []
@@ -966,6 +1000,15 @@ tbody tr td{border-top:1px solid var(--line)}
 tbody tr:hover td{background:var(--hover)}
 .bold{font-weight:600}.success{color:var(--room)}.error{color:var(--error)}.warning{color:var(--warning)}
 .inactive{color:var(--ink-3)}
+.credit-switch{position:relative;width:30px;height:16px;padding:0;border:0;border-radius:999px;
+vertical-align:middle;background:var(--ink-3);cursor:pointer}
+.credit-switch::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
+background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transition:transform 120ms ease}
+.credit-switch[aria-checked=true]{background:var(--room)}
+.credit-switch[aria-checked=true]::before{transform:translateX(14px)}
+.credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.credit-switch:disabled{cursor:wait}
+@media(prefers-reduced-motion:reduce){.credit-switch::before{transition:none}}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
 .color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;
@@ -1180,10 +1223,12 @@ let selected=null;
 const menu=document.querySelector('[data-move-menu]'), menuItems=menu.querySelector('[data-move-items]');
 let menuRow=null, menuButton=null;
 const pendingMoves=new Set();
+const pendingCreditChanges=new Set();
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : menuRow ? 'An account move is being chosen.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
+ : pendingCreditChanges.size ? 'Credit use is being saved.'
  : quotaSaving ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
 const sortSelector='th[aria-sort]';
 const sortKey=header=>header.dataset.accountSort ?? header.dataset.modelSort ?? header.dataset.roleSort;
@@ -1271,6 +1316,9 @@ function keepStepFocus(){
  return ()=>[...view.querySelectorAll('details[data-token]')].find(node=>node.dataset.token===steps.dataset.token)
   ?.querySelectorAll('summary,.token-command')[index]?.focus({preventScroll:true});
 }
+function creditSwitches(label){
+ return [...view.querySelectorAll('[data-credit-account]')].filter(button=>button.dataset.creditAccount===label);
+}
 async function refresh(supersede=false,current=()=>true) {
   if (hold()) return;
   const request = ++newestRequest;
@@ -1281,6 +1329,7 @@ async function refresh(supersede=false,current=()=>true) {
   if (request !== newestRequest || !current() || hold()) return;
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
+  const creditAccount = document.activeElement?.dataset.creditAccount;
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus();
   keepOpenSteps(fresh);
   view.replaceWith(fresh);view = fresh;
@@ -1288,6 +1337,7 @@ async function refresh(supersede=false,current=()=>true) {
   scrollTo({top, behavior: 'instant'});
   hoveredCountCell=null;
   restoreFocus?.();
+  if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
@@ -1421,6 +1471,35 @@ async function saveMove(form){
   if(!hold()) void updates.refresh(true);
  }
 }
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-credit-account]') : null;
+ if(!button || button.disabled) return;
+ const {creditAccount}=button.dataset, previous=button.getAttribute('aria-checked');
+ const on=previous!=='true', switches=creditSwitches(creditAccount);
+ const focused=switches.includes(document.activeElement) ? document.activeElement : null;
+ pendingCreditChanges.add(creditAccount);
+ for(const item of switches){item.setAttribute('aria-checked',String(on));item.disabled=true;}
+ showActionFailure(message);
+ updates.abandon();
+ let saved=false;
+ try{
+  const response=await fetch(location.pathname,{method:'POST',
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
+  const result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'Credit use could not be saved.');
+  saved=true;
+ }catch(error){
+  for(const item of switches) item.setAttribute('aria-checked',previous);
+  showActionFailure(message,creditAccount+': '+(error.message || 'Credit use could not be saved.'));
+ }finally{
+  pendingCreditChanges.delete(creditAccount);
+  for(const item of switches) item.disabled=false;
+  if(focused && document.activeElement===document.body) focused.focus({preventScroll:true});
+  updates.changed();
+  if(saved && !hold()) void updates.refresh(true);
+ }
+});
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
  if(!button) return;
