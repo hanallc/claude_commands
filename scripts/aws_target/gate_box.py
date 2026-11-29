@@ -330,10 +330,14 @@ try:
         cpu_started = busy_cpu_seconds()
         result['gate_started_at'] = time.time()
         if links.get('production'):
+            # The gate stops before the box life ends, so a hung module gives a red result that names it.
+            # The margin comes from the tested checkout, so the controller of an older main sends no new link.
+            from scripts.lib import conf
+            margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
+            life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
+            history_s = float(links.get('gate_time_limit_s', 0))
             gate = gate_runner.run_suites(repo, full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
-                                        time_limit=(gate_runner.gate_record.GateTimeLimit(float(links['gate_time_limit_s']))
-                                                    if float(links.get('gate_time_limit_s', 0)) > 0 else
-                                                    gate_runner.gate_record.NoGateTimeLimit('no passing history on the controller')),
+                                        time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
