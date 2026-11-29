@@ -9,19 +9,25 @@ from select import select
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
+import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from multiprocessing.context import ForkContext
 from multiprocessing.process import BaseProcess
 from tempfile import TemporaryFile
 from types import TracebackType
-from typing import TextIO, override
+from typing import TextIO, cast, override
 
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+# The test runner changes the warning filters only when it runs the tests, after this import.
+STARTUP_WARNING_FILTERS = tuple(warnings.filters)
 
 
 def _run(action: Callable[[], int], stdout: TextIO, stderr: TextIO, close_fds: tuple[int, ...]) -> None:
@@ -161,7 +167,8 @@ class ForkChildren(AbstractContextManager["ForkChildren"]):
 
 def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment: Mapping[str, str], folder: Path, *,
                 timeout: float, combined_output: bool = False,
-                prepare: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str]:
+                prepare: Callable[[], None] | None = None,
+                fork_guard: AbstractContextManager[object] | None = None) -> subprocess.CompletedProcess[str]:
     """Run a command main in a forked child in place of a new interpreter.
 
     The child has its own pid, only the standard streams, the default signal handlers of a new
@@ -169,12 +176,16 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
     separate process; the child does not import the modules again. With combined_output,
     stderr goes to the stdout pipe, as with `stderr=subprocess.STDOUT`. At the deadline the
     child gets SIGKILL and the call raises subprocess.TimeoutExpired, as `subprocess.run` does.
+    The child reads its temp folder from its own environment and has the startup warning filters.
+    Before it exits, it waits for its own threads that are not daemon threads, as an interpreter does.
+    The parent holds fork_guard only for the fork, so a fixture thread can stop at a point with no lock.
     """
     output_read, output_write = os.pipe()
     errors_read, errors_write = os.pipe()
     _ = sys.stdout.flush()
     _ = sys.stderr.flush()
-    pid = os.fork()
+    with fork_guard if fork_guard is not None else nullcontext():
+        pid = os.fork()
     if pid == 0:
         code: int | None = 1
         try:
@@ -191,6 +202,10 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
             sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
             os.environ.clear()
             os.environ.update(environment)
+            tempfile.tempdir = None
+            warnings.resetwarnings()
+            # The filters are a list at run time; the type stubs give a Sequence.
+            cast(list[object], warnings.filters).extend(STARTUP_WARNING_FILTERS)
             os.chdir(folder)
             sys.argv = list(argv)
             if prepare is not None:
@@ -204,6 +219,9 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
         except BaseException:
             traceback.print_exc()
         finally:
+            for thread in threading.enumerate():
+                if thread is not threading.current_thread() and not thread.daemon:
+                    thread.join()
             with suppress(OSError, ValueError):
                 _ = sys.stdout.flush()
                 _ = sys.stderr.flush()
