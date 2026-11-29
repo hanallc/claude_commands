@@ -26,9 +26,10 @@ import subprocess
 import sys
 import textwrap
 import tempfile
+import threading
 import time
 import unittest
-from typing import ClassVar, Literal, cast, override
+from typing import IO, ClassVar, Literal, cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -6455,8 +6456,50 @@ class PageTextTests(unittest.TestCase):
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
 
 
+def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
+    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab."""
+    names = ("google-chrome-stable", "google-chrome", "chromium")
+    executable = os.environ.get("CHROME") or next((found for name in names if (found := shutil.which(name))), "")
+    if not executable:
+        raise AssertionError("No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.")
+    # Chrome needs a short path for its Unix sockets.
+    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-", dir="/tmp")))
+    temporary = profile / "tmp"
+    temporary.mkdir()
+    chrome = subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                               "--no-first-run", "--disable-extensions", "--disable-background-networking",
+                               "--remote-debugging-port=0", f"--user-data-dir={profile / 'profile'}", "about:blank"],
+                              env={**os.environ, "TMPDIR": str(temporary)}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    errors: IO[str] | None = chrome.stderr
+    assert errors is not None
+    case.addClassCleanup(errors.close)
+    output: list[str] = []
+    for line in errors:
+        output.append(line)
+        if match := re.search(r"DevTools listening on (ws://\S+)", line):
+            break
+    else:
+        _ = chrome.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
+    # Read the rest of stderr until Chrome exits, so a full pipe never blocks Chrome.
+    drain = threading.Thread(target=errors.read, daemon=True)
+    drain.start()
+    case.addClassCleanup(drain.join, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+    case.addClassCleanup(chrome.wait, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+    case.addClassCleanup(chrome.terminate)
+    return match[1]
+
+
 class BuildsPageProofTests(unittest.TestCase):
     kill_cell_results: ClassVar[dict[str, str] | None] = None
+    chrome_debugger: ClassVar[str] = ""
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.chrome_debugger = shared_chrome_debugger(cls)
 
     def test_only_a_nightly_lease_selects_all_page_proof_views(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -6481,7 +6524,8 @@ class BuildsPageProofTests(unittest.TestCase):
             command.append(mode)
         if kill_cell:
             command.append(kill_cell)
-        environment = {**os.environ, "PYTHON": sys.executable, "PAGE_PROOF_FIXTURE": str(page_proof_fixture())}
+        environment = {**os.environ, "PYTHON": sys.executable, "PAGE_PROOF_FIXTURE": str(page_proof_fixture()),
+                       "CHROME_DEBUGGER": self.chrome_debugger}
         for setting in ("MEMORY_PAGE_SHOT", "SWAP_BEFORE_PAGE", "STEADY_BASELINE"):
             _ = environment.pop(setting, None)
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
