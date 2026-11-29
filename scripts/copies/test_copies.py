@@ -511,9 +511,17 @@ source_check_seconds=1
         _ = self.git(self.source, "switch", "-q", "main")
         return commit
 
-    def python_run(self, program: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-c", program, *arguments],
-                              capture_output=True, text=True, timeout=10)
+    def forked(self, action: Callable[[], int]) -> subprocess.CompletedProcess[str]:
+        """Run the action in a forked child, in place of a new Python with its imports."""
+        with ForkChildren() as children:
+            return children.start(action).result(TEST_HANG_GUARD_SECS)
+
+    def forked_copies(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        def run_cli() -> int:
+            sys.argv = [str(Path(copies.__file__).resolve()), *arguments]
+            return copies.main(list(arguments))
+
+        return self.forked(run_cli)
 
     def fresh_base(self) -> str:
         _ = self.git(self.source, "rm", "Cargo.toml")
@@ -818,11 +826,14 @@ source_check_seconds=1
                     if holder in ("registration exited", "protected checkout", "wrong clone path", "malformed start",
                                   "invalid repository", "another host", "same owner replacement"):
                         # The registrar runs separately from the folder lease holder.
-                        registration = subprocess.run([
-                            sys.executable, str(Path(copies.__file__).resolve()), "register-remote",
-                            "--host", "localhost", "--path", str(tree), "--owner", owner,
-                            "--repository", "origin", "--session", "fixture",
-                        ], text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                        register = ("register-remote", "--host", "localhost", "--path", str(tree), "--owner", owner,
+                                    "--repository", "origin", "--session", "fixture")
+                        if holder == "registration exited":
+                            # This holder starts the real command line; the others fork the same CLI.
+                            registration = subprocess.run([sys.executable, str(Path(copies.__file__).resolve()),
+                                *register], text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                        else:
+                            registration = self.forked_copies(*register)
                         self.assertEqual(registration.returncode, 0, registration.stderr)
                     if holder in ("reused", "unreadable", "malformed start", "unusual start"):
                         fields = copies.clone_lease_fields(tree)
@@ -3529,21 +3540,25 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(list((self.base / 'workspaces').glob('**/.scratch.json')), [])
 
     def test_interrupted_first_record_publication_preserves_the_unregistered_folder(self) -> None:
-        program = dedent("""
-        import os, sys
-        from pathlib import Path
-        from scripts.copies import copies
-        from scripts.lib import build_folders
-        replace = build_folders.os.replace
-        def interrupt(source, destination, **options):
-            if str(destination).endswith('.lease.json'):
-                os._exit(19)
-            return replace(source, destination, **options)
-        build_folders.os.replace = interrupt
-        with copies.standing(copies.caller_owner(), Path(sys.argv[1]), copies.CommittedSource('HEAD')):
-            pass
-        """)
-        interrupted = self.python_run(program, str(self.source))
+        source = self.source
+
+        def interrupted_standing() -> int:
+            # This runs in the forked child only, so the replaced os.replace never reaches the test process.
+            replace = os.replace
+
+            def interrupt(path: str | os.PathLike[str], destination: str | os.PathLike[str], *,
+                          src_dir_fd: int | None = None, dst_dir_fd: int | None = None) -> None:
+                if str(destination).endswith(".lease.json"):
+                    os._exit(19)
+                replace(path, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+            # build_folders calls os.replace, as the old child program replaced it.
+            os.replace = interrupt
+            with copies.standing(copies.caller_owner(), source, copies.CommittedSource("HEAD")):
+                pass
+            return 0
+
+        interrupted = self.forked(interrupted_standing)
         self.assertEqual(interrupted.returncode, 19, interrupted.stderr)
         tree = self.gates / '1'
         self.assertFalse(tree.with_name(tree.name + '.lease.json').exists())
@@ -3774,8 +3789,7 @@ with patch.object(subprocess, 'run', pause_clone):
         _ = self.git(self.source, "remote", "set-url", "origin", relative)
         _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.published)
 
-        result = self.python_run(
-            "import sys; from scripts.copies import copies; sys.exit(copies.main(sys.argv[1:]))",
+        result = self.forked_copies(
             "run", "--repo", str(self.source), "--commit", "HEAD",
             "--merge", "origin/main", "--", "sh", "-c", "git rev-parse HEAD^2; cat incoming.txt")
 
