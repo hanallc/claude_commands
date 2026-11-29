@@ -3310,7 +3310,8 @@ def _staff_recipient_match(
                 paths[candidate.id] = path
 
     match_names(membership.rows)
-    if allow_unit_form and not matches:
+    # Each unit form ends in "-unit"; other references skip the costly copies import.
+    if allow_unit_form and not matches and normalized.endswith("-unit"):
         from scripts.copies import copies
 
         for candidate in membership.find(kind="unit"):
