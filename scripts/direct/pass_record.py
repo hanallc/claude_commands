@@ -126,7 +126,10 @@ def _worktree_branch(worktree: Path) -> str:
                             capture_output=True, text=True, check=False)
     name = branch.stdout.strip()
     succeeded = branch.returncode == 0
-    if inputs is not None and not succeeded and any(error in branch.stderr for error in _NO_REPOSITORY_ERRORS):
+    # Keep the answer only when no .git or HEAD is on the path: a repository that git
+    # reads while another process makes it is not cached as outside.
+    if (inputs is not None and not any(inputs[0]) and not succeeded
+            and any(error in branch.stderr for error in _NO_REPOSITORY_ERRORS)):
         _NO_REPOSITORY[worktree] = NoRepositoryAt(inputs, name)
     if succeeded and not name:
         commit = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--short", "HEAD"],
