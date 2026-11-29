@@ -4221,8 +4221,10 @@ class AdmissionServer:
                     and isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)):
                 confirmed = records.ConfirmedGuestRun(target=assignment.destination.target, attempt=assignment.attempt)
             local = request.local
+            # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
+            scaler = assignment.destination.provider == "scaler"
             counter = (progress.read_counter(Path(local.sidecar))
-                       if guest and consumed and isinstance(local, wire.LocalAdmissionContext) and local.sidecar
+                       if (guest or scaler) and consumed and isinstance(local, wire.LocalAdmissionContext) and local.sidecar
                        else progress.NoCounter())
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
