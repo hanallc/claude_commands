@@ -78,6 +78,7 @@ from scripts.review_links import (
 from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
 from scripts.lib.process_group import run_process_group
 from scripts.feature_log import feature_log
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import usage_store
@@ -145,6 +146,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
 
 def setUpModule() -> None:
     unittest.enterModuleContext(accepting_console_text())
+    _ = unittest.enterModuleContext(fsync_skipped())
     configuration = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, write_server_config(configuration))))
 
