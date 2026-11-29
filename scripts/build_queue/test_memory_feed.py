@@ -6,6 +6,7 @@ from scripts.build_queue import admission_records, admission_service, execution_
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
+import functools
 import json
 import io
 from html import unescape
@@ -27,7 +28,7 @@ import textwrap
 import tempfile
 import time
 import unittest
-from typing import Literal, cast, override
+from typing import ClassVar, Literal, cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -86,6 +87,12 @@ def needs_all_page_proof_views(repo: Path) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(lease, dict) and cast(dict[str, object], lease).get("work") == "test-nightly"
+
+
+@functools.cache
+def node_executable() -> str:
+    """Find node once for the module. Each glob of /nix/store costs about 15 ms of CPU."""
+    return shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
 
 
 class FeedStopped(Exception):
@@ -1297,7 +1304,7 @@ const shownReading = () => ({leftoverReadings: new Map()});
 renderLeftovers({leftovers: []});
 process.stdout.write($("leftover-rows").innerHTML);
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         result = subprocess.run([executable, "-e", javascript], text=True, capture_output=True,
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1423,7 +1430,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                          ("phases", "mac-linux", "running"))
 
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
             publish_candidate,
         )
@@ -1590,6 +1597,38 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Named targets  claude-aws only", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
 
+    def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
+        from scripts.build_queue import remote_use
+
+        base = captured_reading()
+        now = base.explanation.now
+        candidates = (placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("claude_commands")), placement.AllowedHost()),)
+        step = GatePlacementStep("gate-session", "fixture gate", "test-affected", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
+            placement_candidates=candidates)
+        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2"),
+                            (16, 3.0, 4242, "eu-south-2")),
+                           (remote_use.RemoteUse(remote_use.UnknownVcpus(), remote_use.UnknownUse(),
+                                                 remote_use.PidNotReported(), now), (None, None, None, None)),
+                           (remote_use.NOT_READ, (None, None, None, None))):
+            with self.subTest(use=use):
+                running = (replace(step, remote_use=use),)
+                explained = (admission_records.ExplainedRunningStep(running[0], admission_records.AdmissionTimeNotRecorded(),
+                    0, 0, 0, owner="scaler-run"),)
+                reading = replace(base, view=replace(base.view, running=running),
+                                  explanation=replace(base.explanation, running=explained))
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                      mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+                      mock.patch.object(memory_feed, "mac_build_units", return_value={})):
+                    page = memory_feed.reading()
+                (row,) = (row for row in page["walk"] if row.get("scaler_run"))
+                vcpus, used, pid = row.get("vcpus"), row.get("used"), row.get("pid")
+                self.assertEqual((vcpus if isinstance(vcpus, int) else None, used if isinstance(used, float) else None,
+                                  pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
+
     def test_guest_gate_is_starting_just_before_the_start_report_limit(self) -> None:
         page = self.guest_gate_page(unconfirmed_age=FIXTURE_GUEST_START_LIMIT - 0.001)
         pending = next(row for row in page["walk"] if row["pid"] == 8201)
@@ -1631,7 +1670,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertNotIn("guest-attempt", text)
 
         from scripts.build_queue import mac_run
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, adopt_assignment, assignment_for, consume_permission,
             mac_linux_and_natedev_request, publish_candidate,
         )
@@ -1767,7 +1806,7 @@ process.stdout.write(JSON.stringify({
   tools:[tipText('tools',data)],
   table:$("walk").innerHTML}));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         result = subprocess.run([executable, "-e", javascript], input=json.dumps(payload), text=True,
             capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2700,7 +2739,7 @@ process.stdout.write(JSON.stringify({
 
     def test_restart_replaces_the_served_page_with_configured_timing(self) -> None:
         self.output.mkdir()
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         for seconds, stale in ((0.125, 15), (60.0, 300)):
             with self.subTest(seconds=seconds):
                 self.configure(seconds=seconds)
@@ -2736,7 +2775,7 @@ process.stdout.write(JSON.stringify({
                 assert_status_states(self, page, seconds, payload)
 
     def test_page_proof_removes_chrome_files_after_exit_and_a_killed_child(self) -> None:
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         chrome = self.root / "chrome"
         report = self.root / "chrome-report.json"
         _ = chrome.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r"""
@@ -2781,6 +2820,7 @@ process.stdout.write(JSON.stringify({
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
+                    "PAGE_PROOF_FIXTURE": str(page_proof_fixture()),
                     "CHROME": str(chrome), "CHROME_REPORT": str(report), "CHROME_END": ending}
                 result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
                     str(proof)], env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -2831,7 +2871,7 @@ process.stdout.write(JSON.stringify({
         assert options is not None
         source = Path(memory_feed.__file__).with_name("memory_live.html").read_text(encoding="utf-8")
         loader = source[source.index("async function tick("):source.index("let reportVersion =")]
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         payload = (self.output / "memory.json").read_text()
         script = test_page_frame.PageStatusTests.environment(unescape(options[1])) + page_frame.REFRESH_SCRIPT + loader + f"""
 const data = {payload};
@@ -4110,7 +4150,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(row.get("because"), reason.removeprefix("it ") if reason else "direct cargo command")
 
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
-        from scripts.build_queue.test_placement import PlacementFixture, local_candidate, placement_request, publish_candidate
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
@@ -4188,7 +4228,7 @@ const refresh = createPageRefresh(tick);
                 return memory_feed.reading()
 
     def mac_verify_call_page(self) -> memory_feed.MemoryPage:
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, placement_request, publish_candidate,
         )
 
@@ -6412,7 +6452,12 @@ class PageTextTests(unittest.TestCase):
                 self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
+KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
+
+
 class BuildsPageProofTests(unittest.TestCase):
+    kill_cell_results: ClassVar[dict[str, str] | None] = None
+
     def test_only_a_nightly_lease_selects_all_page_proof_views(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory) / "checkout"
@@ -6427,7 +6472,7 @@ class BuildsPageProofTests(unittest.TestCase):
     def run_page_proof(self, *, gate: bool, mode: str | None = None,
                        kill_cell: str = "") -> tuple[Path, dict[str, object]]:
         source = Path(__file__).resolve()
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         proof = source.with_name("memory_page_proof.mjs")
         # Chrome needs a short path for its Unix sockets.
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-", dir="/tmp")))
@@ -6436,7 +6481,7 @@ class BuildsPageProofTests(unittest.TestCase):
             command.append(mode)
         if kill_cell:
             command.append(kill_cell)
-        environment = {**os.environ, "PYTHON": sys.executable}
+        environment = {**os.environ, "PYTHON": sys.executable, "PAGE_PROOF_FIXTURE": str(page_proof_fixture())}
         for setting in ("MEMORY_PAGE_SHOT", "SWAP_BEFORE_PAGE", "STEADY_BASELINE"):
             _ = environment.pop(setting, None)
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
@@ -6474,8 +6519,13 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(list(directory.glob("*.png")), [])
 
     def check_kill_cell(self, cell: str) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--kill-cell", kill_cell=cell)
-        self.assertEqual(verdict.get("cell"), cell)
+        # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.
+        results = BuildsPageProofTests.kill_cell_results
+        if results is None:
+            _, verdict = self.run_page_proof(gate=True, mode="--kill-cell", kill_cell=",".join(KILL_CELLS))
+            results = cast(dict[str, str], verdict.get("cells"))
+            BuildsPageProofTests.kill_cell_results = results
+        self.assertEqual(results.get(cell), "pass", results.get(cell))
 
     def test_failed_kill_read_without_submission_shows_unavailable(self) -> None:
         self.check_kill_cell("A1")
@@ -6561,6 +6611,27 @@ def write_user_slices(user: Path, *, agents: bool = True, guarantee: str = "2147
         _ = (agents_slice / "memory.current").write_text(f"{6 * gib}\n")
         _ = (agents_slice / "memory.stat").write_text(f"anon {5 * gib}\nshmem 0\ninactive_file {gib}\n")
         _ = (agents_slice / "memory.swap.current").write_text(f"{4 * gib}\n")
+
+
+_page_proof_fixture: list[Path] = []
+
+
+def page_proof_fixture() -> Path:
+    """Build the browser proof fixture once for this module; each proof run copies it."""
+    if not _page_proof_fixture:
+        folder = Path(tempfile.mkdtemp(prefix="builds-page-fixture-"))
+        unittest.addModuleCleanup(shutil.rmtree, folder, ignore_errors=True)
+        write_private_build_roots(folder / "build_folders.conf", folder, FIXTURE_MACHINE)
+        builder = ("import sys; from pathlib import Path; "
+                   "from scripts.build_queue.test_memory_hover import write_page_proof_fixture; "
+                   "write_page_proof_fixture(Path(sys.argv[1]))")
+        result = subprocess.run([sys.executable, "-c", builder, str(folder)], cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "CONF_DIR": str(folder), "HERDR_BIN": "/nonexistent/herdr"},
+            capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        if result.returncode:
+            raise AssertionError("The browser proof fixture failed:\n" + result.stdout + result.stderr)
+        _page_proof_fixture.append(folder)
+    return _page_proof_fixture[0]
 
 
 def write_browser_fixture(folder: Path) -> None:

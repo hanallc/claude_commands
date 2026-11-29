@@ -345,6 +345,9 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
+   fitWaitNotes sets the room. */
+.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -387,6 +390,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-title > :last-child { flex: none; white-space: pre; }
 .wrow.room::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
+/* A row that keeps the place of a failed run is dim. */
+.wrow.held, .walk-table tr.held { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
 .walk-table thead tr, .walk-table tbody tr.queue-head { height: 30px; }
@@ -2071,7 +2076,9 @@ function stepTooltip(key, data) {
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
-  const runningLocation = [machineField('Runs on', machine), ...folderFields];
+  // A run on an AWS machine names its region below Runs on.
+  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
   const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
@@ -4221,9 +4228,28 @@ function cutCapLine() {
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
+// A waiting row's note runs past the label column into free row space. It stops before the first mark on its
+// memory track at the same height, and before the step table. With less room, it ends in an ellipsis as before.
+function fitWaitNotes() {
+  const walk = $("walk");
+  const table = walk.querySelector(".walk-table");
+  const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
+  for (const note of walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")) {
+    note.style.removeProperty("--note-room");
+    const line = note.getBoundingClientRect();
+    const labelRight = note.closest(".row-label").getBoundingClientRect().right;
+    const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
+      .map(mark => mark.getBoundingClientRect())
+      .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
+    const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;
+    note.style.setProperty("--note-room", `${Math.floor(Math.max(labelRight, end) - line.left)}px`);
+  }
+}
+
 function fitLabels() {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
+  fitWaitNotes();
   cutCapLine();
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.

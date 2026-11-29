@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -257,14 +258,63 @@ subprocess.run = fail_log_put
         for name in ('guest.py', 'request.json'):
             with self.subTest(download=name):
                 self.assertIn(f'-o "$box_dir/{name}"', script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertLess(session.index("gate_curl 'GET guest'"), session.index('exec python3'))
         check = session.index('if ! bwrap --ro-bind / / true; then')
         self.assertLess(session.index('stage=tools ready'), check)
         self.assertLess(session.index('runuser -u gate-trial'), check)
-        self.assertLess(session.index('export PATH="$tool_path:$PATH"'), check)
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'), check)
+        # The fixtures expect the natedev layout: /build and /session exist, and tools run from the system profile.
+        self.assertLess(session.index('install -d -m 1775 -o root -g users /build'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('install -d -m 755 -o gate-trial -g users /session'), session.index('runuser -u gate-trial'))
+        profile = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+        self.assertLess(profile, session.index('ln -sf "$tool" "$box_dir/tool-profile/"'))
+        self.assertLess(session.index('ln -sf "$tool" "$box_dir/tool-profile/"'),
+                        session.index('mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin'))
         self.assertLess(check, session.index('stage=bwrap ready'))
         self.assertLess(session.index('stage=bwrap ready'), session.index('exec python3'))
+        # The box has no fonts: fontconfig reads the font folders of the pinned packages.
+        self.assertIn('shell "$@" --command bash -ec', script)
+        self.assertTrue(script.rstrip().endswith('gate-tools "$@"'), script[-200:])
+        self.assertLess(session.index('path-info "$@"'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'),
+                        session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'))
+        self.assertLess(session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'), check)
+
+    def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = Path('/nix/store')
+            if not store.is_dir():
+                self.skipTest('requires a Nix store')
+            # The loop reads only /nix/store folders, so the fixture uses two real store bin folders.
+            folders = tuple(dict.fromkeys(Path(os.path.realpath(found)).parent for name in ('sh', 'python3', 'git')
+                                          if (found := shutil.which(name)) and found.startswith('/')))
+            folders = tuple(folder for folder in folders if folder.is_relative_to(store))
+            if len(folders) < 2:
+                self.skipTest('requires two tool folders in the Nix store')
+            script = gate_box.user_data({'production': 'true', 'expires': '1800000000', 'step': 'size',
+                                         'guest': 'https://fixture.invalid/guest.py',
+                                         'result': 'https://fixture.invalid/result.json',
+                                         'log': 'https://fixture.invalid/gate.log'}, 'f' * 40, 20, 5, 1800)
+            session = trial_tests.boot_session(script)
+            start = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+            loop = session[session.index('\n', start) + 1:session.index('ln -sf "$(command -v python3)"')]
+            profile = root / 'tool-profile'
+            profile.mkdir()
+            (profile / 'stale').symlink_to('/nonexistent')
+            # The loop needs ln from a folder outside the store, as on the box.
+            system = os.path.dirname(shutil.which('ln') or '/bin/ln')
+            result = subprocess.run(['sh', '-ec', loop], env={'PATH': ':'.join(map(str, folders)) + ':' + system,
+                                    'box_dir': str(root)}, text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+                                    check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = {tool.name: tool for tool in folders[0].iterdir() if os.access(tool, os.X_OK) and not tool.is_dir()}
+            self.assertTrue(first)
+            for name, tool in first.items():
+                with self.subTest(tool=name):
+                    self.assertEqual(os.readlink(profile / name), str(tool))
+            self.assertEqual(os.readlink(profile / 'stale'), '/nonexistent')
 
     def test_full_gate_downloads_program_and_request_without_inlining_modules(self) -> None:
         modules = [f'scripts/fixture/test_module_{index:04d}.py' for index in range(740)]
@@ -280,7 +330,7 @@ subprocess.run = fail_log_put
         self.assertNotIn('test_module_', script)
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         downloads = session[:session.index('ln -sf')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -396,7 +446,7 @@ subprocess.run = fail_log_put
         links = {**dict.fromkeys(('guest', 'request', 'log', 'result', 'boot_error'), signed), 'step': 'size'}
         script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertTrue(script.startswith('#!/bin/sh\nset +x +v\n'))
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertTrue(session.startswith('set +x +v\n'))
         self.assertFalse(TRANSFER_MARKER in session)
         curls = [line for line in script.splitlines() if 'gate_curl ' in line]
@@ -519,8 +569,8 @@ def run_guest(root, links, result):
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
                     'mode': request_mode,
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
-                stub = '#!' + sys.executable + '\n' + r'''import json, os, pathlib, shutil, signal, subprocess, sys
-from urllib.parse import urlsplit
+                # Isolated mode, no site import and late imports keep each stub start small.
+                stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 def event(value):
@@ -530,18 +580,27 @@ def fail(stage, url=''):
     if os.environ['FAIL_STAGE'] == stage and not marker.exists():
         marker.touch()
         if url:
+            from urllib.parse import urlsplit
             parsed = urlsplit(url)
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
         sys.exit(7)
+if name == 'nix' and 'path-info' in args:
+    assert args[args.index('path-info') + 1:], args
+    (root / 'font-package' / 'share' / 'fonts').mkdir(parents=True, exist_ok=True)
+    print(root / 'font-package')
+    print(root / 'tool-package')
+    sys.exit(0)
 event(name)
 if name == 'nix':
+    import subprocess
     command = args[args.index('--command') + 1:]
     event('tools shell')
     if os.environ['FAIL_STAGE'] == 'nix': sys.exit(7)
     fail('tools shell')
     sys.exit(subprocess.call(command))
 elif name == 'curl':
+    import json, shutil, signal
     config = pathlib.Path(args[args.index('--config') + 1])
     assert config.stat().st_mode & 0o077 == 0
     url = json.loads(config.read_text().partition('= ')[2])
@@ -594,6 +653,7 @@ elif name == 'curl':
             output.write(json.dumps({'destination': destination, 'body': body, 'retries': retries}) + '\n')
     print('200', end='')
 elif name == 'runuser':
+    import subprocess
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
     sys.exit(subprocess.call(command))
@@ -612,6 +672,7 @@ elif name == 'useradd':
 elif name == 'git' and args[0] == 'clone':
     fail('source ready')
     print('Cloning the fixture repository.')
+    import shutil
     shutil.copytree(root / 'repo', args[-1])
 elif name == 'git' and 'fetch' in args:
     event('fetch ' + args[-1])
@@ -624,16 +685,21 @@ elif name == 'loginctl':
 elif name == 'shutdown':
     assert args == ['-h', 'now'], args
     event('shutdown -h now')
-elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git'):
+elif name == 'git':
     pass
 else:
     print('fixture-version')
 '''
-                for name in ('nix', 'runuser', 'systemd-run', 'loginctl', 'useradd', 'mount', 'curl', 'ps',
-                             'id', 'git', 'chown', 'ln', 'cp', 'shutdown', 'cargo', 'rustc', 'rustdoc', 'rustup',
-                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
+                for name in ('nix', 'runuser', 'loginctl', 'useradd', 'curl', 'ps', 'id', 'git', 'shutdown', 'cargo',
+                             'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
                     command = tools / name
                     _ = command.write_text(stub)
+                    command.chmod(0o700)
+                # The boot links each tool of each Nix store folder on PATH. On the AWS box PATH holds hundreds,
+                # and a Python stub for each call took about 25 s for each boot. These stubs only note the call.
+                for name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'):
+                    command = tools / name
+                    _ = command.write_text(f'#!/bin/sh\nprintf "%s\\n" {name} >> "$FIXTURE/trace"\n')
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
@@ -653,6 +719,10 @@ else:
                 signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
                 script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
+                # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
+                profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+                self.assertIn(profile_path, script)
+                script = script.replace(profile_path, f'export PATH="{tools}:$tool_path:$PATH"')
                 if failure == 'boot error record':
                     script = script.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     script = script.replace('"$message" "$status" > "$file"',
@@ -664,10 +734,13 @@ else:
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
                 _ = environment.pop('PYTHONPATH', None)
+                # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
+                coreutils = Path(os.path.realpath(shutil.which('ls') or '/')).parent
+                store_tools = [coreutils] if coreutils.is_relative_to('/nix/store') else []
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
-                    'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+                    'PATH': os.pathsep.join([str(tools), os.environ['PATH'], *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
                 uploaded = (root / 'uploads').read_text()
                 for output in (log, reply.stdout, reply.stderr, uploaded):
@@ -677,6 +750,13 @@ else:
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                if failure == '' and not candidate_change:
+                    linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
+                    self.assertGreaterEqual(trace.count('ln'), len(linked))
+                    fonts = (box / 'fonts.conf').read_text()
+                    self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
+                    self.assertNotIn('tool-package', fonts)
+                    self.assertIn('<include ignore_missing="yes">/etc/fonts/fonts.conf</include>', fonts)
                 if failure == 'boot error write':
                     self.assertIn('boot-error.json:', log)
                     self.assertIn('shutdown -h now', trace)
@@ -926,6 +1006,17 @@ else:
                     _ = gate_box.decode_run(row)
         with self.assertRaises(KeyError):
             _ = gate_box.decode_run({})
+
+    def test_log_push_line_gives_the_memory_use_and_the_guest_notes_the_gate_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / 'meminfo'
+            _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
+            used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+        self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
+        loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
+        self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
 
 class GateResourcesTests(unittest.TestCase):

@@ -8,8 +8,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -27,18 +28,21 @@ def skip_fsync(_descriptor: int) -> None:
     """Fixture files are removed after the test, so they need no disk durability."""
 
 
-def own_processes(root: int | None = None) -> list[Path]:
-    """List the test process (this one by default) and its descendants: the only supervisors a fixture starts."""
-    pending, found = [os.getpid() if root is None else root], list[Path]()
+def own_processes(folder: Path, root: int | None = None) -> Path:
+    """Link the test process (this one by default) and its descendants into folder, as a process table.
+
+    A fixture starts no supervisor outside these processes.
+    """
+    for link in folder.iterdir():
+        link.unlink()
+    pending = [os.getpid() if root is None else root]
     while pending:
-        process = Path(f"/proc/{pending.pop()}")
-        found.append(process)
-        for children in process.glob("task/*/children"):
-            try:
-                pending.extend(int(pid) for pid in children.read_text().split())
-            except OSError:
-                continue
-    return found
+        pid = pending.pop()
+        (folder / str(pid)).symlink_to(detached_run_process.PROC_DIR / str(pid), target_is_directory=True)
+        for children in (detached_run_process.PROC_DIR / str(pid) / "task").glob("*/children"):
+            with suppress(OSError):
+                pending.extend(int(child) for child in children.read_text().split())
+    return folder
 
 
 def run_compaction_helper_fixture() -> int:
@@ -109,9 +113,10 @@ def run_compaction_helper_fixture() -> int:
         return send.Result("sent", "private director")
 
     test_process = os.getppid()
-    with (ExitStack() as faults, patch.object(worker_panes, "observe_worker", new=observe),
+    processes = tempfile.TemporaryDirectory(prefix="own-processes-")
+    with (processes, ExitStack() as faults, patch.object(worker_panes, "observe_worker", new=observe),
           patch.object(detached_run_process, "supervisor_records",
-                       new=lambda: SUPERVISOR_RECORDS(own_processes(test_process))),
+                       new=lambda: SUPERVISOR_RECORDS(own_processes(Path(processes.name), test_process))),
           patch.object(os, "fsync", new=skip_fsync),
           patch.object(worker_panes, "close", new=close_pane),
           patch.object(herdr, "check_target", new=check_target),

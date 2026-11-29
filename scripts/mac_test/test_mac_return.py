@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire, execution_identity, placement
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.build_queue.test_placement import local_candidate, placement_request
+from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
 from scripts.mac_test.offload_test_support import OffloadCommandFixture, RemoteClaimRecord

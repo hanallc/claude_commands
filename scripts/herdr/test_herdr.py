@@ -41,7 +41,7 @@ from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import operation_deadline, session_folder
+from scripts.lib import installed_tools, operation_deadline, session_folder
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, fake_unit_host
@@ -5836,11 +5836,21 @@ class HerdrTests(unittest.TestCase):
 
     def test_binary_missing_and_override(self) -> None:
         self.assertEqual(herdr.herdr_binary(), str(self.fake))
-        with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None):
+        absent = self.root / "no-profile" / "herdr"
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None),
+              patch.object(installed_tools, "profile_tool_paths", return_value=(absent,))):
             with self.assertRaisesRegex(herdr_types.HerdrMissing, "herdr is not installed"):
                 _ = herdr.herdr_binary()
         with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value="/fixture/herdr"):
             self.assertEqual(herdr.herdr_binary(), "/fixture/herdr")
+        # A system unit PATH has no profile folder; the profile place still finds herdr.
+        profile = self.root / "profile" / "herdr"
+        profile.parent.mkdir()
+        _ = profile.write_text("#!/bin/sh\n")
+        profile.chmod(0o755)
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None),
+              patch.object(installed_tools, "profile_tool_paths", return_value=(absent, profile))):
+            self.assertEqual(herdr.herdr_binary(), str(profile))
 
     def test_argv_and_refusal_preserve_code_and_message(self) -> None:
         self.assertEqual(self.herdr.argv("pane", "list"), [str(self.fake), "--session", "fixture", "pane", "list"])
@@ -8295,6 +8305,7 @@ class LayoutHerdr(herdr.Herdr):
         self.commands: list[tuple[str, ...]] = []
         self.focused_pane: str = ""
         self.focused_workspace: str = ""
+        self.processes: set[tuple[Path, int]] = set()
 
     @override
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
@@ -8358,7 +8369,11 @@ class LayoutHerdr(herdr.Herdr):
                 pane = next(tab for tab in self.tabs if tab["pane_id"] == arguments[-1])
                 if "session_id" in pane and "HERDR_PROC" in os.environ:
                     pid = 992000 + self.tabs.index(pane)
-                    fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                    # The facts of this pid never change, and each write rescans every fixture process.
+                    proc = Path(os.environ["HERDR_PROC"])
+                    if (proc, pid) not in self.processes or not (proc / str(pid) / "stat").exists():
+                        fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                        self.processes.add((proc, pid))
                     registry = sessions.sessions_dir() / f"{pid}.json"
                     registry.parent.mkdir(parents=True, exist_ok=True)
                     _ = registry.write_text(json.dumps({"pid": pid, "procStart": "1", "name": pane["label"],

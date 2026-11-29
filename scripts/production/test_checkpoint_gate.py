@@ -20,7 +20,7 @@ from scripts.build_queue import admission_client, admission_records, admission_w
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.queue_fixture import write_process
-from scripts.build_queue.test_placement import PlacementFixture
+from scripts.build_queue.placement_test_support import PlacementFixture
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process

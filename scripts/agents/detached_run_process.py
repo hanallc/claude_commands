@@ -1,11 +1,14 @@
 """Read process arguments and identify detached run supervisors."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 
 from scripts.lib import conf
+
+
+PROC_DIR = Path("/proc")
 
 
 @dataclass(frozen=True)
@@ -88,15 +91,15 @@ class ProcessTableUnavailable:
     """This machine has no /proc process table."""
 
 
-def supervisor_records(processes: Iterable[Path] | None = None) -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
+def supervisor_records(processes: Path = PROC_DIR) -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
     """Map each record that a live supervisor names to the supervisor process IDs.
 
-    `processes` limits the scan to those /proc entries; None reads the whole table.
+    A test passes a folder of links to its own processes, so the scan reads no other process.
     """
-    if not Path("/proc/self").exists():
+    if not (PROC_DIR / "self").exists():
         return ProcessTableUnavailable()
     found: dict[Path, set[int]] = {}
-    for process in Path("/proc").iterdir() if processes is None else processes:
+    for process in processes.iterdir():
         if not process.name.isdecimal():
             continue
         parts = _proc_args(process)

@@ -17,6 +17,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import subprocess
 import sys
+import tempfile
 import time
 from threading import Event, Timer, current_thread
 from types import SimpleNamespace
@@ -30,9 +31,8 @@ from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.agents import detached_run_process, detached_runs, restart_support, shutdown, stop_resume, worker_lifecycle
+from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
-from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts
@@ -136,8 +136,9 @@ def detached_fixture_processes() -> Generator[None]:
         absent = pid in (DETACHED_FIXTURE_DEAD_PID, DETACHED_FIXTURE_MAX_PID)
         return detached_run_process.ProcessAbsent() if absent else read(pid)
 
-    with (patch.object(detached_run_process, "process_args", side_effect=process_args),
-          patch.object(detached_run_process, "supervisor_records", new=lambda: SUPERVISOR_RECORDS(own_processes()))):
+    processes = tempfile.TemporaryDirectory(prefix="own-processes-")
+    with (processes, patch.object(detached_run_process, "process_args", side_effect=process_args),
+          patch.object(detached_run_process, "supervisor_records", new=lambda: SUPERVISOR_RECORDS(own_processes(Path(processes.name))))):
         yield
 
 
@@ -1466,6 +1467,10 @@ class WorkerCommandTests(unittest.TestCase):
 
 
     def test_restore_continues_an_active_pass_after_production_pause_and_resume(self) -> None:
+        # Only this test runs shutdown; its import costs about 0.8 s for each module that loads this file.
+        from scripts.agents import shutdown
+        from scripts.agents.test_support import write_machine_config
+
         self.agent.without_done = True
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]

@@ -48,6 +48,7 @@ from scripts.build_queue import ci_job_start
 from scripts.build_queue import placement
 from scripts.build_queue import step_estimator
 from scripts.build_queue import progress_profile as progress
+from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
 from scripts.build_queue import cloud_progress
 from scripts.build_queue import person_actions, queue_snapshot
@@ -173,6 +174,57 @@ def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.Te
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
     return placement.AllowedHost() if isinstance(result, placement.Available) else placement.TemporaryExclusion(result.reason)
+
+
+class ScalerReader(Protocol):
+    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
+
+    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
+
+    def close(self) -> None: ...
+
+
+class InProcessScalerReader:
+    """Read AWS availability and check AWS spending on the calling thread."""
+
+    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+        return scaler_availability(mode)
+
+    def spending(self, bindings: tuple[aws_ledger.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
+                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
+        """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
+        from scripts.build_queue.scaler_reading import aws_gate_spending
+
+        _ = wake
+
+        answer: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+        answer.set_result(aws_gate_spending(bindings, now))
+        return answer
+
+    def close(self) -> None:
+        pass
+
+
+@dataclass(frozen=True)
+class SpendingAnswer:
+    """One AWS spending check for the AWS grants that the service held when the check started."""
+    bindings: tuple[aws_ledger.GateDispatchBinding, ...]
+    started_at: float
+    eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
+
+
+@dataclass(frozen=True)
+class NoSpendingAnswer:
+    """No AWS spending check has started."""
+
+
+@dataclass(frozen=True)
+class ScalerReading:
+    """One AWS availability reading that every scaler key of the same target and gate mode shares."""
+    started_at: float
+    finished_at: float
+    eligibility: placement.AllowedHost | placement.TemporaryExclusion
 
 
 class GuestSettlementProvider(Protocol):
@@ -2206,7 +2258,7 @@ class ServiceStateWrites:
         if record.sidecar:
             sidecar = Path(record.sidecar)
             targets.extend((sidecar, progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                            Path(str(sidecar) + ".cloud.json")))
+                            remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json")))
         self.require(*targets)
 
 
@@ -2339,7 +2391,8 @@ class AdmissionServer:
                  capture_root: Path = CARGO_CAPTURE_ROOT,
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
-                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None) -> None:
+                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
+                 scaler_reader: ScalerReader | None = None) -> None:
         state_dir = state_dir.resolve()
         self.writes: ServiceStateWrites = ServiceStateWrites(state_dir)
         self.writes.require()
@@ -2381,6 +2434,7 @@ class AdmissionServer:
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
         self.local_hold_holders: dict[str, placement.ResourceHolder] = {}
+        self.provider_hold_holders: dict[str, dict[placement.PlacementDestination, placement.ResourceHolder]] = {}
         self.host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = (
             host_probe if host_probe is not None else self._read_host_evidence)
         self.host_readers: dict[placement.HostEvidenceKey, HostEvidenceReader] = {}
@@ -2391,6 +2445,11 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
+        self.scaler_readings: dict[tuple[str, SuiteMode], ScalerReading] = {}
+        self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
+        # The newest finished AWS spending check, and the check that runs.
+        self.aws_spending: SpendingAnswer | NoSpendingAnswer = NoSpendingAnswer()
+        self.aws_spending_check: SpendingAnswer | NoSpendingAnswer = NoSpendingAnswer()
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -2936,12 +2995,23 @@ class AdmissionServer:
                 and (place := self.places.get(_place_key(request.owner, request.since))) is not None
                 and place.episode == request.episode}
 
+    def _scaler_fallback_waits(self) -> set[str]:
+        # A run with a current scaler assignment shows in Running; its natedev fallback place is not shown.
+        return {place.move_id for request in self.placement_requests.values()
+                if (saved := self.assignments.get(self.current_assignments.get(request.episode, ""))) is not None
+                and saved.assignment.destination.provider == "scaler"
+                and isinstance(saved.state, placement.CurrentAssignment)
+                and (place := self.places.get(_place_key(request.owner, request.since))) is not None
+                and place.episode == request.episode and place.move_id}
+
     def _published_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]], hidden: set[str]
                                ) -> list[tuple[Path, records.RankedWaiter]]:
         candidates = self.last_inputs.placement_candidates if isinstance(self.last_inputs, records.QueueInputs) else {}
-        return [(path, row) for path, row in ordered if row.get("move_id") not in hidden
-                or any(candidate.destination.target == "mac-linux"
-                       for candidate in candidates.get(records.waiter_owner(row), ()))]
+        running = self._scaler_fallback_waits()
+        return [(path, row) for path, row in ordered if row.get("move_id") not in running
+                and (row.get("move_id") not in hidden
+                     or any(candidate.destination.target == "mac-linux"
+                            for candidate in candidates.get(records.waiter_owner(row), ())))]
 
     def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...],
                           kept_runs: tuple[str, ...]) -> records.QueueMoveLine:
@@ -3810,6 +3880,7 @@ class AdmissionServer:
         self.pass_stale = False
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
             self.local_hold_holders.clear()
+            self.provider_hold_holders.clear()
             self.reading_hold = NoReadingHold()
             self.next_pass = self.next_config_watch_retry
             self.next_source_check = (self.clock.monotonic() + self.last_usable_configuration.source_check_seconds
@@ -4139,10 +4210,10 @@ class AdmissionServer:
             rows.append(wire.CloudRow(request.owner, request.identity, request.place, waiting.row["since"], 0.0,
                 cloud_progress.read(sidecar) if request.sidecar else cloud_progress.NoCloudProgress(),
                 progress.read_counter(sidecar) if request.sidecar else progress.NoCounter(), wire.CloudSlotWait(used, slots)))
-        if not rows:
+        if not rows and not used:
             return reading
         return wire.CloudQueueRead(reading.view, reading.explanation, reading.ordered, reading.diagnostics,
-            tuple(rows), slots, cloud_gate_stale_pushes=configuration.cloud_gate_stale_pushes)
+            tuple(rows), slots, cloud_gate_stale_pushes=configuration.cloud_gate_stale_pushes, cloud_slots_used=used)
 
     def _placement_wait_reading(self, reading: records.QueueRead) -> records.QueueRead:
         candidates = dict(reading.explanation.decided_from.placement_candidates)
@@ -4223,9 +4294,10 @@ class AdmissionServer:
             local = request.local
             # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
             scaler = assignment.destination.provider == "scaler"
-            counter = (progress.read_counter(Path(local.sidecar))
-                       if (guest or scaler) and consumed and isinstance(local, wire.LocalAdmissionContext) and local.sidecar
-                       else progress.NoCounter())
+            sidecar = (Path(local.sidecar) if (guest or scaler) and consumed
+                       and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
+            counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
+            use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -4236,7 +4308,7 @@ class AdmissionServer:
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target if guest else "",
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
-                confirmed_guest_run=confirmed, counter=counter,
+                confirmed_guest_run=confirmed, counter=counter, remote_use=use,
                 route=request.route if guest else records.DIRECT_CARGO, job=identity.job if guest else GATE_JOB_NOT_RECORDED,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
@@ -4771,8 +4843,12 @@ class AdmissionServer:
             request.constraints.command_kind)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
-        if key.destination.provider in ("local", "scaler"):
+        if key.destination.provider == "local":
             return 0.0
+        if key.destination.provider == "scaler":
+            # The AWS reading reads the spend ledger and can call AWS, so it lives for the AWS call limit.
+            with conf.report_key_changes():
+                return _provider_configuration().read("cloud_gate").number("api_timeout_s")
         if key.destination.provider == "ssh" and key.destination.target == "mac-linux":
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
@@ -4955,6 +5031,20 @@ class AdmissionServer:
                 # A cached reading has no monotonic probe time.
                 reader.publish(previous, None)
         return self.host_readers[key]
+
+    def _scaler_reading(self, target: str, mode: SuiteMode) -> ScalerReading:
+        """Read AWS availability at most once in each waiting pass for all scaler keys of the target and gate mode.
+
+        Each key of a waiting AWS run has its own probe. One reading costs seconds of CPU, so the keys share it.
+        A shared reading keeps its start time, so its evidence expires as if each key had read it.
+        """
+        reading = self.scaler_readings.get((target, mode))
+        if reading is None or self.clock.now() - reading.finished_at >= self._waiting_pass_interval():
+            started_at = self.clock.now()
+            eligibility = self.scaler_reader.read(mode)
+            reading = ScalerReading(started_at, self.clock.now(), eligibility)
+            self.scaler_readings[(target, mode)] = reading
+        return reading
 
     def read_provider_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
         """Read provider evidence without replacing the transport hook."""
@@ -5163,10 +5253,12 @@ class AdmissionServer:
                                else placement.FixedExclusion("The scaler differs from the configured target"))
             except conf.Unusable as error:
                 eligibility = placement.FixedExclusion(str(error))
+            observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
-                eligibility = scaler_availability(mode)
-            return placement.FreshHostEvidence(key, self.clock.now(), key.configuration_generation, eligibility)
+                reading = self._scaler_reading(destination.target, mode)
+                eligibility, observed_at = reading.eligibility, reading.started_at
+            return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):
             return self._read_mac_linux_guest(key)
         request = self.host_requests.get(key)
@@ -5813,9 +5905,11 @@ done
         return retry
 
     def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys
-                               ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder]:
+                               ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
+                                          dict[placement.PlacementDestination, placement.ResourceHolder]]:
         result: list[placement.CandidateEligibility] = []
         local_holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
+        provider_holders: dict[placement.PlacementDestination, placement.ResourceHolder] = {}
         for candidate in request.constraints.candidates:
             destination = candidate.destination
             permitted: placement.HostEligibility = candidate.eligibility
@@ -5836,8 +5930,11 @@ done
                 permitted = placement.FixedExclusion(state.reason)
             if isinstance(permitted, placement.AllowedHost):
                 evidence = self._request_host_evidence(request, destination, keys)
-                if destination.provider == "local" and isinstance(evidence, placement.FreshHostEvidence):
-                    local_holder = evidence.holder
+                if isinstance(evidence, placement.FreshHostEvidence):
+                    if destination.provider == "local":
+                        local_holder = evidence.holder
+                    else:
+                        provider_holders[destination] = evidence.holder
                 permitted = (evidence.eligibility if isinstance(evidence, placement.FreshHostEvidence)
                              else placement.EvidenceNeeded(evidence.reason))
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
@@ -5892,7 +5989,7 @@ done
                 else:
                     _ = self.mac_linux_read_deadlines.pop(pair, None)
             result.append(placement.CandidateEligibility(destination, permitted))
-        return tuple(result), local_holder
+        return tuple(result), local_holder, provider_holders
 
     def _local_placement_eligibility(self, request: wire.PlacementRequest) -> placement.HostEligibility:
         if isinstance(request.local, wire.LocalAdmissionContext) and isinstance(request.purpose, placement.NormalStep):
@@ -5995,6 +6092,7 @@ done
         self._refresh_host_observations()
         # Keep the current holder label without retaining local process evidence.
         self.local_hold_holders.clear()
+        self.provider_hold_holders.clear()
         for saved in self.assignments.values():
             if saved.assignment.destination.provider == "local":
                 continue
@@ -6021,9 +6119,10 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
-            candidates, local_holder = self._candidate_eligibility(request, keys)
+            candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys)
             self.placement_eligibility[request.episode] = candidates
             self.local_hold_holders[request.episode] = local_holder
+            self.provider_hold_holders[request.episode] = provider_holders
             admission = self._placement_admission(request)
             row = self._placement_row(request)
             self._save_place(request, row)
@@ -6067,39 +6166,46 @@ done
         self.current_assignments[request.episode] = key
         return assignment
 
-    def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion:
-        """Include grants that the worker has yet to book."""
-        from scripts.aws_target import ledger as aws_ledger
-        from scripts.aws_target.config import account_settings_path
+    def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion | None:
+        """Give the spending answer for the current AWS grants, or None while the check for them runs.
 
+        The check runs off the loop thread. An answer applies only to the grants that it read, so a new grant makes
+        the next AWS gate wait for a new answer. A new check starts after each waiting pass.
+        """
         try:
-            directory = target_config.ssh_target_state_directory("aws").resolve()
-            book = aws_ledger.CostLedger(directory)
-            evidence = book.read_snapshot()
-            booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
-            values = conf.read_or_repository("cloud_gate")
-            now = int(self.clock.now())
-            offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
-            for key in self.current_assignments.values():
-                assignment = self.assignments[key].assignment
-                if assignment.destination.provider != "scaler":
-                    continue
-                binding = self._aws_gate_binding(assignment)
-                journal = aws_ledger.GateDispatchJournal(binding.journal)
-                try:
-                    record = journal.read()
-                except FileNotFoundError:
-                    pass
-                else:
-                    if record.binding != binding:
-                        raise ValueError("The AWS journal names a different binding")
-                    if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
-                        continue
-                evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-            reason = book.gate_booking_refusal(evidence, account_settings_path(), offered)
+            bindings = tuple(sorted((self._aws_gate_binding(self.assignments[key].assignment)
+                for key in self.current_assignments.values()
+                if self.assignments[key].assignment.destination.provider == "scaler"),
+                key=lambda binding: binding.claim.claim_id))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
-        return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
+        now = self.clock.now()
+        check = self.aws_spending_check
+        if isinstance(check, SpendingAnswer) and check.eligibility.done():
+            self.aws_spending, self.aws_spending_check = check, NoSpendingAnswer()
+        answer = self.aws_spending
+        if isinstance(answer, SpendingAnswer) and answer.bindings != bindings:
+            answer = NoSpendingAnswer()
+        if isinstance(self.aws_spending_check, NoSpendingAnswer) and (
+                isinstance(answer, NoSpendingAnswer) or now - answer.started_at >= self._waiting_pass_interval()):
+            check = SpendingAnswer(bindings, now, self.scaler_reader.spending(bindings, int(now), self._wake_loop))
+            if check.eligibility.done():
+                self.aws_spending = answer = check
+            else:
+                self.aws_spending_check = check
+        if isinstance(answer, NoSpendingAnswer):
+            return None
+        # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
+        with conf.report_key_changes():
+            lifetime = self._waiting_pass_interval() + _provider_configuration().read("cloud_gate").number("api_timeout_s")
+        return answer.eligibility.result() if now - answer.started_at < lifetime else None
+
+    def _wake_loop(self) -> None:
+        """Make a pass due from another thread."""
+        try:
+            os.eventfd_write(self.reading_events, 1)
+        except OSError:
+            pass
 
     def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> aws_ledger.GateDispatchBinding:
         from scripts.aws_target import ledger as aws_ledger
@@ -6304,10 +6410,9 @@ done
             if candidate.destination.provider == "local":
                 holder = local_holder
             else:
-                key = self.placement_host_keys.get((request.episode, candidate.destination))
-                evidence = self.host_evidence(key) if key is not None else None
-                holder = (evidence.holder if isinstance(evidence, placement.FreshHostEvidence)
-                          else placement.ResourceHolderUnknown())
+                # Name the holder from the reading that made this candidate wait, never a newer one.
+                holder = self.provider_hold_holders.get(request.episode, {}).get(
+                    candidate.destination, placement.ResourceHolderUnknown())
             assert isinstance(candidate.eligibility, placement.TemporaryExclusion)
             return wire.PlacementWait(request.episode, request.since, position, candidates,
                 wire.PlacementResourceWait(candidate.destination.target, candidate.eligibility.reason, holder), diagnostics, disk_exclusions, retry_notices)
@@ -6478,6 +6583,9 @@ done
                     if self._cloud_slots_full():
                         continue
                     spending = self._aws_gate_spending()
+                    if spending is None:
+                        # The check for the current AWS grants runs; its answer wakes the loop.
+                        continue
                     if isinstance(spending, placement.TemporaryExclusion):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=spending) if item.destination == destination else item
@@ -8488,6 +8596,7 @@ done
         self.stopped = True
         for worker in self.host_targets.values():
             worker.close()
+        self.scaler_reader.close()
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
         os.close(self.reading_events)
@@ -8740,8 +8849,11 @@ def main() -> int:
         if args.command == "export-priority":
             export_priority(args.state_dir)
             return 0
+        from scripts.build_queue.scaler_reading import ScalerChild
+
+        # The AWS reading runs in a child process, so its CPU time never delays an answer of the loop thread.
         server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(),
-                                 trace_policy=memory_trace.read_policy())
+                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild())
         try:
             server.serve_forever()
         finally:
