@@ -191,6 +191,17 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         self.assertEqual(session_folder.folder_for(self.root, "first"), second)
         self.assertEqual(second.stat().st_mode & 0o777, 0o700)
 
+    def test_an_indexed_folder_lookup_requires_the_root_lock(self) -> None:
+        folder = self.root / "verify"
+        folder.mkdir(parents=True)
+        session_folder.write_record(folder, {"owner": "m1", "session_id": "existing"})
+        with session_folder.root_lock(self.root):
+            session_folder.link(self.root, "existing", folder)
+            with self.assertRaisesRegex(TimeoutError, "timed out waiting for the session root lock"):
+                _ = session_folder.session_folder("existing")
+
+        self.assertEqual(session_folder.session_folder("existing"), folder)
+
     def test_a_staff_folder_stays_reserved_when_the_hold_ends(self) -> None:
         first = session_folder.claude_launch(["--session-id", "a"])
         second = session_folder.claude_launch(["--session-id", "b"])

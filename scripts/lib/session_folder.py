@@ -418,9 +418,6 @@ def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
 
 def _unheld_folder(root: Path, member: Member | None, session_id: str, cwd: str = "") -> Path:
     """Find or create a folder for a caller without a Claude launch."""
-    indexed = _indexed_folder(root, session_id)
-    if indexed is not None:
-        return indexed
     with root_lock(root):
         indexed = _indexed_folder(root, session_id)
         if indexed is not None:
