@@ -4503,10 +4503,10 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.assertEqual(the_list.main(["answer", identity, "--question", "Q1", "--text", "Use 800 pixels."]), 0)
         saved = list_page.saved_action_state(row.keeper, identity, status=status, include_detail=True)
         self.assertEqual((saved["item_state"], saved["open_question"], saved["waiting_for_answer"]),
-                         ("Answered", "true", "false"))
+                         ("Working", "true", "false"))
         detail = saved.get("detail_html", "")
         self.assertIn('data-question="Q2"', detail)
-        self.assertIn('>Your words</label>', detail)
+        self.assertIn('<textarea name="words"', detail)
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('data-waiting-actions', detail)
 

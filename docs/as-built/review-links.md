@@ -2654,6 +2654,9 @@ Studio startup checks the parent's read state under the List lock before it save
 Startup also repairs a missing receipt for a saved answer item.
 The answer item links to the parent. Use the parent to ask another question.
 Once the answer item exists, the parent shows the reply as read.
+The reply preserves the parent state, including Closed.
+Mark read stays available for an unrelated unread update on a Working parent.
+The answer item uses the parent's producer. Older records without a producer use the keeper.
 The Answers chip counts the answer item until Mark read closes it.
 Mark read on the answer item leaves the parent state and unread updates in place.
 A filing failure returns an error from the answer command. Repeat the same command to finish filing the saved reply.

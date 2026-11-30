@@ -3766,6 +3766,119 @@ the_list.fire_scheduled(timedelta(minutes=2))
                       answer.item.log)
         self.assertEqual(the_list.confirmed_exchanges(key, answer.destination, (exchange,)), {exchange})
 
+    def file_question_parent(self, kind: the_list.QuestionItemKind) -> the_list.ListItem:
+        key = "submission/question/parent"
+        if kind is the_list.QuestionItemKind.FROM_NATE:
+            exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                list_exchange.Direction.ANSWER_TO_NATE, "Which width?", START, list_exchange.Nate.USER, MORTY.id,
+                list_exchange.ExchangeAnswer("Use 800 pixels.", START, list_exchange.AnswerRead.UNREAD))
+        else:
+            exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, "question/parent", "initial",
+                list_exchange.Direction.QUESTION_TO_NATE, "Which width?", START, MORTY.id, list_exchange.Nate.USER,
+                list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            destination = the_list.file_exchanges(source, (exchange,), exchange.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=MORTY.id, members=staff.snapshot())
+        return the_list.load(destination.keeper, f"L{destination.number}")
+
+    def test_inline_reply_keeps_the_closed_parent_state(self) -> None:
+        parent = self.file_question_parent(the_list.QuestionItemKind.FROM_NATE)
+        closed = the_list.mark_read(MORTY.id, parent.id, source="nate")
+        self.assertIs(closed.state, the_list.ItemState.CLOSED)
+        self.write_legacy_question(closed, question_record.Question("Q1", START.isoformat(), "Does it fit?"))
+        self.assertEqual(self.command("answer", parent.id, "--question", "Q1", "--text", "It fits."),
+                         (0, f"answered {parent.id} Q1\n", ""))
+        saved, answer = the_list.scan_list_records()
+        self.assertEqual((saved.item.state, saved.item.closed, saved.item.closing_words),
+                         (closed.state, closed.closed, closed.closing_words))
+        self.assertIs(answer.item.state, the_list.ItemState.ANSWERED)
+
+    def test_inline_reply_leaves_no_unread_notice_on_a_keyless_parent(self) -> None:
+        parent = self.file_question_parent(the_list.QuestionItemKind.FROM_NATE)
+        _ = the_list.mark_read(MORTY.id, parent.id, source="nate")
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", ValueError)
+        fields, body = store.read(parent.id)
+        del fields["question_source_key"]
+        store.write(parent.id, fields, body)
+        self.write_legacy_question(parent, question_record.Question("Q1", START.isoformat(), "Does it fit?"))
+        self.assertEqual(self.command("answer", parent.id, "--question", "Q1", "--text", "It fits."),
+                         (0, f"answered {parent.id} Q1\n", ""))
+        saved, answer = the_list.scan_list_records()
+        self.assertIs(saved.item.keyless_question_kind, the_list.QuestionItemKind.FROM_NATE)
+        self.assertFalse(the_list.unread_answer_ids(saved.item))
+        self.assertIs(the_list.unread_update(saved.item), the_list.NoUnreadUpdate.ABSENT)
+        self.assertTrue(the_list.unread_answer_ids(answer.item))
+
+    def test_working_question_can_mark_an_unrelated_update_read(self) -> None:
+        parent = self.file_question_parent(the_list.QuestionItemKind.FROM_NATE)
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        sent = the_list.ask_question(MORTY.id, parent.id, the_list.PageRequest("ask-width", "question", "Does it fit?"), status)
+        assert isinstance(sent, change_page.PageQuestionSend) and isinstance(sent.job, change_page.QuestionJob)
+        sent.job.release()
+        _ = the_list.mark_read(MORTY.id, parent.id, source="nate")
+        with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
+            updated = the_list.update(MORTY.id, parent.id, {"latest_status": "The second check is ready."}, source=MORTY.name)
+        with patch.object(the_list, "now", return_value=START + timedelta(minutes=2)):
+            self.assertEqual(self.command("answer", parent.id, "--question", "Q1", "--text", "It fits."),
+                             (0, f"answered {parent.id} Q1\n", ""))
+        saved, answer = the_list.scan_list_records()
+        update = the_list.unread_update(updated)
+        self.assertEqual(the_list.unread_update(saved.item), update)
+        state = list_page.saved_action_state(MORTY.id, parent.id, include_detail=True)
+        self.assertIn('value="read">Mark read</button>', state.get("detail_html", ""))
+        read = the_list.mark_read(MORTY.id, parent.id, source=the_list.PAGE_SOURCE, update=update)
+        self.assertIs(read.state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.unread_update(read), the_list.NoUnreadUpdate.ABSENT)
+        self.assertEqual(the_list.load(answer.keeper, answer.item.id), answer.item)
+
+    def test_legacy_inline_recovery_keeps_an_old_update_read(self) -> None:
+        parent = self.file_question_parent(the_list.QuestionItemKind.TO_NATE)
+        self.assertIs(parent.state, the_list.ItemState.WAITING_FOR_NATE)
+        exchange, = parent.filed_exchanges
+        with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
+            _ = the_list.update(MORTY.id, parent.id, {"latest_status": "Waiting for the decision."}, source=MORTY.name)
+        answered_at = START + timedelta(minutes=2)
+        reply = exchange.updated(replace(exchange, answer=list_exchange.ExchangeAnswer(
+            "Use 800 pixels.", answered_at, list_exchange.AnswerRead.READ)))
+        with (patch.object(the_list, "now", return_value=answered_at),
+              the_list.lock_exchange_source(reply.source_key) as source):
+            _ = the_list.file_exchanges(source, (reply,), parent.title,
+                linked=investigation.ListDestination(MORTY.id, parent.number), owner=MORTY.id, members=staff.snapshot())
+        working = the_list.load(MORTY.id, parent.id)
+        self.assertIs(working.state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.unread_update(working), the_list.NoUnreadUpdate.ABSENT)
+        replied_at = START + timedelta(minutes=3)
+        question = question_record.Question("Q1", answered_at.isoformat(), "Does it fit?",
+                                            question_record.Answer("It fits.", replied_at.isoformat()))
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", ValueError)
+        fields, body = store.read(parent.id)
+        fields.update(state="Answered", questions=json.dumps([question_record.stored(question)]),
+                      unread_since=replied_at.isoformat(), updated=replied_at.isoformat())
+        reply_log = {"time": replied_at.isoformat(), "source": MORTY.name, "action": "Answered", "question_id": "Q1"}
+        state_log = {"time": replied_at.isoformat(), "source": MORTY.name, "action": "Updated",
+                     "fields": {"state": "Answered"}}
+        store.write(parent.id, fields, f"{body.rstrip('\n')}\n- {json.dumps(reply_log)}\n- {json.dumps(state_log)}")
+        list_page.recover_pending(self.root / "reviews")
+        saved, answer = the_list.scan_list_records()
+        self.assertIs(saved.item.state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.unread_update(saved.item), the_list.NoUnreadUpdate.ABSENT)
+        self.assertTrue(the_list.unread_answer_ids(answer.item))
+
+    def test_inline_answer_uses_the_parent_producer(self) -> None:
+        parent = the_list.add(MORTY.id, "Check the new layout", owner=the_list.UnassignedOwner.NATE, source="nate",
+                              changes={"producer": BOB.id, "state": the_list.ItemState.WORKING})
+        self.answer_inline(parent, "Q1")
+        saved, answer = the_list.scan_list_records()
+        self.assertEqual(answer.item.producer, saved.item.producer)
+
+        legacy = self.add("Check the old layout", changes={"producer": BOB.id, "state": the_list.ItemState.WORKING})
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", ValueError)
+        fields, body = store.read(legacy.id)
+        del fields["producer"]
+        store.write(legacy.id, fields, body)
+        self.answer_inline(legacy, "Q1")
+        self.assertEqual(the_list.load(MORTY.id, "L4").producer, MORTY.id)
+
     def test_repeat_inline_answer_filing_keeps_the_item_read(self) -> None:
         parent = self.add(changes={"state": the_list.ItemState.WORKING})
         self.answer_inline(parent, "Q1")
