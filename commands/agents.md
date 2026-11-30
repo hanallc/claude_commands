@@ -1,6 +1,6 @@
 ---
 description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions; remove strays, transfer sessions, add producers, and set models.
-argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--retired] [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--retired] [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--keep-doc-branch | [--to-doc PATH] [--to-branch NAME]] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
@@ -19,7 +19,7 @@ Use the `agents` program.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
 - `agents resume NAME [--retired] [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
-- Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
+- Use `agents rename OLD NEW [--keep-doc-branch | [--to-doc PATH] [--to-branch NAME]]` to rename a staff member.
 - `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]`: move Claude sessions to a numbered account.
 - `agents retire NAME`: remove the unit worktree and branch. Keep its retired staff row and conversations.
 - `agents resume NAME --retired`: restore a retired unit and its retained workers.
@@ -132,6 +132,9 @@ A unit or showrunner rename updates its worker agent names and pane labels to `<
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
+On exit 3, show the suggested document, branch, and command. Ask the user to reply `yes` to confirm.
+Run the printed command only after `yes`.
+Use `--keep-doc-branch` to keep both names during a showrunner rename.
 A worker rename changes proved pane titles and keeps shared tab and workspace names.
 Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names.
 A qualified prefix must equal the owner name or end with `-<owner name>`.
