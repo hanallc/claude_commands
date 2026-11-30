@@ -85,6 +85,19 @@ class HoldsTests(unittest.TestCase):
         self.assertIs(after.result(hold_id, wait=0.3), HoldState.PENDING)
         self.assertGreaterEqual(time.monotonic() - started, 0.25)
 
+    def test_active_bodies_include_pending_sends_after_restart(self) -> None:
+        holds = Holds(self.folder, Replays())
+        review = holds.hold("/review", {}, b"review words", 60)["hold"]
+        images = holds.hold("/images", {}, b"image words", 60)["hold"]
+        self.assertTrue(holds.stop_if_idle())
+        after = Holds(self.folder, Replays())
+        after.recover()
+        self.assertEqual(after.active_bodies("/images"), (b"image words",))
+        self.assertIs(after.undo(images), UndoResult.UNDONE)
+        self.assertEqual(after.active_bodies("/images"), ())
+        self.assertEqual(after.active_bodies("/review"), (b"review words",))
+        self.assertIs(after.undo(review), UndoResult.UNDONE)
+
     def test_a_stop_waits_for_a_hold_request_and_refuses_one_after_it(self) -> None:
         holds = Holds(self.folder, Replays())
         with holds.answering():
