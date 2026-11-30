@@ -7,11 +7,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import record_store, staff
+from scripts.production import issues, record_store, staff
+from scripts.production.issues import Issue
 
 
 class NumberedRecordsTests(unittest.TestCase):
@@ -226,3 +228,54 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertIn(text.encode("utf-8"), store.path("R1").read_bytes())
             self.assertEqual(store.read("R1"), record_store.RecordText(fields, body))
             self.assertEqual(store.field("R1", "description"), text)
+
+    def test_shared_record_headers_match_uncached_reads_until_a_file_changes(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(root / "state")}))
+        archive = root / "archive"
+        archive.mkdir()
+        record = root / "P1.md"
+        _ = record.write_text("---\nstatus: open\ntags:\n  - a\n  - b\nstatus: closed\nowner: x\n---\nBody\n")
+        filed = archive / "P2.md"
+        _ = filed.write_text("---\nstatus: open\nowner: y\n---\n")
+        unclosed = root / "P3.md"
+        _ = unclosed.write_text("---\nstatus: open\n")
+        missing = root / "P4.md"
+        keys = frozenset({"status", "tags"})
+
+        def closed(issue: Issue) -> bool:
+            return issue.value("status") == "closed"
+
+        def reads() -> list[object]:
+            results: list[object] = []
+            for path in (record, filed, unclosed, missing):
+                for read in (lambda: record_store.read_header(path),
+                             lambda: record_store.read_header(path, keys=keys),
+                             lambda: record_store.read_header(path, keys=keys, select=closed),
+                             lambda: record_store.read_header(path, strict=True),
+                             lambda: record_store.read_header(path, strict=True, keys=keys, select=closed),
+                             lambda: record_store.read_header(path, sources=[]),
+                             lambda: record_store.read_header(path, sources=[], keys=keys)):
+                    try:
+                        results.append(read())
+                    except (OSError, ValueError) as error:
+                        results.append(type(error))
+            return results
+
+        expected = reads()
+        with record_store.shared_record_headers():
+            self.assertEqual(reads(), expected)
+            self.assertEqual(reads(), expected)
+            record_store.read_header(record)["status"].append("changed")
+            self.assertEqual(reads(), expected)
+        saved = root / "state" / "counts" / "record-headers.json"
+        entries = cast(dict[str, dict[str, object]], json.loads(saved.read_text()))["entries"]
+        self.assertEqual(len(entries), 3)
+        with patch.object(issues, "read_issue_header", side_effect=AssertionError("read")), \
+                patch.object(issues, "issue_text_header", side_effect=AssertionError("read")), \
+                record_store.shared_record_headers():
+            self.assertEqual(record_store.read_header(record, keys=keys), {"status": ["closed"], "tags": ["a", "b"]})
+            self.assertEqual(record_store.read_header(filed, strict=True), {"status": ["open"], "owner": ["y"]})
+        _ = record.write_text("---\nstatus: open\nowner: z\n---\n")
+        with record_store.shared_record_headers():
+            self.assertEqual(record_store.read_header(record), {"status": ["open"], "owner": ["z"]})
