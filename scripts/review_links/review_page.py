@@ -2238,9 +2238,6 @@ function updateHandoffAges(root=document){
 }
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
-function reviewHoldKey({key,type,state,updated,unreadAnswer}){
- return JSON.stringify([key,type,state,String(updated),String(unreadAnswer===true || unreadAnswer==='true')]);
-}
 const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
  ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
 function reviewCardSummary(entry,titleLimit,icon){
@@ -2654,7 +2651,6 @@ CARD_VIEW_SCRIPT = r'''(() => {
 const frame=window.frameElement;
 const card=document.querySelector('[data-review-card]'),updates=card.querySelector('[data-review-card-updates]');
 const notice=updates.querySelector('[data-review-card-notice]'),showUpdates=updates.querySelector('[data-show-record-updates]');
-const reviewVisibility=createHeldCardVisibility('review',row=>reviewHoldKey(row.dataset));
 function report(text){
  setReviewDraftMessage(card.firstElementChild?.dataset.key,text);
  showActionFailure(notice,text);
@@ -2662,7 +2658,6 @@ function report(text){
 }
 const motion=createCardMotion(()=>card);
 const boxFrame=frame?.closest('[data-list-review-dialog]') ? frame : null;
-let savedCard;
 document.documentElement.toggleAttribute('data-list-review-frame',Boolean(boxFrame));
 function fitReviewBox(){
  const box=card.firstElementChild;
@@ -2692,19 +2687,23 @@ function showCard(row){
   resizeBox.observe(element,{box:'border-box'});
  fitReviewBox();
 }
-function cardSaved(message=''){
- if(savedCard===card.firstElementChild) return;
- savedCard=card.firstElementChild;
- frame.removeAttribute('data-saving');
- frame.dispatchEvent(new CustomEvent('review-card-saved',{detail:message}));
+async function readCard(){
+ const response=await reviewFetch(location.href,{cache:'no-store',signal:reviewRequestSignal()});
+ if(!response.ok) throw new Error('HTTP '+response.status);
+ const template=document.createElement('template');
+ template.innerHTML=await response.text();
+ const page=template.content;
+ const body=page.querySelector('[data-card-body]')?.content;
+ if(!body) throw new Error('The card is unavailable.');
+ const {cardFadeOutMs,cardFadeInMs}=page.querySelector('[data-review-card]').dataset;
+ Object.assign(card.dataset,{cardFadeOutMs,cardFadeInMs});
+ return {revision:body.querySelector('[name="revision"]')?.value,show:()=>mountCard(page,true)};
 }
 function mountCard(page,replaceCard=false){
- const {entry,titleText,zone,later:settings,requestTimeoutSeconds}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
+ const {entry,titleText,zone,later:settings}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
  const row=document.createElement('article');
  row.className='review-box';
- Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type,
-  updated:entry.updated,unreadAnswer:entry.unreadAnswer});
- reviewVisibility.draw([row]);
+ Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
  const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
  const state=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state,urgency=reviewUrgency(entry);
  row.innerHTML='<header class="review-box-header"><h1>'+escapeText(entry.title)+'</h1><div class="review-box-meta">'
@@ -2728,21 +2727,13 @@ function mountCard(page,replaceCard=false){
   if(form?.elements.feedback) setCardSubmitting(form,true);
   return motion.switchCard(card.firstElementChild,row,()=>showCard(row)).then(()=>{
    if(form?.elements.feedback) setCardSubmitting(form,false);
-   return bindCard(row,zone,settings,requestTimeoutSeconds);
+   return bindCard(row,zone,settings);
   });
  }
  showCard(row);
- const key=reviewVisibility.keyOf(row);
- if(boxFrame && reviewVisibility.isSaved(key)) queueMicrotask(()=>cardSaved());
- else reviewVisibility.recover(requestTimeoutSeconds,(_key,failure,result)=>{
-  if(card.firstElementChild!==row) return;
-  reviewVisibility.draw([row]);
-  if(failure){report('Not saved: '+failure);fitReviewBox();}
-  else if(boxFrame) cardSaved(result?.detail_unavailable ? 'Saved; the item could not refresh.' : '');
- },{only:key});
- return bindCard(row,zone,settings,requestTimeoutSeconds);
+ return bindCard(row,zone,settings);
 }
-function bindCard(row,zone,settings,requestTimeoutSeconds){
+function bindCard(row,zone,settings){
  const form=row.querySelector('[data-review-form]'),key=row.dataset.key;
  const settled=(settledKey,draft,result)=>{
   if(settledKey!==key || reviewFormEdits.get(form)!==draft.edit) return;
@@ -2807,22 +2798,10 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
    for(const button of form.querySelectorAll('button:is([type="submit"],:not([type]))'))
     button.setAttribute('aria-disabled','true');
   };
-  return recoverReviewRevision(reason,{form,report,present,reload:async()=>{
-   const signal=AbortSignal.timeout(requestTimeoutSeconds*1000);
-   const response=await reviewFetch(location.href,{cache:'no-store',signal});
-   if(!response.ok) throw new Error('HTTP '+response.status);
-   const template=document.createElement('template');
-   template.innerHTML=await response.text();
-   const page=template.content;
-   const body=page.querySelector('[data-card-body]').content;
-   const {cardFadeOutMs,cardFadeInMs}=page.querySelector('[data-review-card]').dataset;
-   Object.assign(card.dataset,{cardFadeOutMs,cardFadeInMs});
-   return {revision:body.querySelector('[name="revision"]')?.value,show:()=>mountCard(page,true)};
-  }});
+  return recoverReviewRevision(reason,{form,report,present,reload:readCard});
  };
  const send=async(outcome,data,_label,button)=>{
-  if(cardSubmitBlocked(form) || reviewVisibility.hides(reviewVisibility.keyOf(row)) ||
-   form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
+  if(cardSubmitBlocked(form) || form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
   const submitted=rememberReviewDraft(form,true);
   busy(true);
   if(conflict){
@@ -2834,7 +2813,7 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
   let saved=false;
   const hideForSend=()=>boxFrame?.dispatchEvent(new Event('review-card-sending'));
   const responseFollowup=row.dataset.type==='response' && outcome==='question';
-  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined,{visibility:reviewVisibility});
+  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined);
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -2846,9 +2825,10 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
     return;
    }
    saved=true;
-   if(row.hasAttribute('data-send-held')) hold.saved();
-   if(frame) cardSaved(message);
-   else location.reload();
+   if(frame){
+    frame.removeAttribute('data-saving');
+    frame.dispatchEvent(new CustomEvent('review-card-saved',{detail:message}));
+   }else location.reload();
   };
   await saveReviewAction(data,{
    form,hold,saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
@@ -2873,13 +2853,27 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
  return row;
 }
 mountCard(document);
-reviewVisibility.watch(key=>{
- const row=card.firstElementChild;
- if(reviewVisibility.keyOf(row)!==key) return;
- reviewVisibility.draw([row]);
- if(boxFrame && reviewVisibility.isSaved(key)) cardSaved();
- else fitReviewBox();
-});
+if(boxFrame){
+ let reading=false;
+ const refreshCard=async()=>{
+  const form=card.querySelector('[data-review-form]');
+  const revision=form?.elements.revision?.value;
+  if(reading || !revision || cardSubmitBlocked(form)) return;
+  reading=true;
+  try{
+   const fresh=await readCard();
+   if(fresh.revision!==revision && form.isConnected && !cardSubmitBlocked(form)){
+    rememberReviewDraft(form);
+    await fresh.show();
+   }
+  }catch(error){
+   if(form.isConnected && !cardSubmitBlocked(form)) report('The card could not refresh. '+error.message);
+  }finally{reading=false;}
+ };
+ window.addEventListener('message',event=>{
+  if(event.source===parent && event.origin===location.origin && event.data==='console-shown') void refreshCard();
+ });
+}
 void flushReviewSaveReports();
 setInterval(updateHandoffAges,5000);
 })();'''
@@ -2942,7 +2936,6 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + record_tab
 let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
-const reviewVisibility=createHeldCardVisibility('review',row=>reviewHoldKey(row.dataset));
 const currentReviewSnapshot=snapshotOrder();
 const scrollDepartures=new Set();
 const savedVerdictsKey='review-saved-verdicts:'+location.pathname;
@@ -3005,9 +2998,7 @@ function isListed(entry,filters){
  const {owner,show,type,sourceOwner}=filters;
  const key=entry.key,departure=saved.get(key);
  const pending=pendingSaves.get(key);
- if(!index.has(key) || (typeof reviewVisibility!=='undefined' && reviewVisibility.hides(reviewHoldKey(entry))) ||
-    pending?.toast || pending?.departing ||
-  awaitsHandoff(key)) return false;
+ if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key)) return false;
  return (!departure || entry.type==='for-you' || departure.readAnswer && entry.state!=='Done' ||
   departure.handed && entry.state!=='Open') &&
   availableForFilters(entry,filters) && (!owner || rowOwners(entry).includes(owner)) &&
@@ -3117,9 +3108,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
  focusKey:()=>focusAfterLoad?.key,
  pinOpenRow:key=>{
   const pending=pendingSaves.get(key);
-  const entry=index.get(key);
-  return (!entry || !reviewVisibility.hides(reviewHoldKey(entry))) &&
-   (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
+  return (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
  },
  unmount:rememberItem,
  rememberItem,
@@ -3359,7 +3348,6 @@ function bindForm(row){
    if(retrying) await view.rowSettled(recordFromDetail(form));
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
-    reviewVisibility.hides(reviewVisibility.keyOf(current)) ||
     !index.has(key) || cardSubmitBlocked(form,view.rowFading(key)) ||
     pendingSaves.has(key) || recoveringForm(key,form) || form.hasAttribute('data-review-saved-draft')) return;
    const row=current;
@@ -3389,7 +3377,7 @@ function bindForm(row){
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
-   },{visibility:reviewVisibility});
+   });
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);
    const showResult=result=>{
@@ -3601,7 +3589,8 @@ async function refreshReview(current){
  const response=await reviewFetch(location.pathname+'?'+query,options);
  if(!response.ok) throw new Error('HTTP '+response.status);
  const version=await response.json();
- if(!current() || !currentReviewSnapshot(version.facts)) return;
+ const sameVersion=version.version===content.dataset.version;
+ if(!current() || ((version.facts || !sameVersion) && !currentReviewSnapshot(version.facts))) return;
  const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
  if(newer || !canApply()) return newer;
  view.itemError('');
@@ -3610,7 +3599,7 @@ async function refreshReview(current){
   await bodyRequests.get(delivery.key);
   if(canApply()) view.finishDeliveryWindow(delivery);
  };
- if(version.version===content.dataset.version){
+ if(sameVersion){
   return afterRowAnimations(async()=>{
    for(const [key,result] of saved) if(result.later && Date.now()>=result.later) saved.delete(key);
    content.querySelectorAll('[data-body-loaded="failed"]').forEach(row=>delete row.dataset.bodyLoaded);
@@ -3705,11 +3694,6 @@ function applyReviewIndex(payload){
 }
 bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
-reviewVisibility.watch(()=>view.preserveRecordRowTop(()=>view.apply(false)));
-reviewVisibility.recover(reviewRequestSeconds(),(_key,failure)=>{
- if(failure) view.apply(false);
- void pageRefresh.refresh(true);
-});
 const draftArea=document.querySelector('.review-drafts');
 const draftList=draftArea.querySelector('ul'),draftToggle=draftArea.querySelector('button');
 const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');

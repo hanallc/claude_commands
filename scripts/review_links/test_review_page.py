@@ -246,7 +246,7 @@ def browser_pages(snapshot: review_page.ReviewSnapshot, shows: Sequence[str], *,
     bodies = {key:snapshot.body(key).decode() for key in snapshot.records}
     bridge = r"""
 const fixtureFetch=fetch,fixtureBodies=FIXTURE_BODIES;
-let fixtureVersion=0,fixtureIndexResponse;
+let fixtureVersion=0,fixtureIndexResponse,fixtureReadAt;
 window.fetch=async(url,options={})=>{
  if(options.method==='POST') return fixtureFetch(url,options);
  const params=new URL(url,location.href).searchParams;
@@ -261,6 +261,8 @@ window.fetch=async(url,options={})=>{
  const text=await response.text(),page=new DOMParser().parseFromString(text,'text/html');
  const data=page.querySelector('[data-review-index]');
  const facts=pageRefreshFacts(page),version='fixture-'+(++fixtureVersion);
+ const previous=fixtureReadAt ?? pageRefreshFacts().readAt;
+ facts.readAt=fixtureReadAt=Math.max(facts.readAt,(Math.round(previous*1e6)+1)/1e6);
  fixtureIndexResponse={version,index:JSON.parse(data.textContent),facts};
  return {ok:true,json:async()=>fixtureIndexResponse,text:async()=>text};
 };
@@ -3995,7 +3997,7 @@ function installCardTransport(view){
         results: list[list[str]] = []
         requested_bodies: list[str] = []
         complete = threading.Event()
-        current = [initial]
+        current = [(initial, initial.read_at)]
         with patch.object(review_items,'read',return_value=[
                 replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
                 for item in changed]):
@@ -4014,6 +4016,14 @@ function installCardTransport(view){
         with patch.object(review_items, 'read', return_value=[
                 item for item in revised_again.records.values() if item.key != 'page-owner/C6']):
             deleted = review_page.build_snapshot(self.root)
+        transitions = {
+            '/advance': fresh,
+            '/advance-again': newer,
+            '/resolve-conflict': accepted,
+            '/revise-conflict': revised,
+            '/revise-conflict-again': revised_again,
+            '/remove-conflict': deleted,
+        }
         probe = (probe.replace('WAIT_FOR_BROWSER_STATE', WAIT_FOR_BROWSER_STATE)
                  .replace('DRAFT_KEY', json.dumps(key)).replace('EXPECTED_TOKEN', json.dumps(expected_token))
                  .replace('EXPECTED_REVISION', json.dumps(expected_revision))
@@ -4047,27 +4057,12 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             def do_GET(self) -> None:
                 route=urlsplit(self.path)
                 fields=parse_qs(route.query)
-                snapshot=current[0]
+                snapshot, read_at = current[0]
                 content_type='text/html; charset=utf-8'
-                if route.path=='/advance':
-                    current[0]=fresh
-                    body=b''
-                elif route.path=='/advance-again':
-                    current[0]=newer
-                    body=b''
-                elif route.path=='/resolve-conflict':
-                    current[0]=accepted
-                    body=b''
-                elif route.path=='/revise-conflict':
-                    current[0]=revised
-                    body=b''
-                elif route.path=='/revise-conflict-again':
-                    current[0]=revised_again
+                if next_snapshot := transitions.get(route.path):
+                    current[0] = (next_snapshot, max(time.time(), read_at + 0.000001))
                     body=b''
                 elif route.path=='/stall-conflict':
-                    body=b''
-                elif route.path=='/remove-conflict':
-                    current[0]=deleted
                     body=b''
                 elif route.path=='/reset-counts':
                     counts.update(version=0,index=0)
@@ -4080,11 +4075,14 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
                     body=snapshot.body(fields['body'][0])
                 elif 'index' in fields:
                     counts['index']+=1
-                    body=snapshot.index_response()
+                    payload = cast(dict[str, object], json.loads(snapshot.index_response()))
+                    payload['facts'] = {**snapshot.facts(), 'readAt': read_at}
+                    body=json.dumps(payload).encode()
                     content_type='application/json'
                 elif 'version' in fields:
                     counts['version']+=1
-                    body=json.dumps({'version':snapshot.version,'facts':snapshot.facts()}).encode()
+                    facts = {**snapshot.facts(), 'readAt': read_at}
+                    body=json.dumps({'version':snapshot.version,'facts':facts}).encode()
                     content_type='application/json'
                 else:
                     body=markup.encode()

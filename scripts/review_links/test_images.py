@@ -2618,6 +2618,24 @@ class ImagesServerTests(ImagesFixture):
         finally:
             connection.close()
 
+    def test_images_snapshot_restores_the_card_after_undo_or_send_failure(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        identity = self.register()["id"]
+        marker = f'data-image="{identity}"'.encode()
+        token = images.request_token(images.console_token(self.root), identity)
+        for action in ("undo", "send"):
+            with self.subTest(action=action):
+                body = urlencode({"image": identity, "token": token, "action": "approved"})
+                status, _, reply = self.http("POST", images.PAGE_PATH, body, held=True)
+                self.assertEqual(status, 202)
+                hold = cast(send_hold.HeldFields, json.loads(reply))["hold"]
+                self.assertNotIn(marker, self.http("GET", images.PAGE_PATH)[2])
+                with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
+                    self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/{action}")[0], 200)
+                    if action == "send":
+                        self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 503)
+                self.assertIn(marker, self.http("GET", images.PAGE_PATH)[2])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -2675,35 +2693,47 @@ function refreshImages() {
  });
 }
 """}, browser.session)
-        with patch.object(images, "render", return_value=stale):
-            browser.navigate(url)
-            first_hold = run(f"approveImage({json.dumps(first)})")
-            self.assertIsInstance(first_hold, str)
-            self.assertEqual(run("refreshImages()"), [second], "Refresh while the first Undo is available.")
-            second_hold = run(f"approveImage({json.dumps(second)})")
-            self.assertIsInstance(second_hold, str)
-            self.assertEqual(run("refreshImages()"), [], "Refresh while both sends wait.")
+        browser.navigate(url)
+        first_hold = run(f"approveImage({json.dumps(first)})")
+        self.assertIsInstance(first_hold, str)
+        self.assertEqual(run("refreshImages()"), [second])
+        snapshot = self.http("GET", images.PAGE_PATH)[2]
+        self.assertNotIn(f'data-image="{first}"'.encode(), snapshot)
+        self.assertIn(f'data-image="{second}"'.encode(), snapshot)
 
+        second_hold = run(f"approveImage({json.dumps(second)})")
+        self.assertIsInstance(second_hold, str)
+        self.assertEqual(run("refreshImages()"), [])
+        sending, finish = threading.Event(), threading.Event()
+
+        def delayed_send(recipient: str, sender: str, words: str, **options: str) -> None:
+            sending.set()
+            if not finish.wait(TEST_HANG_GUARD_SECS):
+                raise RuntimeError("The fixture did not release the image send.")
+            self.capture(recipient, sender, words, **options)
+
+        with patch.object(change_page, "send_message", side_effect=delayed_send):
             self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{first_hold}/send")[0], 200)
-            _ = run("document.querySelector('[data-send-undo]').getAnimations()[0].finish()")
-            _ = run(f"whenImage(() => !imageCard({json.dumps(first)}))")
-            self.assertEqual(run("refreshImages()"), [], "Refresh after the first send ends.")
-            self.assertEqual(run("document.querySelectorAll('[data-send-undo] button').length"), 1)
-
-            browser.loaded.clear()
-            _ = browser.command("Page.reload", {}, browser.session)
-            deadline = time.monotonic() + 15
-            while not browser.loaded:
-                _ = browser.read(deadline)
-            with self.subTest(step="reload during the second Undo window"):
-                self.assertEqual(run("visibleImages()"), [])
-            self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{second_hold}")[0], 200)
-            with self.subTest(step="refresh before the saved state reaches the snapshot"):
+            try:
+                self.assertTrue(sending.wait(TEST_HANG_GUARD_SECS))
+                snapshot = self.http("GET", images.PAGE_PATH)[2]
+                self.assertNotIn(f'data-image="{first}"'.encode(), snapshot)
+                self.assertNotIn(f'data-image="{second}"'.encode(), snapshot)
                 self.assertEqual(run("refreshImages()"), [])
+                browser.loaded.clear()
+                _ = browser.command("Page.reload", {}, browser.session)
+                deadline = time.monotonic() + 15
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                self.assertEqual(run("visibleImages()"), [])
+            finally:
+                finish.set()
+            for hold in (first_hold, second_hold):
+                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
 
         self.assertEqual(run("refreshImages()"), [])
         with patch.object(images, "render", return_value=stale):
-            self.assertEqual(run("refreshImages()"), [], "An older snapshot follows the snapshot without either image.")
+            self.assertEqual(run("refreshImages()"), [])
         self.assertEqual(len(self.sent), 2)
 
     def check_image_hold_reload(self, *, retry: bool, expire: bool = False) -> None:
@@ -2719,7 +2749,6 @@ function refreshImages() {
             with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
                 self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 503)
             images.delete(self.root, identity)
-        stale = images.render(self.status)
         browser = Chrome(self.temporary)
         self.addCleanup(browser.close)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
@@ -2764,24 +2793,28 @@ function refreshImages() {
                 assert self.holds is not None
                 self.holds.expire()
             self.assertEqual(self.http("GET", path)[0], 404)
-            self.assertNotIn(f'data-image="{identity}"'.encode(), images.render(self.status))
-        with patch.object(images, "render", return_value=images.render(self.status) if expire else stale):
-            browser.loaded.clear()
-            _ = browser.command("Page.reload", {}, browser.session)
-            deadline = time.monotonic() + 15
-            while not browser.loaded:
-                _ = browser.read(deadline)
-            self.assertEqual(self.http("GET", path)[0], 404 if expire else 200)
-            self.assertEqual(run(r"""(async()=>{
+        browser.loaded.clear()
+        _ = browser.command("Page.reload", {}, browser.session)
+        deadline = time.monotonic() + 15
+        while not browser.loaded:
+            _ = browser.read(deadline)
+        self.assertEqual(run("document.querySelectorAll('[data-images] form').length"), 0)
+        self.assertEqual(self.http("GET", path)[0], 404 if expire else 200)
+        self.assertEqual(run(r"""(async()=>{
  const stored=()=>JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
- await Promise.race([new Promise(resolve=>{
-  const observer=new MutationObserver(check);
-  function check(){if(!stored().length){observer.disconnect();resolve();}}
-  observer.observe(document.body,{subtree:true,childList:true,attributes:true});check();
- }),new Promise(resolve=>setTimeout(resolve,1500))]);
- return {drafts:stored().length, visible:[...document.querySelectorAll('form[data-image-form]')]
-  .filter(form=>form.getClientRects().length).length};
-})()"""), {"drafts": 0, "visible": 0})
+ if(stored().length){
+  const list=document.querySelector('[data-images]');
+  await new Promise((resolve,reject)=>{
+   const timeout=setTimeout(()=>reject(new Error('The image list did not refresh.')),5000);
+   const observer=new MutationObserver(()=>{
+    if(!list.isConnected){clearTimeout(timeout);observer.disconnect();resolve();}
+   });
+   observer.observe(list.parentElement,{childList:true});
+   document.dispatchEvent(new Event('visibilitychange'));
+  });
+ }
+ return {drafts:stored().length, forms:document.querySelectorAll('[data-images] form').length};
+})()"""), {"drafts": 0, "forms": 0})
         self.assertEqual(len(self.sent), 1)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2789,8 +2822,8 @@ function refreshImages() {
         self.check_image_hold_reload(retry=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_retry_recovers_and_clears_the_confirmed_draft(self) -> None:
-        self.check_image_hold_reload(retry=True)
+    def test_expired_retry_clears_the_confirmed_draft(self) -> None:
+        self.check_image_hold_reload(retry=True, expire=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_expired_approval_reads_the_saved_image_state(self) -> None:

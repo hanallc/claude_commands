@@ -3014,11 +3014,9 @@ The retry card leaves the page when delivery is confirmed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
-The browser records the hold ID before the request and uses it to read the result after reload.
-Views in the same tab read the same hold state.
-Each confirmed hold hides its submitted revision for the tab session.
-A later revision can appear while the browser still hides the submitted revision in older snapshots.
-If the hold result expires, Images reads a fresh snapshot for the submitted revision's saved answer.
+The Images snapshot omits pictures with active sends and pictures with a saved verdict.
+The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
+Images rejects snapshots older than the newest one it has seen.
 A reload restores the drafts, including drafts for removed pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
@@ -3624,9 +3622,8 @@ The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
 Images, Review, and List usually hide the item while the Undo toast is available.
-The shared page frame keeps the submitted card revision hidden across refreshes and reloads while the send is pending.
-A stale snapshot cannot restore the same card after a successful send.
-A fresh snapshot can show a new answer for the image.
+The page frame keeps this visibility in memory for the view that sent the request.
+Studio reads the current Review card when it refreshes an open Review window.
 A Studio row hides when the Tell Undo toast appears.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.

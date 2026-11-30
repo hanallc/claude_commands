@@ -5935,8 +5935,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_open_review_table_observes_a_hold_from_studio(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+    def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         key = review_items.investigation_record_key(review)
@@ -5946,86 +5945,28 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- const sibling=document.createElement('iframe');
- sibling.src='/console/review.html#show=all';
- const loaded=new Promise(resolve=>sibling.addEventListener('load',resolve,{once:true}));
- document.body.append(sibling);await loaded;
- const review=sibling.contentDocument;
- const answer=()=>review.querySelector('[data-list-item][data-key='+JSON.stringify(KEY)+']');
- const visible=()=>Boolean(answer()?.getClientRects().length);
- check(visible(),'The open Review table shows the unread answer.');
  const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
  await until(link);
  const doc=await open(link());
- const form=doc.querySelector('[data-review-form]'),words=form.elements.feedback;
- words.value='Keep the timeout check.';words.dispatchEvent(new doc.defaultView.Event('input',{bubbles:true}));
- form.querySelector('[value=read]').click();
- const undo=()=>document.querySelector('[data-send-undo] button');
- await until(undo);
- function awaitVisibility(shown){
-  return Promise.race([new Promise(resolve=>{
-   const observer=new MutationObserver(check);
-   function check(){if(visible()===shown){observer.disconnect();resolve();}}
-   observer.observe(review.body,{subtree:true,childList:true,attributes:true});check();
-  }),new Promise(resolve=>setTimeout(resolve,1500))]);
- }
- await awaitVisibility(false);
- check(!visible(),'Studio hides the held answer in the already open Review table.');
- undo().click();
- await awaitVisibility(true);
- check(visible(),'Undo restores the answer in the already open Review table.');
-""".replace("KEY", json.dumps(key)))
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_reopened_review_window_closes_after_hold_recovery(self) -> None:
-        self.check_linked_review_hold(answered=True)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_review_table_hold_hides_the_same_open_card(self) -> None:
-        self.check_linked_review_hold(answered=False)
-
-    def check_linked_review_hold(self, *, answered: bool) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
-        item = self.add("Open the linked Review", number=1)
-        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
-        if answered:
-            with patch.object(answer_sources, "file_saved_investigation"):
-                _ = investigation.answer(review.owner, review.id, "The timeout was too short.")
-        browser = self.chrome()
-        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": r"""
- const originalFetch=fetch;
- window.fetch=(url,options)=>{
-  if(new URL(url,location.href).pathname==='/send-hold/111111111111111111111111')
-   return window.top.reviewHold.promise.then(()=>Response.json({words_saved:true,answer:'read'}));
-  return originalFetch(url,options);
- };
-"""}, browser.session)
-        with self.studio_review_server() as origin:
-            self.open_studio_review_fixture(origin)
+ check(!!doc.querySelector('[data-review-form] button[value="read"]'),'The linked answer starts unread.');
+""")
+            _ = investigation.mark_read(review.owner, review.id)
             self.studio_review_check(r"""
- const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
- await until(link);
- const doc=await open(link());
- const card=doc.querySelector('[data-review-card] article');
- const {key,type,state,updated}=card.dataset;
- sessionStorage.setItem('held-card:/console/review.html:review:'+
-  JSON.stringify([key,type,state,updated,'ANSWERED']),JSON.stringify('111111111111111111111111'));
- close();
-""".replace("ANSWERED", str(answered).lower()))
-            self.open_studio_review_fixture(origin)
-            self.studio_review_check(r"""
- window.reviewHold=Promise.withResolvers();
- const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
- await until(link);
- const doc=await open(link());
- check(doc.querySelector('[data-review-card] article').hasAttribute('data-send-held'),
-  'The card stays hidden during recovery.');
- if(ANSWERED){
-  window.reviewHold.resolve();
-  await Promise.race([until(()=>!dialog.open),new Promise(resolve=>setTimeout(resolve,2000))]);
-  check(!dialog.open,'The dialog closes after recovery confirms the send.');
- }
-""".replace("ANSWERED", str(answered).lower()))
+ const doc=dialog.querySelector('iframe').contentDocument;
+ const unread=()=>doc.querySelector('[data-review-form] button[value="read"]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  const timeout=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The linked card still offers Mark read.'));
+  },5000);
+  function check(){
+   if(!unread()){clearTimeout(timeout);observer.disconnect();resolve();}
+  }
+  observer.observe(doc.body,{subtree:true,childList:true,attributes:true});check();
+ });
+ check(dialog.open,'The linked card stays open after its update.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:

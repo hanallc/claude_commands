@@ -1550,7 +1550,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId,beforePost){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
@@ -1563,7 +1563,6 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
   postSignal?.throwIfAborted();
   return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
- beforePost?.(request.id);
  const first=await post(keepalive).catch(error=>{
   if(!keepalive) throw error;
   return post(false);
@@ -1586,7 +1585,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
    undoExpired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
   }});
-  onHold?.(hold);
+  onHold?.();
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
@@ -1594,8 +1593,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
  if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
  return result;
 }
-async function readHeldResult(hold,request,undo,resumable,
- {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,waitForPostUntil}={}){
+async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}={}){
  let signal=resumable ? undoRequestSignal() : undefined;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
@@ -1611,10 +1609,6 @@ async function readHeldResult(hold,request,undo,resumable,
    try{
     const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal});
     if(response.headers.get('X-Send-Hold')==='pending') continue;
-    if(response.headers.get('X-Send-Hold-Outcome')==='missing' && Date.now()<waitForPostUntil){
-     await pause(500,window,signal);
-     continue;
-    }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
     if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
@@ -1680,77 +1674,8 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function createHeldCardVisibility(name,keyOf){
- const prefix='held-card:'+location.pathname+':'+name+':';
- // Confirmed keys hide only the submitted revision. An omitted row can return in an older snapshot.
- const fallback=new Map();
- function stored(key){
-  if(fallback.has(key)) return fallback.get(key);
-  try{return sessionStorage.getItem(prefix+key);}catch{return null;}
- }
- function keys(){
-  try{return new Set([...fallback.keys(),...Object.keys(sessionStorage)
-   .filter(key=>key.startsWith(prefix)).map(key=>key.slice(prefix.length))]);}
-  catch{return fallback.keys();}
- }
- function read(key){
-  try{return JSON.parse(stored(key));}catch{return null;}
- }
- function remember(key,hold){
-  const value=JSON.stringify(hold);
-  try{sessionStorage.setItem(prefix+key,value);fallback.delete(key);}
-  catch{fallback.set(key,value);}
- }
- function forget(key){
-  fallback.delete(key);
-  try{sessionStorage.removeItem(prefix+key);}
-  catch{}
- }
- const hides=key=>stored(key)!==null;
- const holdId=hold=>hold?.id ?? hold;
- return {
-  keyOf,
-  hides,
-  isSaved:key=>stored(key)==='null',
-  hold:remember,
-  save:key=>remember(key,null),
-  restore:forget,
-  draw(cards){
-   for(const card of cards) card.toggleAttribute('data-send-held',hides(keyOf(card)));
-  },
-  watch(changed){
-   addEventListener('storage',event=>{
-    if(event.storageArea===sessionStorage && event.key?.startsWith(prefix)) changed(event.key.slice(prefix.length));
-   });
-  },
-  recover(seconds,settled,{only,readMissing}={}){
-   for(const key of only===undefined ? keys() : [only]){
-    const hold=read(key);
-    if(hold===null) continue;
-    void (async()=>{
-     let failure='',result;
-     try{
-      const response=await heldFetch.resume(holdId(hold),{
-       requestTimeoutSeconds:seconds,waitForPostUntil:hold.waitForPostUntil});
-      result=await response.json().catch(()=>null);
-      failure=response.ok ? result?.send_failure || '' : result?.reason || 'HTTP '+response.status;
-      if(response.headers.get('X-Send-Hold-Outcome')==='missing' && readMissing){
-       const saved=await readMissing(key).catch(()=>undefined);
-       if(saved===undefined) return;
-       if(saved) failure='';
-      }
-     }catch(error){failure=error.message;}
-     if(holdId(read(key))!==holdId(hold)) return;
-     if(failure) forget(key);else remember(key,null);
-     settled(key,failure,result);
-    })();
-   }
-  },
- };
-}
-function holdCard(card,changed,{hideDuringUndo=true,visibility}={}){
- const visibilityKey=visibility?.keyOf(card);
- let held=false,recorded=false,motion;
+function holdCard(card,changed,{hideDuringUndo=true}={}){
+ let held=false,motion;
  function setHeld(value){
   if(held===value) return false;
   held=value;
@@ -1765,19 +1690,8 @@ function holdCard(card,changed,{hideDuringUndo=true,visibility}={}){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? hold=>{
-   visibility?.hold(visibilityKey,hold);
-   setHeld(true);
-  } : undefined,id,hideDuringUndo && visibility ? hold=>{
-   recorded=true;
-   const seconds=init.requestTimeoutSeconds ?? 30;
-   visibility.hold(visibilityKey,{id:hold,waitForPostUntil:Date.now()+seconds*1000});
-  } : undefined),
-  restore:()=>{
-   if(recorded){visibility.restore(visibilityKey);recorded=false;}
-   return setHeld(false);
-  },
-  saved:()=>{visibility?.save(visibilityKey);return held;},
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
+  restore:()=>setHeld(false),
  };
 }
 ''' + HELD_SEND_SCRIPT

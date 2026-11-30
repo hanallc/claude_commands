@@ -180,6 +180,7 @@ class Holds:
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
         self._releasing: set[str] = set()
+        self._active: dict[str, PendingFile] = {}
         self._list_commits: dict[str, ListCommit] = {}
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
@@ -266,8 +267,20 @@ class Holds:
                 validate_list()
                 saved["accepted_list"] = True
             self._write(hold_id, saved)
-            self._schedule(hold_id, saved["due"])
+            self._schedule(hold_id, saved)
         return {"hold": hold_id, "seconds": seconds}
+
+    def active_bodies(self, path: str) -> tuple[bytes, ...]:
+        """Return the bodies of scheduled sends and replays for this path."""
+        with self._lock:
+            bodies = [saved.get("body", "") for saved in self._active.values() if saved.get("path") == path]
+        decoded: list[bytes] = []
+        for body in bodies:
+            try:
+                decoded.append(base64.b64decode(body))
+            except (TypeError, ValueError):
+                continue
+        return tuple(decoded)
 
     def take_list_commit(self, hold_id: str, path: str, proof: str) -> bytes | None:
         """Return the accepted body to its release request once."""
@@ -278,10 +291,11 @@ class Holds:
             del self._list_commits[hold_id]
             return commit.body
 
-    def _schedule(self, hold_id: str, due: float) -> None:
-        timer = threading.Timer(max(0.0, due - time.time()), self._release, (hold_id,))
+    def _schedule(self, hold_id: str, saved: PendingFile) -> None:
+        timer = threading.Timer(max(0.0, saved["due"] - time.time()), self._release, (hold_id,))
         timer.daemon = True
         self._timers[hold_id] = timer
+        self._active[hold_id] = saved
         timer.start()
 
     def undo(self, hold_id: str) -> UndoResult:
@@ -296,6 +310,7 @@ class Holds:
                 undone: UndoneFile = {"state": "undone", "undone_at": time.time()}
                 self._write(hold_id, undone)
                 del self._timers[hold_id]
+                del self._active[hold_id]
                 timer.cancel()
                 return UndoResult.UNDONE
             if hold_id in self._releasing or hold_id in self._failed:
@@ -340,6 +355,7 @@ class Holds:
         finally:
             with self._lock:
                 self._releasing.discard(hold_id)
+                del self._active[hold_id]
                 self._lock.notify_all()
 
     def _send(self, hold_id: str) -> None:
@@ -441,13 +457,13 @@ class Holds:
         with self._lock:
             for path in sorted(self._folder.glob("*.json")):
                 hold_id = path.stem
-                if not valid_hold_id(hold_id) or hold_id in self._failed or hold_id in self._releasing:
+                if not valid_hold_id(hold_id) or hold_id in self._failed or hold_id in self._active:
                     continue
                 saved = self._existing(hold_id)
                 if saved is BadFile.UNREADABLE:
                     continue
                 if saved["state"] == "pending":
-                    self._schedule(hold_id, saved["due"])
+                    self._schedule(hold_id, saved)
                 elif (saved["state"] == "released" and saved["status"] == guard["status"]
                       and saved["content_type"] == guard["content_type"] and saved["body"] == guard["body"]):
                     interrupted.append(hold_id)

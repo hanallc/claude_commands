@@ -1641,7 +1641,6 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "unread-answer": str(bool(unread_answers)).lower(), "open-ask": str(open_ask).lower(),
         "title": search_text.title, "owner-name": search_text.owner, "request-words": search_text.request,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
-        "send-revision": f"{item.updated}/{len(item.log)}",
     }
     if isinstance(item.report, the_list.ListReport):
         attributes["report"] = item.report.kind.value
@@ -3974,10 +3973,6 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
-const listVisibility=createHeldCardVisibility('list',row=>JSON.stringify([row.dataset.key,row.dataset.sendRevision]));
-function drawListHolds(root){
- listVisibility.draw(root.querySelectorAll('[data-list-item]'));
-}
 const versionItem=content.hasAttribute('data-version-item') ? content.querySelector('[data-list-item]').dataset.key : '';
 const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;
 const actionPath=content.dataset.listPath || location.pathname;
@@ -4517,7 +4512,7 @@ function bindStudioQuestion(item,card,form,view){
    if(studioLaterRequests.get(requestKey)===laterRequest) studioLaterRequests.delete(requestKey);
   };
   const submittedDraft=rememberReviewDraft(form,true);
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{visibility:listVisibility});
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
   const resultItem=view===tableView ? item : rowIn(content,key);
   if(resultItem) tableView.startAction(resultItem);
   if(view!==tableView) view.startAction(item);
@@ -5468,7 +5463,7 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost,visibility:listVisibility});
+   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     const unparked=result.unpark_outcome==='cleared';
@@ -6197,6 +6192,7 @@ async function refresh(_supersede=false,current=()=>true){
  const facts=pageRefreshFacts(page);
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ activeReview?.frame.contentWindow?.postMessage('console-shown',location.origin);
  reviewRefreshError.textContent='';
  reviewRefreshError.hidden=true;
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
@@ -6205,7 +6201,6 @@ async function refresh(_supersede=false,current=()=>true){
  return {...facts,aroundStatusDraw:keepRowBelowHeader};
 }
 function applyListSnapshot(fresh){
- drawListHolds(fresh);
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
  const focus=field?.id,start=field?.selectionStart,end=field?.selectionEnd;
  const direction=field?.selectionDirection;
@@ -6831,7 +6826,6 @@ document.addEventListener('click',event=>{
  reviewDialog.append(frame);
  showReviewCard(card);
 });
-drawListHolds(content);
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
 content.addEventListener('keydown',event=>{
@@ -6880,14 +6874,6 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
-listVisibility.watch(()=>keepRowBelowHeader(()=>{
- drawListHolds(content);
- tableView.apply(false);
-}));
-listVisibility.recover(listRequestSeconds(),(_key,failure)=>{
- if(failure) drawListHolds(content);
- void pageRefresh.refresh(true);
-},{only:versionItem ? listVisibility.keyOf(rowIn(content,versionItem)) : undefined});
 function refreshAfterNewItem(){
  listSaveVersion++;
  refreshAfterListSave(true);
