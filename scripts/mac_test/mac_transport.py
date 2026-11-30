@@ -17,9 +17,9 @@ import sys
 from typing import TextIO, cast
 
 from scripts.lib import conf
+from scripts.mac_test import eligibility
 
 # SSH asks no question: a run with no key fails at once.
-BATCH_MODE = ("-o", "BatchMode=yes")
 # The gate passes a local descriptor for the parsed exit status.
 MAC_GATE_EXIT_STATUS_FD = "MAC_GATE_EXIT_STATUS_FD"
 
@@ -90,7 +90,7 @@ def wrapped_command(host: str, work: str, on_close: str, *, owned_close: bool = 
     # Ten polls a second while the group ends.
     grace_polls = max(1, math.ceil(conf.read("mac_gate").number("terminate_grace_seconds") * 10))
     wrapper = remote_wrapper(work, on_close, grace_polls, owned_close=owned_close)
-    return ["ssh", *BATCH_MODE, host, "/bin/zsh -c " + shlex.quote(wrapper)]
+    return ["ssh", *eligibility.mac_ssh_options(), host, "/bin/zsh -c " + shlex.quote(wrapper)]
 
 
 class RemoteState(Enum):
@@ -119,8 +119,13 @@ groups=$(ps -axo pgid=) || exit 1
 if printf '%s\\n' "$groups" | grep -Eq "^[[:space:]]*$group[[:space:]]*$"; then exit 1; fi
 printf 'mac_stopped=%s\\n' "$group"
 """
-    result = subprocess.run(["ssh", *BATCH_MODE, placement.host,
-                             "/bin/zsh -c " + shlex.quote(script)], capture_output=True, text=True)
+    settings = eligibility.probe_settings(conf.read("mac_test"))
+    try:
+        result = subprocess.run(["ssh", *eligibility.ssh_options(settings), placement.host,
+                                 "/bin/zsh -c " + shlex.quote(script)], capture_output=True, text=True,
+                                timeout=grace + settings.probe_timeout_s)
+    except subprocess.TimeoutExpired:
+        return False
     return result.returncode == 0 and result.stdout.strip() == f"mac_stopped={remote.group}"
 
 

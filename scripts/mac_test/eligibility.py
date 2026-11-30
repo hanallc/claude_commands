@@ -10,7 +10,7 @@ import math
 import re
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING, Literal, NewType, cast
+from typing import TYPE_CHECKING, Literal, NewType, Protocol, cast
 from urllib.parse import quote
 
 from scripts.build_targets import target_config
@@ -217,6 +217,27 @@ def server_alive_options(unreachable_wait_s: int) -> tuple[str, ...]:
     """The SSH keepalive options: a session with no answer ends after the unreachable wait, on each route."""
     count = math.ceil(unreachable_wait_s / SERVER_ALIVE_INTERVAL_SECONDS)
     return ("-o", f"ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECONDS}", "-o", f"ServerAliveCountMax={count}")
+
+
+class SshTimeouts(Protocol):
+    """The two SSH limits that every SSH and scp call takes."""
+
+    @property
+    def connect_timeout_s(self) -> float: ...
+
+    @property
+    def unreachable_wait_s(self) -> int: ...
+
+
+def ssh_options(config: SshTimeouts) -> list[str]:
+    """The options of every SSH and scp call: a lost connection ends after the unreachable wait."""
+    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}",
+            *server_alive_options(config.unreachable_wait_s)]
+
+
+def mac_ssh_options() -> list[str]:
+    """The SSH and scp options from the Mac settings and the build target registry."""
+    return ssh_options(probe_settings(conf.read("mac_test")))
 
 
 @dataclass(frozen=True)
