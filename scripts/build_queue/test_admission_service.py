@@ -1154,6 +1154,49 @@ class PlacementStatusTests(unittest.TestCase):
             assert isinstance(replay, wire.DispatchStatus)
             self.assertEqual(replay.state, status.state)
 
+    def test_a_finished_mac_step_leaves_the_mac_free_during_the_next_local_wait(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate, placement_request,
+            publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            mend = placement_request(fixture)
+            assert isinstance(mend.profile, records.StepProfile)
+            verify = records.VerifyCall("lint", "verify lint hana", 1, 2)
+            mend = replace(mend, profile=replace(mend.profile, step="mend"),
+                identity=replace(mend.identity, step="mend", verify=verify))
+            _ = publish_candidate(fixture, mend, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(mend)[0], wire.PlacementWait)
+            # The placement client fails before its next request. Verify judges clippy next.
+            clippy = replace(mend, episode="lint-clippy", profile=replace(mend.profile, step="clippy"),
+                identity=replace(mend.identity, step="clippy", verify=replace(verify, position=2)))
+            _ = publish_candidate(fixture, clippy)
+            remote = assignment_for(fixture, clippy)
+            claim = adopt_assignment(fixture, clippy, remote)
+            self.assertEqual(fixture.server.handle_request(consume_permission("lint-start", remote, claim)),
+                             [wire.FirstAuthorization(remote, claim)])
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, clippy)
+            _ = publish_candidate(fixture, mend)
+            completed, = fixture.server.handle_request(wire.ExecutionReport("lint-completed", remote, claim,
+                execution_identity.ExecutionEvidenceUnavailable("the Mac step ended", fixture.clock.now()),
+                placement.AttemptCompleted(0), placement.DispatchPathSettled()))
+            assert isinstance(completed, wire.DispatchStatus)
+            self.assertEqual(completed.state, placement.ClosedAssignment("completed"))
+            _ = fixture.run_pass()
+
+            repair = replace(mend, episode="lint-repair",
+                constraints=replace(mend.constraints, candidates=(local_candidate(fixture),)))
+            self.assertIsInstance(fixture.server.handle_request(repair)[0], wire.PlacementWait)
+            peer = placement_request(fixture)
+            _ = publish_candidate(fixture, peer)
+            granted, = fixture.server.handle_request(peer)
+            assert isinstance(granted, wire.Assignment), granted
+            self.assertEqual(granted.assignment.destination, remote.destination)
+
     def test_empty_provider_reading_keeps_a_live_holder_or_pending_start_current(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, placement_request, publish_candidate, assignment_for, adopt_assignment, consume_permission,
