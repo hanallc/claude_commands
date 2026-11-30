@@ -1130,6 +1130,12 @@ class PythonPolicy:
         self.runner_functions: frozenset[FunctionDefinition] | None = None
 
     def call(self, node: ast.Call, bindings: dict[str, PythonValue], helpers: dict[str, GitForwarder]) -> PolicyOutcome:
+        imported_git = False
+        for callable_value in _possibilities(_python_value(node.func, bindings)):
+            if isinstance(callable_value, FunctionBinding) and self.can_find(callable_value.function):
+                self.enqueue(callable_value.function, self.execution(callable_value.function))
+            elif isinstance(callable_value, KnownGitFunction):
+                imported_git = True
         name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
         arguments = list(node.args)
         arguments.extend(keyword.value for keyword in node.keywords if keyword.arg in {"args", "src"})
@@ -1139,7 +1145,6 @@ class PythonPolicy:
             if isinstance(outcome, ForbiddenOperation):
                 return ForbiddenOperation("copytree of repository")
             return outcome
-        imported_git = any(isinstance(value, KnownGitFunction) for value in _possibilities(_python_value(node.func, bindings)))
         if isinstance(node.func, ast.Name) and name in helpers or imported_git:
             signature = self.standard_git if imported_git else helpers[name]
             values = dict(bindings)
@@ -1174,9 +1179,6 @@ class PythonPolicy:
 
     def expression(self, node: ast.AST, bindings: dict[str, PythonValue], helpers: dict[str, GitForwarder]) -> None:
         if isinstance(node, ast.Call):
-            for value in _possibilities(_python_value(node.func, bindings)):
-                if isinstance(value, FunctionBinding) and self.can_find(value.function):
-                    self.enqueue(value.function, self.execution(value.function))
             outcome = self.call(node, bindings, helpers)
             if self.inspection is not None:
                 _ = self.inspection.record(outcome)

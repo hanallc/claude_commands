@@ -7,19 +7,31 @@ except FileNotFoundError:
 
 import os
 import sys
-import time
 from pathlib import Path
 
-from scripts.message import review_hold
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.production import staff
+
+
+def count_file(identity: str) -> Path:
+    if not identity or Path(identity).name != identity or identity.startswith("."):
+        raise ValueError("invalid review session ID")
+    return Path.home() / ".local/state/adhoc_review" / identity
+
+
+def _session_count_file(session_id: str) -> Path:
+    try:
+        member = staff.local_by_current_session(session_id)
+    except staff.StaffAbsent:
+        member = None
+    return count_file(session_id if member is None else str(member.id))
 
 
 def row(session_id: str) -> str:
-    """Read one session's count without reading a production."""
     try:
-        remaining = review_hold.item_count(session_id)
-    except OSError:
+        return read_row(_session_count_file(session_id))
+    except (OSError, ValueError, staff.StaffRefused):
         return ""
-    return format_count(remaining)
 
 
 def read_row(path: Path) -> str:
@@ -37,10 +49,13 @@ def format_count(remaining: int) -> str:
 
 
 def main() -> None:
-    from scripts.hooks import review_hold_delivery
-
-    review_hold.set_count(os.environ["CLAUDE_CODE_SESSION_ID"], int(sys.argv[1]), time.time(),
-                          lambda text: print(text, flush=True), record_keys=review_hold_delivery.record_keys)
+    path = _session_count_file(os.environ["CLAUDE_CODE_SESSION_ID"])
+    remaining = int(sys.argv[1])
+    if remaining > 0:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, str(remaining))
+    else:
+        path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

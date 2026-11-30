@@ -934,8 +934,12 @@ try {
           const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build' && row.unit === 'trunk' && !row.started_by);
           const awsWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
             unit:'admin-console', showrunner:'builds', title:{unit:'admin-console',step:'nextest'}};
+          // An AWS run has one box, so the box memory is the memory of the run.
+          const {guest_run: _guestRun, ...guestFields} = guest;
+          const aws = {...guestFields, key:'proof-aws-run', scaler_run:{target:'claude-aws'}, machine:'claude-aws',
+            unit:'testcut', title:{unit:'testcut',step:'test affected'}, used:2.5, vcpus:32, pid:3200};
           servedReading = {...base, staff_names:readings.verify_calls.staff_names,
-            walk:[local, guest, mac], waiters:[awsWait], held_places:[]};
+            walk:[local, guest, mac, aws], waiters:[awsWait], held_places:[]};
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const rowCells = `(kind, index) => {
@@ -979,6 +983,11 @@ try {
           assert.deepEqual(tooltipMemory[0].map(([label]) => label), tooltipMemory[1].map(([label]) => label));
           assert.deepEqual(tooltipMemory[0][0], ['Uses','1.5 GiB']);
           assert.deepEqual(tooltipMemory[0][2], ['In queue cap','no']);
+          const awsMemory = await evaluate(`(${rowCells})('row',3)`);
+          assert.deepEqual([awsMemory.memory, awsMemory.text], ['seg-remote', '2.5 GiB']);
+          assert.deepEqual(await evaluate(`tooltipRows(proofTip('row',3), latest)
+            .filter(row => ['Uses','Reading age','In queue cap','Started by'].includes(row.label))
+            .map(({label,value}) => [label,value])`), [['Uses','2.5 GiB'], tooltipMemory[0][1], ['In queue cap','no']]);
           assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon.dim')]
             .map(icon => [icon.dataset.machine, ...[...icon.querySelectorAll('use')].map(use => use.getAttribute('href'))])`),
           [['aws','#machine-cloud','#machine-linux']]);
@@ -1011,6 +1020,13 @@ try {
           assert.equal(unavailableGuest.memory, null);
           assert.equal(unavailableGuest.fields['In queue cap'], 'no');
           assert.equal(unavailableGuest.fields.Uses, undefined);
+          const unavailableAws = await evaluate(`(() => {
+            latest.walk[3].used = {kind:'RunUseUnavailable', reason:'remote memory is unavailable'};
+            delete latest.walk[3].read_at;
+            fitLabels();
+            return (${rowCells})('row',3);
+          })()`);
+          assert.deepEqual([unavailableAws.text, unavailableAws.memory], ['Used unavailable', null]);
           await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
           const compactBadges = await evaluate(`(() => {
             fitLabels();
@@ -1024,7 +1040,7 @@ try {
                   badge.getBoundingClientRect().right <= cell.getBoundingClientRect().right];
               });
           })()`);
-          assert.deepEqual(compactBadges, [['mac-linux',true],['aws',true]],
+          assert.deepEqual(compactBadges, [['mac-linux',true],['claude-aws',true],['aws',true]],
             'Each SVG badge must fit in its compact Machine cell.');
           if (guestMemoryProof) {
             const path = join(folder, 'after-dark.png');
