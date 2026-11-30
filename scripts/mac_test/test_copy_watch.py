@@ -318,9 +318,9 @@ class CopyResultTests(unittest.TestCase):
 class StopTests(unittest.TestCase):
     def test_a_copy_that_ended_before_verifys_term_keeps_its_outcome_unless_it_won(self) -> None:
         cases = {
-            "pass that stopped nothing": ("passed", 0, "natedev_won"),
+            "pass that stopped nothing": ("passed", 0, "home_won"),
             "busy decline": ("declined", 75, "declined"),
-            "failure that stopped nothing": ("failed", 42, "natedev_won"),
+            "failure that stopped nothing": ("failed", 42, "home_won"),
         }
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": directory}):
@@ -585,7 +585,7 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.wait_until((self.root / "runner-ready").exists, "the copy to run")
         values = self.finish_watcher(terminate=True)
         self.assertTrue((self.root / "runner-stopped").exists())
-        self.assertEqual((values["copy"], values["copy_count"]), ("natedev_won", "1"))
+        self.assertEqual((values["copy"], values["copy_count"]), ("home_won", "1"))
         self.assertNotIn("mac", values)
         self.assertIsNone(step.poll())
 
@@ -600,7 +600,7 @@ class CopyWatchProcessTests(unittest.TestCase):
             package="sample", call_id="settled-copy", call_started=1.0,
             filter_run=False, nextest_words=(),
         )
-        report = copy_watch.WatchReport("natedev_won", 4.5, 1, "6.0")
+        report = copy_watch.WatchReport("home_won", 4.5, 1, "6.0")
         arguments = copy_watch.CliArguments()
         arguments.parent_pid = os.getpid()
 
@@ -631,7 +631,7 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.compile_and_wait_for_copies(2)
         self.wait_until((self.root / "runner-ready").exists, "the second copy to run")
         values = self.finish_watcher(terminate=True)
-        self.assertEqual((values["copy"], values["copy_count"]), ("natedev_won", "2"))
+        self.assertEqual((values["copy"], values["copy_count"]), ("home_won", "2"))
 
     def test_gave_way_is_the_outcome_when_no_copy_follows(self) -> None:
         _ = self.start_step()
@@ -675,7 +675,7 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.compile_and_wait_for_copies(2)
         self.wait_until((self.root / "runner-ready").exists, "the second copy to run")
         values = self.finish_watcher(terminate=True)
-        self.assertEqual((values["copy"], values["copy_count"]), ("natedev_won", "2"))
+        self.assertEqual((values["copy"], values["copy_count"]), ("home_won", "2"))
 
     def test_lost_copy_is_recorded_lost(self) -> None:
         _ = self.start_step()
@@ -694,7 +694,7 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.assertEqual(step.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS), 0)
         _ = (self.root / "release-runner").write_text("go\n")
         values = self.finish_watcher(terminate=False)
-        self.assertEqual((values["copy"], values["copy_count"]), ("natedev_won", "1"))
+        self.assertEqual((values["copy"], values["copy_count"]), ("home_won", "1"))
         self.assertNotIn("stopped_natedev", values)
         self.assertFalse(Path(f"{self.info}.stopped").exists())
 
@@ -741,7 +741,7 @@ class CopyWatchProcessTests(unittest.TestCase):
                 self.wait_until(lambda: len(self.runner_events()) == 1, "the copy")
                 self.wait_until((self.root / "runner-ready").exists, "the copy to run")
                 values = self.finish_watcher(terminate=True)
-                self.assertEqual(values["copy"], "natedev_won")
+                self.assertEqual(values["copy"], "home_won")
                 send_process_group(step.pid, signal.SIGKILL)
                 _ = step.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 

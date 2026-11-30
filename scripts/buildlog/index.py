@@ -319,7 +319,7 @@ CALL_COLUMNS: list[Column] = [
     (
         "copy",
         "TEXT",
-        "Mac copy of a still-compiling natedev test: won, natedev_won, gave_way, declined or lost (passed_full before 2026-10-16)"
+        "Mac copy of a still-compiling natedev test: won, home_won (natedev_won before List 846), gave_way, declined or lost (passed_full before 2026-10-16)"
         + " (the last copy's outcome); empty when no copy started, NULL in old rows",
     ),
     ("copy_s", "REAL", "seconds Mac copies of this call held the Mac, every copy summed"),

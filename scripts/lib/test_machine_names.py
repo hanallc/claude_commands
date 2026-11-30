@@ -24,10 +24,11 @@ SCANNED_SUFFIXES = frozenset({"", ".py", ".sh", ".zsh", ".bash", ".json", ".html
 TEST_PATH = re.compile(r"(^|/)(test_|fake_)|_test_support\.|/tests?/|fixture")
 COMMENT_STARTS = ("#", "//", "<!--")
 NAME_WAITS_FOR_NATE = "name, waits for nate"
+OLD_NAME_STILL_READ = "old saved name, still read"
 # A saved field or config key name that holds a machine name. Each one keeps its name until nate gives the new one.
 ALLOWED_NAMES: Mapping[str, str] = {
     "natedev_only": NAME_WAITS_FOR_NATE,
-    "natedev_won": NAME_WAITS_FOR_NATE,
+    "natedev_won": OLD_NAME_STILL_READ,
     "on_natedev": NAME_WAITS_FOR_NATE,
     "copy_natedev_s": NAME_WAITS_FOR_NATE,
     "_natedev_hold": NAME_WAITS_FOR_NATE,

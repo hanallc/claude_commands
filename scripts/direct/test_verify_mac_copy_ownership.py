@@ -114,7 +114,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         self.assertEqual((fixture.runner_state / "copy-signal").read_text(), str(signal.SIGTERM))
         self.assertFalse((fixture.runner_state / "cargo-stopped").exists())
         self.assertEqual(len(fixture.saved_results()), 1)
-        fixture.assert_copy_record("natedev_won", "natedev")
+        fixture.assert_copy_record("home_won", "natedev")
         record = fixture.last_call()
         self.assertEqual((record["status"], record["mac"], record["mac_reason"]), (0, "declined", "busy"))
 

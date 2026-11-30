@@ -51,7 +51,7 @@ FINAL_DECLINE_REASONS = frozenset({"no_tests", "off", "repo", "linux_only"})
 COPY_STOP_TIMEOUT_S = 60.0
 STOPPED_BY_TERM = 128 + signal.SIGTERM
 
-CopyOutcome = Literal["won", "natedev_won", "gave_way", "declined", "lost"]
+CopyOutcome = Literal["won", "home_won", "gave_way", "declined", "lost"]
 LineKind = Literal["cargo", "tests", "other"]
 
 
@@ -528,7 +528,7 @@ class Watch:
             else:
                 self.outcome = "won"
                 return self.report(win)
-        self.outcome = "natedev_won"
+        self.outcome = "home_won"
         return self.report()
 
     def update_candidate(self) -> bool:
@@ -616,7 +616,7 @@ class Watch:
                     if win is not None and not wakeup.stop_requested:
                         return self.take_win(win)
                     if win is not None:
-                        self.outcome = "natedev_won"
+                        self.outcome = "home_won"
                 if self.update_candidate():
                     self.try_copy()
                 readiness = (events.descriptor,) if isinstance(events, LocalReleaseEvents) else ()
@@ -633,13 +633,13 @@ class Watch:
         """
         natedev_seconds = self.report().natedev_seconds
         if isinstance(self.copy, RunningCopy) and self.finish_copy(self.copy) is not None:
-            self.outcome = "natedev_won"
+            self.outcome = "home_won"
         if isinstance(self.copy, RunningCopy):
             stop_copy(self.copy, self.request, self.repository)
             self.copy_seconds += time.monotonic() - self.copy.started
             self.copy.result.unlink(missing_ok=True)
             self.copy = NO_COPY
-            self.outcome = "natedev_won"
+            self.outcome = "home_won"
         return WatchReport(self.outcome, self.copy_seconds, self.copy_count, natedev_seconds)
 
     def close(self) -> None:

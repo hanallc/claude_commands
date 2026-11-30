@@ -93,7 +93,9 @@ FIRST_BUILD_LABEL = f"first build here ({EDITED_CRATE_MIN_CRATES}–{CASCADE_MAX
 COLD_BUILD_LABEL = f"cold ({COLD_BUILD_MIN_CRATES}+ crates)"
 PACKAGE_PATTERN = re.compile(r"package\(([^)&|\s]+)\)")
 COPY_WON = "won"
-COPY_NATEDEV_WON = "natedev_won"
+COPY_HOME_WON = "home_won"
+# Rows before List 846 name the home machine win with its machine name.
+COPY_OLD_HOME_WON = "natedev_won"
 COPY_GAVE_WAY = "gave_way"
 MIN_SAME_COMMAND_STEPS = 3
 
@@ -177,7 +179,7 @@ class PackageMacCopies:
 
     copies: int = 0
     won: int = 0
-    natedev_won: int = 0
+    home_won: int = 0
     gave_way: int = 0
     other: int = 0
     saved_seconds: float = 0.0
@@ -1822,8 +1824,8 @@ def daily_mac_copies(connection: sqlite3.Connection, day: str, calls: Sequence[R
             package.won += 1
             package.saved_seconds += copy_saving_estimate(call, steps)
             continue
-        if call.copy == COPY_NATEDEV_WON:
-            package.natedev_won += 1
+        if call.copy in (COPY_HOME_WON, COPY_OLD_HOME_WON):
+            package.home_won += 1
         elif call.copy == COPY_GAVE_WAY:
             package.gave_way += 1
         else:
@@ -1842,7 +1844,7 @@ def mac_copies_lines(copies: DailyMacCopies) -> list[str]:
             name,
             count(package.copies),
             count(package.won),
-            count(package.natedev_won),
+            count(package.home_won),
             count(package.gave_way),
             count(package.other),
             seconds(package.saved_seconds) if package.won else "—",
