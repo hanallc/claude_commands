@@ -3482,7 +3482,7 @@ function bindForm(row){
     const showOwnDetail=view.currentItemRequest(request) && keepOpen && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
-     : {kind:'success',message:outcome==='done' ? 'Saved: '+result.answer : ''};
+     : {kind:'success',message:''};
     if(showOwnDetail){
      view.startDeliveryWindow(request,result);
      let text=result.detail_html;
@@ -3522,8 +3522,7 @@ function bindForm(row){
      if(marker.closes) storeSavedVerdicts();
      pendingSaves.delete(key);
      if(outcome==='done' && mountedRow(key)) bind();
-     showResult({
-      ...savedMessage,hiddenMessage:outcome==='done' && savedMessage.kind==='success' ? savedMessage.message : undefined});
+     showResult(savedMessage);
      if((handed || outcome==='done') && parent!==window) parent.postMessage('for-you-completed',location.origin);
     });
     if(outcome==='later') await afterRowAnimations(applySaved);

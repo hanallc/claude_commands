@@ -5527,14 +5527,15 @@ function bindFeedbackForm(form,view=tableView){
     {hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
-    const unparked=result.unpark_outcome==='cleared';
-    const message=unparkMessages[result.unpark_outcome] ?? 'Unpark result unavailable';
+    // The fading Undo message alone confirms a held, cleared Unpark.
+    const undoConfirms=heldSave && result.unpark_outcome==='cleared';
+    const message=undoConfirms ? '' : unparkMessages[result.unpark_outcome] ?? 'Unpark result unavailable';
     const label='Item #'+item.dataset.number;
-    const hiddenMessage=unparked ? label+' unparked.' : label+': '+message+'.';
+    const hiddenMessage=undoConfirms ? undefined : result.unpark_outcome==='cleared' ? label+' unparked.' : label+': '+message+'.';
     view.showActionResult(item,submission,label,{kind:'success',message,hiddenMessage});
    };
    const showRepairDelivery=(row,resultView,result,delivered)=>{
-    const message=delivered ? 'sent to '+repair.payload.receiver+(result.unread==='true' ? '; update remains unread' : '') :
+    const message=delivered ? '' :
      result.delivery_pending ? 'Saved. Delivery is pending.' :
      !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
      result.send_failure || 'Saved. The sender has not confirmed delivery.';
@@ -5548,8 +5549,7 @@ function bindFeedbackForm(form,view=tableView){
     }else if(rejectsRepair){
      showRepairDelivery(item,view,result,repairDelivered);
     }else if(action==='tell' && !stale){
-     const message='sent to '+receiver+(result.unread==='true' ? '; update remains unread' : '');
-     view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message});
+     view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message:''});
     }else view.applyAction();
    };
    const followRepairDelivery=async pending=>{
