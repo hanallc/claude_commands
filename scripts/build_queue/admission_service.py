@@ -80,7 +80,7 @@ if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.mac_test import eligibility, offload
-    from scripts.mac_test.claim_state import HeldClaim, RemoteJobClaim
+    from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
 
 
 
@@ -3933,7 +3933,8 @@ class AdmissionServer:
         verify_slots = self._verify_slot_requests(inputs, policy.repository_runs)
         inputs = replace(inputs, verify_slot_requests={owner: slot.run_key for owner, slot in verify_slots.items()})
         # The placement pass rebuilds the local order from the queue order, so remove held waiters again.
-        inputs, deferred = self._placement_pass(inputs, captured.queue_order, policy, remote_start_hold_seconds)
+        inputs, deferred = self._placement_pass(inputs, captured.queue_order, policy, remote_start_hold_seconds,
+                                                evidence_keys)
         inputs, returned = with_guest_claim_returns(without_owners(inputs, held_owners),
                                                     captured.queue_order, deferred, policy)
         result = gate.admission_pass(inputs, inputs.now, policy)
@@ -4266,6 +4267,8 @@ class AdmissionServer:
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         reading = self._local_placement_reading(self._placement_wait_reading(reading))
         remote: list[records.RunningStep] = []
+        # The build runs whose current step runs on another machine (List 718).
+        remote_runs: set[tuple[int, str]] = set()
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
@@ -4306,6 +4309,8 @@ class AdmissionServer:
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
             counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
             use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
+            if isinstance(request.run, wire.RunIdentity):
+                remote_runs.add((request.run.pid, request.run.start_time))
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -4324,10 +4329,18 @@ class AdmissionServer:
                 what=identity.what))
         if not remote:
             return reading
+
+        def elsewhere(step: records.RunningStep) -> bool:
+            # One run has one row: the natedev part of a run whose step runs on another machine gets no row.
+            return (isinstance(step.measured, records.UnownedSliceMemory) and isinstance(step.run, LiveBuildRun)
+                    and (step.run.pid, step.run.start_time) in remote_runs)
+
         explained = tuple(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0,
             owner=records.execution_group(step, str(index))) for index, step in enumerate(remote))
-        return replace(reading, view=replace(reading.view, running=(*reading.view.running, *remote)),
-            explanation=replace(reading.explanation, running=(*reading.explanation.running, *explained)))
+        local = tuple(step for step in reading.view.running if not elsewhere(step))
+        local_explained = tuple(entry for entry in reading.explanation.running if not elsewhere(entry.step))
+        return replace(reading, view=replace(reading.view, running=(*local, *remote)),
+            explanation=replace(reading.explanation, running=(*local_explained, *explained)))
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}
@@ -6553,7 +6566,8 @@ done
 
     def _placement_pass(self, inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
                         policy: records.AdmissionPolicy,
-                        remote_start_hold_seconds: int) -> tuple[records.QueueInputs, set[str]]:
+                        remote_start_hold_seconds: int, keys: PlacementEvidenceKeys
+                        ) -> tuple[records.QueueInputs, set[str]]:
         """Keep pending remote starts in the local order until their holds end."""
         if not any(self._placement_waiting(request) for request in self.placement_requests.values()):
             self.placement_holds = {}
@@ -6578,6 +6592,11 @@ done
             and isinstance(saved.state, placement.CurrentAssignment)
             and (submitted := self.placement_requests.get(episode)) is not None
             and isinstance(submitted.purpose, placement.SpeculativeCopy)]
+        open_mac_assignments = [saved
+            for key in self.current_assignments.values()
+            if (saved := self.assignments.get(key)) is not None
+            and saved.assignment.destination.provider == "mac"
+            and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -6645,6 +6664,11 @@ done
                         if self._held_for_older(destination, observed_at, held, holds):
                             continue
                 mac = destination.provider == "mac"
+                if mac and any(
+                        same_remote_resource(saved.assignment.destination, destination)
+                        and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)
+                        for saved in open_mac_assignments):
+                    continue
                 with self.mac_recovery_lock if mac else nullcontext():
                     # A sweep can start after candidate selection.
                     if mac and destination.host in self.mac_disk_recoveries:
@@ -6685,6 +6709,49 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), deferred
+
+    def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
+                                       purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:
+        """Check the two cases that allow a handoff while the assignment stays current."""
+        from scripts.mac_test import claim_state, mac_test
+
+        if (not isinstance(scope, claim_state.RepositoryScope)
+                or not isinstance(saved.assignment.destination.scope, claim_state.RepositoryScope)
+                or not isinstance(saved.terminal_report, placement.NoTerminalReport)):
+            return False
+        # Row 10. The next run can take over cleanup after the coordinator abandons a pending start.
+        abandoned_start = (not self._placement_owner_live(saved.assignment.owner)
+                           and (self._ended_claim_holder(saved) or self._unconfirmed_holder_owner_ended(saved))
+                           and self._start_pending(saved))
+        # Row 26. A live speculative copy can give way to a normal step.
+        submitted = self.placement_requests.get(saved.assignment.episode)
+        can_give_way = (isinstance(purpose, placement.NormalStep) and submitted is not None
+                        and isinstance(submitted.purpose, placement.SpeculativeCopy))
+        if not (abandoned_start or can_give_way):
+            return False
+        reference = (saved.provider if isinstance(saved.provider, placement.ProviderClaimReference)
+                     else placement.assigned_claim_reference(saved.assignment))
+        identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
+        try:
+            paths = claim_state.state_paths(reference.target)
+            # Read the claim without taking the provider lock. The launcher checks it again.
+            claims = [claim for claim in claim_state.read_claims(paths)
+                      if claim_state.claim_identity(claim.record) == identity]
+        except (OSError, ValueError):
+            return False
+        if not claims:
+            if not abandoned_start:
+                return False
+            # An empty file scan cannot prove abandonment while fresh evidence lists the claim.
+            evidence = self._provider_release_evidence(saved, keys)
+            return not (isinstance(evidence, placement.FreshHostEvidence)
+                        and any(claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)))
+        return all(
+            abandoned_start and mac_test.cleanup_claim_matches(paths, claim, scope)
+            and mac_test.recoverable_kept_claim(claim.record)
+            or can_give_way and mac_test.claim_scope_matches(paths, claim, scope)
+            and mac_test.copy_gives_way(claim.record)
+            for claim in claims)
 
     def _placement_hold(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
                         answers: dict[tuple[str, placement.PlacementDestination], float]) -> PlacementHold | None:

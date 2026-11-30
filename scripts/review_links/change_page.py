@@ -867,14 +867,12 @@ def ready_question(path: Path, record: QuestionAttempt, saved: SavedQuestionDeli
     return VerifiedQuestionAttempt(ready, saved)
 
 
-def send_question(recipient: staff.StaffId, message: str, message_id: str
-                  ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
+def send_question(recipient: staff.StaffId, message: str, message_id: str) -> tuple[ConsoleWordsOutcome, str]:
     """Pass the same message ID to the transport on every attempt."""
     member = staff.snapshot().by_id(recipient)
     if member is None:
         return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "No staff record.", "")), "No staff record."
-    return unrouted_alert.message_outcome(f"session:{member.current_session}", SENDER, message,
-                                          *review_send_options(message_id, str(recipient)))
+    return console_words_outcome(f"session:{member.current_session}", SENDER, message, message_id, recipient)
 
 
 def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
@@ -886,10 +884,10 @@ def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
         return replace(result, state=QuestionSendState.FAILED, error=str(failure))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
-        if header.outcome in ("sent", "kept", "queued", "skipped"):
-            receipt = QuestionSendReceipt("kept" if header.outcome == "skipped" else header.outcome, header.detail)
-            state = QuestionSendState.QUEUED if receipt.outcome == "queued" else QuestionSendState.SENT
-            return replace(result, state=state, receipt=receipt)
+        if header.outcome in ("sent", "skipped"):
+            return replace(result, state=QuestionSendState.SENT, receipt=QuestionSendReceipt("sent", header.detail))
+        if header.outcome == "queued":
+            return replace(result, state=QuestionSendState.QUEUED, receipt=QuestionSendReceipt("queued", header.detail))
         if header.outcome in ("failed", "refused", "replaced"):
             return replace(result, state=QuestionSendState.FAILED, error=error)
     return replace(result, state=QuestionSendState.UNKNOWN, error=error)
@@ -1158,7 +1156,7 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
                 _ = alert_delivery_failures([DeliveryFailure(result.recipient_id, result.error)], run.attempts,
                                             source=delivery.page.review_list, row=delivery.row,
                                             message=delivery.message, recipients=recipients, attempt=delivery.attempt)
-        if result.state in (QuestionSendState.SENT, QuestionSendState.QUEUED):
+        if result.state is QuestionSendState.SENT:
             return DeliveryConfirmed()
         if failed:
             return FailedDelivery(delivery.attempt, delivery.page.review_list, delivery.row, result.error)
@@ -1630,7 +1628,8 @@ class DeliveryStatus:
                 retry_alert = True
                 for recipient in recipients:
                     try:
-                        outcome = send_to_staff(recipient, SENDER, alert["message"], key=alert.get("key", ""))
+                        outcome = send_to_staff(recipient, SENDER, alert["message"], key=alert.get("key", ""),
+                                                purpose="alert")
                     except SEND_ERRORS as error:
                         print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
                         if studio:
@@ -1694,7 +1693,7 @@ class DeliveryStatus:
                 return
             key = review_delivery_key(page.review_list, row, message, purpose="closeout")
             for identity in recipients:
-                if send_to_staff(identity, SENDER, message, key=key) == "pending":
+                if send_to_staff(identity, SENDER, message, key=key, purpose="alert") == "pending":
                     raise UnconfirmedSend("The feature closeout alert is pending.")
             sent["messages"].append(message)
             self.write_closeout(path, sent)
@@ -1991,11 +1990,6 @@ class DeliveryReadView:
         return self.status.slots(page, row)
 
 
-def script_version(script: str) -> str:
-    """Name a page script by its content; an open page reloads, not updates, when the server's script differs."""
-    return hashlib.sha256(script.encode()).hexdigest()[:12]
-
-
 CHANGE_IMAGE_STYLE = """main:not(:has(>.page-status)):has(.change-image){max-width:1056px}
 :is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
 .change-text{min-width:0}.change-image{display:block;width:280px;max-width:100%}
@@ -2038,6 +2032,10 @@ summary{min-height:44px;align-content:center;cursor:pointer}button:focus-visible
 </style><style>''' + page_frame.COPY_STYLE + '''</style></head><body><main>''' + content
         + "</main><script>" + page_frame.ZOOM_SCRIPT + page_frame.COPY_SCRIPT + "</script><script>"
         + page_frame.CONSOLE_READY_SCRIPT + "</script></body></html>").encode("utf-8")
+
+
+# The static style and script that `document` puts around each page, for `page_version.script_version`.
+DOCUMENT_ASSETS = document("", "").decode()
 
 
 def answer_notice(page: ReviewPage, body: str, reason: str) -> AnswerNotice:
@@ -2468,25 +2466,56 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str) -> None: .
 
 
 @overload
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str) -> Literal["skipped", "pending"] | None: ...
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str,
+                  purpose: Literal["console words", "alert"] = "console words") -> Literal["skipped", "pending"] | None: ...
 
 
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "") -> Literal["skipped", "pending"] | None:
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "",
+                  purpose: Literal["console words", "alert"] = "console words") -> Literal["skipped", "pending"] | None:
     """Resolve the current conversation immediately before each send."""
     member = staff.snapshot().by_id(identity)
     if member is None:
         raise RuntimeError(f"no staff record for {identity}")
     address = f"session:{member.current_session}"
     if key:
+        if purpose == "alert":
+            return send_message(address, sender, message, key=key, recipient_key=identity, purpose=purpose)
         return send_message(address, sender, message, key=key, recipient_key=identity)
     _ = send_message(address, sender, message)
     return None
 
 
-def review_send_options(key: str, recipient_key: str) -> tuple[str, ...]:
+def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000")
+            "--repeat-minutes", "52560000", *(("--urgent",) if urgent else ()))
+
+
+@dataclass(frozen=True)
+class UnprovedDelivery:
+    """The sender answered, but its answer does not prove that the session has the words."""
+
+    reason: str
+
+
+ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
+
+
+def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str,
+                          *options: str) -> tuple[ConsoleWordsOutcome, str]:
+    """Send the user's words through a review hold and check session delivery."""
+    outcome, error = unrouted_alert.message_outcome(
+        recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=True))
+    if isinstance(outcome, send_result.ConfirmedSendOutcome):
+        header = outcome.header
+        if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
+            return UnprovedDelivery("The review hold kept the message."), error
+        if header.outcome == "skipped":
+            detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+            if not detail.startswith("postmaster confirmed delivery of entry "):
+                # A repeat-window skip can also match a queued copy.
+                return UnprovedDelivery("A prior send has no session delivery confirmation."), error
+    return outcome, error
 
 
 class UnconfirmedSend(RuntimeError):
@@ -2498,18 +2527,25 @@ class FinalSendFailure(RuntimeError):
 
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
-                 recipient_key: str = "") -> Literal["skipped", "pending"] | None:
+                 recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
+                 ) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
-    outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
-    if isinstance(outcome, send_result.UnconfirmedSendOutcome):
-        raise UnconfirmedSend(error)
+    outcome: ConsoleWordsOutcome
+    if purpose == "console words":
+        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key)
+    else:
+        outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    # No result header can follow a delivery, and another sender of the key can still deliver it.
+    if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
+            or outcome.header.outcome == "retry"):
+        return "pending"
     result = outcome.header.outcome
-    if result == "retry":
-        raise UnconfirmedSend(error)
     if result in ("skipped", "pending"):
         return result
+    if result == "queued" and purpose == "console words":
+        return "pending"
     if result in ("sent", "kept", "queued"):
         return None
     raise FinalSendFailure(error)
@@ -3156,8 +3192,6 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             return DeliveryFailure(recipient, "no showrunner to send to")
         try:
             outcome = send_to_staff(recipient, SENDER, outbound.text, key=key)
-        except UnconfirmedSend:
-            return QuestionSendState.UNKNOWN
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
         return QuestionSendState.UNKNOWN if outcome == "pending" else QuestionSendState.SENT
@@ -3339,9 +3373,12 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
 
         studio_ask = studio and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question"
         message = current_question_text if studio_ask else outbound.text
+        pending: set[staff.StaffId] = set()
         failures = (send_with_retries(SENDER, delivery.recipients, message, tries, pause,
-                                       key=key, confirm=confirm) if delivery.recipients
+                                       key=key, confirm=confirm, pending_recipients=pending) if delivery.recipients
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
+        # A Change verdict send still unconfirmed after its tries is a failure that alerts.
+        failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
     if studio and failures:
         return defer_studio_review(status, delivery, intent, failures, tries)
@@ -3405,7 +3442,7 @@ def delivery_failure_alert(failure: DeliveryFailure, tries: int, source: Path, r
 def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, source: Path, row: str,
                             message: str, recipients: tuple[staff.StaffId, ...],
                             attempt: str, title: str = "Change review delivery needs attention",
-                            errors: tuple[type[Exception], ...] = SEND_ERRORS, confirm: bool = False) -> bool:
+                            errors: tuple[type[Exception], ...] = SEND_ERRORS) -> bool:
     reached = False
     for failure in failures:
         alert = delivery_failure_alert(failure, tries, source, row, message, title)
@@ -3415,8 +3452,8 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
         key = review_delivery_key(source, row, attempt, purpose=f"alert:{failure.recipient}")
         for runner in targets:
             try:
-                result = send_to_staff(runner, SENDER, alert, key=key)
-                reached |= not confirm or result != "pending"
+                if send_to_staff(runner, SENDER, alert, key=key, purpose="alert") != "pending":
+                    reached = True
             except errors as failure:
                 print(f"review-links delivery alert {row}: " + " ".join(str(failure).splitlines()), file=sys.stderr)
                 return reached

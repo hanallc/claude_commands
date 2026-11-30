@@ -13,6 +13,7 @@ import json
 import re
 import os
 import selectors
+import signal
 import socket
 import subprocess
 import tempfile
@@ -27,7 +28,6 @@ from typing import Callable, ClassVar, Literal, Self, TextIO, cast
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads, urgency
-from scripts.lib import user_zone as user_zone_config
 from scripts.lib.process_group import stop_process_group
 from scripts.lib.user_zone import user_zone
 import unittest
@@ -40,7 +40,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
 from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
@@ -49,10 +49,12 @@ from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
-from scripts.review_links import question_path, question_record, review_link
-from scripts.review_links import list_page, staff_names, test_change_page
+from scripts.review_links import page_version, question_path, question_record, review_link
+from scripts.review_links import list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
-from scripts.review_links.browser_test_support import FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import (
+    FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
+)
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
 from scripts.statusline import counts_row, rebuild_row
@@ -121,6 +123,16 @@ async function readyReviewCard(row){
 }
 """
 
+CONTROL_SAVE_TIMEOUT = r"""
+const saveTimeout=new AbortController(),originalTimeout=AbortSignal.timeout;
+AbortSignal.timeout=milliseconds=>{
+ AbortSignal.timeout=originalTimeout;
+ check(milliseconds===5000,'The save uses the 5 s timeout.');
+ return saveTimeout.signal;
+};
+"""
+EXPIRE_SAVE = "saveTimeout.abort(new DOMException('The save timed out.','TimeoutError'));"
+
 FIXTURE_REFRESH_SCRIPT = r"""
 let fixtureRefresh;
 function trackFixtureRefresh(load){
@@ -155,7 +167,6 @@ function refreshAfterSave(pageRefresh){
  else void pageRefresh.refresh(true);
 }
 """
-
 
 WAIT_FOR_BROWSER_STATE = r"""const until=(predicate,label,extraRoot,timeoutMs=HANG_GUARD_MS)=>new Promise((resolve,reject)=>{
  const cleanup=()=>{
@@ -3271,6 +3282,55 @@ function installCardTransport(view){
                              (0, str(int(local_after.replace(tzinfo=ZoneInfo('America/New_York')).timestamp()))))
             _, entries = review_items.next_queue('question', self.fixture.production, False, snapshot.members)
             self.assertNotIn(item.queue_key, {entry.key for entry in entries})
+    def test_script_version_hashes_the_fixed_shell_that_a_refresh_never_reads(self) -> None:
+        page = review_page.render(self.root).decode()
+        for part in review_page.SHELL_PARTS:
+            self.assertIn(part, page)
+        # A shell part that leaves the hash fails here, so a shell change always reloads an open page.
+        self.assertEqual(review_page.SCRIPT_VERSION, page_version.script_version(
+            change_page.DOCUMENT_ASSETS, record_table.STYLE, record_table.DATE_TIME_STYLE, review_page.STYLE,
+            review_page.CARD_REQUEST_SCRIPT, *review_page.SHELL_PARTS, review_page.SCRIPT))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}',
+                           state=review_items.ReviewState.OPEN) for number in range(1, 46)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        self.assertEqual(markup.count(f'data-script-version="{review_page.SCRIPT_VERSION}"'), 1)
+        # Review reads the snapshot version as JSON, so the newer script version comes in that answer.
+        newer = r"""(url,options)=>{
+ const query=new URL(url,location.href).searchParams;
+ if(!query.has('version') || query.has('index') || query.has('body')) return undefined;
+ return Promise.resolve(Response.json({version:document.querySelector('[data-review]').dataset.version,
+  script:'newer-script',facts:pageRefreshFacts()}));
+}"""
+        # The rows are drawn in a window after load, so the scroll place must outlast that first draw.
+        place = r"""scrollTo({top:1200,behavior:'instant'});await new Promise(resolve=>setTimeout(resolve,200));
+  const row=[...document.querySelectorAll('[data-review] [data-list-item]')].find(row=>row.getBoundingClientRect().top>0);
+  row.querySelector('.list-toggle').click();await readyReviewCard(row);"""
+        words = "recordDetails(row).querySelector('[data-review-form]').elements.feedback"
+        toggle = "row.querySelector('.list-toggle').click();"
+        closed = "check(!recordIsOpen(row),'the item closes');"
+        opened = "!!document.querySelector('[data-review] .list-toggle[aria-expanded=\"true\"]')"
+        with self.subTest(hold='the words of an open item'):
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, placed=opened, start=f"type({words},'typed words');",
+                end=f"type({words},'');"), [[]])
+        with self.subTest(hold='none, for the words of a closed item'):
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, holds=False, start=f"type({words},'typed words');" + toggle + closed),
+                [[]])
+        with self.subTest(hold='an Ask save that never answers'):
+            # The item closes while the save runs, so only the save holds the reload.
+            short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
+            self.assertNotEqual(short, markup)
+            save = (f"type({words},'Which check passed?');const form={words}.form;"
+                    + "form.requestSubmit(form.querySelector('[value=\"question\"]'));" + toggle + closed)
+            self.assertEqual(newer_script_reload_results(
+                short, newer=newer, place=place, start=CONTROL_SAVE_TIMEOUT+save,
+                saves=True, end=EXPIRE_SAVE), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
@@ -4928,6 +4988,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                         yield command
                 finally:
                     stop_process_group(browser)
+                if browser.returncode not in (0, -signal.SIGTERM):
+                    raise AssertionError(f'Firefox exited with an error: {browser.returncode}')
 
     @staticmethod
     @contextmanager
@@ -5204,6 +5266,169 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         group = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', group),
                          [('all', 'All'), ('open', 'Open'), ('Done', 'Done')])
+
+    def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
+        owner = replace(self.fixture.unit, current_session=str(uuid4()))
+        first = replace(owner, id=staff.StaffId(str(uuid4())), name='shared-name', current_session=str(uuid4()))
+        second = replace(first, id=staff.StaffId(str(uuid4())), parent=staff.ReportsTo(staff.StaffId(str(uuid4()))),
+                         current_session=str(uuid4()))
+        retained = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
+                                  current_session=staff.StaffId(str(uuid4())), retirement=staff.RetiredProducer('fixture'))
+        retained_collision = replace(retained, id=staff.StaffId(str(uuid4())), name=owner.name)
+        service_collision = replace(first, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                                    current_session=staff.StaffId(str(uuid4())))
+        members = staff.StaffSnapshot((owner, first, second, retained, service_collision))
+        shared_name = staff.StaffSnapshot((*members.all_rows, retained_collision))
+        action = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', owner.name, 'Confirm the folder.', 'The release check',
+            '2026-11-17T15:00:00+00:00', 'withdrawn', 'manual', '')
+
+        for roster, reference, label, expected in (
+            (members, owner.id, owner.name, owner.id),
+            (members, owner.current_session, owner.name, owner.id),
+            (members, owner.name, owner.name, owner.id),
+            (members, retained.id, retained.name, retained.id),
+            (members, retained.name, retained.name, retained.id),
+            (members, 'Builder-unit', 'Builder-unit', 'Builder-unit'),
+            (members, 'unknown-requester', 'unknown-requester', 'unknown-requester'),
+            (members, first.name, first.name, first.name),
+            (shared_name, owner.name, owner.name, owner.name),
+            (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
+        ):
+            with self.subTest(reference=reference, retained_collision=roster is shared_name):
+                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                                                roster)
+                self.assertEqual((item.owner, item.source_unit), (expected, expected))
+
+    def test_for_you_actions_share_a_retained_producer_owner_chip(self) -> None:
+        owner = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
+                               current_session=staff.StaffId(str(uuid4())),
+                               retirement=staff.RetiredProducer('fixture'))
+        store = ActionStore()
+        for reference in (owner.id, owner.name):
+            _ = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
+                          requested_by=reference, reason='Confirm the folder.', waits='The release check',
+                          concerns='Review', dedupe_key='check-path')
+        with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
+                          if entry['type'] == 'for-you'],
+                         [(owner.id, owner.name)] * 2)
+        self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
+
+    def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
+        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
+        for kind, label in cases:
+            with self.subTest(kind=kind):
+                member = replace(self.fixture.unit, name=label)
+                requester = label if kind == 'action' else ''
+                row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
+                    'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
+                    '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
+                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                self.assertEqual((item.owner, item.source_unit), (label, label))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_owner_chip_moves_the_selected_legacy_key_after_refresh(self) -> None:
+        question_key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == question_key)
+        owner = staff.snapshot().by_id(question.owner)
+        assert owner is not None
+        legacy = replace(question, owner=staff.StaffId(owner.name), source_unit=staff.StaffId(owner.name))
+        next_question = replace(question, key=question.key + '-next', id=question.id + '-next')
+        page, initial = self.browser_snapshot([legacy])
+        _, fresh = self.browser_snapshot([question, next_question])
+        self.check_owner_refresh(page, initial, fresh, owner.name, owner.id, (question.key, next_question.key))
+
+    def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],
+                            selected: str, expected: str, keys: tuple[str, ...]) -> None:
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  const {selected,expected,keys}=OWNER_FIXTURE;
+  const ownerRow=document.querySelector('[data-filter-row="owner"]');
+  const chip=key=>ownerRow.querySelector('[data-filter-value="'+CSS.escape(key ? staffChipValue(key) : 'all')+'"]');
+  const visibleKeys=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
+   .map(row=>row.dataset.key).sort().join();
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  chip(selected).click();
+  chip(selected).focus();
+  check(chip(selected).getAttribute('aria-pressed')==='true','The original chip starts selected.');
+  refresh();
+  await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
+  check(!chip(selected),'Refresh removes the original chip.');
+  check(chip(expected)?.getAttribute('aria-pressed')==='true','Refresh selects the expected chip.');
+  check(document.activeElement===chip(expected),'Focus moves to the expected chip.');
+  check(new URLSearchParams(location.hash.slice(1)).get('owner')===expected,'The link records the expected owner.');
+  check(visibleKeys()===keys.join(),'The filter shows the expected rows after refresh.');
+"""
+        fixture = json.dumps({'selected': selected, 'expected': expected, 'keys': sorted(keys)})
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_owner_chip_groups_a_withdrawn_action_after_refresh(self) -> None:
+        question_key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == question_key)
+        owner = staff.snapshot().by_id(question.owner)
+        assert owner is not None
+        store = ActionStore(self.fixture.temporary / 'for-you-actions')
+        action = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
+                           requested_by=owner.name, reason='Confirm the folder.', waits='The release check',
+                           concerns='Review', dedupe_key='check-path')
+        _ = store.withdraw(action.key, requested_by=owner.name, reason='The check is complete.')
+
+        page, initial = self.browser_snapshot([question])
+        _, fresh = self.browser_snapshot([replace(question, title='Check the revised layout')])
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  const {id,name,keys}=OWNER_FIXTURE;
+  const ownerRow=document.querySelector('[data-filter-row="owner"]');
+  const ownerChip=()=>ownerRow.querySelector('[data-filter-value="'+CSS.escape(staffChipValue(id))+'"]');
+  const visibleKeys=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
+   .map(row=>row.dataset.key).sort().join();
+  const checkChip=stage=>{
+   const chips=[...ownerRow.querySelectorAll('[data-owner-name]')].filter(chip=>chip.dataset.ownerName===name);
+   check(chips.length===1 && chips[0]===ownerChip(),stage+': one chip uses the staff ID.');
+   check(ownerChip()?.querySelector('b')?.textContent==='2',stage+': the chip counts both rows.');
+  };
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  checkChip('Initial page');
+  ownerChip().click();
+  check(visibleKeys()===keys.join(),'The selected Owner chip shows both rows.');
+  refresh();
+  await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
+  checkChip('After refresh');
+  check(ownerChip()?.getAttribute('aria-pressed')==='true','Refresh keeps the Owner selection.');
+  check(visibleKeys()===keys.join(),'Refresh keeps both rows in the filter.');
+"""
+        fixture = json.dumps({'id': owner.id, 'name': owner.name, 'keys': sorted((question.key, action.key))})
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
+
+        members = staff.snapshot()
+        same_name = replace(owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
+        service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                               current_session=staff.StaffId(str(uuid4())))
+        action_item = review_items.for_you_item(for_you.action_row(store.get(action.key), owner.name), members)
+        other_id = self.fixture.unit.id
+        keys = (question.key, action.key)
+        for selected, first, second, expected, case in (
+            (owner.name, owner.id, owner.id, owner.id, 'one match'),
+            (owner.name, owner.id, same_name.id, '', 'two matches'),
+            (owner.name, other_id, other_id, '', 'no match'),
+            (owner.id, same_name.id, other_id, '', 'staff ID'),
+            (PRICE_READ_REQUESTER, service_name.id, other_id, '', 'service key'),
+        ):
+            with (self.subTest(case=case),
+                  staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
+                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), ()))):
+                page, initial = self.browser_snapshot([
+                    replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
+                _, fresh = self.browser_snapshot([
+                    replace(question, owner=first, source_unit=first),
+                    replace(action_item, owner=second, source_unit=second)])
+                self.check_owner_refresh(page, initial, fresh, selected, expected, keys)
 
     def test_for_you_shows_completion_labels_and_keeps_done_for_automatic_actions(self) -> None:
         store = ActionStore()
@@ -6077,6 +6302,9 @@ window.fetch=async(url,options)=>{
    reviewClock-=60000;
    const owner=handoff?.querySelector('span');
    check(owner && getComputedStyle(owner).whiteSpace==='nowrap','The showrunner name stays together.');
+   if(innerWidth>960) check(handoff &&
+    handoff.getBoundingClientRect().height<=parseFloat(getComputedStyle(handoff).lineHeight)+1,
+    'The hand-off text fits on one desktop line.');
    check(/^\d+ (d|h|min)$/.test(row?.querySelector('[data-label="Age"]')?.textContent.trim() || ''),
     'The Age cell retains the age.');
    chip('open').click();await flush();await flush();
@@ -6300,8 +6528,6 @@ window.fetch=async(url,options)=>{
         body = base.replace('</body>', probe+'</body>').encode()
         for width in (1440, 390):
             with self.subTest(width=width):
-                base = pages['open'].replace('<head>', '<head>'+setup, 1)
-                body = base.replace('</body>', probe+'</body>').encode()
                 self.assertEqual(self.firefox_probe_results(body, width=width, reload_page=base.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -6741,7 +6967,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                               'F002: the unit Owner option remains when its Show view has no rows')
 
     def test_move_review_bugs_keeps_the_original_words_and_image(self) -> None:
-        from base64 import b64decode
 
         from scripts.review_links.test_review_submissions import IMAGE, PNG
 
@@ -6778,7 +7003,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         picture, = origin.images
         self.assertIn(review_page.attachment_url(key, picture), list_page.render(self.root).decode())
         self.assertEqual((review_submissions.image_folder(origin) / picture.id / picture.file).read_bytes(),
-                         b64decode(PNG))
+                         base64.b64decode(PNG))
         with patch.object(staff, "caller_identity", return_value=keeper.current_session):
             output = io.StringIO()
             with redirect_stdout(output):
@@ -6798,7 +7023,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             assert isinstance(origin, new_item_dialog.ReviewSubmission)
             image, = origin.images
             folder = review_submissions.image_folder(origin)
-            self.assertEqual((folder / image.id / image.file).read_bytes(), b64decode(PNG))
+            self.assertEqual((folder / image.id / image.file).read_bytes(), base64.b64decode(PNG))
             page = list_page.render(self.root, include_counts=False).decode()
             self.assertIn(review_page.attachment_url(key, image), page)
             self.assertIn("The menu clips its final choice.", page)
@@ -8158,7 +8383,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                         raise OSError('fixture delivery completion failed')
                     write(target, content, mode=mode)
 
-                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "") -> None:
+                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "",
+                                    **_options: str) -> None:
                     nonlocal original_sends
                     if message == original_message:
                         original_sends += 1
@@ -8202,7 +8428,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 write = atomic_file.write_bytes_atomic
                 seen: list[str] = []
 
-                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str,
+                          **_options: str) -> None:
                     self.assertTrue(recipient_key)
                     seen.append(key)
                     if key not in sent:
@@ -8614,13 +8841,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertFalse(updated.unread_answer)
 
         with self.subTest(count='six legacy Efficiency rows'):
-            zone_path = self.fixture.temporary / 'user_zone.conf'
-            _ = zone_path.write_text('zone=America/New_York\n')
-            with (patch.dict(os.environ), patch.object(user_zone_config, 'CONF', str(zone_path)),
-                  patch.object(conf_reads, 'read_text', wraps=conf_reads.read_text) as reads):
+            _ = write_config_fixture(conf.path('user_zone'), 'zone=America/New_York\n')
+            reads = self.fixture.temporary / 'efficiency-reads'
+            with patch.dict(os.environ), conf_reads.record_reads(reads):
                 _ = os.environ.pop('USER_ZONE', None)
                 self.assertEqual(review_items.efficiency(document, record=snapshot.members), 3)
-            self.assertEqual(sum(call.args[0] == str(zone_path) for call in reads.call_args_list), 1)
+            self.assertEqual(reads.read_text().splitlines().count('user_zone'), 1)
 
     def test_an_answer_returns_a_later_investigation_until_mark_read(self) -> None:
         _ = self.enterContext(patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")))
@@ -8791,16 +9017,17 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         if legacy_answer:
             lines = path.read_text().splitlines(keepends=True)
             _ = path.write_text(''.join(earlier_log + '\n' if line.startswith('review_log: ') else line for line in lines))
-        zone_path = self.fixture.temporary / 'user_zone.conf'
-        _ = zone_path.write_text('zone=America/New_York\n')
-        with patch.dict(os.environ), patch.object(user_zone_config, 'CONF', str(zone_path)):
+        _ = write_config_fixture(conf.path('user_zone'), 'zone=America/New_York\n')
+        with patch.dict(os.environ):
             _ = os.environ.pop('USER_ZONE', None)
             answered = review_page.build_snapshot(self.root)
-            with patch.object(conf_reads, 'read_text', wraps=conf_reads.read_text) as reads:
+            reads = self.fixture.temporary / 'index-reads'
+            _ = reads.write_text('')
+            with conf_reads.record_reads(reads):
                 self.assertTrue(answered.records[key].for_you(now))
                 entries = unpack_index(review_page.index_json(answered.entries))
                 self.assertTrue(answered.records[key].unread_answer)
-            self.assertEqual([call for call in reads.call_args_list if call.args[0] == str(zone_path)], [])
+            self.assertNotIn('user_zone', reads.read_text().splitlines())
         self.assertTrue(next(entry for entry in entries if entry['key'] == key).get('unreadAnswer'))
         self.assertIn(b'value="read"', answered.body(key))
         self.assertEqual(review_later.times()[key], until)
@@ -9353,7 +9580,7 @@ window.fetch=async(url,options={})=>{
             with self.subTest(address=address):
                 setup = '<script>history.replaceState(null,"",'+json.dumps(address)+');</script>'
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
                              matches_filters: bool = False, hold_review_only: bool = False) -> bytes:
@@ -10001,6 +10228,194 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_timeout_bounds_result_reads_and_retries(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch;
+ try{
+  for(const mode of ['stall','pending','disconnect']){
+   const hold='a'.repeat(24);
+   let reads=0,postSignal,resultSignal;
+   window.fetch=async(url,options)=>{
+    if(url==='/save'){
+     postSignal=options.signal;
+     check(postSignal instanceof AbortSignal,mode+': the POST has a timeout signal');
+     return Response.json({hold,seconds:.05},{status:202,headers:{'X-Send-Hold':'held'}});
+    }
+    check(url==='/send-hold/'+hold,mode+': the read uses the returned hold ID');
+    if(reads===0) resultSignal=options.signal;
+    check(resultSignal instanceof AbortSignal && resultSignal!==postSignal,mode+': the result has a fresh signal');
+    check(options.signal===resultSignal,mode+': each read uses the same result signal');
+    reads++;
+    if(reads===1 && mode==='pending')
+     return Response.json({}, {headers:{'X-Send-Hold':'pending'}});
+    if(reads===1 && mode==='disconnect') throw new TypeError('The connection closed.');
+    return new Promise((_,reject)=>{
+     options.signal?.throwIfAborted();
+     options.signal?.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+    });
+   };
+   let guard;
+   const result=await Promise.race([
+    heldFetch('/save',{method:'POST',body:mode,requestTimeoutSeconds:.18},null).catch(error=>error),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),1900);}),
+   ]);
+   clearTimeout(guard);
+   check(result?.name==='TimeoutError' && result===resultSignal?.reason,mode+': the wait ends at the result timeout');
+   check(reads===(mode==='pending' ? 2 : 1),mode+': no retry starts after the timeout');
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_starts_the_result_timeout_after_natural_undo_expiry(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch,host=window.top.document;
+ try{
+  for(const stalled of [false,true]){
+   const label=stalled ? 'Stalled' : 'Healthy';
+   const hold='b'.repeat(24),requestTimeoutSeconds=.18;
+   let postSignal,resultSignal,reads=0,readStarted;
+   window.fetch=async(url,init)=>{
+    if(url==='/save'){
+     postSignal=init.signal;
+     return Response.json({hold,seconds:.4},{status:202,headers:{'X-Send-Hold':'held'}});
+    }
+    reads++;
+    resultSignal=init.signal;
+    readStarted=performance.now();
+    check(url==='/send-hold/'+hold,label+': the read uses the hold ID');
+    check(!host.querySelector('[data-send-undo] button'),label+': the read starts after Undo');
+    check(postSignal?.aborted,label+': the POST timeout expired during Undo');
+    check(resultSignal && resultSignal!==postSignal && !resultSignal.aborted,label+': the read starts with a fresh timeout');
+    if(!stalled) return Response.json({saved:true});
+    return new Promise((_,reject)=>{
+     resultSignal?.throwIfAborted();
+     resultSignal?.addEventListener('abort',()=>reject(resultSignal.reason),{once:true});
+    });
+   };
+   let guard;
+   const result=await Promise.race([
+    heldFetch('/save',{method:'POST',body:label,requestTimeoutSeconds},null,()=>{
+     check(host.querySelector('[data-send-undo] button')?.textContent==='Undo',label+': the hold shows Undo');
+    }).catch(error=>error),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),2100);}),
+   ]);
+   clearTimeout(guard);
+   check(reads===1,label+': the page reads the result once');
+   if(stalled){
+    check(result?.name==='TimeoutError' && result===resultSignal?.reason,label+': the stalled read reaches its timeout');
+    check(performance.now()-readStarted>=150,label+': the stalled read gets a full timeout');
+   }else{
+    check(result instanceof Response && (await result.json()).saved,label+': the page reads the saved result');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_the_result_at_the_minimum_timeout(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch;
+ const hold='c'.repeat(24),undoSeconds=.2;
+ let releaseDueAt,readStarted;
+ window.fetch=async(url,options)=>{
+  if(url==='/save'){
+   releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
+   return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  check(url==='/send-hold/'+hold,'The read uses the hold ID.');
+  readStarted=performance.now();
+  return new Promise((resolve,reject)=>{
+   const delay=Math.max(0,releaseDueAt-readStarted)+200;
+   const ready=setTimeout(()=>resolve(Response.json({saved:true})),delay);
+   options.signal?.addEventListener('abort',()=>{
+    clearTimeout(ready);
+    reject(options.signal.reason);
+   },{once:true});
+  });
+ };
+ let guard;
+ try{
+  const response=await Promise.race([
+   heldFetch('/save',{method:'POST',body:'Minimum timeout',requestTimeoutSeconds:1}),
+   new Promise((_,reject)=>{guard=setTimeout(()=>reject(new Error('The result wait did not end.')),2800);}),
+  ]);
+  check((await response.json()).saved,'The page reads the saved result at the one-second timeout.');
+  check(readStarted>=releaseDueAt,'The result read starts after the server grace period.');
+ }catch(error){failures.push(String(error));}
+ clearTimeout(guard);
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_a_zero_second_hold_at_once(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch,graceMs=__RELEASE_GRACE_SECONDS__*1000;
+ const hold='d'.repeat(24),resultPath='/send-hold/'+hold;
+ try{
+  for(const mode of ['ready','grace','stall']){
+   let replyAt,readAt,reads=0,resultSignal;
+   window.fetch=async(url,options)=>{
+    if(url==='/save'){
+     replyAt=performance.now();
+     return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
+    }
+    check(url===resultPath,mode+' uses the returned hold ID.');
+    readAt=performance.now();reads++;resultSignal=options.signal;
+    if(mode==='ready') return Response.json({saved:true});
+    return new Promise((resolve,reject)=>{
+     const ready=mode==='grace' ? setTimeout(()=>resolve(Response.json({saved:true})),graceMs+200) : 0;
+     resultSignal?.addEventListener('abort',()=>{
+      clearTimeout(ready);
+      reject(resultSignal.reason);
+     },{once:true});
+    });
+   };
+   let guard;
+   const result=await Promise.race([
+    heldFetch('/save',{method:'POST',body:mode,requestTimeoutSeconds:1}).catch(error=>error),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),2750);}),
+   ]);
+   clearTimeout(guard);
+   check(reads===1 && readAt-replyAt<graceMs*.65,mode+' reads the result at once.');
+   if(mode==='stall'){
+    check(result?.name==='TimeoutError' && result===resultSignal?.reason,'A stalled read reaches its deadline.');
+    check(performance.now()-readAt>=graceMs+900,'The deadline includes the grace period and the timeout.');
+   }else{
+    check(result instanceof Response && (await result.json()).saved,mode+' reads the saved result.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_undo_restores_later_and_validate_cards(self) -> None:
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
@@ -10641,7 +11056,7 @@ if(!copiedPlace && shown.join()==='page-owner/C1'){
         request_script = '<script>'+review_page.CARD_REQUEST_SCRIPT
         page = page.replace('<head>', '<head>'+setup, 1).replace(request_script, before_index+request_script, 1)
         page = page.replace('</body>', probe+'</body>', 1)
-        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_links_retry_only_marked_displayed_ids(self) -> None:
@@ -10711,7 +11126,7 @@ node.textContent=JSON.stringify(indexWithoutTarget);
                 markup = page.replace('<head>', '<head>'+script, 1)
                 markup = markup.replace(request_script, before_index+request_script, 1)
                 markup = markup.replace('</body>', probe.replace('LINK', json.dumps(link))+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_back_during_a_save_keeps_the_link_for_a_change_and_question(self) -> None:
@@ -11454,7 +11869,14 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
+  const menu=form.querySelector('[data-later-menu]');
+  const originalWidth=menu.offsetWidth;
+  menu.querySelector('[data-later-preset="week"] small').textContent='Wednesday at 09:00';
+  check(menu.offsetWidth>originalWidth,'A longer preset makes Later wider.');
   form.querySelector('[data-later-choose]').click();
+  const bounds=menu.getBoundingClientRect();
+  check(bounds.left>=0 && bounds.right<=document.documentElement.clientWidth,
+   'The Later picker fits inside the viewport: '+JSON.stringify(bounds));
   const previous=form.querySelector('[data-later-month-step="-1"]');
   const grid=form.querySelector('[data-later-grid]');
   previous.focus();
@@ -11467,7 +11889,9 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                self.assertEqual(self.firefox_probe_results(markup.encode(), width=width), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:

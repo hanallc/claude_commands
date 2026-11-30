@@ -7,6 +7,7 @@ from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
+import faulthandler
 import json
 import os
 import select
@@ -25,7 +26,7 @@ from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
 
 
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, config_environment
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 from scripts.mac_test import eligibility, offload, mac_test
 from scripts.buildlog import treekey
@@ -424,18 +425,18 @@ class OffloadCommandFixture(unittest.TestCase):
         self.sync_config()
         self.sync_fixture()
         write_mac_target_registry(self.root, self.config_path.name)
-        _ = write_config_fixture(self.root / "config/copies.conf", "owner.verify=verify\n")
+        copies = copies_environment(self.root, configuration=self.config_path.parent)
+        _ = write_config_fixture(self.config_path.parent / "copies.conf", "owner.verify=verify\n")
         self.environment = {
             **os.environ, **interpreter_cache_environment(self.root / "cache"),
-            **config_environment(self.root),
-            **copies_environment(self.root),
+            **copies,
             **fixture_zsh_environment(),
             "HOME": str(self.root / "home"),
             "PATH": f"{self.bin_directory}{os.pathsep}{os.environ['PATH']}",
             "MAC_TEST_STATE_DIR": str(self.state_directory),
             "MAC_TEST_FIXTURE_CLAIM_FILE": str(self.claim_file),
             "MAC_TEST_FIXTURE_LEGACY_CLAIM_FILE": str(legacy_claim_file),
-            "MAC_TEST_CONFIG": str(self.config_path), "CONF_DIR": str(Path(self.config_path).parent),
+            "MAC_TEST_CONFIG": str(self.config_path),
             "MAC_TEST_STUB_DIR": str(self.stub_directory),
             "MAC_TEST_REAL_STATE": str(STATE_SCRIPT),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
@@ -494,7 +495,9 @@ class OffloadCommandFixture(unittest.TestCase):
             (placement.PlacementCandidate(destination),), placement.PinnedHost(target))
         request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
             local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
-        deadline = time.monotonic() + 10
+        # A Mac grant waits until an earlier placement of the same scope closes (List 519).
+        # The fixture ends its own unused grants after each command, so a long wait is a fault (List 737).
+        deadline = time.monotonic() + 60
         while True:
             with admission.loop_turn():
                 reply, = admission.server.handle_request(request)
@@ -502,10 +505,30 @@ class OffloadCommandFixture(unittest.TestCase):
                 break
             time.sleep(0.01)
         if not isinstance(reply, wire.Assignment):
+            # Name the waiting site and each thread, so the next hang names its cause (List 737).
+            faulthandler.dump_traceback(all_threads=True)
             self.fail(f"The command fixture could not obtain its assigned destination: {reply!r}")
         assignment_file = self.root / f"assignment-{local.episode}.json"
         _ = assignment_file.write_text(wire.encode_reply(reply))
         return ["--assignment-file", str(assignment_file)]
+
+    def end_fixture_placements(self) -> None:
+        """End each unused grant of this test process, as a coordinator exit does.
+
+        Every in-process command has this process as its coordinator, and this process stays alive.
+        The service keeps one grant per Mac scope current (List 519), so an unused grant that never
+        ends makes the next grant for its scope wait for ever (List 737).
+        """
+        admission = caller_admission(self, self.root, self.environment)
+        with admission.loop_turn():
+            unused = [saved for key in admission.server.current_assignments.values()
+                      if (saved := admission.server.assignments.get(key)) is not None
+                      and saved.assignment.owner.pid == os.getpid()
+                      and isinstance(saved.state, placement.CurrentAssignment)
+                      and isinstance(saved.permission, placement.PermissionAvailable)]
+            for saved in unused:
+                _ = admission.server.handle_request(wire.CancelPlacement(
+                    uuid.uuid4().hex, saved.assignment.episode, saved.assignment.owner, "the command ended"))
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
@@ -575,7 +598,7 @@ class OffloadCommandFixture(unittest.TestCase):
             arguments.extend(["--settings", str(settings)])
         if last_decline:
             arguments.extend(["--last-decline", last_decline])
-        assignment_options = (() if direct_placement or assigned_adapter else self.assignment_options(
+        assignment_options = ([] if direct_placement or assigned_adapter else self.assignment_options(
             self.repository if repository is None else repository, verb, settings, runner_options, source=source))
         arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
         arguments.extend(nextest_arguments)
@@ -584,18 +607,21 @@ class OffloadCommandFixture(unittest.TestCase):
             return forked_cli(main, arguments[2:], self.environment, self.root,
                               combined_output=not separate_stderr, timeout=timeout,
                               admission=caller_admission(self, self.root, self.environment))
-        return invoke_cli(offload, main, arguments[2:], self.environment, self.root,
-                          combined_output=not separate_stderr,
-                          environment_lock=caller_admission(self, self.root, self.environment).loop_access)
+        result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
+                            combined_output=not separate_stderr,
+                            environment_lock=caller_admission(self, self.root, self.environment).loop_access)
+        self.end_fixture_placements()
+        return result
 
     def process_command(self, *arguments: str, separate_stderr: bool = False,
                         last_decline: str = "", assigned_adapter: bool = False,
                         runner_options: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         # These cases inspect a claim owned by an exited launcher. Its lifetime
         # is part of the assertion, so use a child process rather than this process.
+        # The child asks for its own placement, so the placement owner ends with it, as a real coordinator does.
         return self.command(*arguments, separate_stderr=separate_stderr,
                             last_decline=last_decline, subprocess_cli=True, assigned_adapter=assigned_adapter,
-                            runner_options=runner_options)
+                            runner_options=runner_options, direct_placement=True)
 
     def command_with_cleanup_clock(self, *, separate_stderr: bool = False) -> subprocess.CompletedProcess[str]:
         # Keep elapsed_seconds real; advance its underlying clock at work boundaries.
@@ -664,7 +690,9 @@ raise SystemExit(offload.main())
         start_new_session: bool = False,
         runner_options: tuple[str, ...] = (),
         call_id: str = "call-signal",
+        direct_placement: bool = False,
     ) -> subprocess.Popen[str]:
+        """Start a command; with direct_placement the child asks for its own placement and its owner ends with it."""
         self.result_path.unlink(missing_ok=True)
         arguments = [
             str(SCRIPT.resolve().parents[1] / "lib/py"),
@@ -679,8 +707,9 @@ raise SystemExit(offload.main())
             "--result",
             str(self.result_path),
             *runner_options,
-            *self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
-                                     environment={**self.environment, **(extra or {})}),
+            *(() if direct_placement else self.assignment_options(
+                self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
+                environment={**self.environment, **(extra or {})})),
             "--",
             *nextest_arguments,
         ]
@@ -905,7 +934,9 @@ raise SystemExit(offload.main())
     ) -> str:
         runner = self.claim_stub_runner()
         if after_takeover:
-            first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"})
+            # Each command places itself, so the first placement ends with its owner (List 519).
+            first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"},
+                                       direct_placement=True)
             try:
                 _ = first.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             finally:
@@ -917,7 +948,7 @@ raise SystemExit(offload.main())
             extra={"MAC_TEST_HELD_TAKEOVER": "1" if takeover else "0",
                    "MAC_TEST_TAKEOVER_FIRST": "0",
                    "MAC_TEST_TAKEOVER_REPLY": reply_host},
-            start_new_session=signal_group, runner_options=runner_options,
+            start_new_session=signal_group, runner_options=runner_options, direct_placement=after_takeover,
         )
         try:
             self.wait_for_path(self.stub_directory / "claim-started")
