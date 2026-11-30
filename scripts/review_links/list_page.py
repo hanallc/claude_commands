@@ -6328,8 +6328,12 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden || rejectsRepair) view.applyAction();},
-    {hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
+   let stateBeforeRepair;
+   const hold=holdCard(item,(hidden,undoEnded)=>{
+    // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
+    if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
+    if(hidden || rejectsRepair) view.applyAction();
+   },{hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -6618,6 +6622,11 @@ function bindFeedbackForm(form,view=tableView){
      void checkActionWords(item,submission,data,{unknown:current?.park_request_saved!==true});
     hold.restore();
     view.preserveRecordRowTop(()=>{
+     if(stateBeforeRepair!==undefined && !saved){
+      // A Not fixed that the server did not save keeps the row in its earlier state.
+      showListState(item,stateBeforeRepair);
+      view.applyAction();
+     }
      let restore=refused || releasesLink,confirmedByReadback=false;
      if(parkingReceipt || action==='remove'){
       if(current){

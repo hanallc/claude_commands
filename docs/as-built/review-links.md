@@ -160,7 +160,8 @@ An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
-The row stays off all chips during Undo. The row returns when Undo ends, including when the server rejects Undo.
+The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
+So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Repaired.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
