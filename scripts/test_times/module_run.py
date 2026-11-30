@@ -294,6 +294,12 @@ def guard_live_config(folder: Path, startup_folder: Path, violation_log: Path) -
     folder = folder.absolute()
     violation_log = violation_log.absolute()
     hook = startup_folder.absolute() / "sitecustomize.py"
+    from scripts.test_times import used_reads
+
+    used_log = os.environ.get(used_reads.USED_READS_LOG, "")
+    roots = used_reads.record_roots(Path(__file__).absolute().parents[2], Path(os.environ.get("TMPDIR", "/tmp")))
+    used_hook = ("\n" + getsource(used_reads.install_used_read_log)
+                 + f"\ninstall_used_read_log({roots!r}, {used_log!r})\n") if used_log else ""
     _ = hook.write_text(
         """from __future__ import annotations
 import fcntl
@@ -304,6 +310,7 @@ from importlib.util import module_from_spec
 
 """ + getsource(install_live_config_guard)
         + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
+        + used_hook
         + """
 # Keep the primary hook registered while the next hook runs.
 directory = os.path.realpath(os.path.dirname(__file__))
@@ -853,8 +860,17 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
                 TimedRunner.read_contents = set()
                 sys.addaudithook(RepositoryReadAudit(Path(__file__).absolute().parents[2], TimedRunner.scanned_folders,
                                                     TimedRunner.read_contents))
+            from scripts.test_times import used_reads
+
+            used_log = os.environ.get(used_reads.USED_READS_LOG, "")
+            roots = used_reads.record_roots(Path(__file__).absolute().parents[2],
+                                            Path(os.environ.get("TMPDIR", "/tmp")))
+            if used_log:
+                used_reads.install_used_read_log(roots, used_log)
             suite = unittest.defaultTestLoader.loadTestsFromNames(names)
             result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
+            if used_log:
+                used_reads.log_imports(roots, used_log)
         sys.exit(1 if not result.wasSuccessful() else 5 if result.testsRun == 0 and not result.skipped else 0)
     except SystemExit:
         if "scripts.message.session_send_test_support" in sys.modules:
@@ -921,12 +937,17 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
         if cast(int, libc.prctl(1, 0, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot watch the gate parent")
     run_root = cleanup.enter_context(private_run_roots(owner))
+    from scripts.test_times import used_reads
+
+    watch = (used_reads.start_watch(owner.root, run_root / "used-reads.log") if isinstance(owner, GateModuleLease)
+             else used_reads.NoChildReadWatch())
+    watch_fds = [watch.descriptor] if isinstance(watch, used_reads.ChildReadWatch) else []
     usage = resource.getrusage(resource.RUSAGE_SELF)
     supervisor = os.getpid()
     start_collection()
     test_pid = os.fork()
     if test_pid == 0:
-        for descriptor in [signal_fd, *parent_fds]:
+        for descriptor in [signal_fd, *parent_fds, *watch_fds]:
             os.close(descriptor)
         if cast(int, libc.prctl(1, signal.SIGKILL, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot set the test parent death signal")
@@ -942,7 +963,9 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
     test_fd = os.pidfd_open(test_pid)
     try:
         while True:
-            ready, _, _ = select.select([signal_fd, test_fd, *parent_fds], [], [])
+            ready, _, _ = select.select([signal_fd, test_fd, *parent_fds, *watch_fds], [], [])
+            if isinstance(watch, used_reads.ChildReadWatch) and watch.descriptor in ready:
+                watch.drain()
             if any(descriptor in ready for descriptor in parent_fds):
                 received = signal.SIGKILL
                 break
@@ -979,6 +1002,10 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
         for descriptor in [signal_fd, test_fd, *parent_fds]:
             os.close(descriptor)
     exit_code = os.waitstatus_to_exitcode(status)
+    if isinstance(watch, used_reads.ChildReadWatch):
+        used_reads.add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
+                                  Path(__file__).absolute().parents[2])
+        watch.close()
     cleanup.close()
     if received or exit_code < 0:
         number = received or -exit_code
