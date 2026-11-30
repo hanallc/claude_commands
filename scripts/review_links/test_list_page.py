@@ -14022,9 +14022,11 @@ window.fetch=async(_url,options)=>{
                     try:
                         self.open_not_fixed_probe(origin, item, show="needs-me")
                         self.studio_click("repairButton()")
-                        self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
-                        self.assertEqual(self.studio_evaluate(f'[{status}.hidden,{status}.textContent]'),
-                                         [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                        # The row shows Working at Undo end; the pending status follows with the server reply.
+                        pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
+                        self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
+                        self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
+                                      True)
                         release.set()
                         final = f"Item #{item.number}: {message}"
                         self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
@@ -14055,12 +14057,13 @@ window.fetch=async(_url,options)=>{
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
                                                    + "repairRow().hasAttribute('data-send-held')"), True)
-                self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
-                pending = self.studio_evaluate(f"[{status}.hidden,{status}.textContent]")
+                # The row shows Working at Undo end; the pending status follows with the server reply.
+                pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
+                self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
+                self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)
                 release.set()
                 final = f"Item #{item.number}: Delivery failed: {reason}"
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
-                self.assertEqual(pending, [False, f"Item #{item.number}: Saved. Delivery is pending."])
                 self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
             finally:
                 release.set()
