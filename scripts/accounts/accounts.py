@@ -24,7 +24,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tomllib
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
@@ -898,28 +897,15 @@ def read_json_object(path: Path | io.StringIO) -> dict[str, object]:
     return cast(dict[str, object], decoded)
 
 
-def trust_settings_file() -> Path:
-    return REPOSITORY_ROOT / "config" / "accounts.toml"
-
-
-def _accounts_settings_section(document: dict[str, object], name: str) -> dict[str, object]:
-    section = document.get(name)
-    if not isinstance(section, dict):
-        print(f"accounts: anomaly: {trust_settings_file()}: expected [{name}] section", file=sys.stderr)
-        return {}
-    return cast(dict[str, object], section)
-
-
-def _trusted_folders(document: dict[str, object]) -> tuple[str, ...]:
+def _trusted_folders(folders: str) -> tuple[str, ...]:
     """Resolve the configured project paths for this machine."""
-    folders = _accounts_settings_section(document, "trust").get("folders", [])
-    if not isinstance(folders, list):
-        print("accounts: anomaly: trust.folders must be a list", file=sys.stderr)
+    if not folders:
         return ()
     result: list[str] = []
-    for folder in cast(list[object], folders):
-        if isinstance(folder, str) and Path(folder).expanduser().is_absolute():
-            result.append(str(Path(folder).expanduser().absolute()))
+    for folder in folders.split(":"):
+        path = Path(folder).expanduser()
+        if path.is_absolute():
+            result.append(str(path))
         else:
             print("accounts: anomaly: trust folder is not an absolute path", file=sys.stderr)
     return tuple(dict.fromkeys(result))
@@ -973,12 +959,11 @@ class TrustConfiguration:
 
 def trust_configuration() -> TrustConfiguration:
     """Read and validate all trust settings before any home mutation or lock."""
-    path = trust_settings_file()
     try:
-        document = cast(dict[str, object], tomllib.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as error:
-        raise AccountsError(f"accounts: {path}: {error}") from error
-    return TrustConfiguration(_trusted_folders(document))
+        folders = conf.read("accounts").value("trust.folders", str, allow_blank=True)
+    except conf.Unusable as error:
+        raise AccountsError(f"accounts: {error}") from error
+    return TrustConfiguration(_trusted_folders(folders))
 
 
 def _change_trust_file(home: Path, path: Path,

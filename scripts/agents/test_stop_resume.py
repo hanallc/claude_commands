@@ -45,6 +45,7 @@ from scripts.agents import (member_account, producer_creation, producer_transfer
                             stop_resume, stop_results)
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.fixture_test_support import FixtureConfiguration
 from scripts.herdr import worker_panes
@@ -1226,6 +1227,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_shutdown_uses_committed_values_and_keeps_the_recovery_warning(self) -> None:
         config = self.root / "committed-config"
+        write_session_retries_fixture(config)
         path = config / "shutdown.conf"
         atomic_file.write_text_atomic(path, "# range: 5e-324..\nstop_grace_seconds=.2\n# range: 5e-324..\nkill_grace_seconds=.3\n")
         for args in (("init", "-q"), ("add", "shutdown.conf"),

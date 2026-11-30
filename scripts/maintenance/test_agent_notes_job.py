@@ -17,6 +17,7 @@ from typing import cast, override
 from unittest.mock import ANY, patch
 
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import agent_notes_job as job
 from scripts.maintenance import vault_commit
 from scripts.maintenance.settings import InvalidPartSchedule, Part, Schedule, settings
@@ -33,12 +34,12 @@ class JobTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.config = self.root / "job.toml"
+        self.config = self.root / "agent_notes.conf"
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = self.config.write_text(job_config_fixture())
+        _ = write_config_fixture(self.config, job_config_fixture())
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(self.root),
-            "XDG_STATE_HOME": str(self.root), "AGENT_NOTES_JOB_CONFIG": str(self.config)}, clear=True))
+            "XDG_STATE_HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True))
 
     def test_refusal_part_hands_moves_to_the_detached_batch_before_stopping(self) -> None:
         from scripts.accounts import refusal_watch, moves
@@ -172,11 +173,8 @@ class JobTests(unittest.TestCase):
         faults.assert_not_called()
 
     def test_logins_part_uses_its_configured_interval_and_deadline_in_the_job(self) -> None:
-        original = self.config.read_text()
         self.assertEqual(settings().parts[Part.LOGINS], Schedule(120, 45))
-        _ = self.config.write_text(original.replace(
-            "[parts.logins]\ninterval_seconds = 120\ntimeout_seconds = 45",
-            "[parts.logins]\ninterval_seconds = 17\ntimeout_seconds = 9"))
+        _ = write_config_fixture(self.config, "parts.logins.interval_seconds=17\nparts.logins.timeout_seconds=9\n")
         calls: list[tuple[Part, Schedule]] = []
 
         def part(name: Part, cadence: Schedule, _deadline: float) -> job.PartResult:
@@ -330,29 +328,27 @@ class JobTests(unittest.TestCase):
             self.assertEqual(job.perform(Part.VAULT), 0)
 
     def test_runtime_configuration_controls_each_parts_interval_and_deadline(self) -> None:
-        original = self.config.read_text()
-        _ = self.config.write_text(original.replace("timeout_seconds = 60", "timeout_seconds = 0.5"))
+        _ = write_config_fixture(self.config, "parts.notes.timeout_seconds=0.5\n")
         self.assertEqual(settings().parts[Part.NOTES], Schedule(120, 0.5))
         def result(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
             return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
         with patch.object(job, "run_part", side_effect=result), patch.object(time, "time", return_value=1000):
             _ = job.run_job()
-        _ = self.config.write_text(original.replace("interval_seconds = 120", "interval_seconds = 1")
-                                   .replace("interval_seconds = 180", "interval_seconds = 61"))
+        intervals = "".join(f"parts.{part.value}.interval_seconds=1\n" for part in Part if part is not Part.VAULT_SAVE)
+        _ = write_config_fixture(self.config, intervals + "parts.vault_save.interval_seconds=61\n")
         with patch.object(job, "run_part", side_effect=result) as run, patch.object(time, "time", return_value=1061):
             _ = job.run_job()
         self.assertEqual(run.call_count, len(Part))
 
     def test_vault_save_validates_interval(self) -> None:
-        original = self.config.read_text()
         for invalid in (59, 3601):
             with self.subTest(interval=invalid):
-                _ = self.config.write_text(original.replace("interval_seconds = 180", f"interval_seconds = {invalid}"))
-                self.assertEqual(settings().parts[Part.VAULT_SAVE], InvalidPartSchedule(
-                    "Invalid [parts.vault_save] schedule. parts.vault_save.interval_seconds must be from 60 through 3600"
-                ))
-        _ = self.config.write_text(original.replace("interval_seconds = 180\ntimeout_seconds = 30",
-                                                 "interval_seconds = 73\ntimeout_seconds = 150"))
+                _ = write_config_fixture(self.config, f"parts.vault_save.interval_seconds={invalid}\n")
+                result = settings().parts[Part.VAULT_SAVE]
+                self.assertIsInstance(result, InvalidPartSchedule)
+                assert isinstance(result, InvalidPartSchedule)
+                self.assertIn(f"parts.vault_save.interval_seconds='{invalid}': outside range 60..3600", result.reason)
+        _ = write_config_fixture(self.config, "parts.vault_save.interval_seconds=73\nparts.vault_save.timeout_seconds=150\n")
         with patch.object(job, "run_part") as run:
             def complete(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
                 return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
@@ -370,17 +366,12 @@ class JobTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[:2], (Part.VAULT_SAVE, Schedule(73, 150)))
 
     def test_an_invalid_part_schedule_leaves_other_parts_running(self) -> None:
-        original = self.config.read_text()
-
         def launch(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
             return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
 
         for invalid in Part:
             with self.subTest(part=invalid):
-                header = f"\n[parts.{invalid.value}]\n"
-                before, _, after = original.partition(header)
-                _, next_header, rest = after.partition("\n[")
-                _ = self.config.write_text(before + header + "interval_seconds = 0\n" + next_header + rest)
+                _ = write_config_fixture(self.config, job_config_fixture() + f"parts.{invalid.value}.interval_seconds=0\n")
                 with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / invalid.value)}),
                       patch.object(job, "run_part", side_effect=launch) as run):
                     results = {result.part: result for result in job.run_job()}
