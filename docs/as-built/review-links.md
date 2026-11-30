@@ -1236,6 +1236,7 @@ The menu has three presets.
 A preset click calculates the deadline and hides the item at once.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
+The shared menu and picker use the width of their contents up to the viewport limit.
 Later presets and date Save send words from the box to the record owner.
 Mark read on an Investigation or Bug sends words from the box to the record owner.
 If delivery fails, the card keeps the words and offers **Retry**.
@@ -2184,6 +2185,8 @@ The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
 Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
 Remove sits at the left edge of the open row above the four-line text box.
+Studio cancels native submission of its feedback forms before the script binds.
+The script blocks clicks in hidden rows and collapsed details.
 Remove saves the exact text from the box as closing words and adds it after the removal line in the notice.
 A blank box uses the short Studio notice and the default closing words.
 Remove accepts a retry if trimming its reason gives the reason in an older receipt.
@@ -2306,6 +2309,12 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+Console words use the urgent send route, so they pass a session's review hold.
+A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
+A question send that stays unconfirmed retries later.
+A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
+A List notice that stays unconfirmed waits for confirmation and recovers.
+A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
 Remove hides the item at once and closes it when the save succeeds.

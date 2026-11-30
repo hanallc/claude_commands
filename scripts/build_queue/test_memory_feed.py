@@ -3623,6 +3623,27 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(row.get("name_parts"), [{"kind": "staff", "text": "panes"}])
         self.assertIn('data-color-text="role.unit-director"', page.get("staff_names", {}).get("panes", ""))
 
+    def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
+        # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
+        live = leftover_step(30, small=True)
+        memory = live.measured
+        assert isinstance(memory, admission_records.UnownedSliceMemory)
+        activity = memory.activity
+        assert isinstance(activity, ScopeProcesses)
+        run = LiveBuildRun(70, "live", 199_000)
+        live = replace(live, session_name="phases", step="between steps", pid=70, run=run,
+                       measured=replace(memory, activity=replace(activity, run=run)))
+        reading = captured_reading(running=(live, leftover_step(45, small=True)))
+        owner = unit_labels.UnitLabels("helper", "hana", "builder")
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(unit_labels, "unit_labels_for", return_value={"fixture": owner})):
+            page = memory_feed.reading()
+        row, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("between_steps")]
+        self.assertEqual((row["pid"], row["name"], row["unit"], row["detail"], row["keep_text"]),
+                         (70, "python3", "builder", "between steps", ""))
+        grouped, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("group")]
+        self.assertEqual([part["pid"] for part in grouped["parts"]], [45])
+
     def test_pressure_failure_names_the_path_without_the_python_error(self) -> None:
         values = memory_feed.read_stalls()
         for value in values.values():

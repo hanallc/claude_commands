@@ -369,9 +369,10 @@ print("SENT: recorded by the fixture")
 """)
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
-                    recipient_key: str = "", urgent: bool = False) -> Literal["skipped", "pending"] | None:
+                    recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
+                    ) -> Literal["skipped", "pending"] | None:
         try:
-            return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, urgent=urgent)
+            return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
             if recorded is not None:
                 recorded.set()
@@ -3662,7 +3663,7 @@ addEventListener('DOMContentLoaded', async () => {
                             f"session:{later_owner.current_session}", change_page.SENDER,
                             sent_message(delivery, case.status),
                             key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
-                            recipient_key=later_owner.id, urgent=True)
+                            recipient_key=later_owner.id)
                         self.assertEqual(register.call_count, 2)
                         if scenario == "transfer-two-reopen":
                             sources += (later_owner,)
@@ -3819,7 +3820,7 @@ addEventListener('DOMContentLoaded', async () => {
                     send.assert_called_once_with(
                         f"session:{sent_to.current_session}", change_page.SENDER, sent_message(delivery, case.status),
                         key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
-                        recipient_key=sent_to.id, urgent=True)
+                        recipient_key=sent_to.id)
                     captures = 2 if later_owner is not None or scenario == "config-reopen" else 1
                     self.assertEqual(register.call_count, captures + len(original_images))
 
@@ -4256,7 +4257,7 @@ addEventListener('DOMContentLoaded', async () => {
                 check_receipt(self.new_item_http(body, finished=True))
             self.assertEqual(order, ["receipt"] + [owner.id] * tries + [showrunner])
             key = change_page.review_delivery_key(first.page.review_list, first.row, first.attempt)
-            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key, urgent=True)] * tries)
+            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key)] * tries)
             alert = cast(str, send.call_args.args[2])
             self.assertIn(f"Recipient: {owner.id}", alert)
             self.assertIn(f"Tries: {tries}", alert)
@@ -6715,7 +6716,8 @@ addEventListener('DOMContentLoaded', async () => {
             if recipient == fail_notice_for:
                 return send_result.UnconfirmedSendOutcome(), "The result is uncertain."
             if attempt in delivered:
-                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", "", "")), ""
+                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+                    "skipped", "postmaster confirmed delivery of entry fixture", "")), ""
             notices.append(recipient)
             delivered.add(attempt)
             return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), ""
@@ -10238,7 +10240,7 @@ addEventListener('DOMContentLoaded', async () => {
                                      (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
                 save.assert_not_called()
                 original_key, = message_keys
-                send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key, urgent=False)
+                send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
                 self.assertIn('Thank you for the answer.', cast(str, send.call_args.args[2]))
             self.assertEqual(native_path.read_bytes(), closed_response)
         self.assertEqual(investigation.records(morty.id), [bug])
@@ -10314,7 +10316,7 @@ addEventListener('DOMContentLoaded', async () => {
                 _ = self.post(review_page.PAGE_PATH, form, headers=headers)
             self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(len(failed_writes), 2 if preparation_fails else 1)
-        send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=ANY, urgent=False)
+        send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=ANY)
         self.assertNotIn(key, cache.get().records)
         for _ in range(2):
             reopened = serve.ReviewSaveAttempts(folder)
@@ -10428,7 +10430,7 @@ addEventListener('DOMContentLoaded', async () => {
                                  ('Delivery failed: The relay stopped.', self.review_bug_link(latest)))
         with patch.object(change_page, 'send_to_staff', return_value='sent') as send:
             self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=origin)[0], 200)
-            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key, urgent=False)
+            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
         for attempt in attempts:
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                              (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
@@ -11030,7 +11032,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         entered, release = threading.Event(), threading.Event()
 
-        def slow_send(_recipient: staff.StaffId, _sender: str, _words: str, *, key: str, **_options: bool) -> None:
+        def slow_send(_recipient: staff.StaffId, _sender: str, _words: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
@@ -11842,7 +11844,7 @@ addEventListener('DOMContentLoaded', async () => {
         intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
         save_cleanup = change_review.PendingVerdictCleanup.save
 
-        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '', **_options: bool) -> None:
+        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '', **_options: str) -> None:
             if 'feature log failed' in message:
                 if 'already dropped' in message:
                     self.assertTrue(key)
