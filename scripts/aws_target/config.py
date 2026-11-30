@@ -6,11 +6,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal, TypeVar, cast
 from collections.abc import Callable
-import os
 import json
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
+from scripts.build_queue.placement import CLOUD_GATE_OFF_REASON
 from scripts.build_targets import target_config
 
 
@@ -50,7 +50,7 @@ def aws_switch(*machines: conf.ConfigRead) -> AwsSwitch:
 
 def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
     """Name why the cloud gate routes make no AWS call."""
-    return switch.reason if isinstance(switch, AwsSwitchUnusable) else 'cloud gates are off (cloud_gate.conf enabled=off)'
+    return switch.reason if isinstance(switch, AwsSwitchUnusable) else CLOUD_GATE_OFF_REASON
 
 
 def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tuple[str, ...]:
@@ -76,8 +76,7 @@ def gate_deployment(path: Path, home: str) -> dict[str, object]:
 
 def account_settings_path() -> Path:
     """Use the installed account settings regardless of the checkout's CONF_DIR."""
-    override = os.environ.get('AWS_TARGET_CONFIG')
-    return Path(override).expanduser() if override else Path.home() / '.claude/config/aws_target.conf'
+    return Path.home() / '.claude/config/aws_target.conf'
 
 
 @dataclass(frozen=True)

@@ -33,8 +33,8 @@ from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
-from scripts.build_targets.target_config import ssh_target_state_directory
-from scripts.lib import conf
+from scripts.build_targets import target_config
+from scripts.lib import conf, process_stop
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -44,7 +44,6 @@ SYSTEM_MODULE = ROOT / 'docs/plans/builds-aws/gpu-trial.nix'
 WRAPPER = Path(__file__).with_name('gpu_trial_wrapper.py')
 ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
-NEXTEST_LOG_TAIL_BYTES = 1024 * 1024
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
@@ -665,11 +664,12 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
 
 def nextest_log_tail(path: Path) -> str:
     """Read up to 200 final lines within a fixed byte limit."""
+    limit = conf.read("cloud_gate").whole("gpu_size_trial.nextest_log_tail_bytes")
     chunks: list[bytes] = []
     newlines = 0
     with path.open('rb') as content:
         position = content.seek(0, os.SEEK_END)
-        remaining = min(position, NEXTEST_LOG_TAIL_BYTES)
+        remaining = min(position, limit)
         while remaining and newlines <= 200:
             size = min(remaining, NEXTEST_LOG_TAIL_CHUNK_BYTES)
             position -= size
@@ -695,7 +695,7 @@ def append_failed_nextest_logs(folder: Path) -> None:
             _ = output.write('\nNextest diagnostic: ' + str(diagnostic.relative_to(folder)) + ' (last 200 lines)\n')
             try:
                 _ = output.write(nextest_log_tail(diagnostic) + '\n')
-            except OSError as error:
+            except (OSError, conf.Unusable) as error:
                 _ = output.write('Could not read the nextest diagnostic: ' + str(error) + '\n')
 
 
@@ -1172,7 +1172,7 @@ def confirm_assigned_gpu_service(trial: str) -> None:
     from scripts.lib import process_start
     from scripts.mac_test import claim_state
 
-    paths = claim_state.StatePaths(ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
+    paths = claim_state.StatePaths(target_config.ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
     with claim_state.locked(paths.lock):
         for held in claim_state.read_claims(paths):
             record = held.record
@@ -1189,7 +1189,7 @@ def confirm_assigned_gpu_service(trial: str) -> None:
 def assigned_gpu_cleanup_pending(trial: str) -> bool:
     from scripts.mac_test import claim_state
 
-    paths = claim_state.StatePaths(ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
+    paths = claim_state.StatePaths(target_config.ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
     with claim_state.locked(paths.lock):
         return any(held.record['claim_id'] == trial and held.record.get('cleanup_pending')
                    for held in claim_state.read_claims(paths))
@@ -1205,7 +1205,7 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
     except (OSError, ValueError):
         pass
 
-    directory = ssh_target_state_directory('aws')
+    directory = target_config.ssh_target_state_directory('aws')
     try:
         with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
             # The worker holds this lock across regional retries.
@@ -1220,7 +1220,7 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
 def stop_assigned_gpu_service(trial: str) -> int:
     if not assigned_gpu_cleanup_pending(trial) or assigned_gpu_cleanup_confirmed(trial):
         return 0
-    return subprocess.run(['systemctl', '--user', 'stop', gpu_service_name(trial)]).returncode
+    return cloud_gate.run_user_service(['systemctl', '--user', 'stop', gpu_service_name(trial)])
 
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
@@ -1236,7 +1236,7 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
             arguments.append('--assigned')
         command = cloud_gate.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
         if assigned and 'BUILD_TARGETS_STATE_DIR' in os.environ:
-            command.insert(1, '--setenv=BUILD_TARGETS_STATE_DIR=' + os.environ['BUILD_TARGETS_STATE_DIR'])
+            command.insert(1, f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
         if isinstance(nextest_request(manifest), HanaGpuNextestRequest):
             command = ['--working-directory=' + str(ROOT) if arg.startswith('--working-directory=') else arg
                        for arg in command]
@@ -2133,9 +2133,9 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuNextestRequest, *,
         def service(command: Sequence[str]) -> int:
             if isinstance(launch, AssignedHanaGpuLaunch):
                 launch.before_service()
-            return subprocess.run(command, stdout=sys.stderr).returncode
+            return subprocess.run(command, stdout=sys.stderr, env=process_stop.user_systemd_environment()).returncode
 
-        directory = ssh_target_state_directory('aws')
+        directory = target_config.ssh_target_state_directory('aws')
         settings = conf.path('aws_target')
         if isinstance(launch, AssignedHanaGpuLaunch):
             status = start_service(folder, directory, settings, service, assigned=True)

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ast
+from collections import deque
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+import gc
 from pathlib import Path
 import re
 import shlex
@@ -24,16 +28,46 @@ GATED_HOPS = {"scripts/direct/review.sh"}
 NO_REFERENCES: frozenset[str] = frozenset()
 
 
+@contextmanager
+def without_cycle_collection() -> Generator[None]:
+    """Stop the cycle collector: its passes reread each AST node of the scan, and the trees hold no cycles."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def walk(tree: ast.AST) -> Iterator[ast.AST]:
+    """Give the nodes in the order of ast.walk, without the load and store marks that hold no command."""
+    pending: deque[ast.AST] = deque([tree])
+    while pending:
+        node = pending.popleft()
+        yield node
+        for field in node._fields:
+            value: object = getattr(node, field, None)
+            if isinstance(value, list):
+                pending.extend(item for item in value if isinstance(item, ast.AST))  # pyright: ignore[reportUnknownVariableType]
+            elif isinstance(value, ast.AST) and not isinstance(value, ast.expr_context):
+                pending.append(value)
+
+
 def starts_worker(words: list[str]) -> bool:
     return any(Path(word).name == "review.sh" for word in words)
 
 
 def python_commands(source: str) -> list[tuple[int, list[str]]]:
     tree = ast.parse(source)
+    # One walk collects both the names and the lists: a second walk of each tree doubles its cost.
     assignments: dict[str, ast.expr] = {}
-    for node in ast.walk(tree):
+    sequences: list[ast.List | ast.Tuple] = []
+    for node in walk(tree):
         if isinstance(node, ast.Assign):
             assignments.update((target.id, node.value) for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            sequences.append(node)
 
     def word(node: ast.AST, seen: frozenset[str] = NO_REFERENCES) -> str:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -48,11 +82,7 @@ def python_commands(source: str) -> list[tuple[int, list[str]]]:
             return "".join(word(part, seen) for part in node.values)
         return ""
 
-    commands: list[tuple[int, list[str]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.List, ast.Tuple)):
-            commands.append((node.lineno, [word(element) for element in node.elts]))
-    return commands
+    return [(node.lineno, [word(element) for element in node.elts]) for node in sequences]
 
 
 def shell_commands(source: str) -> list[tuple[int, list[str]]]:
@@ -84,24 +114,25 @@ def shell_commands(source: str) -> list[tuple[int, list[str]]]:
 
 def forbidden_launches(root: Path) -> list[str]:
     found: list[str] = []
-    for path in sorted(root.rglob("*")):
-        if path.suffix not in {".py", ".sh"} or not path.is_file() or is_test_code(path) or path.stem.endswith("_fixture"):
-            continue
-        relative = path.relative_to(root).as_posix()
-        if relative in LAUNCHERS or any(part in {"tests", "fixtures", "node_modules", ".git"} for part in path.parts):
-            continue
-        source = path.read_text(encoding="utf-8")
-        # A worker start names review.sh: a parse of each other file only costs time.
-        if "review" not in source:
-            continue
-        commands = python_commands(source) if path.suffix == ".py" else shell_commands(source)
-        starts = [line for line, words in commands if starts_worker(words)]
-        gates = [line for line, words in commands if len(words) > 1
-                 and Path(words[0]).name in {"py", "python", "python3"}
-                 and Path(words[1]).name == "assign_gate.py"]
-        if relative in GATED_HOPS and starts and gates and min(gates) < min(starts):
-            starts = []
-        found.extend(f"{relative}:{line}" for line in starts)
+    with without_cycle_collection():
+        for path in sorted(root.rglob("*")):
+            if path.suffix not in {".py", ".sh"} or not path.is_file() or is_test_code(path) or path.stem.endswith("_fixture"):
+                continue
+            relative = path.relative_to(root).as_posix()
+            if relative in LAUNCHERS or any(part in {"tests", "fixtures", "node_modules", ".git"} for part in path.parts):
+                continue
+            source = path.read_text(encoding="utf-8")
+            # A worker start names review.sh: a parse of each other file only costs time.
+            if "review" not in source:
+                continue
+            commands = python_commands(source) if path.suffix == ".py" else shell_commands(source)
+            starts = [line for line, words in commands if starts_worker(words)]
+            gates = [line for line, words in commands if len(words) > 1
+                     and Path(words[0]).name in {"py", "python", "python3"}
+                     and Path(words[1]).name == "assign_gate.py"]
+            if relative in GATED_HOPS and starts and gates and min(gates) < min(starts):
+                starts = []
+            found.extend(f"{relative}:{line}" for line in starts)
     return sorted(set(found))
 
 

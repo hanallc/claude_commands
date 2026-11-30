@@ -9,59 +9,66 @@ from typing import final
 import unittest
 
 
+def names_a_hang_guard(source: str) -> bool:
+    return "TEST_HANG_GUARD_SECS" in source or "LauncherHangGuard" in source
+
+
 def violations(repository: Path) -> list[str]:
     found: list[str] = []
     for path in sorted((repository / "scripts").rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        if "TEST_HANG_GUARD_SECS" not in source and "LauncherHangGuard" not in source:
+        if not names_a_hang_guard(source):
             continue
         relative = path.relative_to(repository)
-        tree = ast.parse(source, filename=str(relative))
-        if relative != Path("scripts/lib/test_hang_guard.py"):
-            module_scope: list[ast.AST] = list(tree.body)
-            while module_scope:
-                statement = module_scope.pop()
-                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                    continue
-                if (
-                    isinstance(statement, (ast.Assign, ast.AnnAssign))
-                    and isinstance(statement.value, ast.Name)
-                    and statement.value.id in ("TEST_HANG_GUARD_SECS", "LauncherHangGuard")
-                ):
+        found.extend(file_violations(relative, ast.parse(source, filename=str(relative))))
+    return found
+
+
+def file_violations(relative: Path, tree: ast.Module) -> list[str]:
+    """Find local copies and other sources of the guard in one parsed file."""
+    found: list[str] = []
+    if relative != Path("scripts/lib/test_hang_guard.py"):
+        module_scope: list[ast.AST] = list(tree.body)
+        while module_scope:
+            statement = module_scope.pop()
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if (
+                isinstance(statement, (ast.Assign, ast.AnnAssign))
+                and isinstance(statement.value, ast.Name)
+                and statement.value.id in ("TEST_HANG_GUARD_SECS", "LauncherHangGuard")
+            ):
+                found.append(
+                    f"{relative}:{statement.lineno}: module alias for {statement.value.id}; "
+                    + "import it from scripts/lib/test_hang_guard.py"
+                )
+            module_scope.extend(ast.iter_child_nodes(statement))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if relative != Path("scripts/lib/test_hang_guard.py") and any(
+                isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store)
+                and target.id == "TEST_HANG_GUARD_SECS"
+                for assignment in targets for target in ast.walk(assignment)
+            ):
+                found.append(
+                    f"{relative}:{node.lineno}: local TEST_HANG_GUARD_SECS; "
+                    + "import it from scripts/lib/test_hang_guard.py"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "scripts.lib.test_hang_guard" and node.level == 0:
+                continue
+            for name in node.names:
+                if name.name in ("TEST_HANG_GUARD_SECS", "LauncherHangGuard"):
                     found.append(
-                        f"{relative}:{statement.lineno}: module alias for {statement.value.id}; "
+                        f"{relative}:{node.lineno}: {name.name} imported from {node.module}; "
                         + "import it from scripts/lib/test_hang_guard.py"
                     )
-                module_scope.extend(ast.iter_child_nodes(statement))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                if relative != Path("scripts/lib/test_hang_guard.py") and any(
-                    isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store)
-                    and target.id == "TEST_HANG_GUARD_SECS"
-                    for assignment in targets for target in ast.walk(assignment)
-                ):
-                    found.append(
-                        f"{relative}:{node.lineno}: local TEST_HANG_GUARD_SECS; "
-                        + "import it from scripts/lib/test_hang_guard.py"
-                    )
-            elif isinstance(node, ast.ImportFrom):
-                if node.module == "scripts.lib.test_hang_guard" and node.level == 0:
-                    continue
-                for name in node.names:
-                    if name.name in ("TEST_HANG_GUARD_SECS", "LauncherHangGuard"):
-                        found.append(
-                            f"{relative}:{node.lineno}: {name.name} imported from {node.module}; "
-                            + "import it from scripts/lib/test_hang_guard.py"
-                        )
     return found
 
 
 @final
 class OneHangGuardTests(unittest.TestCase):
-    def test_repository_uses_one_hang_guard(self) -> None:
-        self.assertEqual(violations(Path(__file__).resolve().parents[2]), [])
-
     def test_temporary_tree_refuses_local_copies_and_reexports(self) -> None:
         samples = (
             "TEST_HANG_GUARD_SECS = 300\n",

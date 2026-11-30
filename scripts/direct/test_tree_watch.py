@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,9 +16,9 @@ from scripts.direct import tree_watch
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 
 from scripts.direct.tree_watch_test_support import (
+    WATCH_DEADLINE,
     EventWatcher,
     TreeWatchFixture,
-    WATCH_DEADLINE,
     write_workspace as write_workspace,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -168,7 +169,10 @@ class TreeWatchTests(TreeWatchFixture):
             watcher, fired, _ = self.start_watcher(parent.pid, real_process=True)
             parent.terminate()
             _ = parent.communicate(timeout=TEST_HANG_GUARD_SECS)
-            output, errors = watcher.communicate(timeout=WATCH_DEADLINE)
+            try:
+                output, errors = watcher.communicate(timeout=WATCH_DEADLINE)
+            except subprocess.TimeoutExpired:
+                self.fail("The watcher did not exit after its parent exited.")
             self.assertEqual(watcher.returncode, 3, output + errors)
             self.assertFalse(fired.exists())
         finally:
@@ -182,12 +186,14 @@ class TreeWatchTests(TreeWatchFixture):
         fault = self.root / "git-read-fault"
         observed = self.root / "git-read-failed"
         wrapper = self.root / "tools/git"
-        _ = wrapper.write_text(f"#!{sys.executable}\n" +
-            "import os, sys\nfrom pathlib import Path\n" +
-            f"fault = Path({str(fault)!r})\nobserved = Path({str(observed)!r})\n" +
-            "if 'ls-tree' in sys.argv and fault.exists():\n" +
-            "    observed.touch()\n    raise SystemExit(128)\n" +
-            f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n")
+        # A shell wrapper avoids one Python start for each Git call.
+        _ = wrapper.write_text("#!/bin/sh\n" +
+            f"if [ -e {shlex.quote(str(fault))} ]; then\n" +
+            "  for argument in \"$@\"; do\n" +
+            "    if [ \"$argument\" = ls-tree ]; then\n" +
+            f"      : > {shlex.quote(str(observed))}\n      exit 128\n" +
+            "    fi\n  done\nfi\n" +
+            f"exec {shlex.quote(git)} \"$@\"\n")
         wrapper.chmod(0o755)
         # Workspace mode used to turn a failed ls-tree into an empty key.
         process, fired, before = self.start_watcher(os.getpid(), "--workspace")
@@ -203,7 +209,10 @@ class TreeWatchTests(TreeWatchFixture):
         fault.unlink()
         assert isinstance(process, EventWatcher)
         process.advance()
-        output, errors = process.communicate(timeout=WATCH_DEADLINE)
+        try:
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail("The watcher did not finish after Git could read the changed snapshot.")
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertNotEqual(fired.read_text().strip(), before)
         self.assertEqual(fired.read_text().strip(), self.key("--workspace"))

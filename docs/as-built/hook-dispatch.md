@@ -18,13 +18,20 @@ The decisions, the text to Claude and the user, and the exit codes stay the same
 
 Each row is a hook file in `scripts/hooks/`, the tool-name matcher it had in
 `settings.json`, and its timeout (600 s unless stated). The retained hooks keep their order.
-push-alone denies a Bash call that holds `git push` with any other command
-(rca 261114-1). An ask rule such as `Bash(git push * -f *)` matches across
-the whole compound command, so the deny comes before the user gets a prompt.
+git-guard (`scripts/hooks/git_guard.py`) has two checks:
+
+1. It denies a Bash call that holds `git push` with any other command
+   (rca 261114-1). An ask rule such as `Bash(git push * -f *)` matches across
+   the whole compound command, so the deny comes before the user gets a prompt.
+2. It denies a new branch (`checkout -b`, `switch -c`, `branch`, `branch -m`,
+   `worktree add -b`) whose name origin holds at a commit that the start does not
+   contain (rca 261129-3). The first push of that branch fails, so the deny comes
+   before the first commit. `make_worktree.sh` makes the same check.
+   `config/origin_branches.conf` sets the time for the origin reads; a slower origin allows the branch.
 
 | Event | Hooks, in order | Matcher |
 | --- | --- | --- |
-| `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, push-alone (10 s) | `Bash` |
+| `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
@@ -53,16 +60,17 @@ The user sees only "Continuing the unit run".
 The hook wakes above the threshold only when the final line differs from the last wake.
 The hook permits a stop when the final status matches `paused_status_pattern`.
 Holding and blocked prefixes alone do not prevent the wake.
-A merge unit stops without a wake when it has no worker run, active worker dispatch, background task, or queued message.
+A pending CLI background task permits a stop for every director.
+A merge unit stops without a wake when it has no live worker run, active worker dispatch, or queued message.
 An own detached run supplies a later completion notice and does not count as merge work.
 An open recorder phase or an old worker status file alone does not prove that the merge unit has work.
 The hook reads the staff unit type, active dispatches, live detached runs, and CLI background tasks.
 It reads queued messages for the fixed staff ID and the current session without consuming them.
-A merge unit with this work keeps the wake above the threshold.
+This merge work permits a wake above the threshold when no CLI background task is pending.
 Unknown state without work permits the stop and reports the read errors in one anomaly line.
 The detached-run scan skips each damaged record, reports its path, and retains other live runs.
 The scan retains folder read errors; the list readers raise read errors, and an absent folder counts as empty.
-Other directors keep the existing background-task and detached-run guards.
+Other directors can also stop while their own detached runs remain live.
 Declared waits and paused status lines still permit a stop.
 
 These hooks stay outside the dispatcher, as their own entries:
