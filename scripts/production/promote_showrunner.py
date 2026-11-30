@@ -366,7 +366,7 @@ def _main(argv: list[str]) -> int:
         return 2
     unit = promotion.unit
     if cast(bool, args.check):
-        directory = session_staff.production_session_directory(promotion.child.doc, promotion.worktree)
+        directory = session_staff.production_session_directory(promotion.child.doc)
         print(f"check: ok — would stop {unit} (herdr {promotion.marked.place.session}), resume it as the showrunner of "
               + f"{promotion.child.name} in {directory} under {promotion.parent.name}, and preserve its native row; {moved}")
         return 0

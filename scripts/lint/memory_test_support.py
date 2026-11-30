@@ -3,14 +3,16 @@ from __future__ import annotations
 
 from enum import Enum
 import os
+import re
 import shutil
+import tempfile
 import time
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import conf, conf_fixture
+from scripts.lib import atomic_file, build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
@@ -48,9 +50,18 @@ def _template(name: str) -> Path:
     return _CONFIG_ROOT / name
 
 
-# Every SSH route reads this build target registry key. 45 seconds gives an SSH keepalive count of 3.
+# Every SSH route reads these build target registry keys: the unreachable wait, and for an rsync copy
+# the stall limit. 45 seconds gives an SSH keepalive count of 3.
 UNREACHABLE_WAIT_FIXTURE_SECONDS = 45
-UNREACHABLE_WAIT_FIXTURE = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+UNREACHABLE_WAIT_LINES = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+
+
+def stall_timeout_lines(seconds: int = 120) -> str:
+    """The copy stall key of a fixture build_targets.conf, with its limit line."""
+    return f"# whole: 1..2147483647\nstall_timeout_seconds={seconds}\n"
+
+
+UNREACHABLE_WAIT_FIXTURE = UNREACHABLE_WAIT_LINES + stall_timeout_lines()
 
 
 def fixture_config_lines(source: Path, existing: str, overrides: str) -> list[str]:
@@ -174,7 +185,6 @@ def commit_config_fixture(path: Path) -> None:
     No caller GIT_* variable reaches git, so the commit can go only to the folder's own repository.
     """
     import subprocess
-    import tempfile
     from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
     folder = path.parent.resolve()
@@ -196,19 +206,87 @@ def commit_config_fixture(path: Path) -> None:
 
 
 class FixtureConfigValues(Enum):
-    """Choose test settings or the exact committed configuration bytes."""
+    """Choose shifted or exact template values before build root isolation."""
 
     SHIFTED = "shift inherited values"
     EXACT = "copy committed bytes"
 
 
+_BUILD_ROOT_ASSIGNMENT = re.compile(r"^([ \t]*roots\.build(?:\.[^=\s]+)?[ \t]*=)")
+
+
+def write_private_build_roots(path: Path, build_root: Path, *, hosts: tuple[str, ...] = ()) -> None:
+    """Set the default build root and all host overrides in a fixture file."""
+    if path.is_symlink():
+        raise ConfigFixtureRefused(f"{path} is a symbolic link")
+    source = path.read_text(encoding="utf-8")
+    lines: list[str] = []
+    for line in source.splitlines(keepends=True):
+        if match := _BUILD_ROOT_ASSIGNMENT.match(line):
+            if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES):
+                _ = lines.pop()
+                if lines and lines[-1].startswith(conf_reads.SHIFT_MARK):
+                    _ = lines.pop()
+                lines.append("\n")
+            ending = "\n" if line.endswith("\n") else ""
+            line = f"{match[1]}{build_root}{ending}"
+        lines.append(line)
+    updated = "".join(lines)
+    existing = conf.settings(updated)
+    keys = ("roots.build", *(f"roots.build.{host}" for host in hosts))
+    missing = [f"{key}={build_root}" for key in keys if key not in existing]
+    if missing:
+        separator = "\n\n" if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES) else "\n"
+        updated = updated.rstrip("\n") + separator + "\n".join(missing) + "\n"
+    if updated != source:
+        atomic_file.write_text_atomic(path, updated)
+
+
+def _has_private_build_roots(path: Path, owner: Path) -> bool:
+    """Check that each build root resolves below the fixture directory."""
+    if path.is_symlink():
+        raise ConfigFixtureRefused(f"{path} is a symbolic link")
+    settings = conf.settings(path.read_text(encoding="utf-8"))
+    if "roots.build" not in settings:
+        return False
+    for key, setting in settings.items():
+        if key != "roots.build" and not key.startswith("roots.build."):
+            continue
+        root = Path(setting.value)
+        if not root.is_absolute() or setting.limit.startswith(conf_fixture.LIMIT_PREFIXES):
+            return False
+        resolved = root.resolve()
+        if resolved == owner or not resolved.is_relative_to(owner):
+            return False
+    return True
+
+
+def _private_fixture_directory(folder: Path) -> Path:
+    """Find the private temporary directory that contains the configuration."""
+    temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")}
+    # A test-run parent on the build disk holds private test folders as a temporary root does.
+    temporary_roots.update(parent for parent in folder.parents
+                           if parent.name in (build_folders.TEST_RUNS_NAME, build_folders.GATE_TEST_RUNS_NAME))
+    for parent in (folder, *folder.parents):
+        if not any(parent != base and parent.is_relative_to(base) for base in temporary_roots):
+            break
+        try:
+            metadata = parent.stat()
+        except FileNotFoundError:
+            continue
+        if parent.is_dir() and metadata.st_uid == os.geteuid() and not metadata.st_mode & 0o077:
+            return parent
+    raise ConfigFixtureRefused(f"{folder} is outside a private temporary fixture")
+
+
 def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfigValues.SHIFTED) -> dict[str, str]:
     """Give subprocess fixtures a configuration folder with the requested values."""
-    folder = root
+    folder = root.resolve()
+    owner = _private_fixture_directory(folder)
     made = False
     for name in _template_names(_template("build_targets.conf").parent):
         # Each fixture call checks every template, so the check uses plain strings.
-        if not os.path.exists(path := os.path.join(folder, name)):
+        if not os.path.lexists(path := os.path.join(folder, name)):
             destination = Path(path)
             if not made:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -217,7 +295,14 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
                 _ = shutil.copyfile(_template(name), destination)
             else:
                 _ = copy_config_file_fixture(_template(name), destination)
-    return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
+        if name == "build_folders.conf" and not _has_private_build_roots(Path(path), owner):
+            default_root = folder / "build"
+            resolved = default_root.resolve()
+            if not resolved.is_relative_to(owner) or resolved == owner:
+                raise ConfigFixtureRefused(f"{default_root} resolves outside the fixture")
+            write_private_build_roots(Path(path), default_root)
+    # An empty pin clears the caller's pin when this overlay updates an environment.
+    return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": ""}
 
 
 def memory_gate_shell_environment() -> dict[str, str]:

@@ -1,6 +1,7 @@
 """Check lease renewal, admission retry, and loaded lint input identity."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
@@ -16,7 +17,6 @@ from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, v
 from scripts.direct import verify_lint_scope_test_support as lint_support
 from scripts.direct.test_verify_lint_scope import assert_clippy_calls
 from scripts.direct.verify_lint_cache_test_support import VerifyLintCacheFixture
-from scripts.lib.process_start import Started, Zombie, process_start
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -41,43 +41,33 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                               env=self.environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
 
     def test_running_step_renews_past_its_original_hold_and_stops_on_release(self) -> None:
-        _ = write_config_fixture(self.root / "direct.conf", "verify_token_hold_seconds=2\nverify_token_renew_seconds=1")
+        _ = write_config_fixture(
+            self.root / "direct.conf",
+            "verify_token_hold_seconds=2\nverify_token_renew_seconds=1",
+        )
         board = self.root / "board"
-        process = self.start_owned_step({**self.environment, "UNIT_RUN_DIR": str(board),
-                                    "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1",
-                                    })
+        process = self.start_owned_step(self.blocked_step_environment(board))
         lock = board / "locks" / "cargo.d"
-        try:
-            self.wait_for_running(self.root / "running", process)
-            original_expiry = int((lock / "expires").read_text())
-            # Observe renewal after the original lease expires.
-            wait_until(lambda: int((lock / "expires").read_text() or "0") > original_expiry + 2,
-                       lock, processes=(process,))
-            rival = self.board(board, "acquire", "second", "cargo", "--pid", str(os.getpid()))
-            self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
-            self.assertEqual((lock / "holder").read_text().strip(), "first")
-        finally:
-            (self.root / "release").touch()
-            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(process.returncode, 0, output + errors)
-        self.assertFalse(lock.exists())
-        # There must be no heartbeat left in the call's session after release.
-        survivors = self.live_group_processes(process.pid)
-        details: list[str] = []
-        for pid in survivors:
-            identity = process_start(pid)
-            start = identity.start if isinstance(identity, (Started, Zombie)) else type(identity).__name__
+        with ExitStack() as cleanup:
             try:
-                info = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "ppid=", "-o", "command="],
-                                      env=self.environment, capture_output=True, text=True, check=False,
-                                      timeout=TEST_HANG_GUARD_SECS)
-                parent, _, command = info.stdout.strip().partition(" ")
-            except (OSError, subprocess.SubprocessError) as error:
-                parent, command = "", str(error)
-            details.append(
-                f"PID {pid}, parent PID {parent or 'unknown'}, start {start}, command {command.strip() or 'unavailable'}"
-            )
-        self.assertEqual(survivors, [], "\n".join(details))
+                self.wait_for_running(self.root / "step-waiting", process)
+                step_group = self.owned_step_group(board)
+                cleanup.enter_context(self.verified_step_cleanup(process.pid, step_group))
+                self.started_groups.discard(process.pid)
+                original_expiry = int((lock / "expires").read_text())
+                # Observe renewal after the original lease expires.
+                wait_until(
+                    lambda: int((lock / "expires").read_text() or "0") > original_expiry + 2, lock, processes=(process,)
+                )
+                rival = self.board(board, "acquire", "second", "cargo", "--pid", str(os.getpid()))
+                self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
+                self.assertEqual((lock / "holder").read_text().strip(), "first")
+            finally:
+                (self.root / "release").touch()
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 0, output + errors)
+            self.assertFalse(lock.exists())
+            self.assert_no_step_survivors(process.pid, step_group)
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:
         board = self.root / "board"
@@ -354,6 +344,28 @@ release_token
         self.assertGreater(int((lock / "expires").read_text()), 0)
         _ = self.board(board, "release", "same", "cargo", "--pid", str(os.getpid()))
 
+    def assert_no_step_survivors(self, wrapper_pid: int, step_group: int) -> None:
+        survivors = self.live_group_processes(wrapper_pid) + self.live_group_processes(step_group)
+        self.assertEqual(survivors, [], f"Live PIDs in the fixture sessions: {survivors}")
+
+    def test_survivor_check_detects_a_step_after_its_wrapper_exits(self) -> None:
+        board = self.root / "board"
+        with ExitStack() as cleanup:
+            process = self.start_owned_step(self.blocked_step_environment(board))
+            _ = cleanup.callback(process.communicate, timeout=TEST_HANG_GUARD_SECS)
+            _ = cleanup.callback((self.root / "release").touch)
+            self.wait_for_running(self.root / "step-waiting", process)
+            step_group = self.owned_step_group(board)
+            self.started_groups.add(step_group)
+            with self.verified_step_cleanup(process.pid, step_group):
+                self.end_group(process.pid)
+                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(self.live_group_processes(process.pid), [])
+                self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
+                with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
+                    self.assert_no_step_survivors(process.pid, step_group)
+
+
 class LintInputIdentityTests(VerifyLintCacheFixture):
     @override
     def setUp(self) -> None:
@@ -371,8 +383,9 @@ class LintInputIdentityTests(VerifyLintCacheFixture):
         verify, invoke = self.private_scripts()
         _ = self.enable_cache()
         cargo = lint_support.CARGO_STUB.replace('if arguments[:1] == ["clippy"]:', '''if arguments[:1] == ["clippy"]:
-    for name in ("TEST_PRIVATE_VERIFY", "TEST_PRIVATE_INVOKE", "LINT_CONFIG_FILE"):
-        with Path(os.environ[name]).open("a") as script:
+    for path in (Path(os.environ["TEST_PRIVATE_VERIFY"]), Path(os.environ["TEST_PRIVATE_INVOKE"]),
+                 Path(os.environ["CONF_DIR"]) / "lint.conf"):
+        with path.open("a") as script:
             script.write("\\n# changed while clippy ran\\n")
 if arguments[:1] == ["clippy"]:''')
         self.write_executable(self.root / "bin" / "cargo", cargo)
@@ -448,7 +461,7 @@ BUILD_HELPER_ROOT=$HOME/.claude/scripts
 tree_key --with-tree-content
 ''')
             result = subprocess.run(["bash", "-e", str(script)], cwd=root, text=True, capture_output=True,
-                                    env={**verify_test_environment(), "HOME": str(root), "LINT_CONFIG_FILE": str(config)},
+                                    env={**verify_test_environment(), "HOME": str(root), "CONF_DIR": str(config.parent)},
                                     timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         words = result.stdout.split("\0")[:-1]

@@ -851,9 +851,7 @@ with lock.open("a") as held:
             source = self.root / "integration"
             _ = self.git("worktree", "add", str(source), "production", cwd=primary)
             doc = primary / "cargo-liner-production.md"
-            self.write(primary, doc.name, f"- **Merge checkout:** `{primary}`\n"
-                       + f"- **Showrunner checkout:** `{source}`\n"
-                       + "- **Merge branch:** `production`\n- **Log:** `production.log`\n")
+            self.write(primary, doc.name, f"- **Merge checkout:** `{source}`\n- **Log:** `production.log`\n")
             name = "cargo-liner"
             policy = "cargo-liner"
             with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):

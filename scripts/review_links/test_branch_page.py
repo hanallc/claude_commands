@@ -116,8 +116,9 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         _ = fixture.command("-C", str(foreign), "commit", "--allow-empty", "-m", "Other repository")
         _ = fixture.command("-C", str(foreign), "branch", "TEST-foreign-record")
         _ = fixture.command("-C", str(foreign), "branch", "TEST-foreign-owner")
-        document = root / "production.md"
-        production_id = staff.StaffId(str(uuid5(NAMESPACE_URL, str(document))))
+        integration = root / "integration"
+        document = integration / "production.md"
+        production_id = publisher
         rows: list[staff.StaffRow] = []
         for name, kind, machine, evidence in (
             ("TEST-merged", "unit", "natedev", "fixed"),
@@ -167,7 +168,8 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
             if evidence == "legacy":
                 event["skill"] = "plan-delegate"
             _ = (history / "runs" / f"{identity}.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
-        _ = document.write_text("- **Merge branch:** `TEST-production`\n", encoding="utf-8")
+        _ = fixture.command("worktree", "add", str(integration), "TEST-production")
+        _ = document.write_text("# Production\n", encoding="utf-8")
         rows.append(staff.StaffRow(production_id, "showrunner", "production", staff.STAFF_ROOT, current_session=production_id,
                                    doc=staff.LiveDoc("natedev", document)))
         # A producer's launch folder is not a checkout; the listing reads no branch from it.
@@ -178,7 +180,7 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         history_document = repository / "docs/plans/former-production.md"
         history_document.parent.mkdir(parents=True)
         _ = history_document.write_text(
-            f"- **Repository:** `{repository}`\n\n## Units\n\n"
+            "## Units\n\n"
             + "| Unit | Worktree | Branch |\n| --- | --- | --- |\n"
             + f"| TEST-history-only | `{root / 'removed/TEST-history-only'}` | `TEST-history-only` |\n",
             encoding="utf-8")
@@ -286,14 +288,11 @@ class BranchPageTests(unittest.TestCase):
                     fixture.merges["TEST-merged"] = fixture.command("-C", str(clone), "rev-parse", "HEAD")
                     _ = fixture.command("-C", str(clone), "push", "origin", "main", "TEST-merged")
                 if live_directory == "enrolled":
-                    integration = fixture.root / "integration"
-                    _ = fixture.command("worktree", "add", str(integration), "TEST-production")
                     pointer = fixture.repository / "docs/plans/former-production.md"
                     live_doc = pointer.with_name("former-production-live.md")
                     unit_table = pointer.read_text(encoding="utf-8").split("## Units", 1)[1]
                     _ = live_doc.write_text(
-                        f"- **Repository:** `{fixture.repository}`\n- **Merge branch:** `TEST-production`\n"
-                        + f"- **Merge checkout:** `{fixture.repository}`\n- **Showrunner checkout:** `{integration}`\n"
+                        f"- **Merge checkout:** `{fixture.root / 'integration'}`\n"
                         + f"- **Log:** `production.log`\n\n## Units{unit_table}", encoding="utf-8")
                     _ = pointer.write_text(f"Moved to staff {fixture.publisher}.\n", encoding="utf-8")
                     _ = fixture.command("commit", "-am", "Point to the live production")
@@ -386,8 +385,10 @@ class BranchPageTests(unittest.TestCase):
                     _ = fixture.command("commit", "--allow-empty", "-m", "New work after publication")
                     _ = fixture.command("push", "origin", "TEST-merged")
                 if state == "registered after page":
-                    document = fixture.root / "late-production.md"
-                    _ = document.write_text("- **Merge branch:** TEST-merged\n")
+                    checkout = fixture.root / "late-production"
+                    _ = fixture.command("worktree", "add", str(checkout), "TEST-merged")
+                    document = checkout / "late-production.md"
+                    _ = document.write_text("# Late production\n")
                     _ = fixture_member("showrunner", name="late-production",
                                        doc=staff.LiveDoc(remote.local_machine(), document))
                 before = fixture.remote_names()

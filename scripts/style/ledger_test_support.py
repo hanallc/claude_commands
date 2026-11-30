@@ -30,6 +30,7 @@ from scripts.style.style_reader_test_support import oracle_reader
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 if TYPE_CHECKING:
     from scripts.style import declarations
@@ -116,10 +117,15 @@ def style_staff_fixture(root: Path, repo: Path,
     """Create private ticket owners for the copied repository."""
     record_file = root / "staff.json"
     with isolated_staff_file(record_file, {}), mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
-        document = repo / ".git/style-production.md"
-        document.parent.mkdir(exist_ok=True)
+        document = repo / ".fixture-style-production.md"
+        alias = repo / ".git/style-production.md"
+        if not alias.is_symlink():
+            alias.symlink_to(Path("..") / document.name)
+        excludes = repo / ".git/info/exclude"
+        with excludes.open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{document.name}\n")
         _ = document.write_text("# Style production\n- **Kind:** style\n- **Branch point:** main\n" +
-                                f"- **Merge branch:** main\n- **Showrunner checkout:** {repo}\n")
+                                "- **Merge branch:** main\n")
         write_style_units(document, assignments)
         template = _staff_records.get(assignments)
         if template is None:
@@ -268,6 +274,10 @@ class LedgerTestCase(unittest.TestCase):
         # One oracle serves the class: no test changes its binary or the selected reader.
         _ = cls.enterClassContext(oracle_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
+        config = cls.template_repo.parent / "config"
+        _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
+        _ = config_environment(config)
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo

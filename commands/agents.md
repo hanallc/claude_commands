@@ -21,12 +21,16 @@ Use the `agents` program.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]`: move Claude sessions to a numbered account.
-- `agents retire NAME`: remove the unit worktree and branch. Keep its retired staff row and conversations.
-- `agents resume NAME --retired`: restore a retired unit and its retained workers.
-- Before running `--retired`, ask the user yes or no. Run it only after yes.
+- Use `agents retire NAME` to retire an active unit and keep its staff record.
+- Use `agents retire NAME --remove-record` to remove the staff records of a retired unit and its workers.
+  The command keeps the records if the local branch or the branch on the fetch origin has unmerged work or cannot be read.
+  Retry incomplete retirement cleanup with `agents retire NAME`.
+- Use `agents resume NAME --retired` to restore a retired unit and its retained workers.
+  Ask the user for a yes or no answer before you run the command. Run it only after yes.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
 - `agents stop SESSION [--dry-run]`: stop the session and its workers. Keep their rows, conversations, and panes at the shell.
+  A stop of a closed worker ends its open passes as canceled.
   SESSION can be a staff path, such as `assembly/fix2` or `hana/assembly/fix2`. A unit path stops the unit and its workers.
   A path that matches no staff row goes to the native session stop, which can match a saved session name such as `review/x`.
   A path that matches more than one staff row stops nothing.
@@ -115,7 +119,7 @@ Codex uses the `workers` account. Claude units, showrunners, and producers use t
 Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
 The default reason is `resumed by name`.
 Retired units do not appear in active status or the board.
-Resume without `--retired` refuses a retired unit.
+Resume requires `--retired` for a retired unit.
 When resume selects a running conversation, it prints `unchanged` and returns status 0.
 A closed tab uses the existing restore path.
 An empty current pane can resume its own saved session.
@@ -132,6 +136,8 @@ A unit or showrunner rename updates its worker agent names and pane labels to `<
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
+On exit 3, show the suggested document, branch, and command. Ask the user to reply `yes` to confirm.
+Run the printed command after `yes`. On `no`, stop without changes.
 A worker rename changes proved pane titles and keeps shared tab and workspace names.
 Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names.
 A qualified prefix must equal the owner name or end with `-<owner name>`.

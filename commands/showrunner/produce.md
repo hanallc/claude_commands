@@ -108,11 +108,14 @@ Your text to nate while he is away follows this import:
   `~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py time <ISO or HH:MM>
   --production <showrunner name>`. Use its `HH:MM <zone>` output in `ZONE` (user, 2026-10-02).
 - **Log.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py
-  log "<event>" --production <showrunner name>` for each event. Add
-  `--state SHOWRUNNER_STATE` once that file exists. The command writes
-  the event line and each tenth `### STATE` block, including unit phase, last
-  merged checkpoint, waits, accepted but held merges, items open for the user
-  and the `next` list.
+  log "<event>" --production <showrunner name>` for each event.
+  Name the actor and one thing that happened, such as a merge, a send or a ruling.
+  The command adds the time. The full line must fit within `log_event_max_chars` in
+  `config/production.conf` (200 by default).
+  Add `--state SHOWRUNNER_STATE` once that file exists.
+  Use `--before-compaction` to replace the final `### STATE` block now.
+  The command also replaces it when the event count reaches a multiple of ten.
+  The block shows held merges, items open for the user and next actions.
 - **Compaction.** Keep `next` in `SHOWRUNNER_STATE` current: each action you owe,
   with what sets it off ("merge alpha phase 2 when its gate is green"). Write no
   handoff doc. No hook writes at compaction: `/showrunner:produce PRODUCTION_DOC
@@ -164,7 +167,8 @@ Your text to nate while he is away follows this import:
     row holds morty's id.
 - **The showrunner decides, without asking the user:**
   - merges and their order;
-  - holds and landing calls;
+  - holds and landing calls. Only Nate through the holds registry and
+    `quota_alert` can limit worker, Codex or account capacity.
   - which unit ports what;
   - packaging;
   - cargo-berth overlap answers, incursion resolves, orphan retirement and
@@ -221,7 +225,8 @@ Your text to nate while he is away follows this import:
       parent;
     - the order of promotions to a shared destination: the parent of the
       productions promoting;
-    - disk room and quota: the root, always.
+    - disk room and quota: the root, always. This covers disk and quota planning.
+      Worker limits follow the holds registry and `quota_alert`.
   - **Hold the Mac only on nate's explicit request; never reserve it with words.**
     Quote his words with the place and the time.
     A go from nate for a Mac run means a normal queued run, not a Mac hold.
@@ -414,7 +419,7 @@ screenshot and visual acceptance duties remain.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/production_lifecycle.py load
 --production <showrunner name> --scratch <SCRATCH>`, adding `--resume` on resume.
 The command checks the checkout and copies state from `<SCRATCH>` when `STATE_DIR` lacks it.
-It reads the last `### STATE` block of `LOG` and each unit's run records.
+On resume, it reads the next actions from `SHOWRUNNER_STATE`.
 It asks git which checkpoints the merge branch holds and checks each unit's herdr session.
 Use its lines to restore state.
 <StartUpdates/> registers this session again and retargets the instance.
@@ -636,19 +641,18 @@ notice to the unit director before any merge command runs:
    in a detached clone in the background; red goes to the unit and the
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
-   A single checkpoint reruns red packages. The first hold or failure stops a batch.
+   A single checkpoint reruns red packages. A fresh batch can drop one row after module probes prove its failure.
+   If a survivor rebuild stops before publication, resend the same full batch.
    Return every stopped row to its requester. Proceed with the next queued item.
-   Send each final `send <unit>:` message to its unit director.
+   Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
    the base red and then runs the held checkpoints again.
 
 <ChangeReviewFeatureLog>
-Run only for a project that closes out by change review, after
-`merge_checkpoint.py` accepts the merge: Hana (`~/rust/hana` or
-`~/rust/hana_catalyst`, project `hana`) and ~/.claude (project `claude`).
-Every other project closes out through `/validate_and_push`, so its merges
-add rows and no proposals.
+Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
+Find the production folder through the showrunner's staff document.
+Other projects close work through `/validate_and_push`. Their merges add change review rows.
 
 For each distinct user-visible result:
 
@@ -1089,8 +1093,8 @@ deduplicated per unit and phase; supply the cause, options and your pick.
 - **The item.** The unit and phase, hours so far, ETA and repair rounds; what
   took the time, from `LOG` and the unit director's reports; the options
   (land now under <LandingCall/>, split, cut scope) and your pick.
-- **Where.** `- HH:MM <zone>: agenda: <item>` in `LOG`, listed in every
-  `### STATE` while open. Use `For discussion with you` when the user asks for the agenda.
+- **Where.** Record `- HH:MM <zone>: agenda: <item>` in `LOG`.
+  Use `For discussion with you` when the user asks for the agenda.
 - **When the user is here.** In the first reply to a message from the user,
   after answering it, list the open items. Never push for it.
 - Close one with `- HH:MM <zone>: agenda closed: <item>: <what was decided>`.

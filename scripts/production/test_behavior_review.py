@@ -9,8 +9,10 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 from tempfile import mkdtemp
 from threading import Barrier, Event
+from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -20,6 +22,7 @@ from scripts.direct import pass_record, progress_history
 from scripts.lib import file_lock, process_start, unit_runs
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import (
     behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
@@ -66,7 +69,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
         self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
         config = self.root / "config"
-        _ = self.write(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
         self.environment["CONF_DIR"] = str(config)
         self.environment["USER_ZONE"] = "UTC"
         self.environment["STAFF_FILE"] = str(self.write(self.root / "staff.json", self.identities.record.encode()))
@@ -76,6 +79,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         _ = self.enterContext(mock.patch.object(behavior_check, "enabled", return_value=True))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
+        # Session records are trusted only under the real user's home; the fixture home stands in for it.
+        _ = self.enterContext(mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))))
         _ = self.enterContext(mock.patch.object(astra_review, "review_attempt_folder", return_value=self.folder))
         _ = self.enterContext(mock.patch.object(update_registration.QuestionStaff, "read", return_value=self.identities))
         _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.identities.record))

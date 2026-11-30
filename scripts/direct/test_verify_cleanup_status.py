@@ -162,6 +162,7 @@ collect_hold_wait() {{ :; }}
 release_wait_claim() {{ :; }}
 remove_step_record() {{ :; }}
 finish_verify_run() {{ :; }}
+finish_verify_script_pin() {{ :; }}
 initialize_step_record() {{ :; }}
 note_event() {{ :; }}
 cache_lookup() {{ LOOKUP_STATUS=0; printf 'verify.sh: recorded pass\\n'; }}
@@ -199,6 +200,7 @@ run_step() {{ return "$STEP_STATUS"; }}
 finish_step_token() {{ return "$2"; }}
 verify_cleanup() {{ finish_run "$1"; }}
 finish_verify_run() {{ :; }}
+finish_verify_script_pin() {{ :; }}
 note_event() {{ :; }}
 build_seconds() {{ printf '0'; }}
 lint_failure_is_the_tree() {{ [[ "$CMD" == lint ]]; }}

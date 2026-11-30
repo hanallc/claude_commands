@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import textwrap
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from typing import NamedTuple, cast, override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.hooks.test_showrunner_guard import AGENT_REASON, GuardFixture
 
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
@@ -169,8 +171,9 @@ class IsolatedHookTests(unittest.TestCase):
 class RealHookEquivalenceTests(IsolatedHookTests):
     def test_context_deferral_block_reaches_the_caller(self) -> None:
         config = self.root / "config"
-        config.mkdir()
-        _ = copy_config_file_fixture(ROOT / "config/context_deferral.conf", config / "context_deferral.conf")
+        _ = write_config_fixture(config / "context_deferral.conf", "# whole: 1..\nwindow=200\n")
+        patterns = ROOT / "config/context_deferral_patterns.txt"
+        _ = shutil.copyfile(patterns, config / patterns.name)
         self.environment["CONF_DIR"] = str(config)
         result = self.run_python([str(DISPATCH), "stop"], {
             "last_assistant_message": "I will do it after the context reset.",
@@ -958,10 +961,10 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + f"dispatch.EVENTS['pre_tool_use'] = (dispatch.CopyPolicyHook(), dispatch.HookSpec({str(later)!r}, None))\n"
             + "sys.argv = ['hook_dispatch.py', 'pre_tool_use']\ndispatch.main()\n"
         )
-        for config in (ROOT / "config/copies.conf", self.root / "missing-copies.conf"):
+        for config in (ROOT / "config", self.root / "missing-config"):
             with self.subTest(config=config.name):
                 marker.unlink(missing_ok=True)
-                self.environment["COPIES_CONFIG"] = str(config)
+                self.environment["CONF_DIR"] = str(config)
                 result = self.run_python(["-c", driver], {"tool_name": "Bash", "tool_input": {"command": "true"}})
                 self.assertEqual((result.returncode, result.stderr), (2, "later refusal\n"))
                 self.assertTrue(marker.exists())
@@ -1050,6 +1053,36 @@ class CopyGuardDispatchTests(IsolatedHookTests):
                 })
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("copies.py run", result.stderr)
+
+
+class ShowrunnerGuardDispatchTests(GuardFixture):
+    def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
+        target = self.main / "commands/new.md"
+        cases: tuple[tuple[str, dict[str, object]], ...] = (
+            ("Edit", {"file_path": str(target)}),
+            ("Write", {"file_path": str(target)}),
+            ("NotebookEdit", {"notebook_path": str(target.with_suffix(".ipynb"))}),
+            ("MultiEdit", {"file_path": str(target), "edits": []}),
+            ("Bash", {"command": "git add source.py"}),
+            ("Agent", {"subagent_type": "Explore"}),
+        )
+        for tool, fields in cases:
+            with self.subTest(tool=tool):
+                reason = self.assert_deny(self.run_front("dispatch", tool, fields))
+                if tool == "Agent":
+                    self.assertIn(AGENT_REASON, reason)
+        self.assert_allow(self.run_front("dispatch", "Read", {"file_path": str(target)}))
+        self.assert_unknown(self.run_front("dispatch", "Bash", {}), "target")
+        with self.subTest(other_hook="refuses"):
+            _ = (self.root / "refusing_hook.py").write_text(
+                "import sys\nprint('fixture hook refuses', file=sys.stderr)\nraise SystemExit(2)\n"
+            )
+            result = self.run_front("dispatch with refusal", "Bash", {})
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+            self.assertIn("fixture hook refuses", result.stderr.splitlines())
+            diagnostics = [line for line in result.stderr.splitlines() if line.startswith("showrunner guard:")]
+            self.assertEqual(len(diagnostics), 1, result.stderr)
+            self.assertRegex(diagnostics[0], r"^showrunner guard: unknown target: .+$")
 
 
 def tearDownModule() -> None:

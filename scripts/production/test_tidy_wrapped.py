@@ -23,12 +23,12 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from scripts.lib import atomic_file, copy_record, models_registry, unit_runs
-from scripts.lib import conf as tunables
 from scripts.lib.showrunner_state import state_root
 from scripts.buildlog import record as buildlog_record
 from scripts.notify import review as notify_review
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, isolated_source_readers, isolated_staff_file, source_environment,
 )
@@ -51,7 +51,6 @@ def process_paths(environment: Mapping[str, str]) -> Generator[None]:
     """Bind the import-time paths that a new tidy_wrapped.py process reads from `environment`."""
     home = Path(environment["HOME"])
     with mock.patch.dict(os.environ, environment):
-        showrunners_config = Path(environment.get("SHOWRUNNERS_CONFIG") or tunables.path("showrunners"))
         showrunner_state = state_root()
     run_root = Path(environment.get("SCRATCH_ROOT") or "/tmp/claude/scratch").parent / "unit"
     notifier = Path(environment.get("NOTIFIER_STATE_DIR") or home / ".local/state/notifier")
@@ -59,7 +58,6 @@ def process_paths(environment: Mapping[str, str]) -> Generator[None]:
         for module, name, value in (
             (tidy_wrapped, "STATE_DIR", Path(environment.get("SHOWRUNNER_STATE_DIR") or home / ".local/state/showrunner")),
             (tidy_wrapped, "NOTIFIER_STATE_DIR", notifier),
-            (showrunners, "CONFIG", showrunners_config),
             (showrunners, "NOTIFIER_STATE_DIR", notifier),
             (showrunners, "SHOWRUNNER_STATE_DIR", showrunner_state),
             (unit_runs, "RUN_ROOT", run_root),
@@ -137,14 +135,17 @@ class TidyWrappedTests(unittest.TestCase):
             return invoke_cli(tidy_wrapped, lambda: tidy_wrapped.main(arguments), arguments, env, Path.cwd())
 
     def review_wrap_fixture(self) -> tuple[Path, staff.StaffRow, staff.StaffRow]:
+        checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "review_links.conf")
         environment = {**source_environment(self.root / "sources"), "SHOWRUNNER_STATE_DIR": str(self.state),
                        "REVIEW_LINKS_ROOT": str(self.root / "review")}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(isolated_source_readers())
-        fields = f"\n- **Merge branch:** main\n- **Showrunner checkout:** `{self.root}`\n- **Log:** log.md\n"
-        parent_doc = self.write(self.root / "parent.md", production("running") + fields)
+        fields = "\n- **Merge branch:** main\n- **Log:** log.md\n"
+        parent_doc = self.write(checkout / "parent.md", production("running") + fields)
         parent = fixture_member("showrunner", name="parent", doc=staff.LiveDoc(remote.local_machine(), parent_doc))
-        child_doc = self.write(self.root / "child.md", production("running") + fields)
+        child_doc = self.write(checkout / "child.md", production("running") + fields)
         child = fixture_member("showrunner", name="child", parent=parent.id,
                                doc=staff.LiveDoc(remote.local_machine(), child_doc))
         return child_doc, child, parent

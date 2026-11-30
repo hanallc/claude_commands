@@ -425,8 +425,11 @@ def _orchestrate(
         return []
     here_texts = _machine_texts(texts, here=True)
     peer_texts = _machine_texts(texts, here=False)
-    candidates = [entry for entry in entries
-                  if not roster.is_closed_worker(entry) and not roster.is_sender(entry, identity)]
+    candidates = [
+        entry for entry in entries
+        if (entry.role != "worker" or isinstance(entry.reach, roster.Messageable))
+        and not roster.is_sender(entry, identity)
+    ]
     deliveries: list[Delivery] = []
     producer_names: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:

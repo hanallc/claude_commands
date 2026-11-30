@@ -23,10 +23,12 @@
 
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
+// Use <output-folder> --running-tip to capture the running step tooltip and its row.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
 // Use --kill-shot or --kill-control as the third argument for the Kill fixture.
+// Use --kill-verify-shot with an output PNG path to capture the Verify and gate rows.
 // Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
@@ -85,15 +87,17 @@ const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
+const runningTipProof = previousPage === '--running-tip';
 const standingProof = previousPage === '--standing-orders';
 const killShot = previousPage === '--kill-shot';
+const killVerifyShot = previousPage === '--kill-verify-shot';
 const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
-const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
+const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+  || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -183,6 +187,19 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
     if (path !== 'before.html') assert.ok(!kinds.has('tools'), `Running shows a Build tools row at ${width} px.`);
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
       `Orders 2 and 4: the table has a Unit or Slot column at ${width} px.`);
+    if (path === 'memory_live.html') {
+      const gateReasons = [
+        ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
+        ['wait:gate-proof-aws-off', 'aws: cloud gates are off (cloud_gate.conf enabled=off)'],
+        ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
+        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
+      ];
+      for (const [key, reason] of gateReasons) {
+        const row = shown.rows.find(row => row.key === key);
+        assert.ok(row, `Missing ${key} at ${width} px.`);
+        assert.equal(row.hover.split(reason).length - 1, 1, `${key} at ${width} px: ${row.hover}`);
+      }
+    }
     const word = name => new RegExp('(^|[^a-z-])' + name.toLowerCase() + '([^a-z-]|$)');
     assert.ok(shown.rows.some(row => row.smallLines.includes('wait-note')),
       `The real-shape rows show no waiting note at ${width} px.`);
@@ -264,15 +281,17 @@ try {
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
   const sharedFixture = liveAwsCostSource ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
-    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
-  const systemRootRead = focusedProof || awsCostShots ? '' : 'from scripts.lib import conf; print(Path(conf.read("build_folders").text("roots.system")).expanduser())';
-  const fixtureOutput = liveAwsCostSource || !(fixtureBuild || systemRootRead) ? '' : execFileSync(process.env.PYTHON || 'python3', ['-c',
-    'from pathlib import Path; import sys; ' + fixtureBuild + systemRootRead, folder],
-    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}).trim();
-  const systemTemporaryRoot = focusedProof || awsCostShots ? tmpdir() : fixtureOutput;
+  // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
+  const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
+  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
+    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
+    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
+      'from pathlib import Path; import json,sys; ' + fixtureBuild + readSocketSettings, folder],
+      {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -430,9 +449,10 @@ try {
   const killWordsLabel = 'Your own words, added to the message (optional)';
   const killPath = '/console/build-kill';
   const killRef = 'a'.repeat(64);
+  const killStep = killVerifyShot ? 'nextest' : 'check';
   const killOffer = {handle:'b'.repeat(64),pid:2712994,started_by:'impl3, a worker of unit-board',
-    recipient_name:'impl3',step:'check',
-    message:killMessage('check', 2712994)};
+    recipient_name:'impl3',step:killStep,
+    message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
@@ -551,7 +571,7 @@ try {
       if (!killProof) {
         res.writeHead(403).end('{}');
       } else if (req.method === 'POST') {
-        if (killShot || killBothShot) {
+        if (killShot || killVerifyShot || killBothShot) {
           res.writeHead(405).end('{}');
           return;
         }
@@ -579,7 +599,7 @@ try {
           res.writeHead(503).end('{}');
           return;
         }
-        const offers = {[killRef]:killOffer, ...(killShot ? {} : outsideOffers)};
+        const offers = {[killRef]:killOffer, ...(killShot || killVerifyShot ? {} : outsideOffers)};
         if (killBothShot) offers[researchRef] = researchOffer;
         const query = new URL(req.url, 'http://localhost').searchParams;
         killReadReferences = new Set(query.getAll('reference'));
@@ -626,9 +646,9 @@ try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, 'memory-proof-chrome-'));
+    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
     try {
-      const temporary = join(profile, 'tmp');
+      const temporary = join(profile, chromeTemp);
       await mkdir(temporary);
       // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
       const sharedDebugger = process.env.CHROME_DEBUGGER;
@@ -636,7 +656,7 @@ try {
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
         '--no-first-run', '--disable-extensions', '--disable-background-networking',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
+      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
       const exited = new Promise(resolve => {
         chrome?.once('exit', resolve);
         chrome?.once('error', resolve);
@@ -785,6 +805,73 @@ try {
           console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
           break browserProof;
         }
+        if (runningTipProof) {
+          await checkRunningTip(navigate, evaluate, call, desktopWidth);
+          break browserProof;
+        }
+        if (killVerifyShot) {
+          const reading = readings.verify_calls;
+          const local = reading.walk.find(row => row.queued && row.verify);
+          assert.ok(local, 'The fixture needs a running Verify row.');
+          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
+          const gate = real.walk.find(row => row.queued && row.title.step === 'test affected');
+          assert.ok(gate, 'The fixture needs a running gate row.');
+          const verifyRow = {...local, key:'shot-verify', pid:killOffer.pid, kill_ref:killRef, started_at:fixtureTime - 660,
+            name:'report: nextest', unit:'report', showrunner:'builds', title:{unit:'report',step:'nextest'},
+            machine:'natedev', targets:['natedev'],
+            progress:{kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'}};
+          const gateRow = {...gate, key:'shot-gate', kill_ref:undefined, started_at:fixtureTime - 180};
+          servedReading = {...base, walk:[verifyRow, gateRow], waiters:[], held_places:[], outside_queue:[],
+            staff_names:{...real.staff_names, ...reading.staff_names}};
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const result = await evaluate(`(async () => {
+            await refreshKill();
+            const walk = document.querySelector('#walk');
+            const verify = walk.querySelector('tr[data-tip="row:shot-verify"]');
+            const gate = walk.querySelector('tr[data-tip="row:shot-gate"]');
+            const button = verify.querySelector('.kill-run');
+            const gatePid = gate.querySelector('td.pid');
+            const unavailable = gatePid.title;
+            // Copy the native tooltip text into the screenshot. Chrome captures only the page.
+            showKillLabel(gatePid, unavailable);
+            const gateLabel = gatePid.querySelector('.kill-state');
+            gatePid.style.position = 'relative';
+            gateLabel.style.cssText = 'position:absolute;right:12px;bottom:3px';
+            fitLabels();
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const bounds = [verify, gate, ...walk.querySelectorAll('.wrow[data-run]')]
+              .map(row => row.getBoundingClientRect());
+            const top = Math.floor(Math.min(...bounds.map(box => box.top)));
+            const bottom = Math.ceil(Math.max(...bounds.map(box => box.bottom)));
+            const left = Math.floor(Math.min(...bounds.map(box => box.left)));
+            const right = Math.ceil(Math.max(...bounds.map(box => box.right)));
+            const label = gateLabel.getBoundingClientRect();
+            const rowText = (key, row) => {
+              const chart = walk.querySelector('.wrow[data-run="' + key + '"]');
+              return [...chart.querySelectorAll('.row-label, .amounts'), ...row.cells].map(cell => cell.innerText.trim());
+            };
+            return {width:innerWidth,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+              verify:rowText('shot-verify', verify), gate:rowText('shot-gate', gate),
+              button:button && !button.disabled && button.getClientRects().length ? button.getAttribute('aria-label') : null,
+              gateButton:!!gate.querySelector('.kill-run'), unavailable,
+              labelFits:label.left >= left && label.right <= right && label.bottom <= bottom,
+              clip:{x:left+scrollX,y:top+scrollY,width:right-left,height:bottom-top,scale:1}};
+          })()`);
+          assert.equal(result.width,1440);
+          assert.equal(result.dark,true);
+          assert.ok(result.verify.includes(local.verify.verb));
+          assert.ok(result.gate.includes('test affected'));
+          assert.equal(result.button,'Kill this run');
+          assert.equal(result.gateButton,false);
+          assert.equal(result.unavailable,'Kill is not available for this run yet');
+          assert.ok(result.labelFits && result.clip.x + result.clip.width <= result.width, JSON.stringify(result));
+          const path = comparison ? resolve(comparison) : join(folder,'after-kill-verify-dark.png');
+          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:result.clip});
+          await writeFile(path,Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,path,...result}));
+          break browserProof;
+        }
         if (killProof) {
           const source = structuredClone(base.walk.find(row => row.queued && !row.ci));
           source.progress = {kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'};
@@ -891,6 +978,11 @@ try {
               const shown = await display();
               assert.deepEqual(shown, expected[name], name);
               if (killStripProof) return {reference, cell, label:shown[0], column};
+              if (name === 'C1') {
+                killResults = [{...oldRecord, reason:unavailable}];
+                await read();
+                assert.deepEqual(await display(), ['Last Kill refused', true, ''], 'Outside refusal with a fresh offer');
+              }
               if (name === 'B2') assert.equal(killPost.kill_number, '0');
               if (name === 'C2') {
                 assert.equal(killPost.kill_number, '1');
@@ -1578,6 +1670,13 @@ try {
             // The narrow layout checks use the read-only view.
             queueFixture = showHandle ? reading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
+            if (!shootBefore) await evaluate(`(async () => {
+              // Use the natedev font for the layout checks on each machine.
+              const walk = document.querySelector('#walk');
+              walk.style.fontFamily = '"Noto Sans", ' + getComputedStyle(walk).fontFamily;
+              await document.fonts.ready;
+              fitLabels();
+            })()`);
             if (showHandle) await waitForMoveHandle(evaluate, waiting.move.row_id);
           };
           const machineGraphics = {
@@ -1873,6 +1972,7 @@ try {
         if (headcountComparison) console.log(JSON.stringify({pass:true,comparison:'headcount'}));
         else {
           servedReading = base;
+          if (!focusedProof) await checkRunningTip(navigate, evaluate, call, desktopWidth);
           await checkPage(navigate, evaluate, call);
         }
       } finally {
@@ -2261,6 +2361,112 @@ try {
         queueFixture = null;
         servedReading = base;
         await resize(restoreSize);
+      }
+
+      async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
+        const source = base.walk.find(row => row.queued && !row.ci);
+        assert.ok(source);
+        const key = 'row:running-tip';
+        const programMemory = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+        const run = {...source, key:'running-tip', name:'research nextest hana', unit:'research', showrunner:'hana',
+          title:{unit:'research',step:'nextest hana'}, caller:'research', runner:'', detail:'',
+          about:'Runs the selected tests', machine:'natedev', started_at:fixtureTime-600, used:2.1, reserved:9.6,
+          counted:11.7, targets:['natedev'],
+          verify:{verb:'test',step:'nextest',total:1,position:1,
+            call:'verify test hana --filter screen_population --manifest-path crates/render_pipeline/Cargo.toml'},
+          progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
+          run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
+            path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
+          program_memory:programMemory};
+        servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+        try {
+          for (const width of [1440, 390]) {
+            const capture = runningTipProof && width === 1440;
+            await call('Emulation.setDeviceMetricsOverride',{width,height:capture ? 1600 : 1400,deviceScaleFactor:1,mobile:false});
+            await navigate('memory_live.html');
+            const layout = await evaluate(`(() => {
+              const bounds = element => element.getBoundingClientRect();
+              const row = document.querySelector('tr[data-tip="${key}"]');
+              const chartRow = document.querySelector('.wrow[data-tip="${key}"]');
+              document.querySelector('.legend-box').open = false;
+              fitLabels();
+              scrollBy(0, bounds(row).top - 120);
+              const rowBox = bounds(row), chartBox = bounds(chartRow);
+              showTip('${key}', chartBox.left + 200, rowBox.bottom + 8);
+              const tooltip = document.querySelector('#tip'), tipBox = bounds(tooltip);
+              const card = tooltip.firstElementChild;
+              const labels = [...card.querySelectorAll(':scope > dt')];
+              const titleRange = document.createRange();
+              const wrapped = [...labels, card.querySelector(':scope > dd.title')].filter(cell => {
+                titleRange.selectNodeContents(cell);
+                return titleRange.getBoundingClientRect().height > parseFloat(getComputedStyle(cell).lineHeight);
+              }).map(cell => cell.textContent);
+              const split = labels.flatMap(label => {
+                const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                for (let node; (node = walker.nextNode());) {
+                  for (const word of node.data.matchAll(/\\S+/g)) {
+                    range.setStart(node, word.index);
+                    range.setEnd(node, word.index + word[0].length);
+                    if (range.getClientRects().length > 1) return [word[0]];
+                  }
+                }
+                return [];
+              });
+              const fitsValue = selector => {
+                const cell = card.querySelector(selector);
+                return cell.scrollWidth <= cell.clientWidth + 1 && bounds(cell).right <= tipBox.right + 1;
+              };
+              const left = Math.floor(Math.min(tipBox.left, rowBox.left, chartBox.left));
+              const top = Math.floor(Math.min(tipBox.top, rowBox.top, chartBox.top));
+              return {width:${width}, tooltip:[tipBox.width,tipBox.height], labelWidth:bounds(labels[0]).width, split, wrapped,
+                tracks:getComputedStyle(card).gridTemplateColumns,
+                belowRow:tipBox.top >= Math.max(rowBox.bottom,chartBox.bottom),
+                fits:tipBox.left >= 0 && tipBox.right <= document.documentElement.clientWidth &&
+                  tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
+                  fitsValue('dd.folder') && fitsValue('dd.call'),
+                charts:card.querySelectorAll('.program-memory svg').length,
+                chartEdges:(() => {
+                  const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
+                  return [...card.querySelectorAll(':scope > dd.program-memory, .program-phase svg')]
+                    .filter(part => Math.abs(bounds(part).right - right) > 1).map(part => part.className.baseVal ?? part.className);
+                })(),
+                chartScale:[...card.querySelectorAll('.program-phase svg')]
+                  .map(svg => Number((bounds(svg).width / svg.viewBox.baseVal.width).toFixed(3))),
+                clip:{x:left+scrollX,y:top+scrollY,
+                  width:Math.ceil(Math.max(tipBox.right,rowBox.right,chartBox.right))-left,
+                  height:Math.ceil(Math.max(tipBox.bottom,rowBox.bottom,chartBox.bottom))-top,scale:1}};
+            })()`);
+            if (runningTipProof) console.log(JSON.stringify(layout));
+            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
+              'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            if (width === 1440) {
+              assert.deepEqual(layout.wrapped, [], 'The desktop tooltip must use one line for each label and the title.');
+              assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
+            }
+            if (capture) {
+              assert.ok(layout.belowRow, 'The tooltip covers the running row in the screenshot.');
+              const shot = await call('Page.captureScreenshot',
+                {format:'png',captureBeyondViewport:true,clip:layout.clip});
+              await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
+            }
+          }
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:720,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const short = await evaluate(`(() => {
+            const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+            showTip('${key}', row.left + 200, row.bottom + 8);
+            const tooltip = document.querySelector('#tip'), card = tooltip.firstElementChild;
+            return {cardClipped:card.scrollHeight > card.clientHeight + 1,
+              tipScrolls:tooltip.scrollHeight > tooltip.clientHeight + 1,
+              fits:tooltip.getBoundingClientRect().bottom <= document.documentElement.clientHeight};
+          })()`);
+          assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
+            'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
+        } finally {
+          servedReading = base;
+          await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
+        }
       }
 
       async function checkHeadcounts(navigate, evaluate, call) {
