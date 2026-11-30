@@ -63,24 +63,28 @@ def select_step(directory: Path, selector: str) -> SelectedStep | admission_reco
         ranked = {(row["pid"], row["since"]): row for _, row in rows}
         positions = {place: SelectedStep(row, place) for place, step in waiting_positions(reading).items()
                      if (row := ranked.get((step.pid, step.since))) is not None}
+    # A kept place is found by the same number, session and folder as a waiting step (List 835).
+    entries: dict[int, SelectedStep | admission_records.HeldPlace] = {**positions, **kept}
     if numeric:
-        position = int(selector)
-        if position in kept:
-            return kept[position]
-        return positions.get(position, admission_records.NoWaiter())
-    labels = unit_labels.unit_labels_for([row.get("session_id", "") for _, row in rows], os.environ)
-    for selected in positions.values():
-        session = selected.row.get("session_id", "")
+        return entries.get(int(selector), admission_records.NoWaiter())
+    ordered = [entries[place] for place in sorted(entries)]
+    labels = unit_labels.unit_labels_for([caller_session(entry) for entry in ordered], os.environ)
+    for entry in ordered:
+        session = caller_session(entry)
         label = labels.get(session)
         if selector == session or (label is not None and selector == label.session):
-            return selected
-    for selected in positions.values():
-        folder = selected.row.get("folder", "")
-        if selector in (folder, Path(folder).name):
-            return selected
-        if selector == selected.row.get("session_name"):
-            return selected
+            return entry
+    for entry in ordered:
+        folder = entry.folder if isinstance(entry, admission_records.HeldPlace) else entry.row.get("folder", "")
+        if folder and selector in (folder, Path(folder).name):
+            return entry
+        if isinstance(entry, SelectedStep) and selector == entry.row.get("session_name"):
+            return entry
     return admission_records.NoWaiter()
+
+
+def caller_session(entry: SelectedStep | admission_records.HeldPlace) -> str:
+    return entry.session_id if isinstance(entry, admission_records.HeldPlace) else entry.row.get("session_id", "")
 
 
 @dataclass(frozen=True)
@@ -117,8 +121,9 @@ def bump(selector: str, actor: str, why: str) -> int:
     directory = store.root() / "admission"
     selected = select_step(directory, selector)
     if isinstance(selected, admission_records.HeldPlace):
-        print(f"build queue: place #{selected.position} is kept for {selected.unit}")
-        return 3
+        # A kept place moves with its unit, as a waiting step does.
+        return record(directory, person_actions.SetBump(admission_records.kept_id(selected), selected.position),
+                      selected.unit, actor, why)
     if isinstance(selected, admission_records.NoWaiter):
         print(f"build queue: no waiting step matches {selector}")
         return 3

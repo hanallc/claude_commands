@@ -1789,7 +1789,7 @@ function setCardSubmitting(form,submitting,controls=form){
 }
 function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  let held=false,motion;
- function setHeld(value){
+ function setHeld(value,undoEnded=false){
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -1799,12 +1799,12 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held);
+  changed?.(held,undoEnded);
   return true;
  }
  return {
   post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-   releaseAtUndoEnd ? ()=>setHeld(false) : undefined),
+   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };
