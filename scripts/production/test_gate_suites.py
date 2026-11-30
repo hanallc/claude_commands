@@ -1008,8 +1008,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(self.gate_run_records(), [])
         self.assertFalse(Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl").exists())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib", "hooks")
@@ -1028,8 +1030,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
                               "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 1, output.getvalue())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib")
