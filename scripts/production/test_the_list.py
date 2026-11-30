@@ -3115,6 +3115,33 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(filed.report, report)
                 self.assertEqual(filed.state, the_list.ItemState.WORKING)
 
+    def test_the_handoff_index_names_only_rows_with_a_wanted_key(self) -> None:
+        plain, held = self.add("Plain item"), self.add("Report item")
+        _ = the_list.file_change_verdict_report(held.id, "runner/C11", "Check the margin.", title=held.title)
+        index = the_list.handoff_index_path()
+        sources: list[Path] = []
+        rows = the_list.handoff_list_records({"runner/C11"}, sources=sources)
+        self.assertEqual([(row.keeper, row.item.id) for row in rows], [(MORTY.id, held.id)])
+        self.assertEqual(sources, [index, the_list.folder(MORTY.id) / f"{held.id}.md"])
+        self.assertEqual(the_list.handoff_list_records({"runner/C99"}), [])
+        saved = (index.read_bytes(), index.stat().st_mtime_ns)
+        _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, new title"}, source="nate")
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), saved,
+                         "a save that changes no handoff key must not expire the status line")
+        with patch.object(the_list, "_record_handoffs"):
+            _ = the_list.file_change_verdict_report(plain.id, "runner/C12", "Check the gap.", title=plain.title)
+        rows = the_list.handoff_list_records({"runner/C12"})
+        self.assertEqual([row.item.id for row in rows], [plain.id], "an unrecorded write must cause a rebuild")
+        scanned = json.dumps(the_list._scanned_handoff_index(), ensure_ascii=False, indent=1,  # pyright: ignore[reportPrivateUsage]
+                             sort_keys=True) + "\n"
+        self.assertEqual(index.read_text(encoding="utf-8"), scanned)
+        index.unlink()
+        self.assertEqual([row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})],
+                         [plain.id, held.id])
+        self.assertFalse(index.exists(), "a reader does not create the index")
+        _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, third title"}, source="nate")
+        self.assertEqual(index.read_text(encoding="utf-8"), scanned, "the next save writes the index")
+
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")
         item = self.add()
