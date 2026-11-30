@@ -1,31 +1,137 @@
-"""Link Claude transcript folders and find sessions that use former worktree paths."""
+"""Move Claude transcript folders and find sessions that use former worktree paths."""
 from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 from scripts.lib.transcripts import config_dirs
 
 
-def link_transcripts(old: Path, new: Path) -> None:
-    """Give the new start path access to each existing Claude transcript folder."""
-    old_name = re.sub(r"[^A-Za-z0-9]", "-", str(old))
-    new_name = re.sub(r"[^A-Za-z0-9]", "-", str(new))
+def project_folder(checkout: Path) -> str:
+    """Return Claude's project name for a working folder."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(checkout))
+
+
+class NoProjectLink(Enum):
+    ABSENT = "the destination is absent"
+
+
+def _project_link(source: Path, destination: Path) -> str | NoProjectLink:
+    try:
+        entry = destination.lstat()
+    except FileNotFoundError:
+        return NoProjectLink.ABSENT
+    if stat.S_ISLNK(entry.st_mode) and destination.resolve() == source:
+        return os.readlink(destination)
+    raise ValueError(f"{destination}: existing transcript folder differs from {source}")
+
+
+@dataclass(frozen=True)
+class ProjectFolderRename:
+    source: Path
+    destination: Path
+    device: int
+    inode: int
+    link: str | NoProjectLink
+
+    def require_folder(self, path: Path) -> None:
+        entry = path.lstat()
+        if not stat.S_ISDIR(entry.st_mode) or (entry.st_dev, entry.st_ino) != (self.device, self.inode):
+            raise ValueError(f"{path}: the transcript folder changed")
+
+    def apply(self) -> None:
+        self.require_folder(self.source)
+        if _project_link(self.source, self.destination) != self.link:
+            raise ValueError(f"{self.destination}: the transcript destination changed")
+        if isinstance(self.link, str):
+            self.destination.unlink()
+        try:
+            os.rename(self.source, self.destination)
+        except OSError:
+            self.restore_link()
+            raise
+
+    def restore(self) -> None:
+        self.require_folder(self.destination)
+        if os.path.lexists(self.source):
+            raise FileExistsError(f"{self.source}: the transcript source is occupied during rollback")
+        os.rename(self.destination, self.source)
+        self.restore_link()
+
+    def restore_link(self) -> None:
+        if isinstance(self.link, str):
+            self.destination.symlink_to(self.link, target_is_directory=True)
+
+
+@dataclass
+class TranscriptMoves:
+    folders: tuple[ProjectFolderRename, ...]
+    applied: list[ProjectFolderRename] = field(default_factory=list, init=False)
+
+    def require_idle(self) -> None:
+        if not self.folders:
+            return
+        starts = live_session_starts()
+        for folder in self.folders:
+            for session in starts.sessions:
+                for path in session.paths:
+                    project = folder.source.with_name(project_folder(path))
+                    if project in (folder.source, folder.destination) or project.resolve() == folder.source:
+                        raise ValueError(f"{folder.source}: live session {session.identity} can use the transcript folder")
+        if starts.unreadable:
+            raise ValueError(f"{self.folders[0].source}: cannot verify live session paths: {starts.unreadable[0]}")
+
+    def apply(self) -> None:
+        self.require_idle()
+        for folder in self.folders:
+            folder.apply()
+            self.applied.append(folder)
+
+    def restore(self) -> None:
+        errors: list[str] = []
+        while self.applied:
+            folder = self.applied.pop()
+            try:
+                folder.restore()
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+        if errors:
+            raise ValueError("transcript rollback incomplete: " + ", ".join(errors))
+
+    @contextmanager
+    def renaming(self) -> Generator[None]:
+        try:
+            self.apply()
+            yield
+        except BaseException:
+            self.restore()
+            raise
+
+
+def transcript_moves(old: Path, new: Path) -> TranscriptMoves:
+    """Check every Claude project destination before any rename."""
+    old_name, new_name = project_folder(old), project_folder(new)
     if old_name == new_name:
-        return
+        return TranscriptMoves(())
+    folders: list[ProjectFolderRename] = []
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         source, destination = projects / old_name, projects / new_name
-        if not source.is_dir():
-            continue
         try:
-            destination.symlink_to(source.name, target_is_directory=True)
-        except FileExistsError:
-            if destination.resolve() != source.resolve():
-                raise ValueError(f"{destination}: existing transcript folder differs from {source}") from None
+            entry = source.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(entry.st_mode):
+            folders.append(ProjectFolderRename(source, destination, entry.st_dev, entry.st_ino,
+                                               _project_link(source, destination)))
+    return TranscriptMoves(tuple(folders))
 
 
 @dataclass(frozen=True)

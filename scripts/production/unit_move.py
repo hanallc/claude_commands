@@ -39,12 +39,12 @@ from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib import build_folders, conf, copy_record, git_files, unit_runs  # noqa: E402
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.agents import worker_lifecycle  # noqa: E402
-from scripts.message import sessions  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.production import production_admission, production_doc, session_staff
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote  # noqa: E402
 from scripts.whoami import agent_accounts
+from scripts.worktree import worktree_links
 
 BERTH_KEY = "cargoBerthTarget"
 
@@ -65,7 +65,7 @@ def read_json(path: Path) -> object:
 
 
 def write_json(path: Path, value: object) -> None:
-    """Publish folder move state, delivery state, or trust configuration atomically."""
+    """Publish folder move state or delivery state atomically."""
     write_text_atomic(path, json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
 
 
@@ -76,11 +76,6 @@ def production_lock() -> Generator[None]:
     with (tidy_wrapped.STATE_DIR / "rename.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
-
-
-class PathMove(NamedTuple):
-    source: Path
-    destination: Path
 
 
 def git(checkout: Path, *arguments: str) -> str:
@@ -110,15 +105,6 @@ def checked_out_branch(folder: Path) -> str:
 
 def exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
-
-
-def move(path_move: PathMove) -> None:
-    if not exists(path_move.source):
-        return
-    if exists(path_move.destination):
-        raise RenameRefused(f"destination already exists: {path_move.destination}")
-    path_move.destination.parent.mkdir(parents=True, exist_ok=True)
-    _ = path_move.source.rename(path_move.destination)
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -184,44 +170,6 @@ def move_worktree(checkout: Path, old_branch: str, new_branch: str, old: Path, n
         raise RenameRefused(f"{new} switched to {current}")
     check_tip(checkout, old_branch, tip)
     _ = git(new, "switch", new_branch)
-
-
-
-def copy_trust(path: Path, old: str, new: str) -> None:
-    config = json_object(read_json(path))
-    projects = json_object(config.get("projects", {}))
-    if old not in projects:
-        return
-    trust = projects[old]
-    for attempt in range(3):
-        if attempt:
-            config = json_object(read_json(path))
-            projects = json_object(config.get("projects", {}))
-        _ = projects.setdefault(old, trust)
-        projects[new] = trust
-        config["projects"] = projects
-        write_json(path, config)
-        time.sleep(2)
-        verified = json_object(read_json(path))
-        if new in json_object(verified.get("projects", {})):
-            return
-    raise RenameRefused(f"{path}: new worktree trust entry did not persist; next launch needs a trust prompt")
-
-
-def project_folder(worktree: str) -> str:
-    """The folder name Claude keeps a worktree's transcripts under."""
-    return re.sub(r"[^A-Za-z0-9]", "-", worktree)
-
-
-def move_configs(old: str, new: str) -> None:
-    """Move the transcript folders and copy the trust entry in every Claude config dir."""
-    old_project, new_project = project_folder(old), project_folder(new)
-    for directory in sessions.config_dirs():
-        move(PathMove(directory / "projects" / old_project, directory / "projects" / new_project))
-        config = (Path.home() / ".claude.json" if directory == Path.home() / ".claude"
-                  else directory / ".claude.json")
-        if config.exists():
-            copy_trust(config, old, new)
 
 
 def _events(path: Path) -> list[dict[str, object]]:
@@ -1221,21 +1169,6 @@ class ShowrunnerFolderMove:
         return cls(doc, replace(doc, path=paths.rebase(doc.path)), paths)
 
 
-def showrunner_transcript_links(paths: CheckoutPathRewrite) -> Generator[tuple[Path, Path]]:
-    """Keep the Claude transcript available in the new checkout."""
-    old, new = project_folder(str(paths.old)), project_folder(str(paths.new))
-    if old == new:
-        return
-    for projects in sorted({(directory / "projects").resolve() for directory in sessions.config_dirs()}):
-        source, destination = projects / old, projects / new
-        if not source.is_dir():
-            continue
-        if not exists(destination):
-            yield destination, Path(old)
-        elif destination.resolve() != source.resolve():
-            raise RenameRefused(f"{destination}: a different Claude transcript folder already exists")
-
-
 @dataclass(frozen=True)
 class ShowrunnerAdmissionReceipt:
     path: Path
@@ -1259,8 +1192,8 @@ class ShowrunnerMoveChanges:
     plan: ShowrunnerFolderMove
     row: staff.StaffRow
     git_dir: Path
+    transcripts: worktree_links.TranscriptMoves
     timer_states: list[ShowrunnerTimerStop] = field(default_factory=list)
-    transcript_links: list[tuple[Path, Path]] = field(default_factory=list)
     receipt: ShowrunnerAdmissionReceipt | NoShowrunnerAdmissionReceipt = NoShowrunnerAdmissionReceipt.ABSENT
 
     def publish_doc(self) -> None:
@@ -1300,10 +1233,6 @@ class ShowrunnerMoveChanges:
             print(f"restored staff doc {self.plan.source_doc.path}")
         if isinstance(self.receipt, ShowrunnerAdmissionReceipt):
             self.receipt.restore()
-        for path, expected in reversed(self.transcript_links):
-            if path.is_symlink() and path.readlink() == expected:
-                path.unlink()
-                print(f"removed {path}")
 
     def stop_timers(self, locks: ExitStack) -> None:
         for folder in showrunner_timer_folders(self.row):
@@ -1316,9 +1245,7 @@ class ShowrunnerMoveChanges:
             state.restore(report=rollback)
 
     def prepare(self) -> None:
-        for path, target in showrunner_transcript_links(self.plan.paths):
-            path.symlink_to(target, target_is_directory=True)
-            self.transcript_links.append((path, target))
+        self.transcripts.apply()
         receipt = production_admission.admission_folder() / f"{self.row.id}.json"
         if receipt.exists():
             self.receipt = ShowrunnerAdmissionReceipt(receipt, receipt.read_bytes())
@@ -1526,7 +1453,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         if member.id in expected - observed_live:
                             restart_notice(member, "restart is incomplete")
 
-        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir)
+        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir,
+                                                   worktree_links.transcript_moves(old, destination))
                               if showrunner is not None else None)
         showrunner_finished = False
         resumed_at_destination = False
@@ -1590,7 +1518,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                             if (latest is None or not stop_row(latest, client)
                                     or not _wait_folder_rows(observe, {row.id}, running=False)):
                                 raise RenameRefused(f"{row.name}: the session did not stop for rollback")
-                        showrunner_changes.restore()
+                        try:
+                            showrunner_changes.restore()
+                        finally:
+                            showrunner_changes.transcripts.restore()
                         if move_lock_created:
                             _ = _unlock_move(old, unit)
                         try:

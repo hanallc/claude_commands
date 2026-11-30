@@ -38,7 +38,7 @@ from scripts.lib.fork_test_support import forked_main
 from scripts.lib.git_test_support import write_fixture_git_config
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog.store import host_name
-from scripts.agents import remote
+from scripts.agents import remote, restart, shutdown_record
 from scripts.build_queue import mac_run
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, git_exclude, git_files, scratch
@@ -325,6 +325,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             # Every copy has the same paths, so one bytecode cache serves all tests of the class.
             "PYTHONPYCACHEPREFIX": str(self.fixture_base / "bytecode"),
             "HERDR_BIN": MISSING_HERDR_BIN,
+            "HERDR_PROC": str(self.proc),
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(write_fixture_git_config(self.root)),
             "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file",
             "GIT_AUTHOR_NAME": "Worktree fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -336,6 +337,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = (self.proc / "self" / "status").write_text("CapPrm:\t0000000000000000\n")
         self.home.mkdir()
         _ = shutil.copytree(self.helper_tree, self.home / ".claude", symlinks=True)
+        (self.home / ".claude/sessions").mkdir()
         self.trees.mkdir()
         _ = (self.root / "staff.conf").write_text("# range: 0.001..\noperation_lock_seconds=5\n"
                                                   + "# range: 0.001..\nremote_seconds=5\n")
@@ -944,6 +946,11 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = self.add_linked_tree(main, old, "edit")
         _ = self.add_linked_tree(main, sibling, "test")
         new = old.parent.with_name("renamed-unit") / old.name
+        projects = self.home / ".claude/projects"
+        for checkout in (old, sibling):
+            project = projects / worktree_links.project_folder(checkout)
+            project.mkdir(parents=True)
+            _ = (project / "conversation.jsonl").write_text(checkout.name)
         with patch.dict(os.environ, self.environment, clear=True):
             rename = worktrees.unit_folder_rename(old, new)
             assert rename is not None
@@ -954,6 +961,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 self.assertFalse(os.path.lexists(former))
                 self.assertEqual(worktree_records.resolve_saved_path(former), current)
                 self.assertEqual(self.git(current, "branch", "--show-current"), former.name)
+                self.assertFalse(os.path.lexists(projects / worktree_links.project_folder(former)))
+                project = projects / worktree_links.project_folder(current)
+                self.assertFalse(project.is_symlink())
+                self.assertEqual((project / "conversation.jsonl").read_text(), former.name)
 
     def test_unit_folder_rename_moves_output_and_clears_both_old_pairs(self) -> None:
         self.layout_fixture()
@@ -983,7 +994,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.make(old, "legacy")
         new = self.trees / "origin/fixture-unit/demo"
         with patch.dict(os.environ, self.environment, clear=True):
-            with (patch.object(worktree_links, "link_transcripts", side_effect=InterruptedError("stop after move")),
+            with (patch.object(worktrees, "_update_worktree_staff", side_effect=InterruptedError("stop after move")),
                   self.assertRaisesRegex(InterruptedError, "stop after move")):
                 _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
             self.assertFalse(os.path.lexists(old))
@@ -1526,28 +1537,54 @@ class WorktreeLifecycleTests(unittest.TestCase):
         new = self.trees / "origin/fixture-unit/demo"
         projects = self.home / ".claude/projects"
         other_projects = self.home / ".claude2/projects"
-        old_project = re.sub(r"[^A-Za-z0-9]", "-", str(old))
-        new_project = re.sub(r"[^A-Za-z0-9]", "-", str(new))
-        for root in (projects, other_projects):
-            (root / old_project).mkdir(parents=True)
-            _ = (root / old_project / "conversation.jsonl").write_text("history\n")
-        (projects / new_project).mkdir()
+        old_project = worktree_links.project_folder(old)
+        new_project = worktree_links.project_folder(new)
+        (other_projects / new_project).mkdir(parents=True)
         with patch.dict(os.environ, self.environment, clear=True):
             snapshot = staff.snapshot()
             row = next(row for row in snapshot.rows if row.kind == "unit")
+            transcript = f"{row.current_session}.jsonl"
+            for root in (projects, other_projects):
+                (root / old_project / "memory").mkdir(parents=True)
+                _ = (root / old_project / transcript).write_text("{}\n")
+                _ = (root / old_project / "memory/note.md").write_text("memory\n")
             _ = staff.set_worktree(row.id, staff.PresentWorktree(host_name(), old), expected=row.worktree)
             lock = checkout.git_dir / "locked"
             reason = f"staff:{row.id}"
             _ = self.git(old, "worktree", "lock", "--reason", reason, str(old))
-            with self.assertRaisesRegex(ValueError, "existing transcript folder"):
+            conflict = other_projects / new_project
+            with self.assertRaisesRegex(ValueError, re.escape(str(conflict)) + ": existing transcript folder"):
                 _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
-            self.assertTrue(worktrees.move_file(old).is_file())
-            # Nate: "i don't want links at the old path".
-            self.assertFalse(os.path.lexists(old))
-            self.assertTrue(new.is_dir())
+            self.assertFalse(worktrees.move_file(old).exists())
+            self.assertTrue(old.is_dir())
+            self.assertFalse(os.path.lexists(new))
+            self.assertTrue(conflict.is_dir())
+            self.assertFalse(os.path.lexists(projects / new_project))
+            for root in (projects, other_projects):
+                self.assertEqual((root / old_project / transcript).read_bytes(), b"{}\n")
             self.assertEqual(lock.read_text().strip(), reason)
             self.assertEqual(staff.by_id(row.id), replace(row, worktree=staff.PresentWorktree(host_name(), old)))
-            (projects / new_project).rmdir()
+            conflict.rmdir()
+            prior_link = projects / new_project
+            prior_link.symlink_to(old_project, target_is_directory=True)
+
+            def fail_publication(_old: Path, _new: Path) -> str:
+                for root in (projects, other_projects):
+                    self.assertFalse(os.path.lexists(root / old_project))
+                    self.assertFalse((root / new_project).is_symlink())
+                    self.assertEqual((root / new_project / transcript).read_bytes(), b"{}\n")
+                raise InterruptedError("stop after the transcript rename")
+
+            with (patch.object(worktrees, "_update_worktree_staff", side_effect=fail_publication),
+                  self.assertRaisesRegex(InterruptedError, "stop after the transcript rename")):
+                _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            self.assertTrue(worktrees.move_file(old).is_file())
+            self.assertFalse(os.path.lexists(old))
+            self.assertTrue(new.is_dir())
+            self.assertEqual(prior_link.readlink(), Path(old_project))
+            self.assertFalse(os.path.lexists(other_projects / new_project))
+            for root in (projects, other_projects):
+                self.assertEqual((root / old_project / transcript).read_bytes(), b"{}\n")
             publish = staff.set_worktree
 
             def publish_with_lock(identity: staff.StaffId, location: staff.PresentWorktree | staff.RemovedWorktree,
@@ -1574,7 +1611,16 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertEqual(worktrees.worktree_output(new), layout)
             self.assertEqual((new / "target").readlink(), layout.output)
             for root in (projects, other_projects):
-                self.assertEqual((root / new_project / "conversation.jsonl").read_text(), "history\n")
+                self.assertFalse(os.path.lexists(root / old_project))
+                self.assertFalse((root / new_project).is_symlink())
+                self.assertEqual((root / new_project / transcript).read_bytes(), b"{}\n")
+                self.assertEqual((root / new_project / "memory/note.md").read_bytes(), b"memory\n")
+            self.assertEqual(shutdown_record.row_folder(member, staff.snapshot()), (host_name(), new))
+            kind, environment, arguments = restart.session_launch(member.current_session, member.name)
+            self.assertEqual(kind, "claude")
+            self.assertEqual(arguments[:2], ["--resume", member.current_session])
+            self.assertEqual((Path(environment["CLAUDE_CONFIG_DIR"]) / "projects" / new_project
+                              / transcript).read_bytes(), b"{}\n")
 
             # Nate: "i don't want links at the old path".
             self.assertFalse(os.path.lexists(old))
@@ -1594,6 +1640,42 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 final, = worktrees.old_worktree_links(remove_unused=True)
             self.assertTrue(final.removed)
             self.assertFalse(os.path.lexists(old))
+
+    def test_move_preserves_an_earlier_transcript_link(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "fixture-unit-old"
+        self.make(old, "fixture-branch")
+        projects = self.home / ".claude/projects"
+        earlier = projects / "earlier-project"
+        earlier.mkdir(parents=True)
+        path = earlier / "conversation.jsonl"
+        _ = path.write_bytes(b"{}\n")
+        link = projects / worktree_links.project_folder(old)
+        link.symlink_to(earlier.name, target_is_directory=True)
+        with patch.dict(os.environ, self.environment, clear=True):
+            new = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+        self.assertEqual(link.readlink(), Path(earlier.name))
+        self.assertEqual(path.read_bytes(), b"{}\n")
+        self.assertFalse(os.path.lexists(projects / worktree_links.project_folder(new)))
+
+    def test_move_refuses_a_live_session_at_the_transcript_source(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "fixture-unit-old"
+        self.make(old, "fixture-branch")
+        new = self.trees / "origin/fixture-unit/demo"
+        project = self.home / ".claude/projects" / worktree_links.project_folder(old)
+        project.mkdir(parents=True)
+        path = project / "conversation.jsonl"
+        _ = path.write_bytes(b"{}\n")
+        starts = worktree_links.SessionStarts((worktree_links.SessionStart("fixture-session", 102, (old,)),), ())
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktree_links, "live_session_starts", return_value=starts),
+              self.assertRaisesRegex(ValueError, "live session fixture-session")):
+            _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+        self.assertTrue(old.is_dir())
+        self.assertFalse(os.path.lexists(new))
+        self.assertEqual(path.read_bytes(), b"{}\n")
+        self.assertFalse(os.path.lexists(project.with_name(worktree_links.project_folder(new))))
 
     def test_claude_moves_defer_output_until_a_retry_or_migration(self) -> None:
         self.layout_fixture()

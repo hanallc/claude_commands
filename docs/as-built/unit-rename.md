@@ -104,6 +104,9 @@ It reports the path of a nonempty output that it must keep.
 Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.
+The managed move renames each Claude transcript folder to the project name for the new checkout.
+The move refuses a conflicting project folder or a live session that can use the transcript folder.
+Earlier transcript links at the source stay in place.
 The shared restart path can resume a live unit without an older launch record.
 
 For a showrunner folder move, staff supplies the document path and Git supplies its checkout.

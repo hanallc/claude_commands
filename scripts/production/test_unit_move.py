@@ -38,7 +38,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.worktree import worktrees
+from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
@@ -1238,7 +1238,7 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         log.parent.mkdir()
         _ = log.write_text("Keep the production log.\n")
         self.account = self.home / ".claude2"
-        self.transcript_folder = self.account / "projects" / unit_move.project_folder(str(self.old_checkout))
+        self.transcript_folder = self.account / "projects" / worktree_links.project_folder(self.old_checkout)
         self.transcript_folder.mkdir(parents=True)
         _ = (self.transcript_folder / f"{self.showrunner.current_session}.jsonl").write_text("{}\n")
         timer_root = Path(os.environ["NOTIFIER_STATE_DIR"])
@@ -1361,14 +1361,50 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.new_checkout / self.doc_relative).read_bytes(), before)
 
+    def test_showrunner_move_renames_the_transcript_for_resume(self) -> None:
+        name = f"{self.showrunner.current_session}.jsonl"
+        before = (self.transcript_folder / name).read_bytes()
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        project = self.transcript_folder.with_name(worktree_links.project_folder(self.new_checkout))
+        self.assertFalse(os.path.lexists(self.transcript_folder))
+        self.assertFalse(project.is_symlink())
+        self.assertEqual((project / name).read_bytes(), before)
+        kind, environment, arguments = restart.session_launch(self.showrunner.current_session, self.showrunner.name)
+        self.assertEqual(kind, "claude")
+        self.assertEqual(Path(environment["CLAUDE_CONFIG_DIR"]), self.account)
+        self.assertEqual(arguments[:2], ["--resume", self.showrunner.current_session])
+
     def test_showrunner_move_resumes_the_same_session_on_the_same_account(self) -> None:
         with self.native_session():
             result = self.move_showrunner()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.starts, [(self.showrunner.current_session, self.new_checkout,
                                         accounts.NamedAccount("claude2", self.account))])
-        alias = self.transcript_folder.with_name(unit_move.project_folder(str(self.new_checkout)))
-        self.assertEqual(alias.resolve(), self.transcript_folder)
+
+    def test_showrunner_move_restores_the_transcript_after_a_staff_write_failure(self) -> None:
+        name = f"{self.showrunner.current_session}.jsonl"
+        before = (self.transcript_folder / name).read_bytes()
+        project = self.transcript_folder.with_name(worktree_links.project_folder(self.new_checkout))
+
+        def fail_staff_write(_identity: staff.StaffId, _doc: staff.LiveDoc, *,
+                             expected: staff.LiveDoc) -> staff.StaffRow:
+            self.assertEqual(expected, self.showrunner.doc)
+            self.assertFalse(self.live)
+            self.assertFalse(os.path.lexists(self.transcript_folder))
+            self.assertEqual((project / name).read_bytes(), before)
+            raise OSError("fixture staff write failure")
+
+        with self.native_session(), mock.patch.object(staff, "set_doc", side_effect=fail_staff_write):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("fixture staff write failure", result.stderr)
+        self.assertNotIn("rollback incomplete", result.stderr)
+        self.assertEqual(staff.by_id(self.showrunner.id), self.showrunner)
+        self.assertFalse(os.path.lexists(self.new_checkout))
+        self.assertEqual((self.transcript_folder / name).read_bytes(), before)
+        self.assertFalse(os.path.lexists(project))
 
     def test_showrunner_move_refuses_a_run_inside_the_checkout_before_changes(self) -> None:
         run = self.old_checkout / "run"
@@ -1384,6 +1420,8 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertFalse(os.path.lexists(self.new_checkout))
 
     def test_showrunner_move_rolls_back_after_a_resume_failure(self) -> None:
+        transcript = self.transcript_folder / f"{self.showrunner.current_session}.jsonl"
+        transcript_before = transcript.read_bytes()
         receipt = production_admission.admission_folder() / f"{self.showrunner.id}.json"
         receipt.parent.mkdir(parents=True)
         original_receipt = json.dumps({"document": str(self.doc), "machine": remote.local_machine(),
@@ -1404,7 +1442,9 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(receipt.read_text(), original_receipt)
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
         self.assertEqual(self.state_snapshot(), state_before)
-        self.assertFalse(os.path.lexists(self.transcript_folder.with_name(unit_move.project_folder(str(self.new_checkout)))))
+        self.assertFalse(os.path.lexists(self.transcript_folder.with_name(worktree_links.project_folder(self.new_checkout))))
+        self.assertFalse(self.transcript_folder.is_symlink())
+        self.assertEqual(transcript.read_bytes(), transcript_before)
         self.assertEqual(self.starts, [
             (self.showrunner.current_session, folder, accounts.NamedAccount("claude2", self.account))
             for folder in (self.new_checkout, self.old_checkout)
