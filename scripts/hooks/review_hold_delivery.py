@@ -1,4 +1,4 @@
-"""Find a producer batch from its current session."""
+"""Find a producer or showrunner batch from its current session."""
 from __future__ import annotations
 
 from enum import Enum
@@ -8,12 +8,13 @@ from scripts.production import staff
 
 
 class NoProducerBatchKey(Enum):
-    UNLISTED = "no current producer"
+    UNLISTED = "no current producer or showrunner"
 
 
 def key_in(record: staff.StaffSnapshot, session: str) -> review_hold.BatchRecipientKey | NoProducerBatchKey:
     row = record.by_current_session(session)
-    if row is None or row.kind != "producer" or isinstance(row.retirement, staff.RetiredProducer):
+    if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
+            or isinstance(row.retirement, staff.RetiredProducer)):
         return NoProducerBatchKey.UNLISTED
     return review_hold.BatchRecipientKey(str(row.id))
 
