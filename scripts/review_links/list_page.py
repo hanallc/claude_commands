@@ -304,7 +304,7 @@ def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: th
     producer = members.by_id(item.producer)
     # Only an active producer has a top item, so the item of any other row shows neither the flag nor the button.
     if (item.state == the_list.ItemState.CLOSED or producer is None or producer.kind != "producer"
-            or isinstance(producer.retirement, staff.RetiredProducer)):
+            or producer.awaits_legacy_removal):
         return TopPriorityMark.HIDDEN
     top = producer.top_item
     return TopPriorityMark.TOP_ITEM if isinstance(top, staff.TopItem) and top.number == item.number else TopPriorityMark.MAKE_TOP
