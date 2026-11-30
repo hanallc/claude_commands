@@ -2446,7 +2446,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
         _ = self.doc.write_text(
-            "# Production\n\n- **Log:** log.md\n",
+            "# Production\n",
             encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
@@ -4980,6 +4980,7 @@ class WorkerRenameTests(StaffTestCase):
 
 @final
 class ProductionRenameTests(support.ProductionRenameFixture):
+    renamed_log = staff.ShowrunnerLog(Path(f"{NEW}-log.log"))
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -5307,10 +5308,14 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         row = self.production_row()
         row = staff.rename(row.id, "old-pr")
         _ = self.git("branch", "-m", "old-provision")
+        log = read_production(row).log
+        write_text_atomic(log, "Keep this log entry.\n")
         result = self.run_command("old-pr", NEW)
         self.assert_success(result)
         self.assertNotIn("Suggested", result.stdout)
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log))
+        self.assertFalse(log.exists())
+        self.assertEqual(read_production(row.id).log.read_text(), "Keep this log entry.\n")
         self.assertTrue(self.doc.is_file())
         self.assertFalse(self.new_doc.exists())
         self.assertEqual(self.git("branch", "--show-current"), "old-provision")
@@ -5329,7 +5334,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertEqual(self.file_versions(), before)
 
         self.assert_success(self.run_command(*shlex.split(command)[2:]))
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, doc=replace(row.doc, path=self.new_doc)))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log,
+                                                    doc=replace(row.doc, path=self.new_doc)))
         self.assertFalse(self.doc.exists())
         self.assertTrue(self.new_doc.is_file())
         self.assertEqual(self.git("branch", "--show-current"), NEW)
@@ -5589,7 +5595,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         with (displays.installed(), mock.patch.object(sessions, "running_session", return_value=True),
               mock.patch.object(session_records, "running_session", return_value=True)):
             self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", branch))
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log))
         self.assertEqual((displays.pane, displays.tab, displays.workspace), (NEW,) * 3)
         self.assertEqual(json.loads(path.read_text())["name"], NEW)
         self.assertEqual((self.doc.read_bytes(), self.doc.stat().st_mtime_ns), document)
@@ -5631,7 +5637,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assert_success(self.run_command(OLD, NEW,
                 "--to-doc", str(self.new_doc), "--to-branch", NEW))
         published.assert_called_once_with(row.id, staff.LiveDoc("natedev", self.new_doc), expected=row.doc)
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, doc=staff.LiveDoc("natedev", self.new_doc)))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log,
+                                                    doc=staff.LiveDoc("natedev", self.new_doc)))
         self.assertEqual(self.git("branch", "--show-current"), NEW)
         before = self.file_versions()
         self.assert_success(self.run_command(OLD, NEW,
@@ -5697,7 +5704,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertIn(f"--staff-id {row.id} check", job.read_text())
         self.assertIn(f"FROM=bevy-upgrade-{row.id}\n", job.read_text())
         self.assertEqual(json.loads(run.read_text()), {"owner_staff_id": row.id})
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log))
         self.assertEqual(staff.by_id(child.id), child)
         self.assertEqual(child.parent, staff.ReportsTo(row.id))
 
@@ -5726,7 +5733,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                     self.assert_success(self.run_command(OLD, NEW,
                         "--to-doc", str(self.new_doc), "--to-branch", NEW))
                     self.assertEqual(journal.read_bytes(), legacy)
-                    self.assertEqual(staff.by_id(row.id), replace(row, name=NEW,
+                    self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log,
                         doc=staff.LiveDoc("natedev", self.new_doc)))
                     before = self.file_versions()
                     self.assert_success(self.run_command(OLD, NEW,
@@ -5745,7 +5752,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             requests.append(request)
             return request
 
-        def rename_row(identity: staff.StaffId, name: str) -> staff.StaffRow:
+        def rename_row(identity: staff.StaffId, name: str, *, showrunner_log: staff.ShowrunnerLog) -> staff.StaffRow:
             self.assertEqual(len(requests), 1)
             request = requests[0]
             self.assertEqual(request.member.id, row.id)
@@ -5759,13 +5766,13 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertEqual(self.doc.read_bytes(), document)
             self.assertFalse(self.new_doc.exists())
             self.assertEqual(self.git("branch", "--show-current"), OLD)
-            return rename(identity, name)
+            return rename(identity, name, showrunner_log=showrunner_log)
 
         with (mock.patch.object(shutdown, "rename_plan", side_effect=read_plan),
               mock.patch.object(staff, "rename", side_effect=rename_row) as renamed):
             self.assert_success(self.run_command(OLD, NEW,
                 "--to-doc", str(self.new_doc), "--to-branch", NEW))
-        renamed.assert_called_once_with(row.id, NEW)
+        renamed.assert_called_once_with(row.id, NEW, showrunner_log=self.renamed_log)
 
 
 @final
@@ -5800,6 +5807,7 @@ class ProductionRenameRerunTests(ProductionRenameFixture):
         self.env.update(GIT_AUTHOR_DATE="2026-10-29T12:00:00Z", GIT_COMMITTER_DATE="2026-10-29T12:00:00Z")
         owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
         _ = staff.rename(owner.id, "legacy")
+        write_text_atomic(self.checkout / "production.log", "The log survives a staff write interruption.\n")
         rename = ("legacy", NEW)
         with saved_fixture(self.root) as restore:
             self.assert_success(self.run_command(*rename))
@@ -6524,6 +6532,7 @@ class UnitRenameTests(UnitRenameFixture):
                                              "--to-branch", "promoted-omega"])
                         self.assert_ok(moved)
                         self.assertEqual(staff.by_id(row.id), replace(promoted, name="omega",
+                            showrunner_log=staff.ShowrunnerLog(Path("omega-log.log")),
                             doc=staff.LiveDoc("natedev", new_document)))
                         self.assertEqual(new_document.read_bytes(), content)
                         self.assertEqual(self.git("branch", "--show-current", cwd=destination), "promoted-omega")

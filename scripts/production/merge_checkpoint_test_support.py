@@ -468,7 +468,6 @@ class MergeCheckpointFixture(unittest.TestCase):
             "- **Merge branch:** `production`",
             *([f"- **Change review:** `{change_review}`"] if change_review else []),
             "- **Showrunner session:** test-showrunner",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
         ]
         if merge_tests_line is not None:
@@ -815,7 +814,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = doc.write_text("\n".join([
             "# Style production", "- **Kind:** style", "- **Branch point:** production",
             "- **Merge branch:** alpha-branch",
-            "- **Log:** style.log", "",
+            "",
         ]))
         _ = (self.state / "child-parent").write_text(parent)
         registry = self.bin / "showrunners.py"
