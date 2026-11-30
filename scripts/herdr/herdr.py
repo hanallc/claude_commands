@@ -7129,6 +7129,9 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     directory = Path(cwd).resolve()
     loaded = nix_env.ensure(directory, agent_base_environment(environment, unset_environment))
     if isinstance(loaded, nix_env.Refused):
+        if not directory.is_dir():
+            # An agent never starts in a missing folder; the caller reports the refusal.
+            return loaded
         print(f"herdr {cwd}: environment is unavailable: {loaded}", file=sys.stderr)
         launch_environment = agent_base_environment(environment, unset_environment)
     else:

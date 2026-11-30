@@ -93,6 +93,22 @@ class ShutdownRecordTests(ShutdownTestCase):
         prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
         self.assertEqual(prepared.directory, checkout)
 
+    def test_restart_starts_no_pane_for_a_removed_worktree(self) -> None:
+        folder = self.root / "removed"
+        boss = fixture_member("showrunner", name="boss")
+        row = fixture_member("unit", name="gone", parent=boss.id,
+                             worktree=staff.RemovedWorktree(remote.local_machine(), folder))
+        record = staff.StaffSnapshot((boss, row))
+        with (patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "prepare_session_environment") as prepare,
+              patch.object(herdr, "launch_prepared_agent") as launch,
+              self.assertRaises(ValueError) as refused):
+            _ = restart.start_row(row, record, herdr.Herdr("fixture"))
+        self.assertEqual(str(refused.exception), f"gone: the worktree {folder} was removed; no pane starts")
+        prepare.assert_not_called()
+        launch.assert_not_called()
+        self.assertEqual(shutdown_record.row_folder(row, record), (remote.local_machine(), folder))
+
     def test_remote_showrunner_folder_comes_from_the_document_machine(self) -> None:
         row, checkout = self.nested_showrunner("mac")
         run = subprocess.run

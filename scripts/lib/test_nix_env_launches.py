@@ -235,6 +235,20 @@ class HerdrLaunchTests(NixFixture):
         self.assertIn(f"herdr {self.work}: environment is unavailable:", errors.getvalue())
         started.assert_called_once()
 
+    def test_missing_folder_refuses_the_launch_and_opens_nothing(self) -> None:
+        missing = self.work / "removed"
+        reason = f"nix_env: {missing.resolve()}: directory does not exist"
+        with (patch.object(herdr, "open_tab") as opened,
+              patch.object(herdr, "start_agent") as started,
+              redirect_stderr(io.StringIO()) as errors):
+            result = herdr.launch_agent("host", "space", "title", str(missing), {}, "claude", ["--resume", "sid"],
+                                        herdr.NoOpeningPrompt(), 100, agent="unit")
+        self.assertEqual(result, nix_env.Refused(reason))
+        self.assertEqual(str(result), reason)
+        opened.assert_not_called()
+        started.assert_not_called()
+        self.assertEqual(errors.getvalue(), "")
+
     def test_herdr_sessions_refusal_prints_one_line_and_opens_nothing(self) -> None:
         reason = "nix_env: fixture: missing shell"
         output = io.StringIO()
