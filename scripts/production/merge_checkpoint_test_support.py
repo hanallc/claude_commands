@@ -391,7 +391,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = self.git("init", "--bare", str(self.origin), cwd=self.root)
         _ = self.git("init", "-b", "main", cwd=self.checkout)
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
-            _ = stream.write(f"\n/{self.doc.name}\n")
+            _ = stream.write(f"\n/{self.doc.name}\n/example-style-production.md\n")
         _ = self.git("config", "user.name", "Checkpoint Test", cwd=self.checkout)
         _ = self.git("config", "user.email", "checkpoint@example.invalid", cwd=self.checkout)
         _ = self.git("remote", "add", "origin", str(self.origin), cwd=self.checkout)
@@ -811,7 +811,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         return self.git("rev-parse", "HEAD", cwd=self.unit)
 
     def child_production(self, *, parent: str = "example") -> Path:
-        doc = self.root / "example-style-production.md"
+        doc = self.unit / "example-style-production.md"
         _ = doc.write_text("\n".join([
             "# Style production", "- **Kind:** style", "- **Branch point:** production",
             "- **Merge branch:** alpha-branch",

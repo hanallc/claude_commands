@@ -3536,8 +3536,7 @@ addEventListener('DOMContentLoaded', async () => {
                 original_images = (new_item_dialog.PastedImage("image/png", PNG),) if scenario == "native-recovery" else ()
                 later_owner = None
                 if scenario in ("transfer-two-reopen", "other-damaged-reopen"):
-                    other_doc = case.fixture.temporary / "other.md"
-                    _ = other_doc.write_text(case.fixture.production.read_text())
+                    other_doc = case.fixture.production_copy("other")
                     other = fixture_member("showrunner", name="other", doc=staff.LiveDoc(local_machine(), other_doc))
                     # Make the older item's marker sort first.
                     owner, later_owner = sorted((owner, other), key=lambda row: row.id)
@@ -3603,8 +3602,7 @@ addEventListener('DOMContentLoaded', async () => {
                     target = owner
                     transfer_at_lock = None
                     if scenario.startswith("transfer"):
-                        parent_doc = case.fixture.temporary / "successor.md"
-                        _ = parent_doc.write_text(case.fixture.production.read_text())
+                        parent_doc = case.fixture.production_copy("successor")
                         target = fixture_member("showrunner", name="successor",
                                                 doc=staff.LiveDoc(local_machine(), parent_doc))
                         transfer = prepare_transfer(sources, target)
@@ -8793,8 +8791,7 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'The fixture passes.')
-        doc = case.fixture.temporary / 'destination.md'
-        _ = doc.write_text(case.fixture.production.read_text())
+        doc = case.fixture.production_copy("destination")
         new_owner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), doc))
         _ = staff.move(case.fixture.unit.id, staff.ReportsTo(new_owner.id))
         complete = threading.Event()

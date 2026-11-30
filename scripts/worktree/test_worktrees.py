@@ -4804,7 +4804,9 @@ raise SystemExit(2)
                         self.assertNotEqual(missing.returncode, 0)
                 before = self.git(self.origin, "rev-parse", f"refs/heads/{branch}")
                 if protected:
-                    document = self.root / "other-production.md"
+                    other_checkout = self.root / "other-production"
+                    _ = self.git(self.root, "init", "--initial-branch=main", str(other_checkout))
+                    document = other_checkout / "production.md"
                     _ = document.write_text(f"- **Merge branch:** {branch}\n")
                     with patch.dict(os.environ, self.environment, clear=True):
                         identity = staff.StaffId(str(uuid4()))

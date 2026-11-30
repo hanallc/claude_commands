@@ -1027,7 +1027,8 @@ class ChangePageTests(unittest.TestCase):
         if legacy_links:
             _ = shutil.copytree(repository_seed(), self.repo)
         else:
-            _ = subprocess.run(["git", "init", "-q", str(self.repo)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.repo)],
+                               check=True, capture_output=True)
         self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "NEXT_STATE_DIR": str(self.temporary / "next"),
@@ -1733,8 +1734,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertIsInstance(status.slots(self.page, "C1").validation, change_page.ValidationRequested)
 
     def test_recovered_messages_use_the_same_owner_production_as_live_messages(self) -> None:
-        doc = self.temporary / "current-owner-production.md"
-        _ = doc.write_text(self.production.read_text())
+        doc = self.production_copy("current-owner")
         runner = fixture_member("showrunner", name="current-owner", doc=staff.LiveDoc(local_machine(), doc))
         _ = staff.move(self.unit.id, staff.ReportsTo(runner.id))
         status = change_page.DeliveryStatus(self.root)
@@ -2222,7 +2222,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertLess(without_role_colors(section).index('No showrunner owns this question.'), without_role_colors(section).index(footer))
 
     def production_copy(self, name: str) -> Path:
-        document = self.temporary / f"{name}-production.md"
+        document = self.repo / f"{name}-production.md"
         _ = shutil.copyfile(self.production, document)
         return document
 

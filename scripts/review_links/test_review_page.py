@@ -2821,7 +2821,6 @@ function installCardTransport(view){
                                   check=True, capture_output=True, text=True,
                                   timeout=TEST_HANG_GUARD_SECS).stdout.strip()
 
-        _ = git('init', '-b', 'main')
         _ = git('add', doc.name)
         _ = git('commit', '-m', 'Set the current proposals folder.')
         _ = git('switch', '--detach')
@@ -7733,7 +7732,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_proposal_read_scans_each_shared_folder_once(self) -> None:
         folder = self.fixture.temporary / 'shared-proposals'
         folder.mkdir()
-        other_doc = self.fixture.temporary / 'other.md'
+        other_doc = self.fixture.repo / 'other.md'
         _ = other_doc.write_text(f'# Other\n- **Proposals:** {folder}\n')
         other = fixture_member('showrunner', name='other', doc=staff.LiveDoc(local_machine(), other_doc))
         _ = self.fixture.production.write_text(self.fixture.production.read_text()+f'- **Proposals:** {folder}\n')
@@ -7751,10 +7750,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         calls = [call.args[0] for call in read_header.call_args_list]
         self.assertEqual({path:calls.count(path) for path in paths}, dict.fromkeys(paths, 1),
                          'Read each proposal header once when productions share a folder.')
-        (self.fixture.temporary / 'extra').mkdir()
+        (self.fixture.repo / 'extra').mkdir()
         variants = {
             'relative':Path(os.path.relpath(self.fixture.production)),
-            'equivalent':self.fixture.temporary / 'extra' / '..' / self.fixture.production.name,
+            'equivalent':self.fixture.repo / 'extra' / '..' / self.fixture.production.name,
         }
         members = staff.snapshot()
         expected_queue = next_item.read_queue('proposal', self.fixture.production, record=members)
@@ -7962,8 +7961,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         with self.subTest(finding='F022'):
             members = staff.snapshot()
             parent = next(row for row in members.rows if row.name == 'page-owner')
-            child_doc = self.fixture.temporary / 'child-production.md'
-            _ = child_doc.write_text(self.fixture.production.read_text())
+            child_doc = self.fixture.production_copy("child")
             child = fixture_member('showrunner', name='child-owner', parent=parent.id,
                                    doc=staff.LiveDoc(local_machine(), child_doc))
             identities = update_registration.QuestionStaff.for_record(staff.snapshot())

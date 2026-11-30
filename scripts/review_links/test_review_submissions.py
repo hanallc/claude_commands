@@ -93,11 +93,11 @@ class ReviewSubmissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        checkout = self.root / "checkout"
-        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.root)],
+                           check=True, capture_output=True)
         self.issues = self.root / "issues"
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
-        self.doc = checkout / "production.md"
+        self.doc = self.root / "production.md"
         _ = self.doc.write_text(f"""# Builds
 > **Status: PRODUCTION — running.**
 
@@ -1620,7 +1620,6 @@ class ReviewSubmissionTests(unittest.TestCase):
         payload = replace(request(submissions.SubmissionKind.PROPOSAL, recipient=identity), images=(IMAGE,))
         saved = submissions.submit(payload)
         _ = active_doc.write_text(active_doc.read_text().replace("— running.**", "— wrapped.**"))
-        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         _ = subprocess.run(["git", "-C", str(self.root), "add", "--", str(active_doc)], check=True)
         checked = production_lifecycle.checked
 
@@ -2330,7 +2329,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.issues.mkdir()
         old = self.issues / 'old.md'
         _ = old.write_text(f'---\ntags: [proposal]\nproposed_by: {OWNER}\nproposal_id: P1\n---\n')
-        for arguments in (('init', '-q'), ('add', self.doc.name),
+        for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
             _ = subprocess.run(('git', '-C', str(self.root), *arguments), check=True)
@@ -2558,7 +2557,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         old = self.issues / 'decision.md'
         _ = old.write_text(f'---\ntags: [proposal]\nproposal_id: P1\nproposed_by: {OWNER}\n' +
                            'style_rule: rule\nstyle_crate: crate\nstyle_rule_blob: blob\n---\n')
-        for args in (('init', '-q'), ('add', self.doc.name),
+        for args in (('add', self.doc.name),
                      ('-c', 'user.name=Review', '-c', 'user.email=review@example.invalid', 'commit', '-qm', 'Record the folder')):
             _ = subprocess.run(('git', '-C', str(self.root), *args), check=True)
         current = self.root / 'new-issues'
@@ -2598,7 +2597,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(record_store.review_folders(OWNER, 'question'), ())
         legacy, = self.questions()
         key = update_registration.ByQuestionKey(update_registration.open_item_key(legacy))
-        for arguments in (('init', '-q'), ('add', self.doc.name),
+        for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
             _ = subprocess.run(('git', '-C', str(self.root), *arguments), check=True)
