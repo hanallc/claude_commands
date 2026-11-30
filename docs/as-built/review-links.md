@@ -2051,7 +2051,9 @@ Bold content is nonempty and cannot start or end with whitespace or `/`.
 Delimiters between word characters or slashes stay literal, so `src/**/test/**/file.py` stays literal while `**read/write**` becomes bold.
 Mark read appears only when the item has an unread update.
 Mark read clears the dot and adds a log entry.
-Mark read on an unparked Waiting for nate item with no open question and no open ask also sets the state to Working.
+If the item has an unread answer, Mark read acknowledges all shown updates.
+The item keeps its state, and Mark read saves no automatic next-step notice.
+Without an unread answer, Mark read sets an unparked Waiting for nate item to Working if it has no open question or ask.
 An open ask whose target has no staff row does not count here, because the page shows no box for it.
 A Go that leaves no ask with a box moves the item to Working by the same rule; see [Asks for nate's Go](#asks-for-nates-go).
 The same write logs the state change and saves a notice for the item's producer.

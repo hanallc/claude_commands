@@ -13628,7 +13628,7 @@ window.fetch=async(_url,options)=>{
         items = {state: self.add(f"Check {state.value}", state)
                  for state in (states.WORKING, states.WAITING_FOR_NATE, states.DELIVERED, states.BLOCKED)}
         items[states.REPAIRED] = repaired
-        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "working",
+        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "needs-me",
                       states.REPAIRED: "needs-me", states.DELIVERED: "needs-me", states.BLOCKED: "blocked"}
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               patch.object(change_page, "send_to_staff", return_value=None),
@@ -13647,6 +13647,8 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(waiting)
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
 
+                    if state is states.WAITING_FOR_NATE:
+                        _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
                     self.answer_studio_question(item)
                     _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                     answers = 'document.querySelector("#filter-show-answers")'
@@ -13661,8 +13663,10 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(f'document.querySelector("#filter-show-{after_read[state]}")')
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                     saved = the_list.load(MORTY.id, item.id)
-                    self.assertIs(saved.state, states.WORKING if state is states.WAITING_FOR_NATE else state)
+                    self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
+                    if state is states.WAITING_FOR_NATE:
+                        self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
