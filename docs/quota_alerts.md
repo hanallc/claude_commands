@@ -53,16 +53,23 @@ Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
-The stop runs on natedev only.
+The quota pass on natedev and the usage timer on the Mac both run the stop.
 It stops verified Claude processes on the exhausted account unless an active group move covers them.
-It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
-It checks only whether these variables are present.
+The Mac defers members if their group has a prepared entry or a recorded move from the exhausted account.
+It skips processes with an authentication or provider override.
+It checks only whether these environment variables are present.
+
+- `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`
+- `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_BASE_URL`
+
 If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
 The stop checks the login and credit policy again before it sends signals.
-It uses `CLAUDE_CONFIG_DIR` or the process's default Claude directory and pins the matching process lifetime.
+Both systems check `CLAUDE_CONFIG_DIR`. Linux can also check the process's default Claude directory.
+Linux pins the process with a pidfd. The Mac checks the start time and signals the verified PID version.
 The pass records the process lifetimes before it sends SIGKILL and logs each signal.
-The shared exit check retains unresolved lifetimes for a later pass.
+The Mac uses kqueue to confirm each exit.
+Both systems retain unresolved lifetimes for a later pass.
 Claude stops do not start Codex worker cleanup.
 
 ## Claude login reminders

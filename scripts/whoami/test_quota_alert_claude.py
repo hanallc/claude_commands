@@ -11,7 +11,8 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
@@ -31,7 +32,7 @@ from scripts.whoami import account
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import create_claude_account
 from scripts.whoami.note_file import read_note
-from scripts.accounts import accounts, moves, next_moves
+from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.notify.user_action import ActionRequired
 from scripts.whoami.quota_alert_test_support import Notes
 
@@ -153,6 +154,55 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertIn(f"quota-alert: sent SIGKILL to pid 2001 for {owner.label}.", log.getvalue())
         self.assertEqual(stopped, [51])
         self.assertEqual(self.broadcasts.stops, [])
+
+    def test_mac_weekly_zero_protects_members_waiting_for_their_group_move(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "claude_credit_accounts=none\n")
+        owner = agent_accounts.NumberedAccount("claude3", self.root / ".claude3", "empty@example.invalid")
+        owner.home.mkdir()
+        note = self.note("claude3.md", "active", "0", login=owner.login)
+        usage_store.save([Report("Claude", email=owner.login, quotas=[
+            Quota("Weekly", 100, self.now + timedelta(days=2))])], self.now)
+        selection = ClaudeAccountsInUse(owner, True, (), frozenset({owner.login}))
+        unit = staff.StaffRow(staff.StaffId("unit-row"), "unit", "unit", staff.STAFF_ROOT,
+                              current_session=staff.StaffId("unit-session"))
+        sessions = {2001: unit.current_session, 2002: "standalone"}
+        queued = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), "claude2", self.now)
+
+        moved = role_map.StoredGroupSelection(label=queued.to, move_id="fixture", cause="auto", window="weekly",
+                                             source_account=owner.label)
+        for case, picked, entries, expected in (
+            ("queued", owner.label, (queued,), [2002]),
+            ("selected", moved, (), [2002]),
+            ("unrelated selection", queued.to, (), [2001, 2002]),
+            ("without move", owner.label, (), [2001, 2002]),
+        ):
+            considered: list[int] = []
+            selected = role_map.RoleMap(role_map.StoredGroupSelections(units=picked), "")
+
+            def stop(home: Path, *, agent: str, before_signal: object,
+                     move_guard: Callable[[codex_hard_stop.AccountProcess], bool]) -> codex_hard_stop.HardStopReport:
+                self.assertEqual(home, owner.home)
+                self.assertEqual(agent, "claude")
+                self.assertTrue(callable(before_signal))
+                for pid in sessions:
+                    process = codex_hard_stop.AccountProcess(ProcessLifetime(pid, "fixture"), "/opt/claude", ("claude",))
+                    if not move_guard(process):
+                        considered.append(pid)
+                return codex_hard_stop.HardStopReport((), ())
+
+            with (self.subTest(case=case),
+                  mock.patch.object(quota_alert, "sys", SimpleNamespace(platform="darwin")),
+                  mock.patch.object(role_map, "is_role_map_host", return_value=False),
+                  mock.patch.object(role_map, "ssh_role_map", side_effect=[
+                      next_moves.encode_next_moves(entries), role_map.encode_role_map(selected)]) as peer,
+                  mock.patch.object(accounts, "account_identity", return_value=owner),
+                  mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((unit,))),
+                  mock.patch.object(staff, "runtime_id", side_effect=sessions.__getitem__),
+                  mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop) as hard_stop):
+                self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+                hard_stop.assert_called_once()
+                self.assertEqual(peer.call_args_list, [mock.call(("next-read",)), mock.call(("role-map-read",))])
+                self.assertEqual(considered, expected)
 
     def test_busy_claude_group_defers_only_its_members_before_claims_are_published(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")

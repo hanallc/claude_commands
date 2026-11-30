@@ -1,16 +1,21 @@
 """Test account selection and the Linux pidfd stop."""
 from __future__ import annotations
 
+import ctypes
 import os
 import select
 import signal
+import struct
+import sys
 import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import conf, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
@@ -89,6 +94,90 @@ class CodexHardStopTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(report.killed, ())
         self.assertEqual([failure.pid for failure in report.unverified], [pid])
+
+    def test_mac_stop_checks_the_home_overrides_and_final_identity(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        home, other = root / ".claude", root / ".claude2"
+        home.mkdir()
+        other.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+
+        def payload(executable: bytes, env: tuple[bytes, ...]) -> bytes:
+            argv = (b"claude", b"CLAUDE_CODE_USE_BEDROCK=1")
+            return len(argv).to_bytes(4, sys.byteorder) + b"\0".join((executable, b"", *argv, *env, b""))
+
+        records = {
+            12001: payload(b"/opt/claude", (account,)),
+            12002: payload(b"/opt/claude", (account,)),
+            12003: payload(b"/opt/claude", (b"CLAUDE_CONFIG_DIR=" + os.fsencode(other),)),
+            12004: payload(b"/bin/sh", (account,)),
+            12005: payload(b"/opt/claude", (account, b"CLAUDE_CODE_USE_BEDROCK=1")),
+            12006: payload(b"/opt/claude", (account, b"ANTHROPIC_API_KEY=")),
+            12007: payload(b"/opt/claude", (account, account)),
+            12008: payload(b"/opt/claude", (b"HOME=" + os.fsencode(root),)),
+            12009: payload(b"/opt/claude", (account,)),
+        }
+        targets: dict[int, codex_hard_stop.MacSignalTarget | process_start.Gone] = {
+            pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture-start"), pid) for pid in records}
+        watch, kill, close = mock.Mock(), mock.Mock(), mock.Mock()
+        exits = mock.Mock(side_effect=[{12001}, set()])
+        queue = mock.Mock(close=close)
+        reader = mock.Mock(pids=mock.Mock(return_value=tuple(records)),
+            identity=mock.Mock(side_effect=targets.__getitem__), arguments=mock.Mock(side_effect=records.__getitem__),
+            exit_queue=mock.Mock(return_value=queue), watch_exit=watch, kill=kill, exits=exits)
+
+        def before_signal(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
+            self.assertEqual([process.member.lifetime.pid for process in processes], [12001, 12002, 12009])
+            self.assertEqual(watch.call_args_list, [mock.call(queue, pid) for pid in (12001, 12002, 12009)])
+            targets[12002] = codex_hard_stop.MacSignalTarget(ProcessLifetime(12002, "new-start"), 12002)
+
+        with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+              mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
+            report = codex_hard_stop.stop_live(home, agent="claude", before_signal=before_signal)
+            self.assertEqual(report.killed, (12001, 12009))
+            self.assertEqual([failure.pid for failure in report.failures], [12002, 12009])
+            self.assertEqual([failure.pid for failure in report.unverified], [12005, 12006, 12007])
+            self.assertEqual(report.awaiting_exit, (ProcessLifetime(12009, "fixture-start"),))
+            self.assertEqual(codex_hard_stop.unconfirmed_exits(set(report.awaiting_exit)), report.awaiting_exit)
+            targets[12009] = process_start.Gone()
+            self.assertEqual(codex_hard_stop.unconfirmed_exits(set(report.awaiting_exit)), ())
+        self.assertEqual(kill.call_args_list, [mock.call(codex_hard_stop.MacSignalTarget(
+            ProcessLifetime(pid, "fixture-start"), pid)) for pid in (12001, 12009)])
+        close.assert_called_once_with()
+
+    def test_mac_libproc_identity_and_signal_use_the_same_pid_version(self) -> None:
+        pid, version = 12001, 75
+        record = bytearray(192)
+        struct.pack_into("=I", record, 4, 2)
+        struct.pack_into("=I", record, 12, pid)
+        struct.pack_into("=I", record, 20, os.getuid())
+        struct.pack_into("=QQ", record, 120, 10, 234)
+        struct.pack_into("=Q", record, 152, 987)
+        struct.pack_into("=i", record, 168, version)
+
+        def read_info(process: int, flavor: int, options: ctypes.c_uint64,
+                      output: ctypes.c_void_p, size: int) -> int:
+            self.assertEqual((process, flavor, options.value, size), (pid, 18, 1, len(record)))
+            _ = ctypes.memmove(output, bytes(record), size)
+            return size
+
+        def send(token: ctypes.c_void_p, signum: int) -> int:
+            words = cast(tuple[int, ...], struct.unpack("=8I", ctypes.string_at(token, 32)))
+            self.assertEqual((words[5], words[7], signum), (pid, version, signal.SIGKILL))
+            return 0
+
+        signal_call = mock.Mock(side_effect=send)
+        with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(
+                proc_pidinfo=read_info, proc_signal_with_audittoken=signal_call)):
+            processes = codex_hard_stop.MacClaudeProcesses()
+            target = processes.identity(pid)
+            assert isinstance(target, codex_hard_stop.MacSignalTarget)
+            self.assertEqual(target.lifetime, ProcessLifetime(pid, "10.000234/987"))
+            processes.kill(target)
+        signal_call.assert_called_once()
 
     def test_stops_only_readable_processes_with_the_matching_home_except_claude(self) -> None:
         root = self.enterContext(isolated_hard_stop())
