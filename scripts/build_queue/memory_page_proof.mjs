@@ -19,6 +19,7 @@
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
+// Use --guest-memory after the output folder for the dark chart with a guest and an AWS wait.
 // Use --standing-orders to check the current page with real-shape rows. A fourth argument adds a rendered baseline.
 
 // Use --rowask to capture the rows and the New item dialog.
@@ -88,6 +89,7 @@ const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
+const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
 const killShot = previousPage === '--kill-shot';
 const killVerifyShot = previousPage === '--kill-verify-shot';
@@ -97,7 +99,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+  || guestMemoryProof || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -124,7 +126,7 @@ function waitForMoveHandle(evaluate, rowId) {
 
 // nate's standing orders for the Builds page (docs/plans/builds-page-standing-orders.md), checked at 1440 px and 900 px
 // on the served reading, which has rows in the shape of the live feed. The path names the page to check.
-// With a shot folder, the check first saves the Running and Queued card at each width as real-<width>.png.
+// With a shot folder, save the Running and Queued card and a crop of the four-icon row.
 async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
   await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
   for (const width of [1440, 900]) {
@@ -175,16 +177,68 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
             [icon.getAttribute('aria-label'), ['run', 'dim'].find(state => icon.classList.contains(state)) || '']),
           hover:kind === 'row' || kind === 'wait' ? tipText(key, latest).join('\\n').toLowerCase() : ''};
       });
+      const four = [...walk.querySelectorAll('tr.wait td.machine')].find(cell => cell.children.length === 4);
+      if (!four) throw new Error('The proof has no waiting row with four icons.');
+      const fourBounds = four.getBoundingClientRect();
+      const iconBoxes = [...four.children].map(icon => icon.getBoundingClientRect());
+      const queueHead = walk.querySelector('.walk-table tr.queue-head').getBoundingClientRect();
       return {rows, headers:[...walk.querySelectorAll('thead th, tr.queue-head th')].map(cell => cell.textContent),
+        fourFits:iconBoxes.every(box => box.top === iconBoxes[0].top && box.right <= fourBounds.right),
+        fourClip:{x:card.left+scrollX,y:queueHead.top+scrollY-4,width:card.width,
+          height:fourBounds.bottom-queueHead.top+8,scale:1},
         clip:{x:card.left+scrollX,y:card.top+scrollY,width:card.width,height:card.height,scale:1}};
     })()`);
+    assert.ok(shown.fourFits, `The four machine icons do not fit on one line at ${width} px.`);
     if (shotFolder) {
       const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
       await writeFile(join(shotFolder, `real-${width}.png`), Buffer.from(shot.data,'base64'));
+      if (width === 900) {
+        const crop = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.fourClip});
+        await writeFile(join(shotFolder,'four-icon-dark.png'), Buffer.from(crop.data,'base64'));
+      }
     }
     const kinds = new Set(shown.rows.map(row => row.kind));
     assert.ok(kinds.has('row') && kinds.has('wait'), `The real-shape rows did not all show at ${width} px.`);
     if (path !== 'before.html') assert.ok(!kinds.has('tools'), `Running shows a Build tools row at ${width} px.`);
+    if (path === 'memory_live.html') {
+      const alignment = await evaluate(`(() => {
+        const table = document.querySelector('.walk-table table');
+        const groups = [
+          ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','pid','vcpus','tokens']],
+          ['tr.queue-head', 'tr.wait', ['place','done','duration','pid','vcpus']],
+        ];
+        const leftBefore = [];
+        const mismatches = [];
+        for (const [headingRow, bodyRows, columns] of groups) {
+          for (const column of columns) {
+            const header = table.querySelector(headingRow + ' > th.' + column);
+            const cells = [...table.querySelectorAll(bodyRows + ' > td.' + column)];
+            if (!header || !cells.length || [header,...cells].some(cell => getComputedStyle(cell).textAlign !== 'right'))
+              mismatches.push(headingRow + ' ' + column);
+            leftBefore.push(header);
+            if (column === 'place') leftBefore.push(...cells);
+          }
+        }
+        if (mismatches.length) return {mismatches};
+        const fourIcons = [...table.querySelectorAll('tr.wait td.machine')]
+          .find(cell => cell.querySelectorAll('.machine-icon').length === 4);
+        if (!fourIcons) return {mismatches,fourIcons:false};
+        const positions = () => [...table.querySelectorAll('thead th, tr.queue-head th'), fourIcons].map(cell => {
+          const {left,width} = cell.getBoundingClientRect();
+          return [left,width];
+        });
+        const right = positions();
+        for (const cell of leftBefore) cell.style.textAlign = 'left';
+        fitLabels();
+        const left = positions();
+        for (const cell of leftBefore) cell.style.removeProperty('text-align');
+        fitLabels();
+        return {mismatches,fourIcons:true,right,left};
+      })()`);
+      assert.deepEqual(alignment.mismatches, [], `The numeric cells do not align at ${width} px.`);
+      assert.ok(alignment.fourIcons, 'The proof needs a waiting row with four machine icons.');
+      assert.deepEqual(alignment.right, alignment.left, `Numeric alignment moves a column at ${width} px.`);
+    }
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
       `Orders 2 and 4: the table has a Unit or Slot column at ${width} px.`);
     if (path === 'memory_live.html') {
@@ -871,6 +925,115 @@ try {
           await writeFile(path,Buffer.from(shot.data,'base64'));
           console.log(JSON.stringify({pass:true,path,...result}));
           break browserProof;
+        }
+        if (guestMemoryProof || !focusedProof) {
+          const local = {...readings.verify_calls.walk.find(row => row.queued && row.verify),
+            machine:'natedev', unit:'natest', showrunner:'builds', title:{unit:'natest',step:'nextest'}};
+          const guest = {...readings.guest_gate.walk.find(row => row.guest_run),
+            unit:'queue', showrunner:'builds', title:{unit:'queue',step:'gate'}};
+          const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build' && row.unit === 'trunk' && !row.started_by);
+          const awsWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
+            unit:'admin-console', showrunner:'builds', title:{unit:'admin-console',step:'nextest'}};
+          servedReading = {...base, staff_names:readings.verify_calls.staff_names,
+            walk:[local, guest, mac], waiters:[awsWait], held_places:[]};
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const rowCells = `(kind, index) => {
+            const selector = '[data-tip="' + proofTip(kind,index) + '"]';
+            const row = document.querySelector('.wrow' + selector);
+            const table = document.querySelector('tr' + selector);
+            const machine = table.querySelector('.machine-icon');
+            const name = row.querySelector('.name');
+            const owner = row.querySelector('.owner');
+            return {name:name.textContent, owner:owner.textContent,
+              unitColor:name.querySelector('.staff-name')?.dataset.colorText,
+              ownerColor:owner.querySelector('.staff-name')?.dataset.colorText,
+              machine:machine.dataset.machine,
+              icons:[...machine.querySelectorAll('use')].map(use => use.getAttribute('href')),
+              vcpus:table.querySelector('.vcpus').textContent,
+              text:row.querySelector('.amounts').textContent,
+              memory:row.querySelector('.seg-remote, .seg-used')?.classList[1] || null,
+              progress:!!row.querySelector('.row-progress')};
+          }`;
+          const memoryCells = `[0,1,2].map(index => (${rowCells})('row',index))`;
+          const measured = await evaluate(memoryCells);
+          const waiting = await evaluate(`(${rowCells})('wait',0)`);
+          assert.deepEqual([...measured, waiting].map(({name,owner,unitColor,ownerColor}) =>
+            [name,owner,unitColor,ownerColor]), [
+            ['natest','builds','role.unit-director','role.showrunner'],
+            ['queue','builds','role.unit-director','role.showrunner'],
+            ['trunk','hana','role.unit-director','role.showrunner'],
+            ['admin-console','builds','role.unit-director','role.showrunner'],
+          ]);
+          assert.deepEqual(measured.map(({machine,icons}) => [machine,...icons]), [
+            ['natedev','#machine-linux'], ['mac-linux','#machine-linux','#machine-apple'], ['mac','#machine-apple'],
+          ]);
+          assert.deepEqual([...measured, waiting].map(row => row.vcpus), [String(local.vcpus),'8','12','']);
+          assert.deepEqual(measured.map(row => row.memory), ['seg-used','seg-remote','seg-remote']);
+          assert.ok(measured[1].progress, 'The guest module counter has no progress bar.');
+          assert.match(measured[1].text, /1\.5 GiB/);
+          assert.equal(await evaluate(`document.querySelector('#machine-linux path').getAttribute('stroke')`), '#fff');
+          const tooltipMemory = await evaluate(`[1,2].map(index => tooltipRows(proofTip('row',index), latest)
+            .filter(row => ['Uses','Reading age','In queue cap'].includes(row.label))
+            .map(({label,value}) => [label,value]))`);
+          assert.deepEqual(tooltipMemory[0].map(([label]) => label), tooltipMemory[1].map(([label]) => label));
+          assert.deepEqual(tooltipMemory[0][0], ['Uses','1.5 GiB']);
+          assert.deepEqual(tooltipMemory[0][2], ['In queue cap','no']);
+          assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon.dim')]
+            .map(icon => [icon.dataset.machine, ...[...icon.querySelectorAll('use')].map(use => use.getAttribute('href'))])`),
+          [['aws','#machine-cloud','#machine-linux']]);
+          const clip = guestMemoryProof ? await evaluate(`(() => {
+            const bounds = document.querySelector('#walk').closest('.card').getBoundingClientRect();
+            return {x:bounds.left+scrollX,y:bounds.top+scrollY,width:bounds.width,height:bounds.height,scale:1};
+          })()`) : null;
+          const shot = clip && await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+          const unavailable = await evaluate(`(() => {
+            latest.walk[1].used = {kind:'RunUseUnavailable'};
+            delete latest.walk[1].read_at;
+            latest.walk[2].used = {kind:'MacMemoryUnavailable'};
+            fitLabels();
+            return ${memoryCells};
+          })()`);
+          assert.deepEqual(unavailable.slice(1).map(({text,memory}) => [text,memory]),
+            [['Used unavailable',null],['Used unavailable',null]]);
+          const unavailableGuest = await evaluate(`(() => {
+            const key = proofTip('row',1);
+            const trigger = document.querySelector('tr[data-tip="' + key + '"] .machine-icon');
+            const {left, top} = trigger.getBoundingClientRect();
+            tips.show(key, left, top, trigger);
+            const fields = Object.fromEntries([...document.querySelectorAll('#tip.on dt')]
+              .map(label => [label.textContent, label.nextElementSibling.textContent]));
+            hideTip();
+            const {text,memory} = (${rowCells})('row',1);
+            return {text,memory,fields};
+          })()`);
+          assert.equal(unavailableGuest.text, 'Used unavailable');
+          assert.equal(unavailableGuest.memory, null);
+          assert.equal(unavailableGuest.fields['In queue cap'], 'no');
+          assert.equal(unavailableGuest.fields.Uses, undefined);
+          await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
+          const compactBadges = await evaluate(`(() => {
+            fitLabels();
+            return [...document.querySelectorAll('#walk.tight td.machine > .machine-icon:last-child > .machine-badge')]
+              .map(badge => {
+                const icon = badge.parentElement;
+                const cell = icon.parentElement;
+                const padding = parseFloat(getComputedStyle(cell).paddingRight);
+                const outset = badge.getBoundingClientRect().right - icon.getBoundingClientRect().right;
+                return [icon.dataset.machine, outset > 0 && padding >= outset &&
+                  badge.getBoundingClientRect().right <= cell.getBoundingClientRect().right];
+              });
+          })()`);
+          assert.deepEqual(compactBadges, [['mac-linux',true],['aws',true]],
+            'Each SVG badge must fit in its compact Machine cell.');
+          if (guestMemoryProof) {
+            const path = join(folder, 'after-dark.png');
+            await writeFile(path, Buffer.from(shot.data,'base64'));
+            console.log(JSON.stringify({pass:true,shot:path,rows:[...measured, waiting]}));
+            break browserProof;
+          }
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await evaluate('fitLabels()');
         }
         if (killProof) {
           const source = structuredClone(base.walk.find(row => row.queued && !row.ci));
@@ -1629,12 +1792,15 @@ try {
             title:{unit:'natest',step:'nextest'}});
           const {verify:_verify, ...unverified} = rust;
           const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: gate', unit:'queue', caller:'impl3',
+            used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
             machine:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
             targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'gate'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-aws']});
+          const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
+            key:'shot-aws-wait', targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci_label:'hana CI',queued:true,started_at:reading.read_at-120,
             machine:'natedev',used:0.5,reserved:0,counted:0.5};
           reading.walk = [rust, guest, mac, ci];
@@ -1665,11 +1831,11 @@ try {
             waiting.since = reading.read_at - 90;
             await call('Emulation.setTimezoneOverride', {timezoneId:'America/Los_Angeles'});
           }
-          servedReading = reading;
           const navigateQueueRows = async width => {
             const showHandle = !shootBefore && width === 1440;
+            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait]} : reading;
             // The narrow layout checks use the read-only view.
-            queueFixture = showHandle ? reading : null;
+            queueFixture = showHandle ? servedReading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
             if (!shootBefore) await evaluate(`(async () => {
               // Use the natedev font for the layout checks on each machine.
@@ -1681,17 +1847,17 @@ try {
             if (showHandle) await waitForMoveHandle(evaluate, waiting.move.row_id);
           };
           const machineGraphics = {
-            'natedev':['🐧', null],
+            'natedev':['#machine-linux', null],
             'mac':['#machine-apple', null],
-            'mac-linux':['#machine-apple', '🐧'],
-            'aws':['#machine-cloud', '🐧'],
-            'claude-aws':['#machine-cloud', '🐧'],
+            'mac-linux':['#machine-linux', '#machine-apple'],
+            'aws':['#machine-cloud', '#machine-linux'],
+            'claude-aws':['#machine-cloud', '#machine-linux'],
             'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
           };
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
           const runningIcon = name => [...expectedIcon(name), 'img', 'run'];
-          const waitingIcons = ['natedev','hana-aws'].map(name => [...expectedIcon(name), 'img', 'dim']);
+          const waitingIcons = names => names.map(name => [...expectedIcon(name), 'img', 'dim']);
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           // At 800 px the walk uses compact gaps. At 900 px the font metrics determine the gaps.
           let rows;
@@ -1710,8 +1876,14 @@ try {
               const waitingName = chart(keys[4]).querySelector('.name');
               const handle = chart(keys[4]).querySelector('.queue-grip');
               const iconDetails = icon => [icon?.getAttribute('aria-label'), icon?.dataset.machine,
-                icon?.querySelector('svg use')?.getAttribute('href') ?? icon?.querySelector('.machine-emoji')?.textContent,
-                icon?.getAttribute('data-badge')];
+                icon?.querySelector('svg use')?.getAttribute('href'),
+                icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
+              const rowIcons = key => [...(table(key)?.querySelectorAll('td.machine .machine-icon') ?? [])].map(icon =>
+                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))]);
+              const sizes = selector => [...walk.querySelectorAll(selector)].map(icon => {
+                const {width, height} = icon.getBoundingClientRect();
+                return [width, height];
+              });
               return {headers:[...walk.querySelectorAll('thead th:not(.row-action)')].map(cell => cell.textContent),
                 tight:walk.classList.contains('tight'),
                 keptDeadline:keptDeadline?.textContent,
@@ -1719,8 +1891,13 @@ try {
                 heading:walk.querySelector('.walk-chart .queue-title').firstElementChild.textContent,
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.verify').textContent,
                   table(key).querySelector('.step').textContent]),
-                icons:keys.map(key => [...table(key).querySelectorAll('td.machine .machine-icon')].map(icon =>
-                  [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))])),
+                icons:keys.map(rowIcons),
+                cloudIcons:rowIcons('wait:shot-aws-wait'),
+                iconSizes:sizes('td.machine .machine-icon'),
+                badgeSizes:sizes('td.machine .machine-badge'),
+                wrappedIcons:[...walk.querySelectorAll('tbody td.machine')].filter(cell =>
+                  new Set([...cell.querySelectorAll('.machine-icon')].map(icon => Math.round(icon.getBoundingClientRect().top))).size > 1)
+                  .map(cell => cell.closest('tr').dataset.tip),
                 legend:[...document.querySelectorAll('#machine-key .key')].map(key =>
                   [key.lastChild.textContent, ...iconDetails(key.querySelector('.machine-icon'))]),
                 colors:[chart(keys[0]),chart(keys[2]),chart(keys[4])].map(row => [
@@ -1738,7 +1915,12 @@ try {
                 ['queue','builds','','gate'],['trunk','hana','','nextest'],['hana CI','','',''],
                 ['admin-console','builds','','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
-                [runningIcon('natedev')],waitingIcons]);
+                [runningIcon('natedev')],waitingIcons(waiting.targets)]);
+              if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+              const iconWidth = rows.tight ? 24 : 28;
+              assert.ok(rows.iconSizes.every(([w,h]) => w === iconWidth && h === 24), 'A machine icon changed box size.');
+              assert.ok(rows.badgeSizes.every(([w,h]) => w === 14 && h === 14), 'A symbol badge changed box size.');
+              assert.deepEqual(rows.wrappedIcons, [], `A Machine icon row wraps at ${width} px.`);
               assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
               assert.deepEqual(rows.colors, Array.from({length:3},()=>['role.unit-director','role.showrunner']));
               assert.equal(rows.heading, 'Waiting, in queue order');
@@ -1858,13 +2040,22 @@ try {
                 const style = document.createElement('style');
                 style.textContent = 'html { overflow-y: scroll; } html::-webkit-scrollbar { width: 15px; }';
                 document.head.append(style);
+                const walk = latest.walk.map(row => row.key === 'shot-guest'
+                  ? {...row, about:'This text checks the height of the tooltip. '.repeat(12), about_parts:undefined}
+                  : row);
+                latest = {...latest, walk};
                 const icon = document.querySelector('tr[data-tip="row:shot-guest"] .machine-icon');
                 icon.scrollIntoView({block:'center', inline:'nearest'});
                 const box = icon.getBoundingClientRect();
                 return {x:box.left+box.width/2, y:box.top+box.height/2};
               })()`);
               await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...pointer});
-              const before = await evaluate("document.querySelector('#tip.on > .tip').getBoundingClientRect().toJSON()");
+              const before = await evaluate(`(() => {
+                const tip = document.querySelector('#tip.on > .tip');
+                return {right:tip.getBoundingClientRect().right, left:tip.getBoundingClientRect().left,
+                  overflow:tip.scrollHeight-tip.clientHeight};
+              })()`);
+              assert.equal(before.overflow, 0, 'The tall tooltip clips at the original viewport size.');
               await call('Emulation.setDeviceMetricsOverride', {width:390,height:300,deviceScaleFactor:1,mobile:false});
               const resized = await evaluate(`(async () => {
                 await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -1879,20 +2070,25 @@ try {
                 'The tooltip did not move after resize with a stationary pointer.');
               assert.ok(resized.innerWidth > viewport.width, 'The proof needs a classic scrollbar.');
               assert.ok(box.left >= 8 && box.right <= viewport.width-8, 'The tooltip exceeds the visible width.');
-              assert.ok(box.top >= 8 && box.bottom <= viewport.height-8, 'The tooltip exceeds the visible height.');
-              assert.ok(resized.overflow > 0, 'The tooltip has no content below its visible area.');
+              assert.ok(box.top >= 8 && box.bottom <= viewport.height-8,
+                'The tooltip exceeds the visible height. ' + JSON.stringify(resized));
+              assert.ok(resized.overflow > 0, 'The resized tooltip has no content below its visible area.');
 
-              const rowPoint = await evaluate(`(() => {
+              const clickTarget = await evaluate(`(() => {
                 const row = document.querySelector('tr[data-tip="row:shot-guest"]');
                 row.scrollIntoView({block:'center', inline:'nearest'});
                 const bounds = row.getBoundingClientRect();
-                const x = Math.max(bounds.left, ${box.left}) + 12;
-                const y = bounds.top + bounds.height/2;
+                const tip = document.querySelector('#tip.on > .tip').getBoundingClientRect();
+                const left = Math.max(bounds.left, tip.left);
+                const right = Math.min(bounds.right, tip.right);
+                const top = Math.max(bounds.top, tip.top);
+                const bottom = Math.min(bounds.bottom, tip.bottom);
+                const point = {x:(left+right)/2, y:(top+bottom)/2};
                 row.addEventListener('click', () => { row.dataset.proofClicked = 'yes'; }, {once:true});
-                return {x, y};
+                return {point, overlap:right>left && bottom>top};
               })()`);
-              assert.ok(rowPoint.x > box.left && rowPoint.x < box.right && rowPoint.y > box.top && rowPoint.y < box.bottom,
-                'The guest row click is outside the tooltip.');
+              assert.ok(clickTarget.overlap, 'The guest row does not overlap the current tooltip.');
+              const rowPoint = clickTarget.point;
               const click = async point => {
                 await call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
                 await call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
