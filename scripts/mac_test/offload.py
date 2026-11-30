@@ -91,6 +91,8 @@ from scripts.lib import build_folders
 # Version the mirrored repository's development shell exports on the Mac.
 MACOSX_DEPLOYMENT_TARGET = "14.0"
 MAC_NEXTTEST_SETUP_FAILURE = "mac_nextest_setup=failed"
+# The build_targets.conf key: seconds an rsync copy may move no data before it fails.
+STALL_TIMEOUT_KEY = "stall_timeout_seconds"
 # The Mac cargo gate's links (scripts/mac_test/cargo_gate/bin) in the installed copy.
 MAC_CARGO_GATE_BIN = "$HOME/.claude/scripts/mac_test/cargo_gate/bin"
 
@@ -1494,7 +1496,10 @@ class ProcessController:
         deadline: CommandDeadline = NO_COMMAND_TIME_LIMIT,
     ) -> CapturedCommandResult:
         if arguments[0] == "rsync":
-            arguments = [*arguments[:2], "--stats", *arguments[2:]]
+            # A copy that moves no data for the stall limit fails; a slow copy that still moves data goes on.
+            stall_seconds = conf.read("build_targets").whole(STALL_TIMEOUT_KEY)
+            arguments = [*arguments[:2], "--stats", *arguments[2:-2],
+                         f"--timeout={stall_seconds}", *arguments[-2:]]
         if isinstance(deadline, ClaimReleaseDeadline) and deadline.remaining() <= 0:
             return COMMAND_TIMED_OUT
         try:
@@ -1927,10 +1932,7 @@ def write_backoff(until: float, target: str = "mac", *, wait: bool = True, stric
             raise
 
 
-def ssh_options(config: SshConnectionSettings | eligibility.SshProbeSettings | OffloadConfig) -> list[str]:
-    # A lost run ends after the unreachable wait.
-    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}",
-            *eligibility.server_alive_options(config.unreachable_wait_s)]
+ssh_options = eligibility.ssh_options
 
 
 def ssh_prefix(config: OffloadConfig | eligibility.SshProbeSettings) -> list[str]:
@@ -2288,7 +2290,7 @@ def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -
         return False
     stamp = controller.capture_copy([*ssh_prefix(config),
         "printf '%s\\n' " + shlex.quote(commit.stdout.strip())
-        + ' > "$HOME/.claude/.build-target-script-commit"'])
+        + ' > "$HOME/.claude/.build-target-script-commit"'], CommandTimeLimit(config.probe_timeout_s))
     return isinstance(stamp, CommandOutput) and stamp.status == 0
 
 
