@@ -44,7 +44,7 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, transcripts, unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -690,6 +690,18 @@ class DetachedRunsTests(unittest.TestCase):
         append_transcript_message(path, "assistant", reply)
         write_text_atomic(self.session / "reply.md", reply + "\n")
 
+    def save_result_receipt(self, path: Path, transcript: Path, prompt: str) -> None:
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        append_transcript_message(transcript, "user", prompt)
+        stream = worker_panes.transcript_stream(row, transcript)
+        _, cursor = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(transcript), stream))[-1]
+        receipt = detached_runs.WorkerResultReceipt(
+            path.stem, self.session, row.id, row.current_session, "w1:p1", "fixture",
+            detached_runs.ResultWithoutPass.OUTSIDE, cursor, worker_panes.worker_input_digest(prompt),
+            detached_runs.ParkedAssignmentAcceptance.UNRECORDED)
+        self.update_record(path, worker_result_receipt=receipt.to_json())
+
     def run_files(self, run_id: str) -> list[str]:
         folder = self.session / detached_runs.DETACHED_RUNS_DIR
         return sorted(path.name for path in folder.iterdir() if path.name.lstrip(".").startswith(run_id + "."))
@@ -1014,9 +1026,7 @@ class DetachedRunsTests(unittest.TestCase):
     def assert_kept_until_result_reply(self, path: Path, transcript: Path) -> None:
         append_transcript_message(transcript, "user", f"Detached run: {path.stem}-other\nResult: PASS (exit 0)")
         append_transcript_message(transcript, "assistant", "I read the other result.")
-        self.assertEqual(detached_runs.prune_finished(path.parent), [])
-        result = detached_result_input(path)
-        append_transcript_message(transcript, "user", script_prompt(result))
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
         self.assertEqual(detached_runs.prune_finished(path.parent), [])
         self.assertTrue(path.is_file())
         self.assertTrue(path.with_suffix(".log").is_file())
@@ -1039,57 +1049,67 @@ class DetachedRunsTests(unittest.TestCase):
         path = self.finished_run("outside-pass", delivery="already delivered: outside-pass", pane_dispatch_id="")
         self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
 
-    def test_prune_does_not_count_a_quote_or_a_missing_result_as_delivery(self) -> None:
+    def test_prune_keeps_a_pane_result_when_the_transcript_prefix_changes(self) -> None:
         transcript = self.save_pass_stage()
-        path = self.finished_run("quoted-result", started_at=0, delivery="already delivered: quoted-result")
-        result = detached_result_input(path)
-        for prompt in (f"Can you find this result?\n{result}",
-                       f"Detached run: {path.stem}\nThe Result is missing."):
-            append_transcript_message(transcript, "user", script_prompt(prompt))
-            append_transcript_message(transcript, "assistant", "I will look for it.")
+        path = self.finished_run("pane-result", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        original = transcript.read_text()
+        write_text_atomic(transcript, original.replace("End your final reply", "Write your final reply", 1))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.with_suffix(".log").is_file())
+        write_text_atomic(transcript, original)
+        with patch.object(transcripts, "open_transcript", side_effect=OSError("Fixture transcript is unreadable.")):
             self.assertEqual(detached_runs.prune_finished(path.parent), [])
-            self.assertTrue(path.with_suffix(".log").is_file())
-        self.assert_kept_until_result_reply(path, transcript)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
 
-    def test_prune_uses_the_relay_recipient_instead_of_the_worker(self) -> None:
+    def test_prune_uses_the_old_rule_for_a_relay_without_a_cursor(self) -> None:
         worker_transcript = self.save_pass_stage()
-        showrunner = staff.local_snapshot().parent_of(self.unit)
-        assert showrunner is not None
-        director = fixture_member("unit", name="former-holder", parent=showrunner.id)
-        backend = staff.ClaudeBackend()
-        fixture_session(director.current_session, backend)
-        director_transcript = worker_admission.transcript_source(director, backend)
-        delivery = detached_runs.INTERRUPTED_PASS_DELIVERY + f"sent: postmaster; verbatim; session:{director.current_session}"
+        delivery = detached_runs.INTERRUPTED_PASS_DELIVERY + f"sent: codex:{self.unit.current_session} at w1:p2"
         path = self.finished_run("relayed-result", started_at=0, exit_code=143, stop_reason="Private stop.",
                                  delivery=delivery)
-        result = detached_result_input(path)
-        append_transcript_message(worker_transcript, "user", script_prompt(result))
-        append_transcript_message(worker_transcript, "assistant", "The director has the result.")
-        self.assertEqual(detached_runs.prune_finished(path.parent), [])
-        forwarded = f"Worker {WORKER}: the phase interrupted the owning pass\n{result}"
-        message = send.Message("", "detached-runs", forwarded.splitlines()[0], forwarded, None, sent_header="")
-        append_transcript_message(director_transcript, "user", script_prompt(send.delivered_text(message, "a1b2c3d4")))
-        self.assertEqual(detached_runs.prune_finished(path.parent), [])
-        append_transcript_message(director_transcript, "assistant", "I read the result.")
+        other = self.finished_run("relayed-copy", started_at=0, delivery=delivery)
+        append_transcript_message(worker_transcript, "user", script_prompt(detached_result_input(other)))
+        append_transcript_message(worker_transcript, "assistant", "I read the copy.")
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [other.stem, path.stem])
+        open_transcript.assert_not_called()
+
+    def test_prune_uses_the_old_rule_for_a_pasted_result_without_a_receipt(self) -> None:
+        self.set_pass("active", 10)
+        transcript = self.save_pass_stage()
+        path = self.finished_run("pasted-result", started_at=0, delivery="already delivered: pasted-result")
+        other = self.finished_run("missing-result", started_at=0, delivery="already delivered: missing-result")
+        active = self.finished_run("active-result", started_at=11, delivery="already delivered: active-result")
+        for result in (path, active):
+            append_transcript_message(transcript, "user", script_prompt(detached_result_input(result)))
+            append_transcript_message(transcript, "assistant", "I read the paste.")
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [other.stem, path.stem])
+        open_transcript.assert_not_called()
+        self.assertTrue(active.is_file())
+
+    def test_prune_ignores_log_changes_after_a_relay(self) -> None:
+        backend = staff.ClaudeBackend()
+        fixture_session(self.unit.current_session, backend)
+        transcript = worker_admission.transcript_source(self.unit, backend)
+        path = self.finished_run("relayed-log", worker=self.unit.name, staff_id=self.unit.id, started_at=1,
+                                 delivery=f"sent: postmaster; verbatim; session:{self.unit.current_session}")
+        _ = self.finished_run("newer-director-run", worker=self.unit.name, staff_id=self.unit.id, started_at=2)
+        append_transcript_message(transcript, "user", script_prompt(detached_result_input(path)))
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        _ = path.with_suffix(".log").write_text("output\nDelivery diagnostic.\n", encoding="utf-8")
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
 
     def test_prune_reads_the_former_worker_session_in_the_receipt(self) -> None:
         transcript = self.save_pass_stage()
-        row = staff.local_snapshot().by_id(self.worker_id)
-        assert row is not None
         path = self.finished_run("former-session", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
         result = detached_result_input(path)
         prompt = script_prompt(result + f"\nEnd your final reply with this line alone: DONE {PASS_COMPLETION_ID}")
         append_transcript_message(transcript, "user", prompt)
         append_transcript_message(transcript, "assistant", "I read the earlier input.")
-        append_transcript_message(transcript, "user", prompt)
-        stream = worker_panes.transcript_stream(row, transcript)
-        _, cursor = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(transcript), stream))[-1]
-        receipt = detached_runs.WorkerResultReceipt(
-            path.stem, self.session, row.id, row.current_session, "w1:p1", "fixture",
-            detached_runs.ResultWithoutPass.OUTSIDE, cursor, worker_panes.worker_input_digest(prompt),
-            detached_runs.ParkedAssignmentAcceptance.UNRECORDED)
-        self.update_record(path, worker_result_receipt=receipt.to_json())
+        self.save_result_receipt(path, transcript, prompt)
         moved = self.record_worker(WORKER, THREAD_TWO)
         backend = staff.backend(moved)
         assert isinstance(backend, staff.CodexBackend)
@@ -1103,18 +1123,29 @@ class DetachedRunsTests(unittest.TestCase):
     def test_prune_skips_invalid_and_nested_transcript_lines(self) -> None:
         transcript = self.save_pass_stage()
         path = self.finished_run("damaged-transcript", started_at=0, delivery="already delivered: damaged-transcript")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
         depth = 20_000
         bad_lines = (b"[" * depth + b"]" * depth + b"\n", b'{"unfinished":\n', b'{"text":"\xff"}\n')
         _ = transcript.write_bytes(transcript.read_bytes() + b"".join(bad_lines))
         self.assertEqual(detached_runs.prune_finished(path.parent), [])
-        result = detached_result_input(path)
         with transcript.open("ab") as stream:
-            user = {"type": "user", "message": {"role": "user", "content": script_prompt(result)}}
             reply = {"type": "assistant", "message": {"role": "assistant", "content": "I read the result."}}
-            _ = stream.write((json.dumps(user) + "\n").encode())
-            _ = stream.write(b"".join(bad_lines))
             _ = stream.write((json.dumps(reply) + "\n").encode())
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_reads_one_transcript_for_two_pane_receipts(self) -> None:
+        transcript = self.save_pass_stage()
+        older = self.finished_run("older", delivery=f"sent: worker {WORKER} at w1:p1")
+        newer = self.finished_run("newer", delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(older, transcript, script_prompt(detached_result_input(older)))
+        append_transcript_message(transcript, "assistant", "I read the older result.")
+        self.save_result_receipt(newer, transcript, script_prompt(detached_result_input(newer)))
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(older.parent), [older.stem])
+        open_transcript.assert_called_once_with(transcript)
+        self.assertTrue(newer.is_file())
+        append_transcript_message(transcript, "assistant", "I read the newer result.")
+        self.assertEqual(detached_runs.prune_finished(newer.parent), [newer.stem])
 
     def test_prune_keeps_a_result_delivered_after_the_completed_pass_reply(self) -> None:
         opened = time.time()
@@ -3691,16 +3722,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("Result: STOPPED (exit 143)", self.notices[1][1])
         _ = self.record(director, "later")
         runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
-        self.assertEqual(detached_runs.prune_finished(runs), [])
-        self.assertTrue(all(path.is_file() and path.with_suffix(".log").is_file() for path in paths))
-        backend = staff.ClaudeBackend()
-        fixture_session(director.current_session, backend)
-        transcript = worker_admission.transcript_source(director, backend)
-        for _, message in self.notices:
-            append_transcript_message(transcript, "user", script_prompt(message))
-        self.assertEqual(detached_runs.prune_finished(runs), [])
-        append_transcript_message(transcript, "assistant", "I read both results.")
-        self.assertEqual(set(detached_runs.prune_finished(runs)), {path.stem for path in paths})
+        remaining = {path.stem for path in paths if path.exists()}
+        self.assertTrue(remaining)
+        self.assertEqual(set(detached_runs.prune_finished(runs)), remaining)
         self.assertTrue(all(not path.exists() and not path.with_suffix(".log").exists() for path in paths))
 
     def test_a_showrunner_starts_a_new_session_and_hears_its_result_with_a_shared_name(self) -> None:

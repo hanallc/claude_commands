@@ -45,6 +45,7 @@ from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import spec_from_file_location
+from itertools import islice
 from pathlib import Path
 from threading import Thread
 from types import CodeType, ModuleType
@@ -1199,171 +1200,75 @@ def _keeps_finished_result(record: Mapping[str, object], *, owner_gone: bool) ->
             or _confirmed_orphan_was_superseded(record))
 
 
-@dataclass(frozen=True)
-class DeliveredResultText:
-    """The result body and the sender used when delivery has no pane receipt."""
-
-    text: str
-    sender: str = "detached-runs"
-    forwarded_worker: str = ""
-
-    def matches(self, body: str) -> bool:
-        from scripts.message.review_hold import quote_sender_lines
-
-        if body.rstrip() == self.text.rstrip():
-            return True
-        # The message transport adds a sender stamp after the preview.
-        preview, _, rest = body.partition("\n")
-        stamp = re.match(r"Sender native id: (?:unavailable|(?:session|codex):[\w-]+)\n" +
-                         r"(?:Shown sender: [^\n]+\n)?(?:Sent: [^\n]+\n)?", rest)
-        if stamp is None:
-            return False
-        rest = rest[stamp.end():]
-        tag = re.match(r"Tag: [0-9a-f]{8}\n\n", rest)
-        if tag is not None:
-            delivered = rest[tag.end():]
-            first = delivered.partition("\n")[0]
-            summary = first
-            if len(first) > 60:
-                boundary = re.match(r".{1,59}(?=\s)", first)
-                summary = (boundary[0].rstrip() if boundary else first[:59]) + "…"
-            if preview != f"{self.sender}: {summary}":
-                return False
-        else:
-            delivered = preview + "\n" + rest
-        if self.forwarded_worker:
-            first, _, forwarded = delivered.partition("\n")
-            if first.startswith(f"Worker {self.forwarded_worker}: "):
-                delivered = forwarded
-        return delivered.rstrip() == quote_sender_lines(self.text).rstrip()
-
-
-def _delivered_result_source(record: RunRecord, owner: staff.StaffRow, membership: staff.StaffSnapshot,
-                             proofs: dict[Path, dict[str, WorkerResultReceipt | DeliveredResultText]]) -> None:
-    """Register the exact result for the transcript that received it."""
+def _register_pane_receipt(record: Mapping[str, object], receipt: WorkerResultReceipt,
+                           transcripts: dict[Path, list[WorkerResultReceipt]]) -> None:
     from scripts.agents import catch_up
     from scripts.lib.transcripts import transcript_source
 
-    run_id = record["run_id"]
-    delivery = record.get("delivery", "")
+    directory = record.get("session_dir")
+    if (receipt.run_id != record.get("run_id") or receipt.worker != record.get("staff_id")
+            or not isinstance(directory, str)):
+        return
+    session, _, saved_file = receipt.cursor.stream.partition(":")
+    saved = Path(saved_file)
+    if (session != receipt.session or not saved.is_absolute()
+            or not (saved.name == f"{session}.jsonl" or saved.name.endswith(f"-{session}.jsonl"))):
+        return
     try:
-        receipt = read_worker_result_receipt(record)
-        if isinstance(receipt, WorkerResultReceipt):
-            if (receipt.run_id != run_id or receipt.worker != owner.id
-                    or receipt.session_dir != Path(record["session_dir"]).resolve()):
-                return
-            session, _, saved_file = receipt.cursor.stream.partition(":")
-            saved = Path(saved_file)
-            if (session != receipt.session or not saved.is_absolute()
-                    or not (saved.name == f"{session}.jsonl" or saved.name.endswith(f"-{session}.jsonl"))):
-                return
-            source = transcript_source(saved)
-            if not source.is_file():
-                source = catch_up.find_transcript(receipt.session)
-            proofs.setdefault(source, {})[run_id] = receipt
+        if receipt.session_dir != Path(directory).resolve():
             return
-        if receipt is MissingWorkerResultReceipt.MALFORMED:
-            return
-
-        sender = "detached-runs"
-        text = ""
-        forwarded_worker = ""
-        address = re.fullmatch(r"(?:sent: postmaster; (?:verbatim|NOT VERBATIM); |queued: no live session answers to )" +
-                               r"((?:session|codex):[\w-]+)(?:, so it is kept under that name)?",
-                               delivery.removeprefix(INTERRUPTED_PASS_DELIVERY))
-        if delivery == ENDED_PASS_RESULT_QUEUED:
-            from scripts.herdr import pass_notices
-
-            pass_id = record.get("pane_dispatch_id", "")
-            if not isinstance(pass_id, str) or not pass_id:
-                return
-            notices = pass_notices.read(Path(record["session_dir"]), pass_id)
-            if notices is None or (notice := notices.notices.get(f"detached-result:{run_id}")) is None:
-                return
-            recipient = membership.by_id(notices.route.director_id)
-            if recipient is None:
-                return
-            source = catch_up.find_transcript(recipient.current_session)
-            sender, text = notices.route.worker_name, notice.text
-        elif address is not None:
-            source = catch_up.find_transcript(address[1])
-            forwarded_worker = record["worker"] if owner.kind == "worker" else ""
-        elif delivery.startswith(INTERRUPTED_PASS_DELIVERY):
-            director_path = Path(record["director_dir"] or record["session_dir"]) / unit_runs.STATE_FILE
-            director = unit_runs.run_owner(worker_lifecycle.read_json_object(director_path), membership)
-            if not isinstance(director, staff.StaffRow):
-                return
-            source = catch_up.find_transcript(director.current_session)
-            forwarded_worker = record["worker"]
-        elif owner.kind == "worker":
-            backend = membership.backends.get(owner.id, staff.BACKEND_UNAVAILABLE)
-            if isinstance(backend, staff.BackendUnavailable):
-                return
-            source = worker_admission.transcript_source(owner, backend)
-        else:
-            source = catch_up.find_transcript(owner.current_session)
-        if not text:
-            text = _worker_result_message(record, command_result(record))
-        proofs.setdefault(source, {})[run_id] = DeliveredResultText(text, sender, forwarded_worker)
-    except (catch_up.NoSavedTranscript, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        source = transcript_source(saved)
+        if not source.is_file():
+            source = catch_up.find_transcript(receipt.session)
+        transcripts.setdefault(source.resolve(), []).append(receipt)
+    except (catch_up.NoSavedTranscript, OSError, ValueError, RuntimeError):
         return
 
 
-def _prune_transcript_entries(source: Path) -> Generator[str | worker_admission.TornTranscriptRecord]:
-    """Read valid entries after incomplete or invalid lines."""
+def _prune_transcript_records(source: Path) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
+    """Read complete records with the same positions as the delivery cursor."""
     from scripts.lib.transcripts import open_transcript
 
-    changed: set[str] = set()
     with open_transcript(source) as transcript:
         for line in transcript:
+            if not line.endswith(b"\n"):
+                break
             try:
                 fields = cast(object, json.loads(line))
-                if isinstance(fields, dict):
-                    yield worker_admission.transcript_entry(cast(dict[str, object], fields), changed)
             except (ValueError, RecursionError):
                 yield worker_admission.TornTranscriptRecord()
-
-
-def _read_finished_result_ids(source: Path, delivered: dict[str, WorkerResultReceipt | DeliveredResultText]) -> set[str]:
-    """Find delivered results with a later final reply in this transcript."""
-    from scripts.herdr import worker_panes
-    from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
-
-    read: set[str] = set()
-    awaiting_reply: set[str] = set()
-    try:
-        for position, entry in enumerate(_prune_transcript_entries(source), 1):
-            if isinstance(entry, worker_admission.TornTranscriptRecord):
                 continue
-            elif entry.startswith("assistant:\n"):
-                read.update(awaiting_reply)
-                awaiting_reply.clear()
-            elif entry.startswith("user:\n"):
-                submitted = entry.removeprefix("user:\n").rstrip()
-                body = submitted
-                if body.startswith(SCRIPT_ENVELOPE_START):
-                    if not body.endswith(SCRIPT_ENVELOPE_END):
-                        continue
-                    body = body.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip("\n")
-                for marker in re.finditer(r"(?m)^Detached run: ([^\n]+)\n", body):
-                    run_id = marker[1]
-                    result = delivered.get(run_id)
-                    if isinstance(result, WorkerResultReceipt):
-                        matched = (position == result.cursor.position
-                                   and worker_panes.worker_input_digest(submitted) == result.input_digest)
-                    else:
-                        matched = isinstance(result, DeliveredResultText) and result.matches(body)
-                    if matched:
-                        awaiting_reply.add(run_id)
-                        break
+            if isinstance(fields, dict):
+                yield cast(dict[str, object], fields)
+
+
+def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRecord) -> bool:
+    return isinstance(entry, dict) and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n")
+
+
+def _read_pane_results(source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
+    """Check the saved prefixes and later replies in one transcript read."""
+    from scripts.herdr import worker_panes
+
+    at_position: dict[int, list[WorkerResultReceipt]] = {}
+    for receipt in receipts:
+        at_position.setdefault(receipt.cursor.position, []).append(receipt)
+    verified: dict[str, int] = {}
+    last_reply = 0
+    try:
+        with contextlib.closing(_prune_transcript_records(source)) as records:
+            prefix_records = islice(records, max(at_position))
+            for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
+                if verified and _is_final_reply(entry):
+                    last_reply = cursor.position
+                for receipt in at_position.get(cursor.position, ()):
+                    if cursor.prefix == receipt.cursor.prefix:
+                        verified[receipt.run_id] = cursor.position
+            if verified and any(_is_final_reply(entry) for entry in records):
+                return set(verified)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return set()
-    return read
-
-
-def _has_delivered_result(record: Mapping[str, object]) -> bool:
-    delivery = record.get("delivery")
-    return isinstance(delivery, str) and _result_delivery_accepted(delivery.removeprefix(INTERRUPTED_PASS_DELIVERY))
+    return {run_id for run_id, position in verified.items() if last_reply > position}
 
 
 def _prune_finished_locked(runs: Path) -> list[str]:
@@ -1371,7 +1276,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
 
     Keep a worker result until the saved stage and reply prove completion.
     An accepted alert settles the result for a retired worker.
-    Keep delivered results until the recipient's transcript records a later reply.
+    Keep a pane result until its saved transcript prefix matches and a later reply exists.
     Keep stop notice evidence until the caller acknowledges the notice ID.
     """
     from scripts.build_hold.override_guard import SharedStateWriteRefused
@@ -1385,15 +1290,12 @@ def _prune_finished_locked(runs: Path) -> list[str]:
     records = [(path, raw) for path in sorted(runs.glob("*.json"))
                if (raw := worker_lifecycle.read_json_object(path)).get("run_id")]
     newest: dict[str, float] = {}
-    delivered_ids: set[str] = set()
-    for path, raw in records:
+    for _, raw in records:
         owner = str(raw.get("worker", ""))
         newest[owner] = max(newest.get(owner, 0.0), _number(raw.get("started_at"), 0.0))
-        if raw.get("status") == "finished" and _has_delivered_result(raw):
-            delivered_ids.add(path.stem)
     passes: dict[staff.StaffId, dict[str, object]] = {}
     settled: dict[staff.StaffId, bool] = {}
-    proofs: dict[Path, dict[str, WorkerResultReceipt | DeliveredResultText]] = {}
+    transcripts: dict[Path, list[WorkerResultReceipt]] = {}
     candidates: list[tuple[Path, Mapping[str, object], str, bool]] = []
     for path, raw in records:
         run_id = raw.get("run_id")
@@ -1425,17 +1327,17 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                     continue
         elif (member is not None or not staff_id) and started >= newest[str(raw.get("worker", ""))]:
             continue
-        if run_id in delivered_ids and not owner_gone:
-            if member is None or membership is None or not _is_run_record(raw):
-                continue
-            _delivered_result_source(raw, member, membership, proofs)
+        if not owner_gone and "worker_result_receipt" in raw:
+            receipt = read_worker_result_receipt(raw)
+            if isinstance(receipt, WorkerResultReceipt):
+                _register_pane_receipt(raw, receipt, transcripts)
         candidates.append((path, raw, staff_id, owner_gone))
-    read_results = {run_id for source, delivered in proofs.items()
-                    for run_id in _read_finished_result_ids(source, delivered)}
+    read_results = {run_id for source, receipts in transcripts.items()
+                    for run_id in _read_pane_results(source, receipts)}
     removed: list[str] = []
     for path, raw, staff_id, owner_gone in candidates:
         run_id = path.stem
-        if run_id in delivered_ids and not owner_gone and run_id not in read_results:
+        if not owner_gone and "worker_result_receipt" in raw and run_id not in read_results:
             continue
         with record_lock(path):
             current = worker_lifecycle.read_json_object(path)
@@ -1443,11 +1345,10 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                     or current.get("staff_id", "") != staff_id or current.get("stop_notice_id")
                     or _keeps_finished_result(current, owner_gone=owner_gone)):
                 continue
-            # Delivery can change after the transcript check.
-            if (not owner_gone and _has_delivered_result(current)
-                    and (current.get("delivery") != raw.get("delivery")
-                         or current.get("delivered_at") != raw.get("delivered_at")
-                         or current.get("worker_result_receipt") != raw.get("worker_result_receipt"))):
+            # A new receipt needs its own transcript check.
+            if (not owner_gone
+                    and current.get("worker_result_receipt", MissingWorkerResultReceipt.ABSENT)
+                    != raw.get("worker_result_receipt", MissingWorkerResultReceipt.ABSENT)):
                 continue
             if _has_saved_cgroup(current) and not _command_has_ended(current, _integer(current.get("pid"))):
                 continue
