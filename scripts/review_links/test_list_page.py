@@ -15061,10 +15061,9 @@ async function until(condition,message){
                                            return_value=transport, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
-                        # A send still pending after the last try is a failure that alerts.
-                        failed = error is not None or transport == "pending"
-                        self.assertEqual(send.call_count, 3 if failed else 1)
-                        self.assertEqual(alert.call_count, int(failed))
+                        count = 3 if error is not None else 1
+                        self.assertEqual(send.call_count, count)
+                        self.assertEqual(alert.call_count, int(error is not None))
                         saved = the_list.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
                         recipient = DWIGHT.id if action in ("read", "tell") else MORTY.id
@@ -15073,7 +15072,7 @@ async function until(condition,message){
                         source = the_list.folder(MORTY.id) / f"{item.id}.md"
                         key = change_page.review_delivery_key(source, item.id, fields["request"])
                         self.assertTrue(all(attempt.kwargs["key"] == key for attempt in send.call_args_list))
-                        expected = "sent" if not failed else "alerted" if alert_ok else "pending"
+                        expected = "sent" if error is None else "alerted" if alert_ok else "pending"
                         self.assertEqual(notice.state, expected)
                         self.assertNotIn("Nate's words:", notice.words)
                         if action == "park":

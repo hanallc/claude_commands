@@ -1668,17 +1668,17 @@ class ChangePageTests(unittest.TestCase):
                 result = subprocess.CompletedProcess([], code, output, "")
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(subprocess, "run", return_value=result) as run):
-                    failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture")
-                    self.assertEqual(failures, [change_page.DeliveryFailure(
-                        runner.id, "The sender has not confirmed delivery.")])
-                    self.assertEqual(run.call_count, 3)
+                    pending: set[staff.StaffId] = set()
+                    self.assertEqual(change_page.send_with_retries(
+                        "fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture", pending_recipients=pending), [])
+                    self.assertEqual(pending, {runner.id})
                     run.reset_mock()
                     attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
                     delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt,
                                                           (runner.id,))
                     change_page.deliver(delivery, status)
-                    # Three tries, then the kept alert to the only showrunner.
-                    self.assertEqual(run.call_count, 4)
+                    # One pending send, then the kept alert to the only showrunner.
+                    self.assertEqual(run.call_count, 2)
                 self.assert_record_cleared()
                 self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
 
@@ -1692,8 +1692,8 @@ class ChangePageTests(unittest.TestCase):
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
-                                                             key="review:fixture")
-                self.assertEqual(failures, [change_page.DeliveryFailure(
+                                                             key="review:fixture", confirm=True)
+                self.assertEqual(failures, [change_page.UnconfirmedDelivery(
                     runner.id, "The sender has not confirmed delivery.")])
                 self.assertEqual(transport.call_count, 2)
                 self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
@@ -1714,8 +1714,9 @@ class ChangePageTests(unittest.TestCase):
         for outcome in (busy, send_result.UnconfirmedSendOutcome()):
             with (self.subTest(outcome=outcome), patch.object(change_page, "send_message", new=SEND_MESSAGE),
                   patch.object(unrouted_alert, "message_outcome", return_value=(outcome, ""))):
-                failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
-                self.assertEqual(failures, [change_page.DeliveryFailure(
+                failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0,
+                                                         key="review:fixture", confirm=True)
+                self.assertEqual(failures, [change_page.UnconfirmedDelivery(
                     runner.id, "The sender has not confirmed delivery.")])
                 with patch.object(change_page, "send_to_staff", return_value=None) as alert:
                     self.assertTrue(change_page.alert_delivery_failures(

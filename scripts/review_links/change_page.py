@@ -2938,8 +2938,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pending_recipients: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
                       confirm: bool = False) -> list[DeliveryFailure]:
-    """Retry sends without confirmed delivery. One still unconfirmed after the last try is a failure that alerts,
-    unless the caller keeps its pending recipients."""
+    """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
     remaining = recipients
     failures: list[DeliveryFailure] = []
     for attempt in range(tries):
@@ -2954,8 +2953,6 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                         failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
                     elif pending_recipients is not None:
                         pending_recipients.add(target)
-                    else:
-                        failures.append(DeliveryFailure(target, "The sender has not confirmed delivery."))
                 if result == "skipped" and skipped is not None:
                     skipped.add(target)
             except Exception as error:
@@ -3377,9 +3374,12 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
 
         studio_ask = studio and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question"
         message = current_question_text if studio_ask else outbound.text
+        pending: set[staff.StaffId] = set()
         failures = (send_with_retries(SENDER, delivery.recipients, message, tries, pause,
-                                       key=key, confirm=confirm) if delivery.recipients
+                                       key=key, confirm=confirm, pending_recipients=pending) if delivery.recipients
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
+        # A Change verdict send still unconfirmed after its tries is a failure that alerts.
+        failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
     if studio and failures:
         return defer_studio_review(status, delivery, intent, failures, tries)
