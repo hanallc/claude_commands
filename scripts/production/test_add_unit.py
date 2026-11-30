@@ -819,7 +819,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                     self.assertEqual({path: path.read_bytes() for path in self.plan.parent.iterdir()
                                       if path.is_file()}, plans)
                     self.assertFalse((self.unit_tree("alpha")).exists())
-                    self.assertEqual(self.git("branch", "--list", "alpha-worktree"), "")
+                    self.assertEqual(self.git("branch", "--list", "alpha", "alpha-worktree"), "")
                     self.assertFalse((Path(self.env["HOME"]) / ".local/state/unit-launch").exists())
                     self.assertFalse(self.log.exists())
                     self.assertFalse(self.config.exists())
@@ -1559,7 +1559,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(self.doc.read_bytes(), document_before)
         self.assert_staff_folder("mul_add", self.unit_tree("mul_add"))
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD",
-                                  cwd=self.unit_tree("mul_add")), "mul_add-worktree")
+                                  cwd=self.unit_tree("mul_add")), "mul_add")
 
 
 if __name__ == "__main__":
