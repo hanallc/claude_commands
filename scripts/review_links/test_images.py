@@ -822,8 +822,9 @@ class ImagesTests(ImagesFixture):
   const query=new URL(path,location.href).searchParams;
   if(++reads===1){staleRead.resolve();return new Response(STALE_PAGE);}
   releaseRead.resolve();
-  if(!query.getAll('after-approval').includes(request))
-   failures.push('The snapshot does not ask about the timed-out approval.');
+  const generation=document.querySelector('[data-page-status]').dataset.snapshotGeneration;
+  if(!query.getAll('after-approval').includes(request+'@'+generation))
+   failures.push('The snapshot does not ask about the timed-out approval and its server.');
   return new Response(RELEASED_PAGE.replace('APPROVAL_ID',request));
  };
  try{
@@ -2722,6 +2723,7 @@ class ImagePairTests(ImagesFixture):
 class ImagesServerTests(ImagesFixture):
     port: int = 0
     holds: send_hold.Holds | None = None
+    review_server: serve.ReviewLinksServer | None = None
 
     @override
     def setUp(self) -> None:
@@ -2731,6 +2733,7 @@ class ImagesServerTests(ImagesFixture):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         self.port = server.server_port
         self.holds = server.send_holds
+        self.review_server = server
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
@@ -2798,6 +2801,21 @@ class ImagesServerTests(ImagesFixture):
         direct = self.http('GET', images.PAGE_PATH + '?after-approval=' + direct_id)[2]
         self.assertIn(image, direct)
         self.assertIn(f'data-handled-approvals="{direct_id}"'.encode(), direct)
+
+    def test_images_snapshot_releases_an_approval_sent_to_a_server_that_restarted(self) -> None:
+        server = self.review_server
+        assert server is not None
+        identity = self.register()['id']
+        image = f'data-image="{identity}"'.encode()
+        earlier = 'e' * 24
+        current = page_frame.snapshot_generation()
+        lost, in_flight, unknown = (send_hold.new_hold_id() for _ in range(3))
+        server.start_image_request(in_flight)
+        query = urlencode([('after-approval', f'{lost}@{earlier}'), ('after-approval', f'{in_flight}@{earlier}'),
+                           ('after-approval', f'{unknown}@{current}')])
+        page = self.http('GET', images.PAGE_PATH + '?' + query)[2]
+        self.assertIn(image, page)
+        self.assertIn(f'data-handled-approvals="{lost}"'.encode(), page)
 
     def test_images_snapshot_restores_the_card_after_undo_or_send_failure(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
