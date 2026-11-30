@@ -665,9 +665,16 @@ def retry_guest_connect[Output: (bytes, str)](
     raise GuestConnectionFailed(f'{diagnostic} after {attempts} connect {suffix}')
 
 
-def run_guest_ssh(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+# A runner takes one guest SSH command, its time limit and its environment.
+type GuestSshRunner = Callable[[Sequence[str], float, Mapping[str, str]], subprocess.CompletedProcess[str]]
+
+
+def run_guest_ssh(command: tuple[str, ...], timeout: float, *,
+                  runner: GuestSshRunner | None = None) -> subprocess.CompletedProcess[str]:
     environment = guest_ssh_environment()
     environment['LC_ALL'] = 'C'
+    if runner is not None:
+        return runner(command, timeout, environment)
     return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
                           timeout=timeout, check=False, env=environment)
 
@@ -705,7 +712,8 @@ def guest_probe() -> Generator[None]:
             offload.record_reachable(TARGET, probe_started_ns=started_ns)
 
 
-def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf) -> GuestMain | EmptyGuestMain:
+def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
+                    runner: GuestSshRunner | None = None) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
@@ -717,7 +725,8 @@ fi'''
     command = settings.command(shell)
     deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
     with guest_probe():
-        reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
+        reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining),
+                                                                   runner=runner),
                                     deadline, attempt_limit=settings.connect_attempt_limit)
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
