@@ -182,6 +182,34 @@ class PrivateGroupFixture(unittest.TestCase):
 
 
 class ProcessGroupTests(PrivateGroupFixture):
+    def test_stop_process_group_sends_no_signal_after_reaping(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(process_group.stop_process_group, child)
+        self.assertEqual(child.wait(timeout=10), 0)
+        with patch.object(process_group, "send_process_group") as send:
+            process_group.stop_process_group(child)
+        send.assert_not_called()
+        assert child.stdout is not None
+        self.assertTrue(child.stdout.closed)
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "the test checks the wait status without reaping")
+    def test_stop_process_group_sends_both_signals_before_reaping(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        self.addCleanup(process_group.stop_process_group, child)
+        process_group.wait_for_group_leader_exit(child, timeout=10)
+        sent: list[int] = []
+
+        def record(pid: int, signum: int) -> None:
+            self.assertEqual(pid, child.pid)
+            self.assertIsNone(child.returncode)
+            self.assertIsNotNone(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG))
+            sent.append(signum)
+
+        with patch.object(process_group, "send_process_group", record):
+            process_group.stop_process_group(child)
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(child.returncode, 0)
+
     def test_invalid_ids_raise_without_sending_a_signal(self) -> None:
         invalid: tuple[object, ...] = (MagicMock(), True, False, 0, 1, -2, os.getpgrp())
         with patch.object(os, "killpg") as send:
