@@ -6064,6 +6064,33 @@ done
                  and _placement_history_applies(saved, request))
             for saved in self.assignments.values())
 
+    def _forget_waiting_placement(self, request: wire.PlacementRequest) -> None:
+        self._end_placement_rank(request)
+        del self.placement_requests[request.episode]
+        _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.prerequisites.pop(request.episode, None)
+        _ = self.placement_eligibility.pop(request.episode, None)
+        self._remove_waiter(self.waiters.get(request.episode), claim_disposition=WaiterClaimDisposition.RETURN)
+
+    def _retire_previous_verify_wait(self, request: wire.PlacementRequest) -> None:
+        """End the earlier wait when the same Verify coordinator asks for its next step."""
+        verify = request.identity.verify
+        if not isinstance(verify, records.VerifyCall) or not isinstance(request.purpose, placement.NormalStep):
+            return
+        place = self.places.get(_place_key(request.owner, request.since))
+        if place is None or (previous := self.placement_requests.get(place.episode)) is None:
+            return
+        # A copied Verify step can omit its run identity.
+        matches_run = (previous.run == request.run or isinstance(previous.run, wire.NoRun)
+                       or isinstance(request.run, wire.NoRun))
+        earlier = previous.identity.verify
+        if (previous.owner == request.owner and matches_run
+                and isinstance(previous.purpose, placement.NormalStep)
+                and isinstance(earlier, records.VerifyCall) and (earlier.verb, earlier.call) == (verify.verb, verify.call)
+                and self._placement_waiting(previous)):
+            # A failed placement client can leave a wait after its step ends.
+            self._forget_waiting_placement(previous)
+
     def _placement_admission(self, request: wire.PlacementRequest) -> wire.AdmitRequest | wire.LaunchRequest:
         identity = request.identity
         owner = wire.Owner(request.owner.pid, request.owner.start_time)
@@ -7698,11 +7725,7 @@ done
                     else:
                         self._close_placement(saved, "cancelled", placement.DoNotRetry(request.reason), persist_change=False)
                 elif saved is None:
-                    self._end_placement_rank(submitted)
-                    _ = self.placement_requests.pop(request.episode, None)
-                    _ = self.placement_request_digests.pop(request.episode, None)
-                    self._remove_waiter(self.waiters.get(request.episode),
-                                        claim_disposition=WaiterClaimDisposition.RETURN)
+                    self._forget_waiting_placement(submitted)
                 elif _holds_scaler_slot(saved) and not self._cancel_aws_claim(saved, request.reason):
                     self._schedule_pass()
                     self.persist()
@@ -7756,6 +7779,8 @@ done
                 except (OSError, ValueError) as error:
                     return [wire.Refused(f"cannot resolve the Cargo folder: {error}")]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            if previous is None:
+                self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
             if self._needs_mac_linux_state(request):
                 setup = self._prepare_mac_linux_state()
