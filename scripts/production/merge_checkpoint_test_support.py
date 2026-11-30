@@ -82,7 +82,7 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
         if isinstance(request.promotion, production_doc.PromoteTo):
             production = request.production
             policy = ("cargo-liner" if production.name == CARGO_LINER_PRODUCTION
-                      and isinstance(production.merge_checkout, Path) else "standard")
+                      and isinstance(production.enrolled_main, Path) else "standard")
             _ = save_promotion_verdict(Path(environment["SHOWRUNNER_STATE_DIR"]), production.doc, tip, policy)
         return promote_request(request, tip, local_only=local_only)
 

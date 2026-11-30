@@ -8,6 +8,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import tomllib
 import urllib.request
 from collections.abc import Callable
@@ -24,6 +25,8 @@ from scripts.copies import copies
 from scripts.lib import cargo_output, conf, scratch
 from scripts.notify import review
 from scripts.notify.push_texts import RenderedPush
+from scripts.production import session_staff
+from scripts.production.production_doc import Refusal
 
 CHANNEL_URL = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
 HANA = Path.home() / "rust/hana"
@@ -99,8 +102,13 @@ def fetch_channel_file() -> bytes:
 
 
 def pinned_version() -> str | None:
+    try:
+        hana = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
+    except Refusal as error:
+        print(f"rust release: {error}", file=sys.stderr)
+        return None
     result = subprocess.run(
-        ["git", "-C", str(HANA), "show", "origin/init/catalyst:rust-toolchain.toml"],
+        ["git", "-C", str(hana.folder), "show", f"refs/remotes/origin/{hana.branch}:rust-toolchain.toml"],
         capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
     )
     if result.returncode != 0:
@@ -352,14 +360,17 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
                                       "--component", "clippy", "--component", "rustc-dev"], None, env, 1800)
         if toolchain.returncode:
             return failed(first_error(toolchain))
-        revision = run("revision", ["git", "-C", str(HANA), "rev-parse", "origin/init/catalyst"], None, env, 30)
+        step = "revision"
+        hana = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
+        revision = run("revision", ["git", "-C", str(hana.folder), "rev-parse",
+                                    f"refs/remotes/origin/{hana.branch}"], None, env, 30)
         if revision.returncode:
             return failed(first_error(revision))
         step = "checkout"
         if held():
             raise TrialDeferred("build hold active")
         # The raw Cargo commands are OtherCommand and have no first queue step.
-        with copies.standing("toolchain-trial", HANA, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
+        with copies.standing("toolchain-trial", hana.repository, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
             _ = scratch.save_cargo_outputs(checkout)
             clippy_env = env | {
                 "CARGO_INCREMENTAL": "0", "CARGO_TARGET_DIR": str(checkout / "target"),
@@ -381,7 +392,7 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
                     "mend_builds": mend.returncode == 0, "target_gib": target_gib, "mend_target_gib": mend_target_gib}
     except TrialDeferred as error:
         return {"status": "waiting", "version": version, "reason": str(error)}
-    except (copies.CopyError, OSError, subprocess.SubprocessError) as error:
+    except (copies.CopyError, OSError, Refusal, subprocess.SubprocessError) as error:
         return failed(str(error).splitlines()[0])
 
 

@@ -159,7 +159,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
     def make_document(self, doc: Path, branch: str, log: str) -> Path:
         checkout = self.root / branch
         _ = self.git("worktree", "add", "-qb", branch, str(checkout))
-        enrolled_document(doc, self.main, checkout, branch, log=log)
+        enrolled_document(doc, checkout, log=log)
         with (self.main / ".git/info/exclude").open("a") as stream:
             _ = stream.write(f"\n/{doc.name}\n/{log}\n")
         return checkout
