@@ -717,6 +717,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(1)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
 
+    def test_availability_gives_no_answer_while_a_cost_file_changes_during_the_check(self) -> None:
+        directory = self.state
+        region = 'us-east-2'
+        regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
+        cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
+        cloud_gate.save(directory / 'spot-prices.json', {'regions': [
+            {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
+        with self.book.transaction() as state:
+            state.observations.clear()
+        check = ledger.GateSpendingReader.gate_booking_refusal
+        writes: list[float] = []
+
+        def write_during_check(reader: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
+                               settings_path: Path, request: ledger.GateReservation) -> str:
+            # Another process appends a launch row while this check runs.
+            row: dict[str, object] = {'time': self.now, 'result': 'launched', 'attempt': f'other-{len(writes)}'}
+            cloud_gate.append_launch(directory, row, gate_job=GATE_JOB_NOT_RECORDED)
+            writes.append(self.now)
+            return check(reader, snapshot, settings_path, request)
+
+        with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
+              mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
+              mock.patch.object(time, 'time', side_effect=lambda: self.now),
+              mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('Availability uses local files'))):
+            self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+            with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
+                for _ in range(3):
+                    self.assertEqual(cloud_gate.availability(),
+                                     placement.EvidenceNeeded('Cost files changed during the spending check'))
+            self.assertEqual(len(writes), 3)
+            self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+            numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
+            self.assertIn('daily_limit', self.unavailable_reason())
+
     def test_availability_applies_the_mode_time_limit_before_zone_cooldowns(self) -> None:
         directory = self.state
         region = 'us-east-2'

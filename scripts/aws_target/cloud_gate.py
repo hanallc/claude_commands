@@ -186,8 +186,11 @@ class _AvailabilitySpending(local):
 _availability_spending = _AvailabilitySpending()
 
 
-def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable:
-    """Check local deployment, capacity and spending evidence without reserving resources."""
+def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable | placement.EvidenceNeeded:
+    """Check local deployment, capacity and spending evidence without reserving resources.
+
+    A cost file that changes during the spending check gives no answer, so the next reading reads the files again.
+    """
     try:
         values = settings()
         switch = aws_switch(values)
@@ -230,9 +233,13 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
         try:
             reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
+        except ledger.SpendingInputsChanged:
+            raise
         except (OSError, ValueError, ArithmeticError) as error:
             return Unavailable(str(error) or 'The gate booking cost is unavailable')
         return Unavailable(reason) if reason else Available()
+    except ledger.SpendingInputsChanged as error:
+        return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
         return Unavailable('The local AWS gate evidence is unavailable')
 
