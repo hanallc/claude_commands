@@ -93,7 +93,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import origin_deletion, scratch, time_limit
+from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
@@ -1475,13 +1475,6 @@ def retirement_find_unit(production_name: str, given: str, *,
 def retirement_last_session(unit: RetiringUnit) -> str:
     return unit.staff_member.current_session
 
-class BranchTips(NamedTuple):
-    """Commit IDs for a branch. An empty ID means the ref is absent."""
-
-    local: str
-    origin: str
-
-
 class RetirementOrigin(NamedTuple):
     identity: str
     push_url: str
@@ -1493,7 +1486,7 @@ class RetirementOriginMismatch(ValueError):
 
 class RetirementCheck(NamedTuple):
     refusals: list[str]
-    branch: BranchTips
+    branch: merged_branch.BranchTips
     detached_commit: str
     kept_work: str = ""
 
@@ -1535,16 +1528,10 @@ def retirement_race(row: staff.StaffRow, reason: str, retained: str = "Retiremen
     return RetirementRace(f"{reason}. {retained}. Run agents retire {row.id} again.")
 
 
-def retirement_local_tip(unit: RetiringUnit, branch_ref: str, *, settings: conf.ConfigRead) -> str:
-    observed = retirement_git(unit, "show-ref", "--verify", "--quiet", branch_ref, settings=settings)
-    if observed.returncode == 0:
-        resolved = retirement_git(unit, "rev-parse", "--verify", branch_ref, settings=settings)
-        if resolved.returncode:
-            raise OSError(retirement_failure(resolved))
-        return resolved.stdout.strip()
-    if observed.returncode != 1:
-        raise OSError(retirement_failure(observed))
-    return ""
+def retirement_local_tip(unit: RetiringUnit, branch_ref: str, *,
+                         settings: conf.ConfigRead) -> merged_branch.PresentTip | merged_branch.AbsentTip:
+    tip = merged_branch.local_tip(partial(retirement_git, unit, settings=settings), branch_ref)
+    return merged_branch.PresentTip(tip) if tip else merged_branch.AbsentTip()
 
 
 def retirement_origin_location(checkout: Path, url: str) -> str:
@@ -1598,56 +1585,22 @@ def retirement_origin(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retir
     return RetirementOrigin(identity, push_url)
 
 
-def retirement_origin_tip(unit: RetiringUnit, branch_ref: str,
-                          *, settings: conf.ConfigRead) -> str:
-    result = retirement_git(unit, "ls-remote", "--exit-code", "--heads", "--", "origin", branch_ref,
-                            settings=settings)
-    if result.returncode not in (0, 2):
-        raise OSError(retirement_failure(result))
-    return result.stdout.split()[0] if result.returncode == 0 else ""
+def retirement_origin_tip(unit: RetiringUnit, branch_ref: str, *,
+                          settings: conf.ConfigRead) -> merged_branch.PresentTip | merged_branch.AbsentTip:
+    tip = merged_branch.origin_tip(partial(retirement_git, unit, settings=settings), branch_ref)
+    return merged_branch.PresentTip(tip) if tip else merged_branch.AbsentTip()
 
 
 def retirement_branch_tips(unit: RetiringUnit, branch: str,
-                           *, settings: conf.ConfigRead) -> BranchTips:
+                           *, settings: conf.ConfigRead) -> merged_branch.BranchTips:
     branch_ref = f"refs/heads/{branch}"
     origin_tip = retirement_origin_tip(unit, branch_ref, settings=settings)
-    if origin_tip:
+    if isinstance(origin_tip, merged_branch.PresentTip):
         fetched = retirement_git(unit, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "-q", "--",
                                  "origin", branch_ref, settings=settings)
         if fetched.returncode:
             raise OSError(retirement_failure(fetched))
-    return BranchTips(retirement_local_tip(unit, branch_ref, settings=settings), origin_tip)
-
-
-@dataclass(frozen=True)
-class RetirementBranchTips:
-    commits: dict[str, str]
-    unreadable: dict[str, str]
-
-
-def retired_local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
-    local = run("show-ref", "--exists", ref)
-    if local.returncode == 2:
-        return ""
-    if local.returncode:
-        raise OSError(retirement_failure(local))
-    commit = run("rev-parse", "--verify", f"{ref}^{{commit}}")
-    if commit.returncode:
-        raise OSError(retirement_failure(commit))
-    return commit.stdout.strip()
-
-
-def retired_origin_tip(run: git_merge_tree.GitRunner, ref: str) -> str | staff.OriginBranchAbsent:
-    origin = run("ls-remote", "--exit-code", "--heads", "origin", ref)
-    if origin.returncode not in (0, 2):
-        raise OSError(retirement_failure(origin))
-    advertised = [line.partition("\t")[0] for line in origin.stdout.splitlines()
-                  if line.partition("\t")[2] == ref]
-    if not advertised:
-        return staff.OriginBranchAbsent()
-    if len(advertised) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", advertised[0]):
-        raise ValueError(f"origin advertised an invalid commit for {ref}")
-    return advertised[0]
+    return merged_branch.BranchTips(retirement_local_tip(unit, branch_ref, settings=settings), origin_tip)
 
 
 def retired_origin_tip_at(checkout: Path, branch: str) -> str | staff.OriginBranchAbsent:
@@ -1661,7 +1614,7 @@ def retired_origin_tip_at(checkout: Path, branch: str) -> str | staff.OriginBran
                               env=environment, capture_output=True, text=True,
                               check=False, timeout=retirement_command_seconds(settings))
 
-    return retired_origin_tip(run, f"refs/heads/{branch}")
+    return merged_branch.origin_tip(run, f"refs/heads/{branch}") or staff.OriginBranchAbsent()
 
 
 def retired_remote_read(machine: str, arguments: list[str]) -> str:
@@ -1769,61 +1722,24 @@ def require_retired_record_unchanged(identity: staff.StaffId, branch: staff.Park
         raise staff.StaffRefused(f"origin branch {branch.value} changed before record removal. Run agents retire {identity} again.")
 
 
-def require_retired_commit(run: git_merge_tree.GitRunner, tip: str) -> None:
-    commit = run("cat-file", "-t", tip)
-    if commit.returncode:
-        fetched = run("fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
-                      "--no-recurse-submodules", "--no-auto-maintenance", "--refmap=", "-q", "origin", tip)
-        # Git can store the object before a corrupt local ref makes fetch fail.
-        commit = run("cat-file", "-t", tip)
-        if commit.returncode and fetched.returncode:
-            raise OSError(retirement_failure(fetched))
-    if commit.returncode or commit.stdout.strip() != "commit":
-        raise OSError(f"{tip} is not a readable commit")
-
-
-def retired_branch_tips(run: git_merge_tree.GitRunner, branch: str) -> RetirementBranchTips:
-    """Read exact local and origin tips without updating Git refs."""
-    ref = f"refs/heads/{branch}"
-    if run("check-ref-format", ref).returncode:
-        raise ValueError(f"invalid branch name {branch!r}")
-    commits: dict[str, str] = {}
-    unreadable: dict[str, str] = {}
-    try:
-        if local := retired_local_tip(run, ref):
-            commits["local"] = local
-    except (OSError, subprocess.SubprocessError) as error:
-        unreadable["local"] = str(error)
-    try:
-        tip = retired_origin_tip(run, ref)
-        if isinstance(tip, str):
-            require_retired_commit(run, tip)
-            commits["origin"] = tip
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        unreadable["origin"] = str(error)
-    return RetirementBranchTips(commits, unreadable)
-
-
 def retired_tip_is_merged(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
-    ancestor = run("merge-base", "--is-ancestor", tip, target)
-    if ancestor.returncode not in (0, 1):
-        raise OSError(retirement_failure(ancestor))
-    return ancestor.returncode == 0 or git_merge_tree.leaves_target_unchanged(run, tip, target)
+    return merged_branch.is_ancestor(run, tip, target) or git_merge_tree.leaves_target_unchanged(run, tip, target)
 
 
-def retired_branch_refusals(unit: RetiringUnit, tips: RetirementBranchTips, targets: RetirementBranchTips,
+def retired_branch_refusals(unit: RetiringUnit, tips: merged_branch.BranchTips, targets: merged_branch.BranchTips,
                            *, settings: conf.ConfigRead) -> list[str]:
     run = partial(retirement_git, unit, settings=settings)
     unreadable = [f"cannot read {source} branch {unit.branch}: {reason}"
-                  for source, reason in tips.unreadable.items()]
-    if tips.commits:
+                  for source, reason in tips.failures()]
+    if commits := tips.commits():
         target = unit.production.merge_branch
-        if not targets.commits:
-            reasons = ", ".join(f"{source}: {reason}" for source, reason in targets.unreadable.items())
+        target_commits = tuple(dict.fromkeys(tip for _, tip in targets.commits()))
+        if not target_commits:
+            reasons = ", ".join(f"{source}: {reason}" for source, reason in targets.failures())
             return [*unreadable, f"cannot check branch {unit.branch} against {target}: {reasons or 'merge branch is absent'}"]
-        for source, tip in tips.commits.items():
+        for source, tip in commits:
             errors: list[str] = []
-            for target_tip in dict.fromkeys(targets.commits.values()):
+            for target_tip in target_commits:
                 try:
                     if retired_tip_is_merged(run, tip, target_tip):
                         break
@@ -1841,44 +1757,7 @@ def retired_branch_refusals(unit: RetiringUnit, tips: RetirementBranchTips, targ
 
 
 def retirement_rebase(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Path | None:
-    """Find a checkout that is rebasing the unit branch."""
-    listed = retirement_git(unit, "worktree", "list", "--porcelain", "-z", settings=settings)
-    if listed.returncode:
-        raise OSError(f"cannot list Git worktrees: {retirement_failure(listed)}")
-    checkouts: list[Path | None] = []
-    for section in listed.stdout.split("\0\0"):
-        entry, *fields = section.split("\0")
-        if entry.startswith("worktree "):
-            checkouts.append(None if "bare" in fields else Path(entry.removeprefix("worktree ")))
-    if not checkouts:
-        return None
-    primary, *linked = checkouts
-    resolved = retirement_git(unit, "rev-parse", "--path-format=absolute", "--git-common-dir", settings=settings)
-    if resolved.returncode:
-        raise OSError(f"cannot read the common Git folder: {retirement_failure(resolved)}")
-    common = Path(resolved.stdout.removesuffix("\n"))
-    try:
-        entries = tuple((common / "worktrees").iterdir())
-    except FileNotFoundError:
-        entries = ()
-    expected = f"refs/heads/{unit.branch}"
-    for git_dir in (common, *entries):
-        if git_dir == common and primary is None:
-            continue
-        for operation in ("rebase-merge", "rebase-apply"):
-            try:
-                branch = (git_dir / operation / "head-name").read_text(encoding="utf-8").removesuffix("\n")
-            except FileNotFoundError:
-                continue
-            if branch != expected:
-                continue
-            if git_dir == common:
-                return primary
-            pointer = (git_dir / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").removesuffix("\n")
-            checkout = Path(os.path.abspath(git_dir / pointer)).parent
-            if checkout in linked:
-                return checkout
-    return None
+    return merged_branch.rebase_worktree(partial(retirement_git, unit, settings=settings), unit.branch)
 
 
 def retirement_dirty_paths(worktree: Path, *, settings: conf.ConfigRead,
@@ -1895,7 +1774,7 @@ def retirement_dirty_paths(worktree: Path, *, settings: conf.ConfigRead,
 def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> RetirementCheck:
     """Keep uncommitted work and branch content missing from the merge branch."""
     present = unit.worktree.is_dir()
-    tips = BranchTips("", "")
+    tips = merged_branch.BranchTips()
     detached_commit = ""
     if unit.branch and (rebasing := retirement_rebase(unit, settings=settings)) is not None:
         return RetirementCheck([f"branch {unit.branch} is rebasing in {rebasing}"], tips, detached_commit)
@@ -1917,13 +1796,15 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
                 kept_work = reason
     if unit.branch:
         tips = retirement_branch_tips(unit, unit.branch, settings=settings)
-        if present and not tips.local:
+        if present and isinstance(tips.local, merged_branch.AbsentTip):
             raise retirement_race(unit.staff_member, "The local branch was missing before the merge check",
                                   retirement_checkout_retained(unit.worktree))
-    refs = [tip for tip in (*tips, detached_commit) if tip]
+    refs = [tip for _, tip in tips.commits()]
+    if detached_commit:
+        refs.append(detached_commit)
     merge_branch = unit.production.merge_branch
     merge_tips = retirement_branch_tips(unit, merge_branch, settings=settings)
-    merge_refs = [tip for tip in merge_tips if tip]
+    merge_refs = [tip for _, tip in merge_tips.commits()]
     if not merge_refs:
         raise OSError(f"merge branch {merge_branch} is absent from origin and this clone")
     merge_target = merge_refs[-1]
@@ -1933,7 +1814,8 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
         if commits.returncode:
             raise OSError(retirement_failure(commits))
         merge_ref = f"refs/heads/{merge_branch}"
-        if merge_tips.local and retirement_local_tip(unit, merge_ref, settings=settings) != merge_tips.local:
+        if (isinstance(merge_tips.local, merged_branch.PresentTip)
+                and retirement_local_tip(unit, merge_ref, settings=settings) != merge_tips.local):
             raise retirement_race(unit.staff_member, "The production changed before retirement",
                                   retirement_checkout_retained(unit.worktree))
         if commits.stdout.strip() and not git_merge_tree.leaves_target_unchanged(
@@ -2043,16 +1925,16 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
         raise RetirementKeptWork(str(error)) from error
     if current_origin != origin:
         raise RetirementKeptWork(f"Origin mismatch between {origin.push_url!r} and {current_origin.push_url!r}")
-    if checked.branch.local:
-        result = retirement_git(unit, "update-ref", "-d", ref, checked.branch.local, settings=settings)
+    if isinstance(local_tip := checked.branch.local, merged_branch.PresentTip):
+        result = retirement_git(unit, "update-ref", "-d", ref, local_tip.commit, settings=settings)
         if result.returncode:
-            if retirement_local_tip(unit, ref, settings=settings) != checked.branch.local:
+            if retirement_local_tip(unit, ref, settings=settings) != local_tip:
                 raise retirement_branch_race(unit, "local")
             return [retirement_failure(result)]
-    if checked.branch.origin:
+    if isinstance(origin_tip := checked.branch.origin, merged_branch.PresentTip):
         limit = min(settings.number("retire_command_timeout_seconds"),
                     worker_lifecycle.effective_deadline() - time.monotonic())
-        result = origin_deletion.delete(unit.production.checkout, "origin", ref, checked.branch.origin,
+        result = origin_deletion.delete(unit.production.checkout, "origin", ref, origin_tip.commit,
                                         timeout=limit)
         if isinstance(result, origin_deletion.Kept):
             if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
@@ -2064,7 +1946,7 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
                 if reason != result.reason and rejected.intersection(stdout.splitlines()):
                     checkout = ("This attempt removed the checkout" if checkout_removed
                                 else "The checkout was already absent")
-                    local = ("This attempt removed the local ref" if checked.branch.local
+                    local = ("This attempt removed the local ref" if isinstance(local_tip, merged_branch.PresentTip)
                              else "The local ref was already absent")
                     raise retirement_race(unit.staff_member, "The origin branch changed after the merge check",
                                           f"{checkout}. {local}. Git rejected the origin lease")
@@ -2083,7 +1965,7 @@ def retirement_branch_race(unit: RetiringUnit, side: Literal["local", "origin"])
                            retirement_checkout_retained(unit.worktree))
 
 
-def require_retirement_branch_tips(unit: RetiringUnit, tips: BranchTips, *, settings: conf.ConfigRead) -> None:
+def require_retirement_branch_tips(unit: RetiringUnit, tips: merged_branch.BranchTips, *, settings: conf.ConfigRead) -> None:
     ref = f"refs/heads/{unit.branch}"
     if retirement_local_tip(unit, ref, settings=settings) != tips.local:
         raise retirement_branch_race(unit, "local")
@@ -2887,7 +2769,7 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
     ref = f"refs/heads/{branch}"
     if run("check-ref-format", ref).returncode:
         raise ValueError(f"invalid branch name {branch!r}")
-    tip = retired_local_tip(run, ref)
+    tip = merged_branch.local_tip(run, ref)
     if not tip:
         return
     errors: list[str] = []
@@ -2895,7 +2777,7 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
         try:
             if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target):
                 raise ValueError("invalid merge commit")
-            require_retired_commit(run, target)
+            merged_branch.require_commit(run, target)
             if retired_tip_is_merged(run, tip, target):
                 return
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -3732,20 +3614,21 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
             return RetirementResult.REFUSED
 
     run = partial(retirement_git, unit, settings=settings)
-    tips = retired_branch_tips(run, unit.branch)
-    targets = (retired_branch_tips(run, unit.production.merge_branch)
-               if tips.commits or not local else RetirementBranchTips({}, {}))
+    tips = merged_branch.read_tips(run, unit.branch)
+    targets = (merged_branch.read_tips(run, unit.production.merge_branch)
+               if tips.commits() or not local else merged_branch.BranchTips())
     peer_status = 0
     if not local:
         peer_status = unit_remote_command("retired-check", row, record,
-            merge_tips=tuple(dict.fromkeys(targets.commits.values())))["code"]
+            merge_tips=tuple(dict.fromkeys(tip for _, tip in targets.commits())))["code"]
     refused = retired_branch_refusals(unit, tips, targets, settings=settings)
     if refused:
         print("\n".join(f"refused: {reason}" for reason in refused))
     if peer_status or refused:
         return RetirementResult.REFUSED
     origin = staff.RetiredUnitOrigin(local_machine(), unit.production.checkout,
-                                    tips.commits.get("origin", staff.OriginBranchAbsent()))
+                                    tips.origin.commit if isinstance(tips.origin, merged_branch.PresentTip)
+                                    else staff.OriginBranchAbsent())
     removal = staff.remove_retired_unit(row, origin)
     if isinstance(removal, staff.RetiredUnitRemovalRefused):
         match removal.reason:

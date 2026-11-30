@@ -39,8 +39,8 @@ from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import (
-    atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, git_files, origin_deletion, process_group, process_start,
-    scratch, unit_runs,
+    atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, git_files,
+    merged_branch, origin_deletion, process_group, process_start, scratch, unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -751,8 +751,8 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                 workers = record.find(kind="worker", parent=unit.id)
                 branch_refusals = shutdown.retired_branch_refusals
 
-                def rename_before_removal(checked: shutdown.RetiringUnit, tips: shutdown.RetirementBranchTips,
-                                          targets: shutdown.RetirementBranchTips, *,
+                def rename_before_removal(checked: shutdown.RetiringUnit, tips: merged_branch.BranchTips,
+                                          targets: merged_branch.BranchTips, *,
                                           settings: conf.ConfigRead) -> list[str]:
                     reasons = branch_refusals(checked, tips, targets, settings=settings)
                     _ = staff.rename(checked.staff_member.id, "renamed-alpha")
@@ -1638,14 +1638,16 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                     renamed = "renamed-alpha"
                     branch_refusals = shutdown.retired_branch_refusals
 
-                    def change_local_authority(unit: shutdown.RetiringUnit, tips: shutdown.RetirementBranchTips,
-                                               targets: shutdown.RetirementBranchTips, *,
+                    def change_local_authority(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips,
+                                               targets: merged_branch.BranchTips, *,
                                                settings: conf.ConfigRead) -> list[str]:
                         reasons = branch_refusals(unit, tips, targets, settings=settings)
                         if scenario == "local staff row changed":
                             _ = staff.rename(retired.id, renamed)
                         else:
-                            origin = staff.RetiredUnitOrigin(remote.local_machine(), case.checkout, tips.commits["origin"])
+                            tip = tips.origin
+                            assert isinstance(tip, merged_branch.PresentTip)
+                            origin = staff.RetiredUnitOrigin(remote.local_machine(), case.checkout, tip.commit)
                             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                                 removed = staff.remove_retired_unit(retired, origin)
                             case.assertIsInstance(removed, staff.RetiredUnitRemoved)
@@ -1784,6 +1786,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         cases = (
             ("merged", ""),
             ("absent", ""),
+            ("suffix only", "cannot read origin branch alpha-branch"),
             ("origin merge", ""),
             ("squashed", ""),
             ("local unmerged", "unmerged commits on alpha-branch (local)"),
@@ -1866,9 +1869,10 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                             _ = git(origin, "update-ref", "-d", ref, tip)
                     if scenario == "merged":
                         _ = git(case.checkout, "checkout", "alpha-branch")
-                    if scenario == "absent":
+                    if scenario in ("absent", "suffix only"):
                         _ = git(case.checkout, "update-ref", "-d", ref, tip)
                         _ = git(origin, "update-ref", "-d", ref, tip)
+                    if scenario == "suffix only":
                         _ = git(origin, "update-ref", f"refs/heads/archive/{ref}", tip)
                     if scenario == "origin merge":
                         _ = git(case.checkout, "push", "-q", "origin", "main")
@@ -1939,7 +1943,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                             settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT
                             ) -> subprocess.CompletedProcess[str]:
                         if "origin unreadable" in scenario and argv[3:] == [
-                            "ls-remote", "--exit-code", "--heads", "origin", ref,
+                            "ls-remote", "--exit-code", "--heads", "--", "origin", ref,
                         ]:
                             return subprocess.CompletedProcess(argv, 128, "", "origin is unavailable")
                         return case.fake_run(argv, cwd=cwd, settings=settings)
@@ -2954,13 +2958,14 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                         check_tips = shutdown.require_retirement_branch_tips
                         origin_tip = shutdown.retirement_origin_tip
 
-                        def check_branch(unit: shutdown.RetiringUnit, tips: shutdown.BranchTips, *,
+                        def check_branch(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, *,
                                          settings: conf.ConfigRead) -> None:
                             if failure.endswith("before the final tip check") and not case.worktree.exists():
                                 change_push_destination()
                             check_tips(unit, tips, settings=settings)
 
-                        def read_tip(unit: shutdown.RetiringUnit, branch_ref: str, *, settings: conf.ConfigRead) -> str:
+                        def read_tip(unit: shutdown.RetiringUnit, branch_ref: str, *,
+                                     settings: conf.ConfigRead) -> merged_branch.PresentTip | merged_branch.AbsentTip:
                             tip = origin_tip(unit, branch_ref, settings=settings)
                             if failure.endswith("during the final tip read") and branch_ref == ref and not case.worktree.exists():
                                 change_push_destination()
@@ -3039,9 +3044,9 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         assert row is not None
         sample = shutdown.retirement_branch_tips
 
-        def no_local(unit: shutdown.RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> shutdown.BranchTips:
+        def no_local(unit: shutdown.RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> merged_branch.BranchTips:
             checked = sample(unit, branch, settings=settings)
-            return shutdown.BranchTips("", checked.origin) if branch == unit.branch else checked
+            return replace(checked, local=merged_branch.AbsentTip()) if branch == unit.branch else checked
 
         with mock.patch.object(shutdown, "retirement_branch_tips", side_effect=no_local):
             code, output = self.retire()

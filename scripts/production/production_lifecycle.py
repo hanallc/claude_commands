@@ -25,7 +25,7 @@ from typing import NamedTuple, cast
 
 from scripts.production import ci_points, investigation, session_staff, staff, unit_config
 from scripts.agents import pane_record, shutdown, stop_resume
-from scripts.lib import conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, origin_deletion
+from scripts.lib import conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr, worker_panes
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
@@ -45,7 +45,7 @@ from scripts.production.production_admission import (
 from scripts.production.checkpoint_gate import Stop, report
 from scripts.production.merge_checkpoint import (
     PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-    branch_is_landed, git, good, merged_checkpoints, promote_local_checkout, pull_mac_checkout,
+    git, good, merged_checkpoints, promote_local_checkout, pull_mac_checkout,
 )
 from scripts.production import production_doc, promotion as publication
 from scripts.production.production_names import (
@@ -533,7 +533,7 @@ class BranchMergeState(Enum):
 class RetirementBranch(NamedTuple):
     name: str
     state: BranchMergeState
-    tips: shutdown.BranchTips
+    tips: merged_branch.BranchTips
     reason: str = ""
     fetch_identity: str = ""
 
@@ -550,19 +550,20 @@ class RetirementBranches(NamedTuple):
 RETIREMENT_BRANCH_ERRORS = (OSError, ValueError, subprocess.SubprocessError, Stop)
 
 
-def fetch_retirement_tip(run: git_merge_tree.GitRunner, fetch_url: str, ref: str, local_tip: str) -> str:
-    result = run("ls-remote", "--exit-code", "--heads", "--", fetch_url, ref)
-    if result.returncode == 2:
-        return ""
-    tip = good(result, "retire").split()[0]
+def fetch_retirement_tip(run: git_merge_tree.GitRunner, fetch_url: str, ref: str,
+                         local_tip: merged_branch.TipState) -> merged_branch.PresentTip | merged_branch.AbsentTip:
+    commit = merged_branch.origin_tip(run, ref, fetch_url)
+    if not commit:
+        return merged_branch.AbsentTip()
+    tip = merged_branch.PresentTip(commit)
     if tip != local_tip:
         _ = good(run("fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--", fetch_url, ref), "retire")
     return tip
 
 
-def retirement_tips_landed(unit: shutdown.RetiringUnit, tips: shutdown.BranchTips, fetch_url: str,
+def retirement_tips_landed(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
                            *, settings: conf.ConfigRead) -> bool:
-    remaining = {tip for tip in tips if tip}
+    remaining = {tip for _, tip in tips.commits()}
     if not remaining:
         return True
     run = partial(shutdown.retirement_git, unit, settings=settings)
@@ -573,7 +574,10 @@ def retirement_tips_landed(unit: shutdown.RetiringUnit, tips: shutdown.BranchTip
     def compare(target: str) -> None:
         for tip in tuple(remaining):
             try:
-                landed = branch_is_landed(unit.production.checkout, tip, target)
+                landed = merged_branch.is_ancestor(run, tip, target)
+                if not landed:
+                    patches = good(run("cherry", target, tip), "branch")
+                    landed = all(line.startswith("- ") for line in patches.splitlines())
                 if landed and good(run("rev-list", "--merges", "--max-count=1", tip, "--not", target), "retire"):
                     landed = git_merge_tree.leaves_target_unchanged(run, tip, target)
                 if landed:
@@ -583,18 +587,18 @@ def retirement_tips_landed(unit: shutdown.RetiringUnit, tips: shutdown.BranchTip
             except RETIREMENT_BRANCH_ERRORS as error:
                 errors.append(str(error))
 
-    local_target = ""
+    local_target: merged_branch.PresentTip | merged_branch.AbsentTip = merged_branch.AbsentTip()
     try:
         local_target = shutdown.retirement_local_tip(unit, target_ref, settings=settings)
-        if local_target:
-            compare(local_target)
+        if isinstance(local_target, merged_branch.PresentTip):
+            compare(local_target.commit)
     except RETIREMENT_BRANCH_ERRORS as error:
         errors.append(str(error))
     if remaining and fetch_url:
         try:
             origin_target = fetch_retirement_tip(run, fetch_url, target_ref, local_target)
-            if origin_target and origin_target != local_target:
-                compare(origin_target)
+            if isinstance(origin_target, merged_branch.PresentTip) and origin_target != local_target:
+                compare(origin_target.commit)
         except RETIREMENT_BRANCH_ERRORS as error:
             errors.append(str(error))
     if remaining & unmerged:
@@ -608,18 +612,17 @@ def retirement_tips_landed(unit: shutdown.RetiringUnit, tips: shutdown.BranchTip
 def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRead) -> RetirementBranch:
     branch = unit.branch
     ref = f"refs/heads/{branch}"
-    tips = shutdown.BranchTips("", "")
+    tips = merged_branch.BranchTips()
     fetch_identity = ""
     fetch_url = ""
     try:
         run = partial(shutdown.retirement_git, unit, settings=settings)
         if run("check-ref-format", ref).returncode:
             raise ValueError(f"{branch!r}: invalid recorded branch")
-        errors: list[str] = []
         try:
-            tips = tips._replace(local=shutdown.retirement_local_tip(unit, ref, settings=settings))
+            tips = replace(tips, local=shutdown.retirement_local_tip(unit, ref, settings=settings))
         except RETIREMENT_BRANCH_ERRORS as error:
-            errors.append(str(error))
+            tips = replace(tips, local=merged_branch.UnreadableTip(str(error)))
         try:
             url = shutdown.retirement_origin_url(unit.production.checkout, settings=settings)
             resolved = run("ls-remote", "--get-url", "--", url)
@@ -627,18 +630,18 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
                 raise ValueError("Git rewrites the checked origin fetch URL")
             fetch_identity = shutdown.retirement_origin_identity(unit.production.checkout, url)
             fetch_url = url
-            tips = tips._replace(origin=fetch_retirement_tip(run, fetch_url, ref, tips.local))
+            tips = replace(tips, origin=fetch_retirement_tip(run, fetch_url, ref, tips.local))
         except RETIREMENT_BRANCH_ERRORS as error:
-            errors.append(str(error))
+            tips = replace(tips, origin=merged_branch.UnreadableTip(str(error)))
         if not retirement_tips_landed(unit, tips, fetch_url, settings=settings):
             return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, f"unmerged commits on {branch}")
-        if errors:
-            raise ValueError(errors[0])
+        if failures := tips.failures():
+            raise ValueError(failures[0][1])
         if (rebasing := shutdown.retirement_rebase(unit, settings=settings)) is not None:
             raise ValueError(f"branch {branch} is rebasing in {rebasing}")
     except RETIREMENT_BRANCH_ERRORS as error:
         return RetirementBranch(branch, BranchMergeState.UNKNOWN, tips, f"{branch}: {error}")
-    state = BranchMergeState.MERGED if any(tips) else BranchMergeState.ABSENT
+    state = BranchMergeState.MERGED if tips.commits() else BranchMergeState.ABSENT
     return RetirementBranch(branch, state, tips, fetch_identity=fetch_identity)
 
 
@@ -680,7 +683,7 @@ def retirement_branches(production: Production, row: staff.StaffRow, *, checkout
     try:
         settings = conf.read("production")
     except (OSError, ValueError) as error:
-        branches = tuple(RetirementBranch(name, BranchMergeState.UNKNOWN, shutdown.BranchTips("", ""),
+        branches = tuple(RetirementBranch(name, BranchMergeState.UNKNOWN, merged_branch.BranchTips(),
                                           f"{name}: {error}") for name in unique)
         return RetirementBranches(branches, tuple(problems), wrap_branch)
     branches = tuple(retirement_branch_state(
@@ -1174,7 +1177,8 @@ def require_wrap_branches(production: Production, unit: UnitRow, *, checkout_bra
 def checked_wrap_branch(production: Production, unit: UnitRow) -> tuple[RetirementBranch, shutdown.RetirementOrigin]:
     evidence = require_wrap_branches(production, unit, checkout_branch=unit.branch)
     branch = evidence.branches[0]
-    if unit.branch and (not branch.tips.local or evidence.wrap_branch not in ("", unit.branch)):
+    if unit.branch and (not isinstance(branch.tips.local, merged_branch.PresentTip)
+                        or evidence.wrap_branch not in ("", unit.branch)):
         raise LifecycleStop("retire", "held", f"{unit.name}: the worktree branch conflicts with the recorded branch")
     require_removable_wrap_checkout(production, unit, branch.name)
     try:
@@ -1286,16 +1290,16 @@ def retire_wrap_branch(production: Production, checked_branch: RetirementBranch,
     branch = checked_branch.name
     ref = f"refs/heads/{branch}"
     checkout = production.checkout
-    local_tip, origin_tip = checked_branch.tips
-    if origin_tip and not origin.push_url:
+    local_tip, origin_tip = checked_branch.tips.local, checked_branch.tips.origin
+    if isinstance(origin_tip, merged_branch.PresentTip) and not origin.push_url:
         raise LifecycleStop("retire", "held", f"{branch}: no checked push destination")
-    if local_tip:
+    if isinstance(local_tip, merged_branch.PresentTip):
         if branch in worktree_records.worktree_branches(checkout).values():
             raise LifecycleStop("retire", "held", f"{branch} is in use by a worktree")
-        _ = checked(checkout, "retire", "update-ref", "-d", ref, local_tip)
+        _ = checked(checkout, "retire", "update-ref", "-d", ref, local_tip.commit)
         report("retire", "ok", f"deleted local {branch}")
-    if origin_tip:
-        result = origin_deletion.delete(checkout, "origin", ref, origin_tip, expected_push_url=origin.push_url)
+    if isinstance(origin_tip, merged_branch.PresentTip):
+        result = origin_deletion.delete(checkout, "origin", ref, origin_tip.commit, expected_push_url=origin.push_url)
         if isinstance(result, origin_deletion.Kept):
             if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
                 raise LifecycleStop("retire", "failed", result.reason)
