@@ -317,6 +317,7 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 2. A shared cost in a product file goes to the director as a proposal with that estimate. Do not change the product file.
 3. A test that checks a lock, a wait or a stand-in on PATH keeps the same probe or stand-in. A faster read that can miss a short change is a weaker check (Phase 4 review).
 4. A file with an earlier testcut commit is a second pass. Read that commit first and use a different lever.
+5. `review_links/test_answer_sources.py`: give each random case of `test_random_reply_claims_and_review_receipts` a fresh List (builds, 04:33 EST). Keep the 64 cases and each check. Do not change a product file. A shared List makes each filing read all earlier rows: one run parsed 56,752 List records.
 
 **Files:**
 - `scripts/production/test_fast_track.py`, `scripts/production/test_gate_targeted.py` — gate
@@ -329,10 +330,11 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 - `scripts/buildlog/test_report.py`, `scripts/test_times/test_coverage_overlap.py` — queue
 - `scripts/style/test_style_ledger_findings.py`, `scripts/style/test_style_ledger_tickets.py` — style
 - `scripts/lib/test_source_scans.py`, `scripts/lib/test_nix_env_launches.py` — shared
+- `scripts/review_links/test_answer_sources.py` — browser
 - Each slot keeps its Phase 4 support files, edited only when needed.
 
-**Workers:** 10 writers — the Phase 4 slots without `browser`. Each opens as impl on its files above and its owned support files.
-- `browser` has no file this round: each browser file of 20 AWS CPU s or more is under another unit's open change, and the rest gained under 3 CPU s in round 3.
+**Workers:** 11 writers — the Phase 4 slots. Each opens as impl on its files above and its owned support files.
+- `browser` has one file this round, by builds' 04:33 order. Each other browser file of 20 AWS CPU s or more is under another unit's open change, and the rest gained under 3 CPU s in round 3.
 
 **State:** none.
 
@@ -340,6 +342,6 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 - Phase 4 levers that paid (normalized, estimate): stub starts with standard-library isolation and a shared bytecode cache (`hooks/test_codex_hooks.py` +13.63); in-process registry edits for cleanup cases that do not name the shell editor (`whoami/test_quota_alert.py` +12.07); one class config copied per test (`review_links/test_serve.py` +9.17); one shared checkout with private state per test (`production/unit_status_test_support.py` +14.79 over four users); no unused tool runtime copy (`production/test_gate_ledger.py` +4.55); a four-worker scan pool (`production/test_roles_audit.py` +3.26); the fake SSH runs the received fence command (`mac_test/test_offload_cleanup_leftovers.py` +3.19).
 - Phase 4 review refused: a NO_WAIT lock probe in place of `build_folders.build_folder_state` (`copies/test_copy_order.py`, fixed: the product probe is back); a `git()` shell function in place of the executable stand-in on PATH (`buildlog/test_vault_pull.py`, reverted); the Codex front loaded in the parent (`hooks/test_showrunner_guard.py`, reverted).
 - Files under another unit's open change wait (builds, 00:22 EST). This round skips `review_links/test_serve.py`, `test_review_page.py`, `test_change_page.py`, `test_console.py`, `build_queue/test_memory_hover.py`, `test_admission_service.py`, `lint/test_sweep.py`, `lint/test_memory_admit.py`, `hooks/test_codex_hooks.py`, `hooks/test_hook_dispatch.py`, `worktree/test_worktrees.py`, `copies/test_copies.py`, `production/test_gate.py`, `test_production_lifecycle.py`, `test_add_unit.py`, `test_change_review.py`, `accounts/test_accounts.py`, the `herdr/` tests other than `test_turn_end.py`, `style/test_style_sync.py` and `style/test_add_style.py` for that reason.
-- Product modules copy_guard.py and record_store.py change in Phase 3. Do not edit them.
+- Product modules copy_guard.py and record_store.py changed in Phase 3. Do not edit them. bob rejected the List row cache in record_store.py (04:33 EST: "13-14 CPU s do not justify a new cache and two keys in production code"); it is out of the branch.
 
 **Acceptance gate:** the Phase 1 gate, on these files.
