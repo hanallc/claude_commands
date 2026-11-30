@@ -11541,6 +11541,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_filters_single_card_refresh_drafts_and_saved_row_removal(self) -> None:
+        # A red shows the full step and page state; the default diff limit cut them at 644 characters.
+        self.maxDiff = None
         question_key = self.question()
         question_item = next(item for item in review_items.read(self.root) if item.key == question_key)
         assert isinstance(question_item.source, review_items.QuestionSource)
