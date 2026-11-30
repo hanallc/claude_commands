@@ -76,7 +76,9 @@ Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
 It divides the remaining percentage by the hourly usage rate from `run_out.py`.
 It adds that duration to the current time.
+The rate includes valid spans before and after a weekly reset and skips the refill span.
 The newest saved reading must be at most 15 minutes old.
+The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies only if the forecast falls before its weekly reset and within the configured lead time.
 The lead time check uses a strict limit.
 Both pushes use the same scheduled move coverage rule.
@@ -862,7 +864,7 @@ If the forecast uses weekly quota and that balance is zero, the tooltip says **T
 If the rate is missing, both cells show a dash with an explanation.
 If the forecast reaches or passes the weekly reset, the tooltip says which balance lasts until the reset.
 The page shows times in the user's time zone.
-The Claude expiry push still uses the whole-window rate.
+The Claude expiry push uses the same rule for valid spans in the whole lookback.
 
 The Roles table has one row per role.
 It shows the selected account for each role.

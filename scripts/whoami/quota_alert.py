@@ -2721,17 +2721,15 @@ class WeeklyForecast:
 
 def weekly_forecast(readings: list[run_out.Reading], now: datetime,
                     reset: datetime | None, *, current: run_out.Reading) -> WeeklyForecast | None:
-    """Estimate weekly use from readings in the current window."""
+    """Estimate weekly use from valid spans in the lookback."""
     if not now - run_out.MAX_GAP <= current.at <= now or not 0 <= current.used_percent < 100:
         return None
     latest = next((reading for reading in reversed(readings) if reading.at <= current.at), None)
     if latest is None or now - latest.at > run_out.MAX_GAP:
         return None
-    start = reset - timedelta(weeks=1) if reset is not None else None
-    if (reset is not None and reset <= now) or (start is not None and current.at < start):
+    if reset is not None and (reset <= now or current.at < reset - run_out.WEEK):
         return None
-    readings = [reading for reading in readings
-                if (start is None or start <= reading.at) and reading.at < current.at] + [current]
+    readings = [reading for reading in readings if reading.at < current.at] + [current]
     rate = run_out.hourly_usage_rate(readings, now)
     if isinstance(rate, run_out.NoUsageRate):
         return None
