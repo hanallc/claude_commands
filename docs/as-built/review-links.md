@@ -2341,7 +2341,6 @@ A dated park stays active until its time, Unpark, or Close.
 The shared item writer saves the action and its pending notice in one locked write.
 The notice tells its recipient which action nate completed.
 A Go next-step notice names the item's producer as its recipient.
-The Go ledger marks each failed recipient as reported after the sender confirms its alert.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.

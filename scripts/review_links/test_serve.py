@@ -60,7 +60,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore
-from scripts.message import review_hold, send as message_send, send_result, session_send
+from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox
 from scripts.review_links.server_test_support import started_review_server
@@ -11021,12 +11021,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(saved.parked_until, until)
             notice, = the_list.feedback_requests(saved).values()
             self.assertEqual(notice.state, "pending")
-            self.assertTrue(case.status.has_deferred_alerts())
+            self.assertFalse(case.status.has_deferred_alerts())
             self.server.retry_studio_notices()
             self.server.retry_studio_notices()
         self.assertEqual(send.call_count, tries + 1)
         self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
-        route.assert_called_once()
+        route.assert_not_called()
         self.assertEqual(the_list.feedback_requests(the_list.load(row.keeper, row.item.id))[notice.request].state, "sent")
 
     def test_submit_snapshot_returns_the_studio_later_delivery(self) -> None:
@@ -14369,154 +14369,44 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((notice().state, go_ledger.read(self.root, go_id)["sent"]), ("sent", {unit.id: True, morty.id: True}))
         self.assertEqual(self.restart_and_recover_all(), [])
 
-    def test_go_alert_requires_a_confirmed_send_or_delivery_receipt(self) -> None:
-        morty, unit, item, _ask, body = self.go_fixture()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
-        runner = fixture_member("showrunner", name="go-alert-team")
-        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty, unit, runner))))
-        go_id, _ = list_page.save_go(self.root, self.root, body, "127.0.0.1")
-        failure = change_page.DeliveryFailure(unit.id, "The session is offline.")
-        headers = (
-            send_result.OutcomeHeader("kept", "The review kept the alert.", ""),
-            send_result.OutcomeHeader("queued", "The alert is queued.", ""),
-            send_result.OutcomeHeader("skipped", "The key is inside its repeat window.", ""),
-            send_result.OutcomeHeader("skipped", "postmaster confirmed delivery of entry fixture", ""),
-        )
-        with (patch.object(list_page, "alert_showrunners", return_value=(runner,)),
-              patch.object(change_page, "send_with_retries", return_value=[failure]),
-              patch.object(unrouted_alert, "message_outcome") as alert):
-            for header in headers:
-                alert.return_value = send_result.ConfirmedSendOutcome(header), ""
-                _ = list_page.deliver_go(self.root, go_id)
-                reported = header is headers[-1]
-                with self.subTest(detail=header.detail):
-                    self.assertEqual(go_ledger.read(self.root, go_id)["reported"], {unit.id: reported, morty.id: False})
-                    logged = [change.what.recipient for change in the_list.load(morty.id, item.id).log
-                              if isinstance(change.what, the_list.GoNotDelivered)]
-                    self.assertEqual(logged, [unit.id] if reported else [])
-        self.assertEqual(alert.call_count, 4)
-
-    def test_go_alert_checks_the_review_release_result(self) -> None:
-        morty, unit, item, _ask, body = self.go_fixture()
-        runner = fixture_member("showrunner", name="go-alert-team")
-        go_id, _ = list_page.save_go(self.root, self.root, body, "127.0.0.1")
-        source = the_list.folder(morty.id) / f"{item.id}.md"
-        failure = change_page.DeliveryFailure(unit.id, "The session is offline.")
-        message_key = change_page.review_delivery_key(source, item.id, go_id, purpose=f"alert:{unit.id}")
-        session = str(runner.current_session)
-        _ = write_config_fixture(conf.path("send"), "review_hold=on")
-        at = message_send.now()
-        text = "List Go needs attention."
-        released: list[str] = []
-        with (patch.object(message_send, "STATE", self.root / "message-state"),
-              patch.dict(os.environ, {"HOME": str(self.root)})):
-            review_hold.set_count(session, 1, at.timestamp(), self.fail,
-                                  record_keys=message_send.record_released_acceptances)
-            held = review_hold.ReviewMessage(change_page.SENDER, at.timestamp(), text,
-                                           key=message_key, key_recipient=runner.id)
-            with review_hold.route(session, held, urgent=False, record_keys=message_send.record_released_acceptances) as route:
-                assert isinstance(route, review_hold.OpenReview)
-                route.keep(held)
-            review_hold.set_count(session, 0, at.timestamp(), released.append,
-                                  record_keys=message_send.record_released_acceptances)
-            self.assertEqual(len(released), 1)
-            self.assertIn(text, review_hold.held_file(session).read_text())
-            message = message_send.Message(runner.id, change_page.SENDER, "Go alert", text, message_key)
-            repeat = message_send.recorded_delivery(message, timedelta(minutes=1), at)
-        assert isinstance(repeat, message_send.RepeatAccepted)
-        header = send_result.OutcomeHeader("skipped", repeat.reason, "")
-        with (patch.object(list_page, "alert_showrunners", return_value=(runner,)),
-              patch.object(change_page, "send_with_retries", return_value=[failure]),
-              patch.object(unrouted_alert, "message_outcome",
-                           return_value=(send_result.ConfirmedSendOutcome(header), "")) as alert):
-            _ = list_page.deliver_go(self.root, go_id)
-        alert.assert_called_once()
-        self.assertIn(message_key, alert.call_args.args)
-        self.assertFalse(go_ledger.read(self.root, go_id)["reported"][unit.id])
-
-    def test_go_alert_reports_failed_legacy_words_for_an_already_sent_recipient(self) -> None:
-        morty, unit, item, _ask, body = self.go_fixture()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
-        runner = fixture_member("showrunner", name="go-alert-team")
-        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty, unit, runner))))
-        go_id, _ = list_page.save_go(self.root, self.root, body + "&" + urlencode({"words": "Check the notes."}), "127.0.0.1")
-        go_ledger.mark_sent(self.root, go_id, (unit.id, morty.id), {unit.id})
-        with (patch.object(list_page, "alert_showrunners", return_value=(runner,)),
-              patch.object(change_page, "send_to_staff", side_effect=OSError("The session is offline.")) as send,
-              patch.object(unrouted_alert, "message_outcome", return_value=(
-                  send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), "")) as alert):
-            _ = list_page.deliver_go(self.root, go_id, retry_words=True)
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[0], unit.id)
-        alert.assert_called_once()
-        self.assertEqual(go_ledger.read(self.root, go_id)["reported"], {unit.id: True, morty.id: False})
-        logged = [change.what.recipient for change in the_list.load(morty.id, item.id).log
-                  if isinstance(change.what, the_list.GoNotDelivered)]
-        self.assertEqual(logged, [unit.id])
-        self.assertIsInstance(list_page.go_words_status(self.root, go_id), change_page.FailedDelivery)
-
     def test_list_go_words_retry_only_the_recipient_whose_send_is_pending(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture(waiting=True)
         body += "&" + urlencode({"words": "Check the notes."})
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
-        runner = fixture_member("showrunner", name="go-alert-team")
 
-        def pending_sends(recipient: staff.StaffId, _sender: str, _message: str,
+        def pending_morty(recipient: staff.StaffId, _sender: str, _message: str,
                           **_options: str) -> Literal["pending"] | None:
-            return None if recipient == unit.id else "pending"
+            return "pending" if recipient == morty.id else None
 
-        def reported_recipients(saved: the_list.ListItem) -> list[staff.StaffId]:
-            return [change.what.recipient for change in saved.log if isinstance(change.what, the_list.GoNotDelivered)]
-
-        pending_alert = send_result.UnconfirmedSendOutcome()
-        sent_alert = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
-        with (patch.object(list_page, "alert_showrunners", return_value=(runner,)),
-              patch.object(unrouted_alert, "message_outcome",
-                           side_effect=[(pending_alert, ""), (sent_alert, "")]) as alert):
-            code, reply, initial = self.post_go(body, send_error=pending_sends)
+        with patch.object(change_page, "alert_delivery_failures") as alert:
+            code, reply, initial = self.post_go(body, send_error=pending_morty)
             self.assertEqual(code, 200, reply)
-            unit_send, morty_send = initial.call_args_list
-            self.assertEqual([unit_send.args[0], morty_send.args[0]], [unit.id, morty.id])
-            self.assertEqual(alert.call_args.args[0], f"session:{runner.current_session}")
+            self.assertEqual([attempt.args[0] for attempt in initial.call_args_list], [unit.id, morty.id])
             go_id = self.go_ledger_records()[0].stem
             entry = go_ledger.read(self.root, go_id)
-            self.assertEqual(entry["sent"], {unit.id: True, morty.id: False})
+            self.assertEqual(entry["sent"], {unit.id: True, morty.id: True})
             self.assertEqual(entry["reported"], {unit.id: False, morty.id: False})
-            self.assertNotIn("words_unconfirmed", entry)
             saved = the_list.load(morty.id, item.id)
-            next_step = the_list.go_next_step_request(go_id)
-            self.assertEqual(the_list.feedback_requests(saved)[next_step].state, "pending")
-            self.assertEqual(reported_recipients(saved), [])
-            message = cast(str, morty_send.args[2])
+            next_step = the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)]
+            self.assertEqual(next_step.state, "sent")
+            message = cast(str, initial.call_args.args[2])
             self.assertIn("Nate's words:\nCheck the notes.", message)
             self.assertIn("--next-step", message)
-            with (patch.object(change_page, "send_to_staff", side_effect=["pending", None]) as retry,
+            with (patch.object(change_page, "send_to_staff") as retry,
                   patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated"))):
                 code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=status")
                 self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "unconfirmed"))
                 retry.assert_not_called()
-                code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=retry")
-                self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "failed"))
-                entry = go_ledger.read(self.root, go_id)
-                self.assertEqual(entry["sent"], {unit.id: True, morty.id: False})
-                self.assertEqual(entry["reported"], {unit.id: False, morty.id: True})
-                self.assertEqual(reported_recipients(the_list.load(morty.id, item.id)), [morty.id])
                 for _ in range(2):
                     code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=retry")
                     self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "delivered"))
                 code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=status")
                 self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "delivered"))
-        self.assertEqual(retry.call_args_list, [morty_send, morty_send])
-        self.assertEqual(alert.call_args_list, [alert.call_args, alert.call_args])
-        self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
-        current = the_list.load(morty.id, item.id)
-        self.assertEqual(current.asks, saved.asks)
-        self.assertEqual(the_list.feedback_requests(current)[next_step].state, "sent")
-        self.assertEqual(reported_recipients(current), [morty.id])
+            self.assertEqual(retry.call_args_list, [initial.call_args])
+            self.assertEqual(the_list.load(morty.id, item.id), saved)
+        alert.assert_not_called()
 
     def test_server_restart_resends_pending_park_and_go_words(self) -> None:
-        morty, unit, go_item, _ask, body = self.go_fixture(waiting=True)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        morty, _unit, go_item, _ask, body = self.go_fixture(waiting=True)
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
             parked = the_list.add(morty.id, "Park with pending words", owner=morty.id, source="morty", changes={})
         request, token = list_page.signed_item_request(list_page.ListRecord(morty.id, parked),
@@ -14524,31 +14414,21 @@ addEventListener('DOMContentLoaded', async () => {
         park_fields = {"keeper": morty.id, "id": parked.id, "request": request, "token": token,
                        "action": "park", "until": "delivered", "words": "Keep the parking notes."}
         park = list_page.submit(self.root, urlencode(park_fields))
-        with (patch.object(change_page, "send_to_staff", return_value="pending") as park_send,
-              patch.object(change_page, "alert_delivery_failures", return_value=False)):
-            self.assertIsInstance(list_page.deliver_with_outcome(park), change_page.FailedDelivery)
-        park_send.assert_called_once()
+        with patch.object(change_page, "send_to_staff", return_value="pending") as park_send:
+            self.assertIsInstance(list_page.deliver_with_outcome(park), change_page.DeliveryUnconfirmed)
         body += "&" + urlencode({"words": "Keep the approval notes."})
 
         def pending_morty(recipient: staff.StaffId, _sender: str, _message: str,
                           **_options: str) -> Literal["pending"] | None:
             return "pending" if recipient == morty.id else None
 
-        with patch.object(change_page, "alert_delivery_failures", return_value=False):
-            code, reply, go_send = self.post_go(body, send_error=pending_morty)
+        code, reply, go_send = self.post_go(body, send_error=pending_morty)
         self.assertEqual(code, 200, reply)
         go_id = self.go_ledger_records()[0].stem
         go_before = the_list.load(morty.id, go_item.id)
         park_before = the_list.load(morty.id, parked.id)
-        park_notice = the_list.feedback_requests(park_before)[request]
-        self.assertEqual(park_notice.state, "pending")
-        self.assertFalse(park_notice.action_words_unconfirmed)
-        go_record = go_ledger.read(self.root, go_id)
-        self.assertEqual(go_record["sent"], {unit.id: True, morty.id: False})
-        self.assertEqual(go_record["reported"], {unit.id: False, morty.id: False})
-        self.assertNotIn("words_unconfirmed", go_record)
-        next_step = the_list.go_next_step_request(go_id)
-        self.assertEqual(the_list.feedback_requests(go_before)[next_step].state, "pending")
+        self.assertTrue(the_list.feedback_requests(park_before)[request].action_words_unconfirmed)
+        self.assertEqual(go_ledger.read(self.root, go_id).get("words_unconfirmed"), [morty.id])
         finished = threading.Event()
         recover = list_page.recover_pending
 
@@ -14568,15 +14448,14 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(restarted.store_folder, self.root)
             list_page.recover_goes(self.root)
             recover(self.root)
-        self.assertEqual(send.call_args_list, [go_send.call_args, park_send.call_args])
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(send.call_args_list == [go_send.call_args, park_send.call_args])
         alert.assert_not_called()
-        go_after = the_list.load(morty.id, go_item.id)
-        self.assertEqual(go_after.asks, go_before.asks)
-        self.assertEqual(the_list.feedback_requests(go_after)[next_step].state, "sent")
+        self.assertEqual(the_list.load(morty.id, go_item.id), go_before)
         park_after = the_list.load(morty.id, parked.id)
         self.assertEqual(park_after.parked_until, park_before.parked_until)
-        self.assertEqual(the_list.feedback_requests(park_after)[request].state, "sent")
-        self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
+        self.assertFalse(the_list.feedback_requests(park_after)[request].action_words_unconfirmed)
+        self.assertFalse(go_ledger.read(self.root, go_id).get("words_unconfirmed"))
 
     def test_list_go_sends_another_producer_the_next_step_alone(self) -> None:
         bob = staff.StaffRow(staff.StaffId("fixture-bob"), "producer", "bob", staff.StaffRoot(),
@@ -14756,15 +14635,12 @@ addEventListener('DOMContentLoaded', async () => {
             if recipient == unit.id:
                 retried_messages.append(_message)
                 raise OSError("The session is offline.")
-        with patch.object(unrouted_alert, "message_outcome", return_value=(
-                send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), "")) as alert:
-            code, _reply, delivery = self.post_go(body, send_error=unit_offline)
+        code, _reply, delivery = self.post_go(body, send_error=unit_offline)
         self.assertEqual(code, 200)
         self.assertEqual(sorted(cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list),
-                         sorted([unit.id] * 3 + [morty.id]))
-        alert.assert_called_once()
-        self.assertEqual(alert.call_args.args[0], f"session:{runner.current_session}")
-        self.assertIn("List Go needs attention", cast(str, alert.call_args.args[2]))
+                         sorted([unit.id] * 3 + [morty.id, runner.id]))
+        alert, = (sent_call for sent_call in delivery.call_args_list if sent_call.args[0] == runner.id)
+        self.assertIn("List Go needs attention", cast(str, alert.args[2]))
         entry, = self.go_ledger_records()
         go_id = entry.stem
         record = go_ledger.read(self.root, go_id)
