@@ -1,10 +1,10 @@
 # Nix shell launch and recovery
 
 A worktree can have `DIRENV_*` variables while its `.envrc` is still blocked.
-That process never entered the nix shell: native links can fail with errors
+That process never entered the nix shell. Native links can fail with errors
 such as `mold: cannot find gbm`. A running Claude process cannot replace its
-environment. Launches now prove the shell first; existing broken sessions
-restart through the supported shutdown path when idle.
+environment. Launchers check the shell before starting the agent.
+Existing sessions do not restart automatically when they become idle.
 
 ## Launch helper
 
@@ -145,13 +145,14 @@ Helpers retain these values until the agent starts.
 ## Bare starts
 
 `scripts/accounts/bin/claude` and `scripts/accounts/bin/codex` call `accounts.py exec --bare`.
-The system puts `scripts/accounts/bin` before `~/.local/bin` on `PATH`.
+Login shells on both machines put `scripts/accounts/bin` before `~/.local/bin` on `PATH`.
+The nixos repo sets it in `modules/linux/shell.nix` and `modules/darwin/shell.nix`.
 `--bare` keeps the caller's account and passes the original arguments to the executable.
 It also keeps the caller's `CLAUDE_CODE_REMOTE_MEMORY_DIR`.
 Each bare start checks the shell in its current directory.
 A bare start in a Herdr pane checks the shell again after Herdr's check.
 `resolve_program` skips launchers and returns the full path to the executable.
-An explicit override must resolve to an executable before the shell loads.
+An explicit `CLAUDE_BIN` or `CODEX_BIN` override must resolve to an executable before the shell loads.
 
 ## Configuration
 

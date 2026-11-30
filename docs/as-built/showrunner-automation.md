@@ -536,8 +536,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   A failed main push or Mac pull adds no rows.
   The next successful call adds the rows from earlier promoted merges.
 - **Overrides for tests:** `MERGE_CHECKPOINT_VERIFY`, `MERGE_CHECKPOINT_VALIDATE_AND_PUSH`, `MERGE_CHECKPOINT_REVIEW_REGIME`, `MERGE_CHECKPOINT_SCRATCH`.
-- **Unit targeted tests.** A `claude_commands` unit runs `gate.py --affected` through `copies.py run`.
-  Use the command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
+- **Unit targeted tests.** In a Claude session, start the `claude_commands` affected gate with `detached_runs.py start`.
+  See [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
   The gate uses the shared runner with affected-module selection.
 - **The `~/.claude` repo's own gate.** `scripts/production/gate.py` checks ancestry and checkout changes before it merges a checkpoint with `--no-ff`.
   The gate runs all test modules under a memory governor.
