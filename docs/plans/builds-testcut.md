@@ -296,7 +296,7 @@ Two test fixtures use less AWS CPU, about 10.3 CPU s together (AWS pairs with co
 
 **Ruled out:** 9 changes under 3 CPU s, reverted: `direct/test_end_session.py` (+2.62), `hooks/test_scratch_guard.py` (+1.10), `validate_and_push/test_rerun.py` stub `-IS` starts (+0.62), `production/test_gate_default_placement.py` (+0.55), `message/test_repeat_guard.py` (+0.07), `direct/test_review_launcher_trees.py`, `direct/test_assign_claude_workers.py` and `direct/test_simplify_lens.py` (0 or less), `build_hold/build_hold_test_support.py` (−0.96 over 4 users). A product change in `message/repeat_guard.py` `drain` (sync wait, not CPU) and a real-index skip in `style/style_footprint.py` (about 0.04 CPU s) were not built.
 
-### Phase 8 — Round 7: one walk of each parsed file in the source scans  · status: todo
+### Phase 8 — Round 7: one walk of each parsed file in the source scans  · status: done
 
 #### Work Order
 
