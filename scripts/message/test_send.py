@@ -1547,6 +1547,50 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(hold.path.read_text(encoding="utf-8").count("Message queued before pause."), 1)
         self.assertEqual(self.continuation_file().read_bytes(), hold.path.read_bytes())
 
+    def test_native_queue_waits_when_the_staff_record_is_unreadable(self) -> None:
+        address = "session:recipient"
+        body = "Queued before the pause."
+        self.assertEqual(send.send(local_options(["--to", address, "--text", body])).outcome, "queued")
+        row = self.pause_recipient()
+        path = send.queue_path("session-recipient")
+        queued = path.read_bytes()
+        with (mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unavailable")),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.pending(address, emit=True), "")
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(path.read_bytes(), queued)
+        self.assertEqual(send.pending(address), "")
+        self.assertFalse(path.exists())
+        hold = review_hold.director_pause(row, directory=send.STATE)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        self.assertIn(body, hold.path.read_text(encoding="utf-8"))
+
+    def test_failed_pause_notice_releases_the_lock_before_reporting_the_lookup(self) -> None:
+        identity = staff.StaffId("sdlc")
+        paused = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
+        self.staff_rows[identity] = staff.StaffRow(
+            identity, "showrunner", "sdlc", staff.StaffRoot(), paused=paused, current_session=identity)
+        observed = roster.Roster([roster.RosterEntry(
+            send.machine(), "claude", "showrunner", "sdlc", "running",
+            roster.CannotReceiveMessages("no messaging socket"), "/work", roster.NoShowrunner(),
+            roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession(identity),
+        )], [])
+        _ = write_send_config(self.root / "config/send.conf", "failed_lookup_owners=shutdown=sdlc")
+        notices: list[tuple[str, str]] = []
+
+        def receive_notice(owner: str, text: str) -> None:
+            with review_hold.try_pause_lock(identity) as acquired:
+                if acquired:
+                    notices.append((owner, text))
+
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(failed_lookup, "send_notice", side_effect=receive_notice)):
+            result = send.send(local_options(["--to", f"session:{identity}", "--from", "shutdown",
+                "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE]))
+        self.assertEqual(result, send.Result("failed", "no messaging socket"))
+        self.assertEqual([owner for owner, _ in notices], ["sdlc"])
+        self.assertIn("Reason: FAILED: no messaging socket", notices[0][1])
+
     def test_continuation_takes_the_queue_without_a_prior_drain(self) -> None:
         result = send.send(local_options(["--to", "session:recipient", "--text", "Pending when resume starts."]))
         self.assertEqual(result.outcome, "queued")
@@ -2648,6 +2692,26 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         read.assert_called_once_with()
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+
+    def test_once_queue_drain_clears_an_emitted_row_without_repeating_it(self) -> None:
+        key = "agents-resume:recipient:2026-11-24T08:31:00-08:00"
+        address = "session:recipient"
+        body = "Continue where you stopped."
+        options = local_options(["--to", address, "--key", key, "--once-per-key", "--text", body])
+        self.assertEqual(send.send(options).outcome, "queued")
+        self.session("recipient", "Recipient")
+        path = send.queue_path("session-recipient")
+        with (redirect_stdout(io.StringIO()) as first,
+              mock.patch.object(send, "_rewrite_queue", side_effect=OSError("fixture drain interruption")),
+              self.assertRaisesRegex(OSError, "fixture drain interruption")):
+            _ = send.pending(address, emit=True)
+        self.assertEqual(first.getvalue().count(body), 1)
+        self.assertTrue(path.exists())
+        self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+        with redirect_stdout(io.StringIO()) as retry:
+            self.assertEqual(send.pending(address, emit=True), "")
+        self.assertEqual(retry.getvalue(), "")
+        self.assertFalse(path.exists())
 
     def test_once_send_retries_definite_failure_and_stops_after_acceptance(self) -> None:
         self.session("recipient", "Recipient")
@@ -6515,9 +6579,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with self.subTest(target=target):
                 send.enqueue(send.Message("session:unowned", "fixture", "", "Native queue body", None),
                              "unavailable", send.now())
-                with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "unowned"}),
-                      mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unavailable")),
-                      mock.patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("unavailable"))):
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "unowned"}):
                     self.assertEqual(send.pending(target).count("Native queue body"), 1)
                     self.assertEqual(send.pending(target), "")
 

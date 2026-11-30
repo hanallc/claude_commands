@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from enum import Enum
+from enum import Enum, auto
 from functools import cache, partial
 from io import StringIO
 from pathlib import Path
@@ -1778,7 +1778,17 @@ def is_once_accepted_skip(detail: str) -> bool:
     return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
 
 
-def record_once_locked(keys: Iterable[str]) -> None:
+class OnceReceipt(Enum):
+    ACCEPTED = auto()
+    CONFIRMED = auto()
+
+
+def has_once_receipt(states: KeyStates, key: str, receipt: OnceReceipt) -> bool:
+    state = states.get(key, {"last": {}})
+    return bool(state.get("once_confirmed") or receipt is OnceReceipt.ACCEPTED and state.get("once_accepted"))
+
+
+def record_once_locked(keys: Iterable[str], receipt: OnceReceipt = OnceReceipt.ACCEPTED) -> None:
     keys = tuple(keys)
     if not keys:
         return
@@ -1786,8 +1796,10 @@ def record_once_locked(keys: Iterable[str]) -> None:
     changed = False
     for key in keys:
         state = states.setdefault(key, {"last": {}})
-        if not state.get("once_accepted"):
-            state["once_accepted"] = True
+        if not has_once_receipt(states, key, receipt):
+            field: Literal["once_confirmed", "once_accepted"] = (
+                "once_confirmed" if receipt is OnceReceipt.CONFIRMED else "once_accepted")
+            state[field] = True
             changed = True
         if "once_remote" in state:
             del state["once_remote"]
@@ -1811,8 +1823,7 @@ def queued_once(entry: QueuedMessage) -> bool:
 
 def once_accepted(key: str) -> bool:
     with locked():
-        state = read_key_states().get(key, {"last": {}})
-        return bool(state.get("once_accepted") or state.get("once_confirmed"))
+        return has_once_receipt(read_key_states(), key, OnceReceipt.ACCEPTED)
 
 
 def recover_once(key: str) -> bool:
@@ -3062,9 +3073,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
     try:
         membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
     except staff.StaffUnreadable:
-        if isinstance(to, str) and not to.startswith(("session:", "uds:", "staff:")):
+        if transfer is not None or isinstance(to, str) and not to.startswith(("session:", "uds:", "staff:")):
             raise
-        membership = staff.StaffSnapshot(())
+        return ""
     explicit_staff = isinstance(to, str) and to.startswith("staff:")
     session: sessions.SessionRecord | None = None
     if isinstance(to, CodexQueueOwner):
@@ -3117,6 +3128,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         receipts: dict[int, str] = {}
         rewrites: list[tuple[Path, list[QueueRow]]] = []
         socket_outcomes: dict[str, SocketReplyOutcome] | None = None
+        once_states: KeyStates | None = None
         candidates = list(dict.fromkeys([*paths, *(STATE / "queue").glob("*.jsonl")]))
         for path in candidates:
             selected: list[QueuedMessage] = []
@@ -3159,6 +3171,13 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         continue
                     if outcome is SocketReplyOutcome.UNCONFIRMED:
                         matches = False
+                key = entry["key"]
+                if matches and key is not None and queued_once(entry):
+                    if once_states is None:
+                        once_states = read_key_states()
+                    if has_once_receipt(once_states, key, OnceReceipt.CONFIRMED):
+                        identified.append(row)
+                        continue
                 if matches and isinstance(hold, review_hold.DirectorPauseHold):
                     receipt = _socket_recovery_id(path, index, row)
                     if entry.get("socket_recovery") != receipt:
@@ -3220,7 +3239,10 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
-        record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
+        record_once_locked(
+            (entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry)),
+            OnceReceipt.CONFIRMED,
+        )
         if emit and text:
             rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
                         if isinstance(output, CodexHookContext) else text)
@@ -6104,8 +6126,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
 
 
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
-    with ExitStack() as delivery_access, ExitStack() as review_access:
-        return _send_with_review(options, membership, review_access, delivery_access)
+    with ExitStack() as notices, ExitStack() as delivery_access, ExitStack() as review_access:
+        return _send_with_review(options, membership, review_access, delivery_access, notices)
 
 
 def _receiving_director(route: DeliveryRoute, recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox,
@@ -6154,7 +6176,7 @@ def _pause_delivery(message: Message) -> PauseDelivery:
 
 
 def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_access: ExitStack,
-                      delivery_access: ExitStack) -> Result:
+                      delivery_access: ExitStack, notices: ExitStack) -> Result:
     from scripts.message import roster
 
     if options.to == USER and not options.text_id:
@@ -6506,7 +6528,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         if isinstance(route, RecipientLookupFailed):
             from scripts.message import failed_lookup
 
-            failed_lookup.report(sender, options.to, f"FAILED: {route.reason}")
+            _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
             result = Result("failed", route.reason)
         elif isinstance(route, RemoteDelivery):
             forwarded = options._replace(selection=ForwardedConversation(route.address)) if route.selected_conversation else options
