@@ -305,7 +305,7 @@ class QueuePlaceFixture(ExitStack):
         # The startup hook gives the bare interpreter starts the dataclass code cache, as scripts/lib/py does.
         self.enter_context(mock.patch.dict(os.environ, startup_environment({
             **gate_isolation_environment(self.root), **fake_memory_readings(self.root),
-            "LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")), "BUILDLOG_DIR": str(self.log),
+            "BUILDLOG_DIR": str(self.log),
             "BUILDLOG_PROC": str(self.proc),
             "BUILDLOG_SCOPE": "0", "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "UNIT_SESSION_DIR": "", "UNIT_RUN_DIR": "", "CLAUDE_CODE_SESSION_ID": "queue-place-test",

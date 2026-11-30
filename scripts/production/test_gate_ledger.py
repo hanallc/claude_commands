@@ -265,7 +265,7 @@ class MergeGateLedgerTests(MergeGateFixture):
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
         environment = super().fixture_configuration(directory)
         pin_ledger_settings(directory, directory)
-        return {**environment, "STAFF_CONFIG": str(directory / "staff.conf")}
+        return environment
 
     @classmethod
     @override

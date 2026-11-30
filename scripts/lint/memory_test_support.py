@@ -292,7 +292,8 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
             if not resolved.is_relative_to(owner) or resolved == owner:
                 raise ConfigFixtureRefused(f"{default_root} resolves outside the fixture")
             write_private_build_roots(Path(path), default_root)
-    return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
+    # An empty pin clears the caller's pin when this overlay updates an environment.
+    return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": ""}
 
 
 def memory_gate_shell_environment() -> dict[str, str]:
