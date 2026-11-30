@@ -44,6 +44,7 @@ OWNER_MACHINE = "natedev"
 StaffId = NewType("StaffId", str)
 Kind = Literal["showrunner", "unit", "worker", "producer", "session"]
 _KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session")
+PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
 UnitType = Literal["direct", "merge", "style"]
 UNIT_TYPES: tuple[UnitType, ...] = ("direct", "merge", "style")
 
@@ -2866,11 +2867,11 @@ def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
 
 
 def _guard_hold_write(reference: str, command: list[str], write: Callable[[StaffRow], StaffRow]) -> StaffRow:
-    """Run the state change under the lock on the director's receiving machine."""
+    """Run the state change under the lock on the receiving machine."""
     from scripts.agents import remote
 
     row = _hold_row(initial_snapshot().rows, reference)
-    if row.kind not in ("unit", "showrunner"):
+    if row.kind not in PAUSE_MESSAGE_KINDS:
         return write(row)
     host = member_machine(row)
     if host and not _file_override():
@@ -2899,7 +2900,7 @@ def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
     """Write a lifecycle state while the receiver excludes deliveries."""
     def write(row: StaffRow) -> StaffRow:
         mode = HoldWrite.OWNER
-        if row.kind in ("unit", "showrunner"):
+        if row.kind in PAUSE_MESSAGE_KINDS:
             if isinstance(hold, (Active, Exited)) and isinstance(row.paused, Paused):
                 saved = _pause_storage().PauseFiles(row.id, row.paused.resume_key(row.id))
                 saved.restore_legacy()

@@ -13,8 +13,8 @@ import stat
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable
-from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -821,6 +821,37 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
+    def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
+        producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")
+        paused = replace(producer, paused=pause)
+        pause_lock = review_hold.pause_lock
+
+        @contextmanager
+        def observe_write(identity: staff.StaffId) -> Generator[None]:
+            with pause_lock(identity):
+                self.assertEqual(staff.by_id(producer.id), producer)
+                yield
+                self.assertEqual(staff.by_id(producer.id), paused)
+
+        with mock.patch.object(review_hold, "pause_lock", side_effect=observe_write) as lock:
+            self.assertEqual(staff.set_hold(producer.id, pause), paused)
+        lock.assert_called_once_with(producer.id)
+
+    def test_remote_producer_pause_forwards_to_the_receiving_machine(self) -> None:
+        producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("mac", self.root))
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")
+        paused = replace(producer, paused=pause)
+        with (mock.patch.object(staff, "_file_override", return_value=""),
+              mock.patch.object(staff, "_file", return_value=self.staff_file),
+              mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+              mock.patch.object(remote, "this_machine", return_value="natedev"),
+              mock.patch.object(staff, "_remote", return_value=paused.to_json()) as forward):
+            self.assertEqual(staff.set_hold(producer.id, pause), paused)
+        forward.assert_called_once_with(
+            ["set-hold", producer.id, "--state", "paused", "--record", json.dumps(pause.to_json())], machine="mac")
+        self.assertEqual(staff.by_id(producer.id), producer)
+
     def test_manual_hold_clear_on_mac_forwards_without_the_owner_operation_lock(self) -> None:
         _, unit, _ = self.tree()
         _ = staff.set_worktree(unit.id, staff.PresentWorktree("mac", self.root), expected=unit.worktree)

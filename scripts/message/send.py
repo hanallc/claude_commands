@@ -1880,7 +1880,7 @@ def recover_once(key: str) -> bool:
 
 
 def director_recipient(row: staff.StaffRow | None) -> staff.StaffRow | NoStaffRecipient:
-    if row is not None and row.kind in ("unit", "showrunner", "producer"):
+    if row is not None and row.kind in staff.PAUSE_MESSAGE_KINDS:
         return row
     return NoStaffRecipient()
 
