@@ -850,7 +850,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
 
     def test_direct_named_gate_reports_its_targets_while_using_the_parent(self) -> None:
         with AdmissionFixture() as fixture:
-            parent = OuterReservation("parent", os.getppid())
+            parent = OuterReservation("parent", 4101)
             marker = f"{parent.reservation}\t{parent.pid}\t{fixture.state_dir}\t{fixture.socket_path}"
             connection = mock.MagicMock()
             send = mock.Mock()

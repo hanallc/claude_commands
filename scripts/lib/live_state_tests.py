@@ -106,7 +106,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/agents/test_shutdown_cli.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
-        (900, "test_retire_without_a_build_cache_has_no_standing_tree_to_remove",
+        (908, "test_retire_without_a_build_cache_has_no_standing_tree_to_remove",
          'self.assertTrue(tree.is_relative_to(Path(tempfile.gettempdir())))'),
     )),
     *kept_sites("scripts/agents/test_stop_resume.py", Access.CONFIG, Effect.READ,
@@ -120,7 +120,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/aws_target/test_hana_receiver.py", Access.SERVICE, Effect.READ,
                 "Check user manager availability before the fixture starts its unit.", (
-        (250, "test_command_unit_removes_the_runtime_after_a_hard_kill",
+        (251, "test_command_unit_removes_the_runtime_after_a_hard_kill",
          "manager = subprocess.run(['systemctl', '--user', 'show-environment'], capture_output=True,"),
     )),
     *kept_sites("scripts/build_queue/test_admission_client.py", Access.PROCESS, Effect.READ,
@@ -149,25 +149,25 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/build_targets/test_mac_linux.py", Access.CONFIG, Effect.READ,
                 "Read the machine ID to compare the guest fixture’s identity.", (
-        (662, "test_guest_checkout_ignores_cd_output_in_the_probe_and_guard",
+        (746, "test_guest_checkout_ignores_cd_output_in_the_probe_and_guard",
          "expected = mac_linux.GuestCheckoutIdentity(Path('/etc/machine-id').read_text().strip(),"),
-        (1946, "test_guest_reconciliation_refuses_a_new_guest_behind_the_same_alias",
+        (2039, "test_guest_reconciliation_refuses_a_new_guest_behind_the_same_alias",
          "actual = Path('/etc/machine-id').read_text().strip()"),
-        (3528, "test_armed_attempt_record_round_trip",
+        (3621, "test_armed_attempt_record_round_trip",
          "'machine_id': Path('/etc/machine-id').read_text(encoding='ascii').strip(),"),
     )),
     *kept_sites("scripts/build_targets/test_mac_linux.py", Access.PROCESS, Effect.READ,
                 "Read kernel process state to check that the fixture descendants have ended.", (
-        (3373, "test_a_stopped_natedev_side_ends_the_guest_run_with_no_cleanup",
+        (3466, "test_a_stopped_natedev_side_ends_the_guest_run_with_no_cleanup",
          "for entry in Path('/proc').iterdir():"),
-        (3373, "test_the_link_watcher_ends_with_the_run_and_leaves_no_process",
+        (3466, "test_the_link_watcher_ends_with_the_run_and_leaves_no_process",
          "for entry in Path('/proc').iterdir():"),
     )),
     *kept_sites("scripts/build_targets/test_mac_linux.py", Access.PROCESS, Effect.READ,
                 "Read the kernel boot ID to give the fixture records the current boot identity.", (
-        (3442, "test_cleanup_cancels_an_attempt_before_it_takes_the_lock",
+        (3535, "test_cleanup_cancels_an_attempt_before_it_takes_the_lock",
          "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()"),
-        (3529, "test_armed_attempt_record_round_trip",
+        (3622, "test_armed_attempt_record_round_trip",
          "'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip(),"),
     )),
     *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
@@ -199,7 +199,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/direct/test_verify_hold_signals.py", Access.PROCESS, Effect.READ,
                 "Check that the waiter and log readers from the verify fixture have ended.", (
-        (161, "test_sigint_before_placement_pid_is_saved_reaps_the_waiter",
+        (154, "test_sigint_before_placement_pid_is_saved_reaps_the_waiter",
          'self.assertFalse(Path(f"/proc/{placement_pid}").exists())'),
         (226, "test_hup_reaps_log_readers_when_the_output_pipe_is_full",
          'self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in readers))'),
@@ -235,12 +235,12 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_build_folders_bwrap.py", Access.PROCESS, Effect.READ,
                 "Read the host process list to check for a process with a different owner.", (
-        (380, "test_foreign_lease_owner_case_skips_when_no_foreign_process_is_visible",
+        (381, "test_foreign_lease_owner_case_skips_when_no_foreign_process_is_visible",
          'for process in Path("/proc").iterdir():'),
     )),
     *kept_sites("scripts/lib/test_build_folders_bwrap.py", Access.PROCESS, Effect.READ,
                 "Stats the host's /proc/1 and probes permission to signal PID 1.", (
-        (380, "test_keeps_a_folder_with_a_foreign_lease_owner",
+        (381, "test_keeps_a_folder_with_a_foreign_lease_owner",
          'for process in Path("/proc").iterdir():'),
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
@@ -401,7 +401,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_gate_suites_signals.py", Access.PROCESS, Effect.READ,
                 "Read the state of the child that the fixture gate records.", (
-        (742, "test_termination_signals_roll_back_and_clean_module_groups",
+        (751, "test_termination_signals_roll_back_and_clean_module_groups",
          'fields = Path(f"/proc/{leftover}/stat").read_text().rsplit(")", 1)[1].split()'),
     )),
     *kept_sites("scripts/production/test_hand_made.py", Access.PROCESS, Effect.READ,
@@ -447,6 +447,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "On macOS, stop the watcher PID from the process report after checking its fixture parent.", (
         (851, "test_a_caller_watch_failure_after_ready_stops_the_queue_group",
          'os.kill(watchers[0], signal.SIGKILL)'),
+    )),
+    *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
+        (1913, "test_tests_only_sigterm_closes_the_active_record",
+         'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
+        (1932, "test_tests_only_sigterm_closes_the_active_record",
+         'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
     )),
     *kept_sites("scripts/production/test_staff_mac_copy.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "On macOS, deliver ALRM to the PID from the fixture timeout report.", (
