@@ -20,7 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Sequence
 import unittest
 from pathlib import Path
 from typing import cast, final, override
@@ -49,7 +49,7 @@ from scripts.production.production_lifecycle_test_support import LifecycleFixtur
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.lib import land_main
+from scripts.lib import land_main, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
@@ -1302,6 +1302,98 @@ esac
         self.assertEqual(self.git("ls-remote", "--heads", "origin", "alpha-branch").split()[1],
                          "refs/heads/alpha-branch")
 
+    def test_wrap_preserves_new_origin_work_at_each_deletion_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            snapshot = Path(temporary) / "snapshot"
+            _ = shutil.copytree(self.root, snapshot)
+            staff_bytes = self.staff.staff_file.read_bytes()
+            for change in ("before check", "before lookup", "stale lease", "timeout", "absent"):
+                with self.subTest(change=change):
+                    shutil.rmtree(self.root)
+                    _ = shutil.copytree(snapshot, self.root)
+                    _ = self.staff.staff_file.write_bytes(staff_bytes)
+                    self.running()
+                    alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+                    beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                    ref = "refs/heads/alpha-branch"
+                    advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
+                    checked = production_lifecycle.checked
+                    git = origin_deletion._git  # pyright: ignore[reportPrivateUsage]
+
+                    def before_lookup(checkout: Path, step: str, *args: str) -> str:
+                        value = checked(checkout, step, *args)
+                        if args == ("branch", "-D", "alpha-branch"):
+                            if change == "before lookup":
+                                _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+                            elif change == "absent":
+                                _ = self.git("update-ref", "-d", ref, alpha, cwd=self.origin)
+                        return value
+
+                    def at_push(repository: Path, timeout: float, *args: str,
+                                stable_locale: bool = False) -> subprocess.CompletedProcess[str]:
+                        if args and args[0] == "push" and args[-1] == ref:
+                            self.assertIn(f"--force-with-lease={ref}:{alpha}", args)
+                            if change in ("stale lease", "timeout"):
+                                _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+                            if change == "timeout":
+                                raise subprocess.TimeoutExpired(args, timeout)
+                        return git(repository, timeout, *args, stable_locale=stable_locale)
+
+                    if change == "before check":
+                        _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+                    with (mock.patch.object(production_lifecycle, "checked", side_effect=before_lookup),
+                          mock.patch.object(origin_deletion, "_git", side_effect=at_push)):
+                        result = self.run_lifecycle("wrap", "--no-ci")
+                    origin_tip = self.git("ls-remote", "--heads", "origin", ref)
+                    if change == "absent":
+                        self.assert_step(result, "ok")
+                        self.assertEqual(origin_tip, "")
+                        continue
+                    self.assertEqual(origin_tip, f"{advanced}\t{ref}")
+                    self.assertEqual(self.git("ls-remote", "--heads", "origin", "beta-branch"),
+                                     f"{beta}\trefs/heads/beta-branch")
+                    self.assertTrue(self.beta.is_dir())
+                    self.assertIn("PRODUCTION — running", self.doc.read_text())
+                    if change == "timeout":
+                        self.assert_step(result, "failed")
+                        self.assertIn("retire: failed", result.stdout)
+                        self.assertIn("timed out", result.stdout)
+                    else:
+                        self.assert_step(result, "held")
+                        if change == "before check":
+                            self.assertTrue(self.alpha.is_dir())
+                            self.assertIn("origin/alpha-branch has work absent", result.stdout)
+                        else:
+                            self.assertIn("retirement is pending", result.stdout)
+                            if change == "stale lease":
+                                self.assertIn("stale info", result.stdout)
+
+    def test_wrap_origin_fetch_preserves_refs_tags_and_fetch_head(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        ref = "refs/heads/alpha-branch"
+        advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
+        _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+        _ = self.git("tag", "new-origin-tag", advanced, cwd=self.origin)
+        _ = self.git("tag", "local-tag", alpha)
+        _ = self.git("update-ref", "refs/remotes/origin/old-unit", alpha)
+        for key, value in (("fetch.prune", "true"), ("fetch.pruneTags", "true"), ("remote.origin.tagOpt", "--tags")):
+            _ = self.git("config", key, value)
+        fetch_head = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"))
+        original = b"preserve original fetch record\n"
+        _ = fetch_head.write_bytes(original)
+        refs = self.git("show-ref")
+        production = read_production("example", staff.snapshot())
+        with mock.patch.object(production_lifecycle, "checked", wraps=production_lifecycle.checked) as commands:
+            with self.assertRaisesRegex(production_lifecycle.LifecycleStop, "origin/alpha-branch has work absent"):
+                _ = production_lifecycle._check_wrap_origin(production, "alpha-branch")  # pyright: ignore[reportPrivateUsage]
+        commands.assert_called_once_with(self.checkout, "retire", "fetch", "--no-tags", "--no-prune",
+                                         "--no-prune-tags", "--no-write-fetch-head", "--refmap=",
+                                         "--no-recurse-submodules", "--no-auto-gc", "origin", advanced)
+        self.assertEqual(self.git("cat-file", "-t", advanced), "commit")
+        self.assertEqual(self.git("show-ref"), refs)
+        self.assertEqual(fetch_head.read_bytes(), original)
+
     def test_wrap_reports_already_retired_unit_with_no_branches(self) -> None:
         self.running()
         _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
@@ -1527,9 +1619,16 @@ esac
                         def backup_mirror(_identity: str) -> log_backup.BackupMirror:
                             return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture", lambda: None)
 
-                        with mock.patch.dict(os.environ, self.env):
+                        def run_backup_command(command: Sequence[str], *, timeout: float,
+                                               env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                            self.assertIn(command[0], ("git", "du"))
+                            return subprocess.run(command, env=env, timeout=timeout, capture_output=True,
+                                                  text=True, check=False)
+
+                        with (mock.patch.dict(os.environ, self.env),
+                              mock.patch.object(log_backup, "run_process_group", run_backup_command)):
                             self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)
-                        tip = log_backup.git(repository, "rev-parse", "HEAD")
+                        tip = self.git("rev-parse", "HEAD", cwd=repository)
                         self.assertFalse(mirror.exists())
                         edit = b"\r\nAdded during CI.\r\n"
                         check_ci = production_lifecycle.ci_steps
@@ -1557,9 +1656,10 @@ esac
                         self.assertFalse(old_log.exists())
                         self.assertFalse((state / runner.id).exists())
                         _ = self.git("init", "--bare", "--initial-branch=main", str(mirror), cwd=self.root)
-                        with mock.patch.dict(os.environ, self.env):
+                        with (mock.patch.dict(os.environ, self.env),
+                              mock.patch.object(log_backup, "run_process_group", run_backup_command)):
                             self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 0)
-                        self.assertEqual(log_backup.git(mirror, "rev-parse", "HEAD"), tip)
+                        self.assertEqual(self.git("rev-parse", "HEAD", cwd=mirror), tip)
                         restored = self.root / "restored-backup"
                         _ = self.git("clone", "--quiet", str(mirror), str(restored), cwd=self.root)
                         self.assertEqual((restored / "document" / live.name).read_bytes(), document_bytes)

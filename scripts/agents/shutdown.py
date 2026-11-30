@@ -1094,6 +1094,16 @@ MAC_CLAIMS = Path.home() / ".local/state/mac-test/claims"
 class RetirementRefused(Exception):
     pass
 
+
+class OriginCheckSkipped(Enum):
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class CheckedOriginTip:
+    sha: str
+
+
 @dataclass(frozen=True)
 class RetiringUnit:
     production: Production
@@ -1101,6 +1111,7 @@ class RetiringUnit:
     worktree: Path
     branch: str
     staff_member: staff.StaffRow
+    origin_check: CheckedOriginTip | staff.OriginBranchAbsent | OriginCheckSkipped = OriginCheckSkipped.SKIPPED
 
 class MacClaim(NamedTuple):
     path: Path
@@ -1438,7 +1449,12 @@ def retirement_find_unit(production_name: str, given: str, *,
 def retirement_last_session(unit: RetiringUnit) -> str:
     return unit.staff_member.current_session
 
-def retirement_branch_commits(unit: RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> list[str]:
+class RetirementBranchCommits(NamedTuple):
+    commits: list[str]
+    origin_tip: str | staff.OriginBranchAbsent
+
+
+def retirement_branch_commits(unit: RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> RetirementBranchCommits:
     commits: list[str] = []
     branch_ref = f"refs/heads/{branch}"
     observed = retirement_git(unit, "show-ref", "--verify", "--quiet", branch_ref, settings=settings)
@@ -1446,15 +1462,15 @@ def retirement_branch_commits(unit: RetiringUnit, branch: str, *, settings: conf
         commits.append(branch_ref)
     elif observed.returncode != 1:
         raise OSError(retirement_failure(observed))
-    remote = retirement_git(unit, "ls-remote", "--exit-code", "--heads", "origin", branch_ref, settings=settings)
-    if remote.returncode not in (0, 2):
-        raise OSError(retirement_failure(remote))
-    if remote.returncode == 0:
-        fetched = retirement_git(unit, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "-q", "origin", branch_ref, settings=settings)
+    tip = retired_origin_tip(partial(retirement_git, unit, settings=settings), branch_ref, require_exact=True)
+    if isinstance(tip, str):
+        fetched = retirement_git(unit, "fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--no-auto-gc",
+                                 "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
+                                 "-q", "origin", branch_ref, settings=settings)
         if fetched.returncode:
             raise OSError(retirement_failure(fetched))
-        commits.append(remote.stdout.split()[0])
-    return commits
+        commits.append(tip)
+    return RetirementBranchCommits(commits, tip)
 
 
 @dataclass(frozen=True)
@@ -1475,13 +1491,16 @@ def retired_local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
     return commit.stdout.strip()
 
 
-def retired_origin_tip(run: git_merge_tree.GitRunner, ref: str) -> str | staff.OriginBranchAbsent:
+def retired_origin_tip(run: git_merge_tree.GitRunner, ref: str, *,
+                       require_exact: bool = False) -> str | staff.OriginBranchAbsent:
     origin = run("ls-remote", "--exit-code", "--heads", "origin", ref)
     if origin.returncode not in (0, 2):
         raise OSError(retirement_failure(origin))
-    advertised = [line.partition("\t")[0] for line in origin.stdout.splitlines()
+    advertised = [line.partition("\t")[0] for line in origin.stdout.split("\n")
                   if line.partition("\t")[2] == ref]
     if not advertised:
+        if require_exact and origin.returncode == 0:
+            raise OSError(f"couldn't find remote ref {ref}")
         return staff.OriginBranchAbsent()
     if len(advertised) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", advertised[0]):
         raise ValueError(f"origin advertised an invalid commit for {ref}")
@@ -1665,12 +1684,21 @@ def retirement_rebase(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Path 
 
 
 def retirement_refusals(unit: RetiringUnit, *, settings: conf.ConfigRead, check_absent_branch: bool = False) -> list[str]:
+    return _check_retirement(unit, settings=settings, check_absent_branch=check_absent_branch).refusals
+
+
+class RetirementCheck(NamedTuple):
+    refusals: list[str]
+    origin_tip: CheckedOriginTip | staff.OriginBranchAbsent | OriginCheckSkipped
+
+
+def _check_retirement(unit: RetiringUnit, *, settings: conf.ConfigRead, check_absent_branch: bool = False) -> RetirementCheck:
     """Keep uncommitted work and branch content missing from the merge branch."""
     present = unit.worktree.is_dir()
     if unit.branch and (rebasing := retirement_rebase(unit, settings=settings)) is not None:
-        return [f"branch {unit.branch} is rebasing in {rebasing}"]
+        return RetirementCheck([f"branch {unit.branch} is rebasing in {rebasing}"], OriginCheckSkipped.SKIPPED)
     if not present and (not check_absent_branch or not unit.branch):
-        return []
+        return RetirementCheck([], OriginCheckSkipped.SKIPPED)
     found: list[str] = []
     if present:
         status = retirement_run(["git", "-C", str(unit.worktree), "status", "--short"], settings=settings)
@@ -1680,15 +1708,15 @@ def retirement_refusals(unit: RetiringUnit, *, settings: conf.ConfigRead, check_
                  if not (line[:2] == " M" and retirement_recorder_line_only(unit.worktree, line[3:], settings=settings))]
         if paths:
             found.append(f"uncommitted work in {unit.worktree}: {', '.join(paths)}")
-    refs = (retirement_branch_commits(unit, unit.branch, settings=settings) if unit.branch else
-            ["HEAD"] if present else [])
-    merge_refs = retirement_branch_commits(unit, unit.production.merge_branch, settings=settings)
+    branch = (retirement_branch_commits(unit, unit.branch, settings=settings) if unit.branch else
+              RetirementBranchCommits(["HEAD"], staff.OriginBranchAbsent()))
+    merge_refs = retirement_branch_commits(unit, unit.production.merge_branch, settings=settings).commits
     if not merge_refs:
         raise OSError(f"merge branch {unit.production.merge_branch} is absent from origin and this clone")
     # The fetched origin commit comes last when origin has the branch.
     merge_target = merge_refs[-1]
     run_git = partial(retirement_git, unit, settings=settings)
-    for ref in refs:
+    for ref in branch.commits:
         commits = run_git("rev-list", "--no-merges", ref, "--not", *merge_refs)
         if commits.returncode:
             raise OSError(retirement_failure(commits))
@@ -1696,7 +1724,10 @@ def retirement_refusals(unit: RetiringUnit, *, settings: conf.ConfigRead, check_
                 run_git, ref, merge_target, failure=retirement_failure):
             found.append(f"unmerged commits on {unit.branch or ref}: {commits.stdout.splitlines()[0]}")
             break
-    return found
+    if found or not unit.branch:
+        return RetirementCheck(found, OriginCheckSkipped.SKIPPED)
+    tip = branch.origin_tip
+    return RetirementCheck(found, CheckedOriginTip(tip) if isinstance(tip, str) else tip)
 
 def retirement_members(unit: RetiringUnit, record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     return [unit.staff_member, *record.find(kind="worker", parent=unit.staff_member.id)]
@@ -1708,7 +1739,12 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[
         require_removable_checkout(unit.worktree, unit.production.checkout, unit.branch)
     except ProductionPathsError as error:
         return [str(error)]
-    failed: list[str] = []
+    checked = unit.origin_check
+    if unit.branch and checked is OriginCheckSkipped.SKIPPED:
+        check = _check_retirement(unit, settings=settings, check_absent_branch=True)
+        if check.refusals:
+            return check.refusals
+        checked = check.origin_tip
     try:
         layout = worktrees.worktree_output(unit.worktree)
         worktrees.remove_git_checkout(unit.worktree, unit.production.checkout, force=True, retain_record=True)
@@ -1717,7 +1753,7 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[
     except (OSError, ValueError, worktree_records.Refused) as error:
         return [str(error)]
     if os.path.lexists(unit.worktree):
-        return failed
+        return []
     if unit.branch:
         if (rebasing := retirement_rebase(unit, settings=settings)) is not None:
             return [f"branch {unit.branch} is rebasing in {rebasing}"]
@@ -1728,20 +1764,33 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[
             result = retirement_git(unit, "branch", "-D", unit.branch, settings=settings)
             if result.returncode:
                 return [retirement_failure(result)]
-        ref = f"refs/heads/{unit.branch}"
-        observed = retirement_git(unit, "ls-remote", "--exit-code", "--heads", "origin", ref, settings=settings)
-        if observed.returncode not in (0, 2):
-            return [retirement_failure(observed)]
-        if observed.returncode == 0:
-            limit = min(settings.number("retire_command_timeout_seconds"),
-                        worker_lifecycle.effective_deadline() - time.monotonic())
-            result = origin_deletion.delete(unit.production.checkout, "origin", ref,
-                                            observed.stdout.split()[0], timeout=limit)
-            if isinstance(result, origin_deletion.Kept):
-                print(f"Kept origin ref {ref}: {result.reason}")
-                if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
-                    failed.append(result.reason)
-    return failed
+        return _retirement_delete_origin(unit, checked, settings=settings)
+    return []
+
+
+def _origin_retirement_pending(branch: str) -> str:
+    return f"refs/heads/{branch} on origin changed after the retirement check; retirement is pending"
+
+
+def _retirement_delete_origin(unit: RetiringUnit, checked: CheckedOriginTip | staff.OriginBranchAbsent | OriginCheckSkipped,
+                              *, settings: conf.ConfigRead) -> list[str]:
+    ref = f"refs/heads/{unit.branch}"
+    observed = retired_origin_tip(partial(retirement_git, unit, settings=settings), ref)
+    if isinstance(observed, staff.OriginBranchAbsent):
+        return []
+    pending = _origin_retirement_pending(unit.branch)
+    if not isinstance(checked, CheckedOriginTip) or observed != checked.sha:
+        return [pending]
+    limit = min(settings.number("retire_command_timeout_seconds"),
+                worker_lifecycle.effective_deadline() - time.monotonic())
+    result = origin_deletion.delete_checked(unit.production.checkout, "origin", ref, checked.sha, timeout=limit)
+    if isinstance(result, origin_deletion.StaleLease):
+        return [f"{pending}. {' '.join(result.reason.splitlines())}"]
+    if isinstance(result, origin_deletion.Kept):
+        print(f"Kept origin ref {ref}: {result.reason}")
+        if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
+            return [result.reason]
+    return []
 
 def retirement_release_reservations(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
     for key in retirement_reservations(unit.worktree):
@@ -1911,10 +1960,11 @@ def unit_local_command() -> int:
                 production = Production(Path(), "", retained.get("merge_branch", str(fields["merge_branch"])),
                                         Path(retained["checkout"]), Path(), ZoneInfo("UTC"), row)
                 unit = RetiringUnit(production, row.name, location.path, retained["branch"], row)
-                refused = retirement_refusals(unit, settings=settings, check_absent_branch=True)
-                if refused:
-                    print("\n".join(f"refused: {reason}" for reason in refused))
+                check = _check_retirement(unit, settings=settings, check_absent_branch=True)
+                if check.refusals:
+                    print("\n".join(f"refused: {reason}" for reason in check.refusals))
                 else:
+                    unit = replace(unit, origin_check=check.origin_tip)
                     panes, reasons = retirement_stop_members(row, record)
                     for reason in reasons:
                         print(f"anomaly: {reason}")
@@ -2183,10 +2233,15 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         print(f"refused: live holds or processes remain in {unit.worktree}")
         return 1
     # Check the work again after the sessions stop.
-    refused = retirement_refusals(unit, settings=settings, check_absent_branch=require_cleanup)
-    if refused:
-        print("\n".join(f"refused: {reason}" for reason in refused))
+    check = _check_retirement(unit, settings=settings, check_absent_branch=True)
+    if check.refusals:
+        print("\n".join(f"refused: {reason}" for reason in check.refusals))
         return 1
+    if (unit.origin_check is not OriginCheckSkipped.SKIPPED
+            and isinstance(check.origin_tip, CheckedOriginTip) and check.origin_tip != unit.origin_check):
+        print(f"refused: {_origin_retirement_pending(unit.branch)}")
+        return 1
+    unit = replace(unit, origin_check=check.origin_tip)
     remaining = worker_panes.observe(row.id, record) if pane_workers else []
     if any(isinstance(item, (worker_panes.OpenWorker, worker_panes.UncertainWorker, worker_panes.ProcessUnknownWorker)) for item in remaining):
         return 1
@@ -2238,11 +2293,11 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
     pane = retirement_pane(row, record)
     if isinstance(row.worktree, staff.RemovedWorktree) and not unit.worktree.exists():
         if unit.branch:
-            refused = retirement_refusals(unit, settings=settings, check_absent_branch=True)
-            if refused:
-                print("\n".join(f"refused: {reason}" for reason in refused))
+            check = _check_retirement(unit, settings=settings, check_absent_branch=True)
+            if check.refusals:
+                print("\n".join(f"refused: {reason}" for reason in check.refusals))
                 return 1
-            failed = retirement_remove(unit, settings=settings)
+            failed = retirement_remove(replace(unit, origin_check=check.origin_tip), settings=settings)
             if failed:
                 print("\n".join(f"anomaly: {reason}" for reason in failed))
                 return 1
@@ -2253,10 +2308,11 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
         print("unchanged")
         _ = retirement_close_idle_shell(pane, row, record)
         return 0
-    refused = retirement_refusals(unit, settings=settings)
-    if refused:
-        print("\n".join(f"refused: {reason}" for reason in refused))
+    check = _check_retirement(unit, settings=settings)
+    if check.refusals:
+        print("\n".join(f"refused: {reason}" for reason in check.refusals))
         return 1
+    unit = replace(unit, origin_check=check.origin_tip)
     config = unit_config.read(unit.worktree, cleanup=False)
     if isinstance(config, unit_config.UnitConfig):
         saved = unit_config.read_parked(row.id, cleanup=False)

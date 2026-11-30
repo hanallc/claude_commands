@@ -534,6 +534,62 @@ def branch_merge_state(production: Production, branch: str) -> BranchMergeState:
     return BranchMergeState.MERGED if landed else BranchMergeState.UNMERGED
 
 
+class LandedOriginTip(NamedTuple):
+    sha: str
+
+
+def _wrap_origin_tip(production: Production, ref: str) -> str | staff.OriginBranchAbsent:
+    result = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
+    if result.returncode == 2:
+        return staff.OriginBranchAbsent()
+    _ = good(result, "retire")
+    tips = [line.partition("\t")[0] for line in result.stdout.split("\n")
+            if line.partition("\t")[2] == ref]
+    if len(tips) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tips[0]):
+        raise LifecycleStop("retire", "failed", f"invalid origin tip for {ref}")
+    return tips[0]
+
+
+def _check_wrap_origin(production: Production, branch: str) -> LandedOriginTip | staff.OriginBranchAbsent:
+    tip = _wrap_origin_tip(production, f"refs/heads/{branch}")
+    if isinstance(tip, staff.OriginBranchAbsent):
+        return tip
+    _ = checked(production.checkout, "retire", "fetch", "--no-tags", "--no-prune", "--no-prune-tags",
+                "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "--no-auto-gc", "origin", tip)
+    if not branch_is_landed(production.checkout, tip, production.merge_branch):
+        raise LifecycleStop("retire", "held", f"origin/{branch} has work absent from {production.merge_branch}")
+    return LandedOriginTip(tip)
+
+
+def _delete_wrap_origin(production: Production, branch: str, tip: LandedOriginTip | staff.OriginBranchAbsent) -> None:
+    ref = f"refs/heads/{branch}"
+    observed = _wrap_origin_tip(production, ref)
+    if isinstance(observed, staff.OriginBranchAbsent):
+        return
+    pending = f"{ref} on origin changed after the merged check; retirement is pending"
+    if not isinstance(tip, LandedOriginTip) or observed != tip.sha:
+        raise LifecycleStop("retire", "held", pending)
+    result = origin_deletion.delete_checked(production.checkout, "origin", ref, tip.sha)
+    if isinstance(result, origin_deletion.StaleLease):
+        detail = " ".join(result.reason.splitlines())
+        raise LifecycleStop("retire", "held", f"{pending}. {detail}")
+    if isinstance(result, origin_deletion.Kept):
+        detail = " ".join(result.reason.splitlines())
+        if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
+            raise LifecycleStop("retire", "failed", f"{ref} on origin: {detail}")
+        report("retire", "kept", f"{ref} on origin: {detail}")
+    elif isinstance(result, origin_deletion.Deleted):
+        report("retire", "ok", f"deleted origin/{branch}")
+
+
+def _wrap_has_local_branch(production: Production, branch: str) -> bool:
+    result = git(production.checkout, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+    if result.returncode == 1:
+        return False
+    _ = good(result, "retire")
+    return True
+
+
 def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow, ...]:
     """The runner's unit rows in staff order; a parked retirement names the branch, else git does."""
     resolver = session_staff.RowResolver(record)
@@ -1121,20 +1177,26 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     prepared = prepare_wrap_units(production, rows)
     tip = checked(production.checkout, "wrap", "rev-parse", "HEAD")
     commit_count = "0"
-    if isinstance(status, ProductionRunning):
+    running = isinstance(status, ProductionRunning)
+    if running:
         ci_steps(production, tip, no_ci, ci_green, smoke_passed)
-        for unit in rows:
-            if unit.worktree.exists():
-                worktree_status = checked(unit.worktree, "worktree", "status", "--short")
-                if worktree_status:
-                    raise LifecycleStop("worktree", "failed", f"{unit.name} at {unit.worktree} is dirty: {worktree_status}")
-            merged = branch_merge_state(production, unit.branch)
-            if merged is BranchMergeState.ABSENT:
+    origin_tips: dict[str, LandedOriginTip | staff.OriginBranchAbsent] = {}
+    for unit in rows:
+        if running and unit.worktree.exists():
+            worktree_status = checked(unit.worktree, "worktree", "status", "--short")
+            if worktree_status:
+                raise LifecycleStop("worktree", "failed", f"{unit.name} at {unit.worktree} is dirty: {worktree_status}")
+        local = running and _wrap_has_local_branch(production, unit.branch)
+        if local and not branch_is_landed(production.checkout, unit.branch, production.merge_branch):
+            raise LifecycleStop("worktree", "held", f"{unit.name} branch {unit.branch} is not merged")
+        origin_tip = _check_wrap_origin(production, unit.branch)
+        origin_tips[unit.branch] = origin_tip
+        if running:
+            if not local and isinstance(origin_tip, staff.OriginBranchAbsent):
                 report("worktree", "ok", f"{unit.name} already retired")
-                continue
-            if merged is BranchMergeState.UNMERGED:
-                raise LifecycleStop("worktree", "held", f"{unit.name} branch {unit.branch} is not merged")
-            report("worktree", "ok", f"{unit.name} clean and merged")
+            else:
+                report("worktree", "ok", f"{unit.name} clean and merged")
+    if running:
         current = checked(production.checkout, "wrap", "rev-parse", "HEAD")
         if current != tip:
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
@@ -1166,22 +1228,13 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             _ = checked(production.checkout, "retire", "worktree", "remove", str(unit.worktree))
             release_worktree_pair(unit.worktree)
             report("retire", "ok", f"removed {unit.name} worktree")
-        if git(production.checkout, "show-ref", "--verify", "--quiet", f"refs/heads/{unit.branch}").returncode == 0:
+        if _wrap_has_local_branch(production, unit.branch):
             if not branch_is_landed(production.checkout, unit.branch, production.merge_branch):
                 raise LifecycleStop("retire", "held", f"{unit.branch} has work absent from {production.merge_branch}")
             # The preparation check also accepts equal patches after a cherry-pick.
             _ = checked(production.checkout, "retire", "branch", "-D", unit.branch)
             report("retire", "ok", f"deleted local {unit.branch}")
-        ref = f"refs/heads/{unit.branch}"
-        remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
-        if remote.returncode == 0:
-            result = origin_deletion.delete(production.checkout, "origin", ref, remote.stdout.split()[0])
-            if isinstance(result, origin_deletion.Kept):
-                report("retire", "kept", f"{ref} on origin: {' '.join(result.reason.splitlines())}")
-            elif isinstance(result, origin_deletion.Deleted):
-                report("retire", "ok", f"deleted origin/{unit.branch}")
-        elif remote.returncode != 2:
-            raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
+        _delete_wrap_origin(production, unit.branch, origin_tips[unit.branch])
     held = retire_wrap_rows(rows, record, runner) or held
     if isinstance(status, ProductionRunning):
         release_edges(production.name, record=record)
