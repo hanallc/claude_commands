@@ -1994,6 +1994,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
             if len(request_ids) == 1 and send_hold.valid_hold_id(request_ids[0]):
                 request_id = request_ids[0]
+        if request_id:
+            cast(ReviewLinksServer, self.server).start_image_request(request_id)
         try:
             self._post_route(route)
         finally:
@@ -4516,6 +4518,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             record_replay=self.review_attempts.record_hold_replay, tracked_path=images.PAGE_PATH)
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
+        self._image_requests_started: deque[str] = deque(maxlen=256)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return
@@ -4551,17 +4554,33 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
 
+    def start_image_request(self, request_id: str) -> None:
+        with self._image_request_lock:
+            self._image_requests_started.append(request_id)
+
     def finish_image_request(self, request_id: str) -> None:
         with self._image_request_lock:
             self._image_request_receipts.append((request_id, page_frame.next_snapshot_sequence()))
 
     def handled_image_requests(self, requested: list[str], sequence: int) -> tuple[str, ...]:
+        """Name the sends that the snapshot at `sequence` already shows.
+
+        Each value is `<request id>@<generation>`, the generation of the server that served the page.
+        A send to an earlier server that this server never saw has ended, so the snapshot shows its result.
+        """
         if not requested:
             return ()
+        generation = page_frame.snapshot_generation()
         # A request can finish between the start of a snapshot and its read of the holds.
         with self._image_request_lock:
             handled = {request_id for request_id, receipt in self._image_request_receipts if receipt < sequence}
-        return tuple(request_id for request_id in requested if request_id in handled)
+            started = set(self._image_requests_started)
+        answer: list[str] = []
+        for value in requested:
+            request_id, _, sent_to = value.partition("@")
+            if request_id in handled or (sent_to and sent_to != generation and request_id not in started):
+                answer.append(request_id)
+        return tuple(answer)
 
     def start_new_item_delivery(self, deliver: Callable[[], object], *,
                                 claim: change_page.MessageDelivery | None) -> threading.Thread | None:

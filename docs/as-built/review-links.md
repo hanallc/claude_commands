@@ -3039,6 +3039,9 @@ Images rejects snapshots older than the newest one it has seen.
 After an approval times out, the tab hides that picture until a snapshot acknowledges the request ID.
 The server only acknowledges a request that it handled before it started the snapshot.
 The receipt stays in server memory, and the tab does not store the pending approval across a reload.
+The tab sends each request ID with the generation of the server that served its newest snapshot.
+A server restart loses the receipts.
+The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Images and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.

@@ -929,6 +929,8 @@ const pendingApprovals = () => [...pictureStates.values()].filter(state => state
 const refreshSeconds = () => pendingApprovals().length ? list.dataset.answerRefreshSeconds : list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
 const currentImageSnapshot = snapshotOrder();
+// The server process that served the newest snapshot. A restart loses its record of finished sends.
+let serverGeneration = pageRefreshFacts().generation;
 function apply() {
   layout.hidden = list.dataset.waitingImages.split(' ').includes(imageLink().get('image'));
   waiting.hidden = !layout.hidden;
@@ -1225,6 +1227,7 @@ async function submit(event) {
     if (undone) checkingSend = false;
     if (checkingSend) {
       state.approval = approvalId;
+      state.approvalGeneration = serverGeneration;
       hold.hide();
       list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
       pageRefresh.restart();
@@ -1261,7 +1264,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
   const isCurrent = () => own === refreshRequest && current();
   try {
     const query = new URLSearchParams();
-    for (const state of pendingApprovals()) query.append('after-approval', state.approval);
+    for (const state of pendingApprovals()) query.append('after-approval', state.approval + '@' + state.approvalGeneration);
     const url = location.pathname + (query.size ? '?' + query : '');
     const response = await fetch(url, {cache: 'no-store', signal: pageRequestSignal()});
     if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -1281,11 +1284,17 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     if (newer) return newer;
     const facts = pageRefreshFacts(page);
     if (!currentImageSnapshot(facts) || sending()) return;
+    serverGeneration = facts.generation;
     saveDrafts();
     if (!fresh) throw new Error('The page has no image list.');
     const previousRate = refreshSeconds();
     const handled = new Set(fresh.dataset.handledApprovals?.split(' '));
-    for (const state of pendingApprovals()) if (handled.has(state.approval)) delete state.approval;
+    for (const state of pendingApprovals()) {
+      if (handled.has(state.approval)) {
+        delete state.approval;
+        delete state.approvalGeneration;
+      }
+    }
     showActionFailure(actionFailure);
     restoreForms(fresh, previous);
     const top = scrollY;
