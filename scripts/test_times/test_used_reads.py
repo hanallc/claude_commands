@@ -16,7 +16,7 @@ from scripts.lib.checkout_test_support import direct_test_fixture_environment
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
-from scripts.test_times import used_reads
+from scripts.test_times import module_run as used_reads
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 RUNNER = Path(__file__).with_name("module_run.py").resolve()
