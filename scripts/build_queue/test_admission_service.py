@@ -2033,9 +2033,10 @@ class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: service.Clock, wake: int, interval: float) -> None:
+                 clock: service.Clock, wake: int, interval: float, *,
+                 launch_gate: offload.CaptureLaunchGate | None = None) -> None:
         self.first_probe_finished: threading.Event = threading.Event()
-        super().__init__(key, probe, clock, wake, interval)
+        super().__init__(key, probe, clock, wake, interval, launch_gate=launch_gate)
         if not self.first_probe_finished.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
             self.close()
             raise AssertionError("The first probe did not finish during registration.")
