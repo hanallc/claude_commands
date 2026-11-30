@@ -110,6 +110,8 @@
     "deny": [
       "Write(~/.claude*/projects/**/*.jsonl)",
       "Edit(~/.claude*/projects/**/*.jsonl)",
+      "Write(~/.local/state/prompt-ledger/**)",
+      "Edit(~/.local/state/prompt-ledger/**)",
       "Bash(git stash)",
       "Bash(git stash *)",
       "Bash(git stash:*)",

@@ -56,6 +56,7 @@ text, so a script that builds the path at run time gets past it.
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
 `permissions.deny` also holds `Write(~/.claude*/projects/**/*.jsonl)` and `Edit(~/.claude*/projects/**/*.jsonl)`.
+It also holds `Write(~/.local/state/prompt-ledger/**)` and `Edit(~/.local/state/prompt-ledger/**)` for the prompt record (List 923, `worker-holds.md`).
 It also covers 30 s of dispatcher overhead.
 The PostToolUse and Stop timeouts retain 600 s each from the retired hooks.
 
