@@ -1202,20 +1202,20 @@ class PlacementStatusTests(unittest.TestCase):
             PlacementFixture, local_candidate, placement_request, publish_candidate,
         )
 
-        for copied_step in ("earlier", "next"):
+        for copied_step in ("earlier", "next", "both"):
             with self.subTest(copied_step=copied_step), PlacementFixture() as fixture:
                 fixture.free(0)
                 fixture.hold_starts()
                 request = placement_request(fixture)
                 verify = records.VerifyCall("lint", "verify lint hana", 1, 2)
                 earlier = replace(request, identity=replace(request.identity, verify=verify),
-                                  run=wire.NO_RUN if copied_step == "earlier" else request.run)
+                                  run=wire.NO_RUN if copied_step in ("earlier", "both") else request.run)
                 _ = publish_candidate(fixture, earlier, placement.TemporaryExclusion("busy"))
                 self.assertIsInstance(fixture.server.handle_request(earlier)[0], wire.PlacementWait)
 
                 next_step = replace(request, episode="lint-next",
                     identity=replace(request.identity, verify=replace(verify, position=2)),
-                    run=wire.NO_RUN if copied_step == "next" else request.run,
+                    run=wire.NO_RUN if copied_step in ("next", "both") else request.run,
                     constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
                 self.assertIsInstance(fixture.server.handle_request(next_step)[0], wire.PlacementWait)
 
@@ -1223,12 +1223,32 @@ class PlacementStatusTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 self.assertNotIn(earlier.episode, fixture.server.current_assignments,
                                  "the old wait took a Mac grant")
-                self.assertNotIn(earlier.episode, fixture.server.placement_requests,
+                self.assertNotIn(earlier.episode, tuple(fixture.server.placement_requests),
                                  "the old wait stayed in the queue")
                 peer = placement_request(fixture)
                 _ = publish_candidate(fixture, peer)
                 granted, = fixture.server.handle_request(peer)
                 self.assertIsInstance(granted, wire.Assignment)
+
+    def test_verify_steps_with_different_run_identities_keep_separate_waits(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            other_run = placement_request(fixture).run
+            assert isinstance(request.run, wire.RunIdentity)
+            assert isinstance(other_run, wire.RunIdentity)
+            self.assertNotEqual(request.run, other_run)
+            verify = records.VerifyCall("final", "verify final hana", 1, 2)
+            earlier = replace(request, identity=replace(request.identity, verify=verify))
+            _ = publish_candidate(fixture, earlier, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(earlier)[0], wire.PlacementWait)
+
+            next_step = replace(earlier, episode="final-next", run=other_run,
+                                identity=replace(earlier.identity, verify=replace(verify, position=2)))
+            self.assertIsInstance(fixture.server.handle_request(next_step)[0], wire.PlacementWait)
+            self.assertIn(earlier.episode, fixture.server.placement_requests)
+            self.assertIn(next_step.episode, fixture.server.placement_requests)
 
     def test_empty_provider_reading_keeps_a_live_holder_or_pending_start_current(self) -> None:
         from scripts.build_queue.placement_test_support import (

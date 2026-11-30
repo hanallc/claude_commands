@@ -6075,10 +6075,8 @@ done
         if place is None or (previous := self.placement_requests.get(place.episode)) is None:
             return
         # A copied Verify step can omit its run identity.
-        if isinstance(request.run, wire.NoRun):
-            matches_run = isinstance(previous.run, wire.RunIdentity)
-        else:
-            matches_run = previous.run == request.run or isinstance(previous.run, wire.NoRun)
+        matches_run = (previous.run == request.run or isinstance(previous.run, wire.NoRun)
+                       or isinstance(request.run, wire.NoRun))
         earlier = previous.identity.verify
         if (previous.owner == request.owner and matches_run
                 and isinstance(previous.purpose, placement.NormalStep)
