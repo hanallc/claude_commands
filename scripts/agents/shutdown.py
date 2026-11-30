@@ -67,7 +67,7 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, session_move, unit_runs, build_folders, waiting_rows
+from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import sessions, session_send, send_budget, send_result
@@ -2349,6 +2349,9 @@ def _rename_move_doc(request: RenamePlan, move: DocBranchMove) -> bool:
         if move.tracked:
             _ = unit_move.git(move.checkout, "mv", "--", source, destination)
         else:
+            # The session move module loads the disk page; load it only for an untracked rename.
+            from scripts.lib import session_move
+
             with ExitStack() as folders:
                 source_fd = os.open(move.source.parent, session_move.DIRECTORY_OPEN)
                 _ = folders.callback(os.close, source_fd)
@@ -2553,13 +2556,26 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
             print("done" if request.member.name != request.name else "unchanged")
             return request
         move = request.move
-        row = request.member
+        row = staff.by_id(request.member.id)
+        if row is None:
+            raise staff.StaffNotFound(request.member.id)
+        if row.name not in {request.member.name, request.name}:
+            raise RenameRefused(f"{request.member.name} is now named {row.name}. Run the rename again.")
         if isinstance(move, DocBranchMove) or to_doc:
             production_admission.require_document_receipt(row.id)
         changed = row.name != request.name
         if not changed:
             changed = rename_qualified_workers(row)
-        row = rename_owner(row, request.name)
+        if row.name != request.name:
+            from scripts.production import change_review
+
+            previous = row
+            try:
+                row = change_review.rename_list(previous.name, request.name, lambda: rename_owner(previous, request.name))
+            except change_review.ChangeReviewError as error:
+                raise RenameRefused(str(error)) from error
+        else:
+            row = rename_owner(row, request.name)
         try:
             if isinstance(move, DocBranchMove):
                 changed = rename_move_doc(request, move) or changed

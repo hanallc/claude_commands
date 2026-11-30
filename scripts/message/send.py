@@ -141,7 +141,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
@@ -152,7 +152,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import agent_program, conf, models_registry, process_start
+from scripts.lib import agent_program, conf, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -180,10 +180,9 @@ if TYPE_CHECKING:
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
 from scripts.notify import push_reference
-from scripts.whoami import mac_fallback_token, token_expiry
+from scripts.whoami import mac_fallback_token
 from scripts.message import rca  # noqa: E402
 from scripts.message import repeat_guard  # noqa: E402
-from scripts.notify import review  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -2678,9 +2677,8 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(mailbox, NoRelayReplyMailbox):
         return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     registry = sessions.read_registry()
-    if review_session:
-        mailbox = ConversationRecipient(machine(), review_session)
-    elif isinstance(mailbox, StaffClaudeRecipient):
+    # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
+    if isinstance(mailbox, StaffClaudeRecipient):
         member = staff.snapshot().by_id(mailbox.staff_id)
         if member is None or isinstance(member.retirement, staff.RetiredProducer):
             return message, Result("failed", "the staff recipient is unavailable")
@@ -3308,7 +3306,8 @@ def _staff_recipient_match(
                 paths[candidate.id] = path
 
     match_names(membership.rows)
-    if allow_unit_form and not matches:
+    # Each unit form ends in "-unit"; other references skip the costly copies import.
+    if allow_unit_form and not matches and normalized.endswith("-unit"):
         from scripts.copies import copies
 
         for candidate in membership.find(kind="unit"):
@@ -4205,16 +4204,24 @@ _CLAUDE_RELAY_OPENER = rf"[{_CLAUDE_RELAY_OPENERS}](?!\\)"
 _CLAUDE_RELAY_TAG_BOUNDARY = rf"(?![{_CLAUDE_RELAY_NAME_CHARS}])"
 _CLAUDE_RELAY_TAG_FILLER = _CLAUDE_RELAY_NAME_CHARS + _CLAUDE_RELAY_OPENERS + _CLAUDE_RELAY_CLOSERS
 _CLAUDE_RELAY_FOLDED_TAGS = "|".join(_claude_relay_tag_pattern(tag, folded=True) for tag in _CLAUDE_RELAY_TAG_NAMES)
-_CLAUDE_RELAY_FIRST_ESCAPE = re.compile(
-    _CLAUDE_RELAY_OPENER
-    + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}]*?(?:{_CLAUDE_RELAY_FOLDED_TAGS}){_CLAUDE_RELAY_TAG_BOUNDARY})"
-)
 _CLAUDE_RELAY_CLOSE_NAME = _claude_relay_tag_pattern(_CLAUDE_RELAY_TAG_NAMES[0], folded=False)
-_CLAUDE_RELAY_CLOSE_ESCAPE = re.compile(
-    _CLAUDE_RELAY_OPENER
-    + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}{_CLAUDE_RELAY_SLASHES}]*+[{_CLAUDE_RELAY_SLASHES}]"
-    + rf"[^{_CLAUDE_RELAY_TAG_FILLER}]*+{_CLAUDE_RELAY_CLOSE_NAME}{_CLAUDE_RELAY_TAG_BOUNDARY})"
-)
+
+
+@cache
+def _claude_relay_escapes() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Compile the opening and closing tag escapes on first use; together they cost about 30 ms of CPU."""
+    first = re.compile(
+        _CLAUDE_RELAY_OPENER
+        + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}]*?(?:{_CLAUDE_RELAY_FOLDED_TAGS}){_CLAUDE_RELAY_TAG_BOUNDARY})"
+    )
+    close = re.compile(
+        _CLAUDE_RELAY_OPENER
+        + rf"(?=[^{_CLAUDE_RELAY_TAG_FILLER}{_CLAUDE_RELAY_SLASHES}]*+[{_CLAUDE_RELAY_SLASHES}]"
+        + rf"[^{_CLAUDE_RELAY_TAG_FILLER}]*+{_CLAUDE_RELAY_CLOSE_NAME}{_CLAUDE_RELAY_TAG_BOUNDARY})"
+    )
+    return first, close
+
+
 _CLAUDE_RELAY_ANY_OPENER = re.compile(f"[{_CLAUDE_RELAY_OPENERS}]")
 
 
@@ -4222,13 +4229,14 @@ def _encode_claude_relay_body(text: str) -> str:
     """Match the message body escape in Claude Code 2.1.319."""
     if _CLAUDE_RELAY_ANY_OPENER.search(text) is None:
         return text
+    first_escape, close_escape = _claude_relay_escapes()
 
     # Find message tags in the folded reading. Replace only the opener in the original text.
     reading = text.translate(_CLAUDE_RELAY_READING)
     expanded = len(reading) != len(text)
     parts: list[str] = []
     start = position = offset = 0
-    for match in _CLAUDE_RELAY_FIRST_ESCAPE.finditer(reading):
+    for match in first_escape.finditer(reading):
         if expanded:
             while offset < match.start():
                 char = text[position]
@@ -4241,7 +4249,7 @@ def _encode_claude_relay_body(text: str) -> str:
     parts.append(text[start:])
 
     # The envelope also escapes closing cross-session tags in the original spelling.
-    return _CLAUDE_RELAY_CLOSE_ESCAPE.sub(r"<\\", "".join(parts))
+    return close_escape.sub(r"<\\", "".join(parts))
 
 
 def _matched_relay_payload(wire: bytearray, expected: str) -> str | RefusedRelayRequest:
@@ -4456,6 +4464,7 @@ def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.R
 
 
 def relay(message: Message, timeout: float) -> Result:
+    from scripts.lib import models_registry
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
         return Result("failed", "no Claude delivery attempt was selected")
@@ -4759,6 +4768,7 @@ def user(message: Message, need: Need, action: UserAction, timeout: float, *, an
          reference: push_reference.PushReference = push_reference.NO_REFERENCE, remote_forward: bool = False,
          silence_policy: silence.SilencePolicy = silence.SilencePolicy.KEEP_DURING_SILENCE, user_asked: bool = False) -> Result:
     """Reach the user. The channel is this function's business alone."""
+    from scripts.whoami import token_expiry
     if text_id in token_expiry.ALERT_IDS and not push_texts.approval_date(text_id):
         return Result("refused", "the token alert template needs current approval")
     key = ["--key", message.key] if message.key else []
@@ -4820,6 +4830,7 @@ class TemplateFixErrorRecord(TypedDict):
 
 def template_fix_notice(record: dict[str, object]) -> None:
     """Launch one session notice per template per day without waiting for another claim."""
+    from scripts.notify import review
     text_id = as_str(record.get("text_id"))
     if not text_id or push_texts.user_specified(text_id):
         return
@@ -4856,6 +4867,7 @@ def template_fix_notice(record: dict[str, object]) -> None:
 
 
 def log_template_fix_error(text_id: str, error: str) -> None:
+    from scripts.notify import review
     try:
         review.state_path().mkdir(parents=True, exist_ok=True)
         with (review.state_path() / "template-fix-errors.jsonl").open("a", encoding="utf-8") as output:
@@ -5099,6 +5111,7 @@ def mac_locked_check(asking: AskingSession | NoAskingSession, clears_when: str) 
 
 def reviewed_waits(options: Options) -> Options:
     """Review the waits clause within the budget."""
+    from scripts.notify import review
     values = template_values(options)
     waits = values.get("waits", "")
     if not waits or review.switched_off():
@@ -5931,6 +5944,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     if options.to == USER and not options.text_id:
         return Result("refused", push_texts.TEMPLATE_REQUIRED)
     if options.to == USER:
+        from scripts.notify import review
         options = options._replace(timeout=max(options.timeout, review.user_send_seconds()))
     if options.text_id == AUTO_MODE_TEXT:
         options = reviewed_waits(options)
@@ -6123,6 +6137,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             posted_on=options.scope.host if isinstance(options.scope, NamedMachine) else machine())
     log_route: Route = NO_CLAUDE_ROUTE
     review_session = ""
+    # Resolved once, so a /clear during this send cannot move the review to other files and locks.
+    review_key: str | review_hold.ReviewKey = ""
     review_route: review_hold.OpenReview | review_hold.AlreadyKeptForReview | review_hold.ReleasedMessages
     review_route = review_hold.ReleasedMessages(())
     review_error = ""
@@ -6137,8 +6153,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             review_session = claude_worker_session
         if review_session:
             try:
+                review_key = review_hold.review_key(review_session)
                 review_route = review_access.enter_context(review_hold.route(
-                    review_session, review_message, urgent=options.urgent,
+                    review_key, review_message, urgent=options.urgent,
                     record_keys=record_released_acceptances, include_new=isinstance(claim_result, ClaimGranted)))
             except (OSError, ValueError) as error:
                 review_error = f"review hold for {destination}: {error}"
@@ -6182,11 +6199,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             new_message_result = Result("failed", f"review hold for {destination}: {error}")
         else:
             new_message_result = Result("kept", f"{options.to} is in a review; held in "
-                                        + f"{review_hold.held_file(review_session)}, delivered at its end")
+                                        + f"{review_hold.held_file(review_key)}, delivered at its end")
 
     def review_transport(batch: review_hold.ReleasedMessages, *, batch_only: bool) -> Message:
         """Write the held part to the held messages file; the body names the file."""
-        body = review_hold.file_release(review_session, batch, now().timestamp(), batch_only=batch_only)
+        body = review_hold.file_release(review_key, batch, now().timestamp(), batch_only=batch_only)
         if not batch_only and isinstance(batch.new_message, review_hold.ReviewMessage):
             body += "\n\n" + review_hold.numbered_entries((batch.new_message,))
         return replace(message, summary="Messages from the review", text=body, review_batch=True,
@@ -6232,10 +6249,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
-            queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
             enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                             else transport_message.key), result.detail, started,
-                    recipient=attempt_recipient, order=order, membership=membership, mailbox=queue_mailbox)
+                    recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
         elif isinstance(route, PaneWorkerRecipient):
             worker_message = transport_message if batch_only else message
             review_text = agent_text(transport_message) if transport_message.review_batch and not batch_only else ""
@@ -6266,8 +6282,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return Result("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
-                if transport_message.review_batch:
-                    queue_recipient = conversation_recipient(queue_recipient)
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
                                          key=(None if transport_message.review_batch and not transport_message.once_per_key
                                               else delivery_message.key))
@@ -6289,11 +6303,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
-                queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
                 enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                                 else transport_message.key), result.detail, started,
                         recipient=attempt_recipient, order=order,
-                        membership=membership, mailbox=queue_mailbox, generation=plan.generation)
+                        membership=membership, mailbox=plan.recipient, generation=plan.generation)
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)
             else:
@@ -6432,7 +6445,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         # Settle the urgent key before taking the pending batch.
         review_access.close()
         try:
-            with review_hold.pending_release(review_session, record_keys=record_released_acceptances) as pending:
+            with review_hold.pending_release(review_key, record_keys=record_released_acceptances) as pending:
                 if pending.held:
                     released = deliver(review_transport(pending, batch_only=True), batch_only=True)
                     confirm_review_delivery(pending, released)

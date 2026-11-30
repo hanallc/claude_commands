@@ -36,7 +36,7 @@ import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
 from scripts.agents import detached_runs, pane_record, shutdown_record, worker_lifecycle
-from scripts.herdr import herdr_types, pane_launch, pass_notices
+from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import worker_panes
@@ -2800,6 +2800,9 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
                                                      ids=receipt.runs, membership=record)
     if not released.count:
         return _refuse_answer(name, "the ended pass has no verified finished run to forward", ExitCode.UNCERTAIN)
+    # The notice record imports send, so load it only on this path.
+    from scripts.herdr import pass_notices
+
     for key in released.notice_keys:
         _ = after_unlock.callback(pass_notices.retry_result, run, instance, key)
     if released.notice_keys:
@@ -3695,7 +3698,6 @@ class WorkerDispatchRecord:
     timestamp: float
 
 
-WORKER_HISTORY_BYTES = 64 * 1024
 type WorkerHistoryTargets = dict[bytes, staff.StaffRow]
 
 
@@ -3704,10 +3706,11 @@ def _worker_history_events(path: Path, wanted: WorkerHistoryTargets, *,
     identity_pattern = re.compile(rb'"worker_id"\s*:\s*"([^"\\]*)"')
     bad_line_reported = False
     try:
+        limit = 0 if complete else conf.read("production").value("worker.history_bytes", conf.file_byte_count)
         with path.open("rb") as history:
-            offset = 0 if complete else max(0, history.seek(0, os.SEEK_END) - WORKER_HISTORY_BYTES)
+            offset = 0 if complete else max(0, history.seek(0, os.SEEK_END) - limit)
             _ = history.seek(offset - 1 if offset else 0)
-            tail = history.read() if complete else history.read(WORKER_HISTORY_BYTES + bool(offset))
+            tail = history.read() if complete else history.read(limit + bool(offset))
         if offset:
             boundary, tail = tail[:1], tail[1:]
             if boundary != b"\n":
@@ -3731,7 +3734,7 @@ def _worker_history_events(path: Path, wanted: WorkerHistoryTargets, *,
                     yield entry
     except FileNotFoundError:
         pass
-    except OSError as error:
+    except (OSError, conf.Unusable) as error:
         print(f"anomaly: {path}: {error}", file=sys.stderr)
 
 

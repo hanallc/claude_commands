@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +15,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records as records
 from scripts.build_queue import admission_service as service, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     ManualEvidenceWorker, PlacementFixture, assignment_for, authorize_mac, local_cargo_request, mac_outage_report,
     placement_request, publish_candidate,
 )
@@ -54,11 +55,14 @@ class VerifyRun:
         ]
 
 
+def verify_environment(unit: str) -> dict[str, str]:
+    return {"BUILDLOG_UNIT": unit, "BUILDLOG_VERIFY_VERB": "check", "BUILDLOG_VERIFY_CALL": "verify check",
+            "BUILDLOG_VERIFY_POSITION": "1", "BUILDLOG_VERIFY_TOTAL": "1"}
+
+
 @contextmanager
 def verify_client(checkout: Path, unit: str, args: list[str]) -> Generator[subprocess.Popen[str]]:
-    environment = {**os.environ, "PYTHONPATH": str(CHECKOUT), "BUILDLOG_UNIT": unit,
-        "BUILDLOG_VERIFY_VERB": "check", "BUILDLOG_VERIFY_CALL": "verify check",
-        "BUILDLOG_VERIFY_POSITION": "1", "BUILDLOG_VERIFY_TOTAL": "1"}
+    environment = {**os.environ, "PYTHONPATH": str(CHECKOUT), **verify_environment(unit)}
     with subprocess.Popen([sys.executable, "-m", "scripts.build_queue.admission_client", *args],
                           cwd=checkout, env=environment, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -121,13 +125,25 @@ class AdmissionReloadOrderTests(unittest.TestCase):
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, expected, output + errors)
 
+    def assert_client_call(self, checkout: Path, unit: str, args: list[str], expected: int, *, real: bool) -> None:
+        """Start a real client for each exit status once; call main in this process for the rest."""
+        if real:
+            with verify_client(checkout, unit, args) as process:
+                self.assert_client_exit(process, expected)
+            return
+        output, errors = StringIO(), StringIO()
+        with (mock.patch.dict(os.environ, verify_environment(unit)), chdir(checkout),
+              redirect_stdout(output), redirect_stderr(errors)):
+            status = client.main(args)
+        self.assertEqual(status, expected, output.getvalue() + errors.getvalue())
+
     def submit_waiter(self, callers: ExitStack, checkout: Path, run: VerifyRun,
-                      reason: records.RunLimitWait, *, preflight: bool) -> None:
+                      reason: records.RunLimitWait, *, preflight: bool, real: bool) -> None:
+        if not preflight:
+            self.assert_client_call(checkout, run.unit, run.admission_command(checkout, preflight=False), 78, real=real)
+            return
         process = callers.enter_context(verify_client(checkout, run.unit,
                                                        run.admission_command(checkout, preflight=preflight)))
-        if not preflight:
-            self.assert_client_exit(process, 78)
-            return
         assert process.stderr is not None
         message = records.run_limit_text(reason)
         with LauncherHangGuard(f"{run.unit} reaches the repository limit").protect():
@@ -163,13 +179,11 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 reason = records.RunLimitWait(1, 1, "fixture", fixture.server.host)
                 holder = VerifyRun("holder", fixture.run_owner(), fixture.clock.now())
                 with fixture.serving():
-                    with verify_client(checkout, holder.unit,
-                                       holder.admission_command(checkout, preflight=preflight)) as process:
-                        self.assert_client_exit(process, 0)
+                    self.assert_client_call(checkout, holder.unit, holder.admission_command(checkout, preflight=preflight),
+                                            0, real=not bump)
                     if not preflight:
-                        with verify_client(checkout, holder.unit, ["finish-step", "--assignment-file",
-                                           str(holder.assignment_file(checkout)), "--status", "0"]) as process:
-                            self.assert_client_exit(process, 0)
+                        self.assert_client_call(checkout, holder.unit, ["finish-step", "--assignment-file",
+                                                str(holder.assignment_file(checkout)), "--status", "0"], 0, real=False)
                 self.assertEqual([slot.owner.pid for slot in fixture.server.verify_run_slots.values()],
                                  [holder.owner.pid])
                 fixture.allow_next_start()
@@ -182,7 +196,8 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 with ExitStack() as callers:
                     with fixture.serving():
                         for run in waiters:
-                            self.submit_waiter(callers, checkout, run, reason, preflight=preflight)
+                            self.submit_waiter(callers, checkout, run, reason, preflight=preflight,
+                                               real=not bump and run is older)
                         first = self.repository_queue(reason, waiters)
                         if bump:
                             labels = {"younger-session": UnitLabels("younger", unit=younger.unit)}
@@ -197,7 +212,7 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 with ExitStack() as callers:
                     with fixture.serving():
                         for run in reversed(waiters):
-                            self.submit_waiter(callers, checkout, run, reason, preflight=preflight)
+                            self.submit_waiter(callers, checkout, run, reason, preflight=preflight, real=False)
                         after = self.repository_queue(reason, waiters)
                     fixture.end_run(holder.owner)
                     fixture.allow_next_start()

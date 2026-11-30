@@ -1,4 +1,4 @@
-"""Keep start paths available to sessions that still use them."""
+"""Link Claude transcript folders and find sessions that use former worktree paths."""
 from __future__ import annotations
 
 import os

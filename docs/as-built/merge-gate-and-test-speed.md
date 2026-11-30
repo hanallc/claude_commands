@@ -659,6 +659,7 @@ The parent assigns each path to the slice with the lowest total text length.
 `affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
+The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
 The selector runs serially with one configured process, too few misses, or an OS error during pool startup.
 The pool needs at least twice the configured process count in misses.
 If a worker exits before it sends its complete list, the parent extracts that slice from the saved source text.
@@ -934,7 +935,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 - **Rerun alone.** After all parallel jobs end, each failed test module runs once more, alone.
   Jobs killed at the module time limit and `types` do not run again.
   The gate also excludes jobs that trigger a tripwire, including the live config guard.
-  If more than `RERUN_LIMIT` (8) ordinary failures qualify, those failures do not run again; one line reports the count.
+  The gate reads `rerun.max_failed_modules` from `config/gate.conf` at start. The shipped value is 8.
+  If more failures qualify, the gate reports the count and skips ordinary reruns.
   Memory stops use their separate retry count even when ordinary failures exceed this limit.
   Each rerun uses the same launch, cleanup, arguments, environment, scope prefix, memory sampling, and time limit.
   A pass replaces the first failure and prints `Rerun alone: <suite>/<module> passed (first run exit N, X s)`.

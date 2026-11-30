@@ -159,7 +159,9 @@ They do not consume memory room, CI room, head protection, start spacing, or pro
 Local waits and cloud waits have separate admission orders.
 Cloud gates wait in arrival order when all cloud slots are in use.
 The wait text includes the used slots and the slot limit.
-`cloud_gate_slots=9` sets the limit in `config/build_admission.conf`.
+`cloud_gate_slots=16` sets the limit in `config/build_admission.conf`.
+The used slots count cloud reservations and current scaler assignments.
+The view publishes that count as `cloud_slots_used`, and the AWS limit of the Builds page shows it.
 The service reads the limit through its configuration check before each pass.
 The pass uses the checked values if the file changes during that pass.
 The next check handles an unusable cloud setting like other unusable settings.
@@ -258,6 +260,13 @@ A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
 Other temporary Mac refusals delay that destination for 180 seconds.
+
+Across passes, a current Mac assignment blocks a grant that overlaps its scope.
+A whole-Mac scope overlaps every repository scope on the same target.
+Placement, status, and replay use the same assignment state.
+An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+A normal step can take the place of a live speculative copy that can give way.
+
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
 A reading taken before the last backoff failure is also stale.
@@ -333,6 +342,17 @@ Without a counter, Stage and Done show `—`.
 If a queue read fails, the page keeps the guest row from the last successful reading.
 `memory_feed.step_key` uses `mac-linux` and the consume time.
 The key stays the same when the queue confirms the attempt, so the tooltip stays open.
+A run that the queue assigned to a scaler target, such as `claude-aws`, shows in Running too.
+Its row has `scaler_run` with the target name and the state `running`.
+While the scaler assignment is current, the queue keeps the natedev fallback place of the run until the remote start hold ends.
+That place keeps the run's own need in the natedev room.
+It is not a head hold: rows behind it start in the room that is left (List 705).
+The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
+The view leaves that place out of Waiting, so the run shows one time, in Running.
+The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
+The tooltip shows `Runs on` and `Named targets`.
+The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
+The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
 The server puts the same version in the HTML. Nanosecond file times distinguish writes in the same second.
 At startup and on its timer, the page compares the HEAD version with its loaded version.
@@ -496,6 +516,9 @@ An absolute repository path does not supply a project name.
 Matching and history retain the original step name.
 The queue omits a live unowned scope when its run has no reservation and keeps no memory.
 A run with a memory hold shows through that hold.
+One run has one row. When a run's current step runs on another machine, the view leaves out the run's natedev scope row, and only the row on that machine shows.
+A live run that is really between steps and has no memory hold or step row shows as its own row, with its owner and the detail "between steps".
+The "unowned processes" group holds only processes with no live run.
 The services block and the block for processes from ended builds remain visible.
 The memory page keeps this memory in Other.
 `memory_admit.py` owns the readers, pure admission rules, projection, and finalizer.

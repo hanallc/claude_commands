@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ def private_notes_state(root: Path) -> Generator[None]:
     does not move them. Without this, a test reads and writes the live state.
     """
     pacer = root / "codex-pacer"
-    with ExitStack() as stack:
+    with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(root / "models.conf")}), ExitStack() as stack:
         for module, name, path in (
             (agent_notes, "READINGS_LOG", root / "readings.jsonl"),
             (run_out, "READINGS_LOG", root / "readings.jsonl"),
@@ -26,6 +27,8 @@ def private_notes_state(root: Path) -> Generator[None]:
             (codex_pacer, "STATE_FILE", pacer / "state.json"),
             (codex_pacer, "PLAN_FILE", pacer / "plan.json"),
             (codex_pacer, "TIER_FILE", pacer / "tier"),
+            (codex_pacer, "SESSIONS", root / ".codex/sessions"),
+            (codex_pacer, "CODEX_CONFIG", root / ".codex/config.toml"),
         ):
             _ = stack.enter_context(patch.object(module, name, path))
         yield

@@ -31,11 +31,10 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from typing import Literal, NoReturn, cast, final, overload
 
-from scripts.astra import astra_roles
 from scripts.herdr import herdr_types
 from scripts.agents import worker_lifecycle
 from scripts.lib.process_failure import failure_detail
-from scripts.direct import assign_claude, phase_reservation, progress_history, recorder_state, remove_run_scratch, simplify_daily
+from scripts.direct import assign_claude, phase_reservation, progress_history, recorder_state, remove_run_scratch
 from scripts.production import staff, worker_admission
 from scripts.lib import conf, models_registry, unit_runs
 from scripts.herdr import herdr, side_pane, worker_panes
@@ -511,7 +510,7 @@ def resolve_model(args: Arguments, role: str, env: dict[str, str]) -> tuple[str,
         refuse(str(error))
     result = call(["bash", "-c", '''source "$1" &&
 { IFS= read -r -d "" table; _models_table_load "$table"; } || exit 2
-export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE
+export MODELS_LAUNCH_CONFIGURATION
 agents_resolve "$2" || exit 2
 if [[ -n "$3" || -n "$4" ]]; then
  pair="${3:-$AGENT_WORD}"
@@ -1039,6 +1038,8 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
         try:
             client = herdr.Herdr(herdr.shared_session())
             process = client.pane_agent_process(current.pane, current.terminal)
+            # Only an astra launch reads the held roles; other launches skip this import.
+            from scripts.astra import astra_roles
             role = astra_roles.hold("reviewer", astra_roles.ExecProcess(process.pid), str(current.row.id))
             if isinstance(role, astra_roles.HoldWorkerUnavailable):
                 return 1
@@ -1087,7 +1088,13 @@ def main() -> int:
     args = parse_arguments()
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    if args.cwd:
+        args.cwd = str(resolve_saved_path(Path(args.cwd).expanduser().absolute()))
     if args.role == "simplify":
+        # Only the simplify role starts the daily review; other roles skip this import.
+        from scripts.direct import simplify_daily
         return simplify_daily.main(["--session-dir", args.session_dir, "--cwd", args.cwd])
     env = dict(os.environ)
     if args.target == "consultation-pane":
@@ -1097,7 +1104,8 @@ def main() -> int:
         return execute_consultation(args, cwd)
     if args.target == "durable-design-role":
         return submission_result(execute_durable(args))
-    cwd, prompt = Path(args.cwd).expanduser().resolve(), Path(args.prompt).expanduser().resolve()
+    cwd = Path(args.cwd).expanduser().resolve()
+    prompt = resolve_saved_path(Path(args.prompt).expanduser().absolute()).resolve()
     if not cwd.is_dir() or not prompt.is_file():
         refuse("--cwd must be a directory and --prompt must be a readable file")
     if args.operation == AssignmentOperation.ASTRA_REVIEW:

@@ -838,6 +838,10 @@ build_override_refusal "${BASH_SOURCE[0]}" direct/verify.sh || exit 2
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || exit 2
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
+# A removed build folder is made again from the checkout's record before any queue wait.
+if [[ -L "$VERIFY_REPO_ROOT/target" && ! -e "$VERIFY_REPO_ROOT/target" ]]; then
+    "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" restore-output "$VERIFY_REPO_ROOT" || exit 2
+fi
 
 # python3 goes through the repo shim, which picks an interpreter by VERSION
 # rather than by path: the python3 on PATH is Apple 3.9 on the Mac, and this
@@ -1051,7 +1055,7 @@ STEP_COPIES_SCRIPT="$VERIFY_START_DIR/../copies/copies.py"
 lint_code_files() {
     LINT_CODE_FILES=("${BASH_SOURCE[0]}" "$BUILD_HELPER_ROOT/lint/invoke.sh"
         "$BUILD_HELPER_ROOT/lint/prebuild.py" "$BUILD_HELPER_ROOT/lib/dev_shell.py" "${FIX_RETURN_SCRIPT:-}"
-        "${LINT_CONFIG_FILE:-$HOME/.claude/config/lint.conf}")
+        "${CONF_DIR:-$HOME/.claude/config}/lint.conf")
 }
 
 lint_code_key() {
@@ -1793,11 +1797,16 @@ close_verify_session_temp() {
     fi
 }
 
+# Do not use "wait -f". Job control is off at each call, so -f adds nothing.
+# In bash 5.3, a trap can delete the job record while the child record still
+# reads alive. "wait -f" then calls wait_for again and again in C. Each call
+# prints "wait_for: No record of process", and one core spins with no forks.
+# A plain wait prints that line once and returns 127.
 wait_for_verify_child() {
     local completed status
     while :; do
         status=0
-        wait -f -p completed "$1" || status=$?
+        wait -p completed "$1" || status=$?
         # An interrupted wait returns a signal status without a completed child.
         if [[ -n "${completed:-}" ]] || (( status <= 128 )); then
             return "$status"
@@ -1806,12 +1815,18 @@ wait_for_verify_child() {
 }
 
 wait_for_verify_step_group() {
+    local status
     while [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; do
         (
             eval "exec $VERIFY_SESSION_TEMP_FD<&-"
             exec "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" wait-group "$1"
         ) &
-        if wait_for_verify_child "$!"; then return 0; fi
+        status=0
+        wait_for_verify_child "$!" || status=$?
+        # A signal stops only the helper, so start it again. A helper error ends the wait.
+        (( status > 128 )) && continue
+        (( status == 0 )) || printf 'verify.sh: the step group wait for group %s failed with status %s\n' "$1" "$status" >&2
+        return "$status"
     done
 }
 
@@ -2412,7 +2427,7 @@ stop_assigned_gpu_unit() {
 
 cancel_tree_run() {
     after_tree_change || return 0
-    local runner_pid
+    local runner_pid status=$TREE_CHANGED_STATUS
     find_mac_runner_pid
     trap '' USR2
     stop_tree_watch
@@ -2427,7 +2442,8 @@ cancel_tree_run() {
     if [[ -n "${RUN_STEP_PID:-}" ]]; then
         "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$RUN_STEP_PID" KILL 2>/dev/null || { [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$RUN_STEP_PID" >&2; }
         wait_for_verify_child "$RUN_STEP_PID" 2>/dev/null || true
-        wait_for_verify_step_group "$RUN_STEP_PID"
+        # Cleanup goes on after a failed group wait. The exit status reports the failure.
+        wait_for_verify_step_group "$RUN_STEP_PID" || status=$?
         RUN_STEP_PID=""
     fi
     # Reacquisition creates .again in the step's subshell. Both names belong
@@ -2442,7 +2458,7 @@ cancel_tree_run() {
     if [[ -s "$TREE_WATCH_DIR/fired.path" ]]; then changed_path=" ($(< "$TREE_WATCH_DIR/fired.path"))"; fi
     printf 'verify.sh: cancelled — the tree changed while %s ran%s, so this result would be stale. Resubmit the %s when your edits are done.\n' "$CMD" "$changed_path" "$CMD" >&2
     note_event cancelled "${RUN_STARTED}" "$(( SECONDS - RUN_STARTED ))" "" 0 "$TREE_CHANGED_STATUS"
-    exit "$TREE_CHANGED_STATUS"
+    exit "$status"
 }
 
 remove_tree_watch() {
@@ -4921,7 +4937,8 @@ stop_verify_step() {
         "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$step_pid" "$1" 2>/dev/null || { [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$step_pid" >&2; }
         release_token || true
         wait_for_verify_child "$step_pid" 2>/dev/null || true
-        wait_for_verify_step_group "$step_pid"
+        # Cleanup goes on after a failed group wait. The exit status reports the failure.
+        wait_for_verify_step_group "$step_pid" || EXIT_STATUS=$?
         RUN_STEP_PID=""
     fi
 }

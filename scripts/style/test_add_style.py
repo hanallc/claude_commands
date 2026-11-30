@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.test_models_registry import write_registry
 
 import json
@@ -10,7 +11,9 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import traceback
 import unittest
 from dataclasses import replace
 from contextlib import closing
@@ -120,6 +123,26 @@ with mock.patch.object(add_style, "_run_script", side_effect=run_script), mock.p
 '''
 
 
+STUB_CODE = compile(STUB, "stub.py", "exec")
+
+
+def run_stub_in_process(command: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+    """Run the fixture stub that `_run_script` names in this process, with its exit status."""
+    assert not check and Path(command[1]).name in ("launch.py", "showrunners.py", "style_sync.py"), command
+    status = 0
+    with mock.patch.object(sys, "argv", command[1:]), mock.patch.object(
+        production_doc, "GUARD_REPOSITORY", production_doc.GUARD_REPOSITORY,
+    ):
+        try:
+            exec(STUB_CODE, {"__name__": "__main__"})
+        except SystemExit as exit_status:
+            status = exit_status.code if isinstance(exit_status.code, int) else 0 if exit_status.code is None else 1
+        except Exception:
+            traceback.print_exc()
+            status = 1
+    return subprocess.CompletedProcess(command, status)
+
+
 class ScriptRunner(Protocol):
     def __call__(self, script: Path, *arguments: str) -> None: ...
 
@@ -185,14 +208,14 @@ class AddStyleTests(unittest.TestCase):
         self.doc = self.repo / "docs" / f"sample-style-production{LIVE_DOCUMENT_SUFFIX}"
         _ = shutil.copytree(self.repository_seed, self.repo)
         config = home / ".claude/config"
-        config.mkdir(parents=True)
-        _ = (config / "build_folders.conf").write_text(
-            f"roots.workspace={home / 'worktrees'}\nroots.build={self.root / 'build'}\n"
+        configuration = config_environment(config)
+        build = self.root / "build"
+        _ = write_config_fixture(config / "build_folders.conf",
+            f"roots.workspace={home / 'worktrees'}\nroots.build={build}\nroots.build.natedev={build}\n"
             + "# one of: report, enforce\nfolders.check=report\n"
             + "# range: 0.001..1\nlocks.probe_wait_seconds=0.01\n"
             + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
-        copies_config = config / "copies.conf"
-        _ = copies_config.write_text("# range: 0.001..\ngit_timeout_seconds=10\n")
+        _ = write_config_fixture(config / "copies.conf", "# range: 0.001..\ngit_timeout_seconds=10\n")
         rule_root = self.root / "nate_style"
         (rule_root / "rust").mkdir(parents=True)
         for family in add_style.FAMILIES:
@@ -206,7 +229,7 @@ class AddStyleTests(unittest.TestCase):
             **fixture_git_environment(self.root),
             "GIT_CONFIG_SYSTEM": os.devnull,
             "HOME": str(home),
-            "COPIES_CONFIG": str(copies_config),
+            **configuration,
             "WORKTREES_STATE_DIR": str(self.root / "worktree-records"),
             "STYLE_HISTORY_NATE_STYLE_DIR": str(rule_root),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "ledger"),
@@ -286,17 +309,23 @@ class AddStyleTests(unittest.TestCase):
         def run_script(script: Path, *script_arguments: str) -> None:
             if script.name == "style_sync.py":
                 script = Path(self.env["TEST_STYLE_SYNC"])
-            real_run_script(script, *script_arguments)
+            with mock.patch.object(subprocess, "run", run_stub_in_process):
+                real_run_script(script, *script_arguments)
 
         def live_session_open(name: str, ending: object) -> bool:
             del ending
             return (Path(self.env["TEST_LIVE_SESSIONS"]) / name).exists()
+
+        def launch(arguments: list[str]) -> int:
+            # The fixture launcher runs in this process; run_bootstrap_process keeps the launcher process.
+            return run_stub_in_process(["py", str(add_style.LAUNCHER), *arguments], check=False).returncode
 
         with (
             mock.patch.object(production_doc, "GUARD_REPOSITORY", self.repo),
             mock.patch.object(add_style, "LAUNCHER", Path(self.env["ADD_STYLE_LAUNCHER"])),
             mock.patch.object(add_style, "SHOWRUNNERS", Path(self.env["ADD_STYLE_SHOWRUNNERS"])),
             mock.patch.object(add_style, "_run_script", run_script),
+            mock.patch.object(add_style, "_launch", launch),
             mock.patch.object(add_style, "herdr_tab_open", live_session_open),
         ):
             result = invoke_cli(add_style, lambda: add_style.main(argv), argv, self.env, self.repo,
@@ -794,14 +823,14 @@ class AddStyleTests(unittest.TestCase):
             plan=add_unit.PlanGiven(plan), port=add_unit.OmittedCell(), session=add_unit.NewSession(), timeout=1.0,
         )
         before = self.git("status", "--porcelain", "--untracked-files=all"), self.git("show-ref"), self.doc.read_text()
-        agent_config = self.root / "models.conf"
+        agent_config = Path(os.environ["CONF_DIR"]) / "models.conf"
         _ = write_registry(agent_config, {'assignments': {'production': 'claude'}, 'production.claude': {'director': 'opus:xhigh'}, 'claude.agents': {'opus': 'low,medium,high,xhigh'}})
         catalog_sync = self.root / "catalog-synced"
         catalog_sync.touch()
 
         with (
             mock.patch.dict(os.environ, {
-                "MODELS_CONFIG_FILE": str(agent_config), "CODEX_CATALOG_SYNC_STATE_FILE": str(catalog_sync),
+                "CODEX_CATALOG_SYNC_STATE_FILE": str(catalog_sync),
                 "CODEX_CONFIG_FILE": str(self.root / "codex.toml"), "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
             }),
             mock.patch.object(herdr, "claude_trust", return_value=herdr.Trusted(

@@ -45,8 +45,7 @@ def setUpModule() -> None:
     state = Path(tempfile.mkdtemp(prefix="checkpoint-zone-fixture-")).resolve()
     unittest.addModuleCleanup(shutil.rmtree, state)
     environment = fixture_git_environment(state)
-    for key in ("BASH_ENV", "STAFF_CONFIG"):
-        _ = environment.pop(key, None)
+    _ = environment.pop("BASH_ENV", None)
     environment["ZONE_STATE"] = str(state)
     unittest.enterModuleContext(mock.patch.dict(os.environ, environment, clear=True))
     configure_test_environment()
@@ -197,9 +196,9 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_successful_push_ends_landed_worktrees_and_keeps_dirty_worktrees(self) -> None:
         checkout = Path(__file__).resolve().parents[2]
         records = self.root / "worktree-records"
-        config = self.root / "staff.conf"
+        config = Path(self.env["CONF_DIR"]) / "staff.conf"
         _ = copy_config_file_fixture(checkout / "config/staff.conf", config)
-        self.env.update({"WORKTREES_STATE_DIR": str(records), "STAFF_CONFIG": str(config)})
+        self.env["WORKTREES_STATE_DIR"] = str(records)
         _ = self.git("remote", "set-head", "origin", "production")
         checkpoint = self.checkpoint()
         workspace = self.root / "workspace"
@@ -766,15 +765,17 @@ import subprocess
 tip = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 (state / "tested-tip").write_text(tip)
 ''')
-                    self.executable(self.bin / "git", f'''#!/usr/bin/env python3
-import os
-from pathlib import Path
-import sys
-state = Path(os.environ["CHECKPOINT_TEST_STATE"])
-if sys.argv[-3:] == ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"] and (state / "tested-tip").exists():
-    print("fixture final fetch failed", file=sys.stderr)
-    raise SystemExit(1)
-os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+                    assert real_git is not None
+                    # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
+                    self.executable(self.bin / "git", f'''#!/bin/sh
+if [ "$#" -ge 3 ] && [ -e "$CHECKPOINT_TEST_STATE/tested-tip" ]; then
+    eval "first=\\${{$(($# - 2))}} second=\\${{$(($# - 1))}} third=\\${{$#}}"
+    if [ "$first" = fetch ] && [ "$second" = origin ] && [ "$third" = +refs/heads/main:refs/remotes/origin/main ]; then
+        echo "fixture final fetch failed" >&2
+        exit 1
+    fi
+fi
+exec {shlex.quote(real_git)} "$@"
 ''')
                 result = self.run_checkpoint(checkpoint)
                 self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)

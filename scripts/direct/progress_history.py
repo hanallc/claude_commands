@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
@@ -41,10 +42,11 @@ from scripts.direct.pass_record import dispatch_delivery as dispatch_delivery, h
 from scripts.direct.pass_record import require_ordinary_review_run as require_ordinary_review_run
 from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
-from scripts.lib import file_lock, git_files, unit_runs
+from scripts.lib import conf, file_lock, git_files, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
+from scripts.direct.turn_wait import NoTurnWait, TurnWaitKind, declared_turn_wait, turn_wait_reason  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import session_staff, staff, unit_config, worker_admission  # noqa: E402
 # The name events carried before the rename: every history written before it, and a run still open.
@@ -765,7 +767,7 @@ def _ensure_project_timing(
 ) -> dict[str, object]:
     if pass_recorder.string(state.get("project_start_source")):
         return state
-    working_dir = Path(pass_recorder.string(state.get("working_dir"))).resolve()
+    working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     timing = _resolve_project_timing(
         working_dir,
         pass_recorder.string(state.get("branch")),
@@ -1203,7 +1205,7 @@ def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | No
 
 def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> dict[str, object]:
     """Point a reused run at the plan its start-run names; the same plan changes nothing."""
-    working_dir = Path(pass_recorder.string(state.get("working_dir"))).resolve()
+    working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     recorded = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
     wanted = plan_history.resolve_plan_path(working_dir, plan_doc)
     if recorded and plan_history.resolve_plan_path(working_dir, recorded) == wanted:
@@ -2616,12 +2618,18 @@ def events_for_worktrees(worktrees: tuple[Path, ...], event_types: frozenset[str
     events = load_events(event_types)[0]
     record = staff.initial_snapshot() if any(not event.get("working_dir") for event in events) else None
     selected: list[dict[str, object]] = []
+
+    @cache
+    def current_directory(saved: str) -> str:
+        return str(plan_history.resolve_plan_path(Path(saved), "."))
+
     for event in events:
         if not event.get("working_dir") and record is not None:
             current = pass_recorder.staff_directory({key: value for key, value in event.items() if key != "event_type"}, record)
             event = {**event, **{key: current[key] for key in ("working_dir", "worktree") if key in current}}
-        if event.get("working_dir") in directories:
-            selected.append(event)
+        saved = event.get("working_dir")
+        if isinstance(saved, str) and saved and (directory := current_directory(saved)) in directories:
+            selected.append(event if saved == directory else {**event, "working_dir": directory})
     return sorted(selected, key=lambda event: pass_recorder.number(event.get("timestamp_epoch")))
 
 
@@ -3194,10 +3202,6 @@ SUMMARY_HEADERS: tuple[str, ...] = ("Scope", "%", "Elapsed", "ETA", "Unchanged")
 # so the alignment follows a column that moves. The two scope labels and the
 # phase tally read as words and stay left.
 RIGHT_ALIGNED_SUMMARY_COLUMNS = frozenset({"%", "Elapsed", "ETA", "ETA low", "ETA high"})
-# How much of a worker's last board line the note under the table carries. The
-# board caps a post far higher than a terminal line can hold, and a wrapped
-# narration costs the reader the three-line scan the note exists to give.
-BOARD_NOTE_CHARS = 72
 # assign.py prefixes its final `done` and `blocked` board lines with this text.
 LAUNCHER_PREFIX = "launcher:"
 # What a worker's own narration says when it is alive but not working: held up on
@@ -3804,8 +3808,12 @@ def _board_phrase(said: BoardActivity) -> str:
     message = re.sub(r"^\s*role=\S+\s*", "", message).strip()
     body = message if said["kind"] == "status" else f"{said['kind']}: {message}"
     body = body.strip() or said["kind"]
-    if len(body) > BOARD_NOTE_CHARS:
-        body = body[: BOARD_NOTE_CHARS - 1].rstrip() + "\u2026"
+    try:
+        note_chars = conf.read("direct").whole("board.max_note_chars")
+    except conf.Unusable:
+        return said["kind"]
+    if len(body) > note_chars:
+        body = body[: note_chars - 1].rstrip() + "\u2026"
     return body
 
 
@@ -4714,10 +4722,7 @@ def _eta_band_cells(
     Each cell carries its own distance from the ETA, so the swing reads off the
     row without subtracting two clock times by hand.
 
-    Neither end is allowed past double or half the reported progress, whatever
-    the spread says. A measured error wider than the percentage itself would
-    otherwise push the pessimistic end down to 1% and quote an arrival ninety-nine
-    times the elapsed clock — a number no reader can use and none should trust.
+    The configured rate factor limits each end of the range.
     """
     band = plan_history.eta_band_seconds(percent, elapsed, spread)
     if isinstance(band, plan_history.EtaProjectionUnavailable):
@@ -5873,7 +5878,7 @@ def resolve_production_unit(state: Mapping[str, object], *, resolver: session_st
             if plan and working_dir:
                 try:
                     # Read the artifact only to report a file failure.
-                    _ = (Path(working_dir).expanduser() / plan).read_text(encoding="utf-8")
+                    _ = plan_history.resolve_plan_path(Path(working_dir).expanduser(), plan).read_text(encoding="utf-8")
                 except (OSError, UnicodeError) as error:
                     return ProductionNotRecorded(f"phase plan cannot be read: {error}")
             return ProductionNotRecorded("the run has no matching unit staff row")
@@ -5931,7 +5936,7 @@ def _recorded_phase_metadata(value: object, reason: str) -> RecordedPhaseMetadat
 def _phase_repository(working_dir: str) -> RecordedPhaseMetadata | PhaseMetadataNotRecorded:
     if not working_dir:
         return PhaseMetadataNotRecorded("phase has no working directory")
-    worktree = Path(working_dir).expanduser()
+    worktree = plan_history.resolve_plan_path(Path(working_dir).expanduser(), ".")
     if not worktree.is_dir():
         return PhaseMetadataNotRecorded("phase working directory is unavailable")
     try:
@@ -6325,7 +6330,7 @@ def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
 ):
     """Match a full checkpoint, including finished instances, across durable runs."""
     events, ignored = load_events()
-    directory = working_dir.resolve()
+    directory = plan_history.resolve_plan_path(working_dir, ".")
     phases = [event for event in events if event.get("event_type") == "phase_started" and event.get("phase_id") == phase_id]
     matches = [event for event in events if event.get("event_type") == "checkpoint"
                and event.get("checkpoint_commit") == commit]
@@ -6336,7 +6341,7 @@ def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
     def in_worktree(event: dict[str, object]) -> bool:
         path = pass_recorder.string(event.get("working_dir"))
         try:
-            return bool(path) and Path(path).resolve() == directory
+            return bool(path) and plan_history.resolve_plan_path(Path(path), ".") == directory
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -6692,20 +6697,12 @@ def _turn_waits_for_marker(marker: dict[str, object], waits: dict[str, dict[str,
 
 def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) -> bool:
     """Start a director's declared user/supplier wait once, before the stop."""
-    if os.environ.get(PROBE_ENV) == "1":
+    declared = declared_turn_wait(final_message)
+    if isinstance(declared, NoTurnWait):
         return False
-    lines = final_message.strip().splitlines()
-    if not lines:
-        return False
-    reason = lines[-1].strip().removeprefix("— ")
+    kind: TurnWaitKind = declared
+    reason = turn_wait_reason(final_message)
     line = reason.lower()
-    if line.startswith(("decision:", "gate:")):
-        kind = "WaitingForUser"
-    elif line.startswith("blocked: waiting on ") or (line.startswith("blocked:") and re.search(r"\bpause[ds]?\b", line)):
-        # A block names its supplier or a pause; any other block is the director's own work and wakes it.
-        kind = "WaitingForSupplier"
-    else:
-        return False
     with _recorder_lock(session_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = _read_state(session_dir)
@@ -7533,6 +7530,8 @@ def _aggregate(args: argparse.Namespace) -> None:
     print(json.dumps(output, indent=2, sort_keys=True))
 
 
+# main is the one caller and only reads the parser: an in-process test builds it one time, not at each call.
+@cache
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Record and aggregate durable unit progress events."

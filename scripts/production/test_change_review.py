@@ -9,6 +9,7 @@ from scripts.production.staff_test_support import foreign_hostname
 
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -23,9 +24,9 @@ import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from datetime import date, datetime
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TextIO, cast, override
+from typing import ClassVar, TextIO, cast, override
 from unittest import mock
 
 
@@ -36,7 +37,7 @@ from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
 from scripts.production import (
-    showrunners, staff, change_routing, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
+    showrunners, staff, change_routing, delivery_state, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
 )
 from scripts.agents import remote
 from scripts.production.production_doc import Production
@@ -47,7 +48,7 @@ from scripts.production.change_review import Invisible, Malformed, Visible
 from scripts.production.change_review_test_support import (
     fixture_image, fixture_row_image, pictured_changes, pictured_publication, pictured_review_lines,
 )
-from scripts.review_links import image_store, review_events
+from scripts.review_links import change_page, console, image_store, review_events, review_later
 
 # Importable once change_review has put scripts/lib on the path.
 from scripts.lib import scratch
@@ -97,7 +98,7 @@ def setUpModule() -> None:
     home.mkdir()
     environment = staff.child_environment(fixture_git_environment(folder))
     for key in ("BASH_ENV", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CODEX_HOME",
-                "CODEX_SESSION_ID", "CODEX_THREAD_ID", "STAFF_CONFIG", "UNIT_RUN_DIR"):
+                "CODEX_SESSION_ID", "CODEX_THREAD_ID", "UNIT_RUN_DIR"):
         _ = environment.pop(key, None)
     unittest.enterModuleContext(mock.patch.dict(os.environ, {
         **environment,
@@ -169,7 +170,34 @@ def producer_rows(root: Path, documents: dict[str, Path], lists: dict[Path, str]
         _ = path.write_text(text)
 
 
+@dataclass(frozen=True)
+class FixtureTemplate:
+    """One built fixture root, copied into each later test root of the same class."""
+    folder: Path
+    built_root: str
+    naming_files: tuple[str, ...]
+    unit: staff.StaffId
+
+    @classmethod
+    def save(cls, root: Path, unit: staff.StaffId) -> FixtureTemplate:
+        folder = Path(tempfile.mkdtemp(prefix="change-review-template-"))
+        _ = subprocess.run(["cp", "-a", f"{root}/.", str(folder)], check=True)
+        # Absolute paths of the build root are in staff.json, the doc, git remotes and clone reflogs.
+        naming = tuple(str(path.relative_to(folder)) for path in folder.rglob("*")
+                       if path.is_file() and not path.is_symlink() and str(root).encode() in path.read_bytes())
+        return cls(folder, str(root), naming, unit)
+
+    def restore(self, root: Path) -> None:
+        _ = subprocess.run(["cp", "-a", f"{self.folder}/.", str(root)], check=True)
+        for name in self.naming_files:
+            path = root / name
+            _ = path.write_bytes(path.read_bytes().replace(self.built_root.encode(), str(root).encode()))
+
+
 class ProducerFixture(unittest.TestCase):
+    # A class that sets no other per-test state before setUp copies the first built fixture.
+    copies_fixture: ClassVar[bool] = False
+    fixture_template: ClassVar[FixtureTemplate | None] = None
     root: Path = Path()
     repo: Path = Path()
     doc: Path = Path()
@@ -192,6 +220,23 @@ class ProducerFixture(unittest.TestCase):
             "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"),
             "NEXT_STATE_DIR": str(self.root / "next"), "UNIT_HISTORY_DIR": str(self.root / "history"),
             "GIT_AUTHOR_DATE": "2026-11-13T12:00:00Z", "GIT_COMMITTER_DATE": "2026-11-13T12:00:00Z"}))
+        # The first test of a class builds the fixture with real git; each later test copies it.
+        template = type(self).__dict__.get("fixture_template")
+        if not self.copies_fixture:
+            self.build_fixture()
+        elif isinstance(template, FixtureTemplate):
+            template.restore(self.root)
+            self.fixture_paths()
+            unit = staff.by_id(template.unit)
+            assert unit is not None
+            self.unit = unit
+        else:
+            self.build_fixture()
+            template = FixtureTemplate.save(self.root, self.unit.id)
+            type(self).addClassCleanup(shutil.rmtree, template.folder)
+            type(self).fixture_template = template
+
+    def build_fixture(self) -> None:
         _ = self.git("init", "-b", "main")
         _ = self.git("config", "user.name", "Producer fixture")
         _ = self.git("config", "user.email", "producer@example.invalid")
@@ -203,6 +248,9 @@ class ProducerFixture(unittest.TestCase):
         self.unit = self.branch_unit("new", "unit", "old-branch", "old-plan.md")
         _ = self.doc.write_text(f"# Top\n- **Repository:** `{self.repo}`\n- **Merge branch:** `main`\n"
             + f"- **Showrunner checkout:** `{self.repo}`\n- **Change review:** `{self.listing}`\n")
+
+    def fixture_paths(self) -> None:
+        """Set the paths that the fixture build moves, after a copy restores the fixture."""
 
     def branch_unit(self, unit: str, folder: str, branch: str, plan: str) -> staff.StaffRow:
         row = recorded_unit("top", unit, self.root / folder, self.doc, plan=plan)
@@ -239,6 +287,7 @@ class ProducerFixture(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
 class ProducerImageRequirementTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     def test_add_refuses_a_visible_row_without_an_image(self) -> None:
         code, output, error = run("add", "--production", "top", "--change", "No image", "--check", "Read", "--see", "Proof")
         self.assertEqual((code, output), (1, ""))
@@ -487,6 +536,7 @@ class NativeVerdictTests(unittest.TestCase):
 
 
 class ProducerWriterTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     def test_output_capture_adds_an_image_to_add_edit_and_batch_rows(self) -> None:
         output = self.root / "output.txt"
         _ = output.write_text("All checks passed\n", encoding="utf-8")
@@ -1594,13 +1644,14 @@ def origin_commits(root: Path) -> tuple[Path, str, str]:
 
 
 class ReadyListTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     repo: Path = Path()
     promotion: Path = Path()
     listing: Path
 
     @override
-    def setUp(self) -> None:
-        super().setUp()
+    def build_fixture(self) -> None:
+        super().build_fixture()
         seed = self.repo
         source = self.root / "source"
         _ = self.git("clone", "--branch", "main", str(self.root / "origin.git"), str(source))
@@ -1613,6 +1664,11 @@ class ReadyListTests(ProducerFixture):
         _ = self.git("checkout", "-b", "integration")
         _ = self.git("push", "origin", "integration")
         _ = self.doc.write_text(self.doc.read_text().replace("`main`", "`integration`"))
+
+    @override
+    def fixture_paths(self) -> None:
+        self.repo = self.root / "source"
+        self.promotion = self.root / "promotion"
 
     def merge_change(self, lines: str, *, branch: str = "old-branch", day: str = "2026-11-13T12:00:00Z") -> str:
         _ = self.git("checkout", "-b", branch)
@@ -2349,6 +2405,23 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.ready()[0], 0)
         self.assertEqual(self.listing.read_bytes(), before)
 
+    def test_readiness_uses_the_moved_history_and_number(self) -> None:
+        _ = self.merge_change("Change-Review: Older | Read | Already checked\n"
+                              + "Change-Review: Next change | Read | New proof")
+        self.promote()
+        _ = self.listing.write_text(LIST)
+        record = staff.snapshot()
+        owner = unit_lookup.doc_owner(self.doc, record)
+        target = change_review.list_file("renamed")
+        _ = change_review.rename_list("top", "renamed", lambda: staff.rename(owner.id, "renamed"))
+        rows = change_review.list_ready_rows(self.repo, self.doc, "integration", record=record,
+                                             review_list=self.listing)
+        self.assertFalse(self.listing.exists())
+        self.assertEqual([(row.list_path, change_review.row_id(row.markdown)) for row in rows], [(target, "C81")])
+        snapshot = change_review.review_snapshot(target)
+        self.assertEqual(snapshot.reviewed[0]["Change"], "Older")
+        self.assertEqual([row["Change"] for row in snapshot.pending].count("Next change"), 1)
+
     def test_live_refuses_a_merge_outside_main_without_a_list_write(self) -> None:
         merged = self.merge_change("Change-Review: Restarted | Open | New service | after restart")
         _ = self.listing.write_text(LIST)
@@ -2624,6 +2697,269 @@ class MergedAddTests(unittest.TestCase):
         row = change_review.pending(self.path)[-1]
         self.assertEqual(row["Change"], "Ready change")
         self.assertEqual(row["Merged"], "2026-11-13 16:20")
+
+
+class JoinListsTests(unittest.TestCase):
+    root: Path = Path()
+    source: Path = Path()
+    target: Path = Path()
+    links: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.links = self.root / "links"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "STAFF_FILE": str(self.root / "staff.json"), "CHANGE_REVIEW_DIR": str(self.root),
+            "REVIEW_LINKS_ROOT": str(self.links), "NEXT_STATE_DIR": str(self.root / "next"),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "records"), scratch.HOLDS_ENV: str(self.root / "holds.json"),
+        }))
+        self.source, self.target = (change_review.list_file(name) for name in ("before", "after"))
+        _ = self.source.write_text("""---
+date_created: "[[2026-11-01]]"
+productions:
+  - "/shared.md"
+  - "/old.md"
+showrunner: before
+---
+
+# before showrunner: changes to review
+
+## To review
+
+| # | Change | Merged | How to check | Image |
+| --- | --- | --- | --- | --- |
+| C1 | First | 2026-11-01 | Read | |
+| C9 | Same \\| words | 2026-11-02 | Old check | |
+
+## Reviewed
+
+| # | Change | Verdict | Date |
+| --- | --- | --- | --- |
+| C40 | Closed duplicate | works | 2026-11-03 |
+""")
+        log = review_events.encode((review_events.ReviewLog(datetime.fromisoformat("2026-11-04T12:00:00+00:00"),
+                                                          "nate", "Read the new check"),))
+        _ = self.target.write_text("""---
+productions:
+  - "/new.md"
+  - "/shared.md"
+showrunner: after
+---
+
+# after showrunner: changes to review
+
+## To review
+
+| # | Change | Image | Urgency | Review log | Producer |
+| --- | --- | --- | --- | --- | --- |
+| C1 | New change | | after C2 | | unbound-producer |
+| C2 | Same \\| words | c15e81cb1cdd | | """ + log + """ | |
+| C4 | Closed duplicate | | | | |
+| C41 | Same \\| words | | | | |
+
+## Reviewed
+
+| # | Change | Verdict | Date |
+| --- | --- | --- | --- |
+| C3 | Reviewed in the new list | fine | 2026-11-04 |
+""")
+
+    def save_json(self, path: Path, content: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps(content) + "\n")
+
+    def read_json(self, path: Path) -> object:
+        return cast(object, json.loads(path.read_text()))
+
+    def unrouted_alert(self, row: str) -> Path:
+        key = hashlib.sha256(json.dumps(["after", row, "No staff record for unbound-producer"]).encode()).hexdigest()
+        return self.links / change_routing.UNROUTED_FOLDER / (key + ".json")
+
+    def seed_review_state(self) -> None:
+        self.save_json(change_routing.delivery_path(self.links, self.source, "C1"), {"waiting_why": "old state"})
+        self.save_json(change_routing.delivery_path(self.links, self.source, "C9"), {"waiting_why": "duplicate"})
+        pending: change_page.StoredDeliveryIntent = {"attempt": "new-attempt", "state": "pending", "recipients": []}
+        self.save_json(change_routing.delivery_path(self.links, self.target, "C1"), {"validation": pending})
+        self.save_json(change_routing.delivery_path(self.links, self.target, "C2"),
+                       {"question": {"question_id": "1234", "text": "Which check?", "delivery": None}})
+        cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C3")
+        replace(cleanup, verdict="fine").save()
+        page = change_page.ReviewPage(self.target, self.root / "new.md", ("C1", "C2", "C4"), "original-token")
+        status = change_page.DeliveryStatus(self.links)
+        closeout = status.closeout_path(page, "C1")
+        self.save_json(closeout, {"review_list": str(self.target), "row": "C1", "messages": ["kept"]})
+        _ = status.review_save_receipt(page, "C1").write_text("new-attempt\n")
+        self.save_json(self.links / "abc123" / change_page.MANIFEST,
+                       {"review_list": str(self.target), "production": str(page.production),
+                        "rows": list(page.rows), "token": page.token})
+        self.save_json(self.links / "console" / change_page.BROWSER_MANIFEST, {"token": "browser", "initial": "after/C1"})
+        self.save_json(self.links / "console" / console.SEEN_NAME, {"review": ["before/C1", "after/C1", "after/C2"]})
+        self.save_json(self.unrouted_alert("C1"), {"sent": True, "last_try": 23})
+        self.save_json(review_later.path(), {"before/C1": "old", "after/C1": "new", "after/C2": "duplicate"})
+        self.save_json(urgency.queue_state_path("change-before"), {"current": "C1", "ended": {"C9": "old"}})
+        self.save_json(urgency.queue_state_path("change-after"), {"current": "C1", "ended": {"C1": "new"}})
+        self.save_json(urgency.queue_state_path("next-user"), {"current": "C1", "source": "change-after"})
+        self.save_json(scratch.holds_file(), {"/folder": {"task": "row:after-C2"}})
+
+    def test_join_keeps_the_old_numbers_and_remaps_each_store(self) -> None:
+        self.seed_review_state()
+        other = change_review.list_file("other")
+        _ = other.write_text(self.target.read_text().replace("after C2", "after after/C1"))
+        old_bytes = self.source.read_bytes()
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2. Held: 0.", output)
+        self.assertFalse(self.source.exists())
+        self.assertEqual([path.read_bytes() for path in self.root.glob(self.source.name + ".backup-*")], [old_bytes])
+
+        snapshot = change_review.review_snapshot(self.target)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C9", "C41"])
+        self.assertEqual([row["#"] for row in snapshot.reviewed], ["C40", "C42"])
+        self.assertEqual(snapshot.pending[1]["How to check"], "Old check")
+        self.assertEqual(snapshot.pending[2]["Urgency"], "after C9")
+        self.assertIn("Read the new check", snapshot.pending[1]["Review log"])
+        self.assertIn('# after showrunner: changes to review', snapshot.text)
+        self.assertIn('showrunner: after\n', snapshot.text)
+        self.assertEqual(snapshot.text.count('"/shared.md"'), 1)
+        self.assertIn('"/old.md"', snapshot.text)
+        self.assertIn('"/new.md"', snapshot.text)
+
+        self.assertEqual(self.read_json(change_routing.delivery_path(self.links, self.target, "C1")),
+                         {"waiting_why": "old state"})
+        self.assertFalse(change_routing.delivery_path(self.links, self.source, "C1").exists())
+        self.assertFalse(change_routing.delivery_path(self.links, self.target, "C2").exists())
+        slots = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C41"))
+        self.assertEqual([intent.attempt for intent in slots.intents()], ["new-attempt"])
+        duplicate = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C9"))
+        self.assertEqual(duplicate.waiting_why, "duplicate")
+        self.assertIsInstance(duplicate.question, delivery_state.OpenQuestion)
+        cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C42")
+        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent), replace(cleanup, verdict="fine"))
+        page = change_page.page_at(self.links, "/abc123/changes.html")
+        self.assertEqual((page.rows, page.review_list), (("C41", "C9", "C40"), self.target))
+        self.assertNotEqual(page.token, "original-token")
+        status = change_page.DeliveryStatus(self.links)
+        self.assertEqual(status.closeout_fields(page, "C41"),
+                         {"review_list": str(self.target), "row": "C41", "messages": ["kept"]})
+        self.assertEqual(status.review_save_receipt(page, "C41").read_text(), "new-attempt\n")
+        self.assertEqual(self.read_json(self.links / "console" / console.SEEN_NAME),
+                         {"review": ["after/C1", "after/C41", "after/C9"]})
+        self.assertFalse(self.unrouted_alert("C1").exists())
+        self.assertEqual(self.read_json(self.unrouted_alert("C41")), {"sent": True, "last_try": 23})
+        self.assertEqual(self.read_json(review_later.path()), {"after/C1": "old", "after/C41": "new", "after/C9": "duplicate"})
+        self.assertFalse(urgency.queue_state_path("change-before").exists())
+        self.assertEqual(self.read_json(urgency.queue_state_path("change-after")),
+                         {"current": "C1", "ended": {"C9": "old", "C41": "new"}})
+        self.assertEqual(self.read_json(urgency.queue_state_path("next-user")),
+                         {"current": "C41", "source": "change-after"})
+        self.assertEqual(self.read_json(scratch.holds_file()), {"/folder": {"task": "row:after-C9"}})
+        self.assertEqual(change_review.pending(other)[0]["Urgency"], "after after/C41")
+
+    def test_join_dry_run_reports_remaps_without_changing_files(self) -> None:
+        self.seed_review_state()
+        before = {path: path.read_bytes() if path.is_file() else None for path in self.root.rglob("*")}
+        code, output, error = run("join-lists", "--from", "before", "--to", "after", "--dry-run")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual([line for line in output.splitlines() if line.startswith(("keep ", "drop ", "renumber "))], [
+            "keep before/C1 -> after/C1",
+            "keep before/C9 -> after/C9",
+            "keep before/C40 -> after/C40",
+            "renumber after/C1 -> after/C41",
+            "drop after/C2 -> after/C9",
+            "renumber after/C3 -> after/C42",
+            "drop after/C4 -> after/C40",
+            "drop after/C41 -> after/C9",
+        ])
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2. Held: 0.\n", output)
+        self.assertIn(str(change_routing.delivery_path(self.links, self.target, "C41")), output)
+        self.assertEqual({path: path.read_bytes() if path.is_file() else None for path in self.root.rglob("*")}, before)
+
+    def test_join_holds_a_reviewed_duplicate_and_keeps_the_original_open(self) -> None:
+        _ = change_review.record_verdict(self.target, "C2", "fine", date(2026, 11, 5), self.root / "new.md")
+        cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C2")
+        replace(cleanup, verdict="fine").save()
+        delivery = change_routing.delivery_path(self.links, self.target, "C2")
+        intent: change_page.StoredDeliveryIntent = {"attempt": "verdict-attempt", "state": "pending", "recipients": []}
+        self.save_json(delivery, {"verdict": intent})
+
+        for options in (("--dry-run",), ()):
+            code, output, error = run("join-lists", "--from", "before", "--to", "after", *options)
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn('held before/C9 ("") and after/C2 ("fine") -> after/C42\n', output)
+            self.assertIn("renumber after/C2 -> after/C42\n", output)
+            self.assertIn("Rows kept: 3. Dropped: 2. Renumbered: 3. Held: 1.\n", output)
+        snapshot = change_review.review_snapshot(self.target)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C9", "C41"])
+        self.assertEqual(snapshot.pending[1]["How to check"], "Old check")
+        self.assertEqual(snapshot.pending[1]["Review log"], "")
+        row = next(row for row in snapshot.reviewed if row["#"] == "C42")
+        self.assertEqual((row["Change"], row["Verdict"], row["Date"]), ("Same | words", "fine", "2026-11-05"))
+        self.assertIn("Read the new check", row["Review log"])
+        self.assertFalse(delivery.exists())
+        self.assertFalse(cleanup.intent.exists())
+        moved = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C42")
+        self.assertEqual(change_review.PendingVerdictCleanup.load(moved.intent), replace(moved, verdict="fine"))
+        slots = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C42"), strict=True)
+        self.assertEqual([item.attempt for item in slots.intents()], ["verdict-attempt"])
+
+    def test_join_holds_a_reviewed_duplicate_and_keeps_both_verdicts(self) -> None:
+        _ = change_review.record_verdict(self.target, "C4", "still broken", date(2026, 11, 6), self.root / "new.md")
+
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn('held before/C40 ("works") and after/C4 ("still broken") -> after/C43\n', output)
+        self.assertIn("Rows kept: 3. Dropped: 2. Renumbered: 3. Held: 1.\n", output)
+        verdicts = [(row["#"], row["Verdict"], row["Date"]) for row in change_review.review_snapshot(self.target).reviewed
+                    if row["Change"] == "Closed duplicate"]
+        self.assertEqual(verdicts, [("C40", "works", "2026-11-03"), ("C43", "still broken", "2026-11-06")])
+
+    def test_join_drops_a_duplicate_that_is_still_to_review(self) -> None:
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("drop after/C2 -> after/C9\n", output)
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 2. Held: 0.\n", output)
+        snapshot = change_review.review_snapshot(self.target)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C9", "C41"])
+        self.assertEqual([row["#"] for row in snapshot.reviewed], ["C40", "C42"])
+        self.assertIn("Read the new check", snapshot.pending[1]["Review log"])
+
+    def test_join_carries_cells_from_a_dropped_duplicate(self) -> None:
+        _ = self.target.write_text(self.target.read_text().replace(
+            "| after C2 |", "| |").replace("| c15e81cb1cdd | |", "| c15e81cb1cdd | after C1 |"))
+        for options in (("--dry-run",), ()):
+            code, output, error = run("join-lists", "--from", "before", "--to", "after", *options)
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual([line for line in output.splitlines() if line.startswith("carry ")], [
+                "carry image after/C2 -> before/C9",
+                "carry urgency after/C2 -> before/C9",
+                "carry review log after/C2 -> before/C9",
+            ])
+        row = change_review.review_snapshot(self.target).pending[1]
+        self.assertEqual((row["#"], row["Image"], row["Urgency"]), ("C9", "c15e81cb1cdd", "after C41"))
+
+    def test_join_preserves_a_nonempty_image_cell(self) -> None:
+        _ = self.source.write_text(self.source.read_text().replace("| Old check | |", "| Old check | 123456789abc |"))
+
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("drop after/C2 -> after/C9\n", output)
+        self.assertNotIn("carry image", output)
+        self.assertEqual(change_review.review_snapshot(self.target).pending[1]["Image"], "123456789abc")
+
+    def test_join_restores_list_and_delivery_files_if_the_staff_rename_fails(self) -> None:
+        self.seed_review_state()
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+        def fail_rename() -> None:
+            self.assertFalse(self.source.exists())
+            self.assertIn("| C41 | New change |", self.target.read_text())
+            raise OSError("staff rename failed")
+
+        with self.assertRaisesRegex(OSError, "staff rename failed"):
+            change_review.rename_list("before", "after", fail_rename)
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*")
+                          if path.is_file() and not path.name.endswith(".lock")}, before)
 
 
 class ChangeIdentityTests(unittest.TestCase):
@@ -3640,7 +3976,8 @@ class CommitTest(unittest.TestCase):
         log = self.repo.parent / "index-leases"
         binary = shutil.which("git")
         assert binary is not None
-        write_python_tool(tools / "git", """import fcntl, os, sys
+        lease_check = tools / "git-index-lease"
+        write_python_tool(lease_check, """import fcntl, os, sys
 from pathlib import Path
 from scripts.lib import build_folders
 index = os.environ.get("GIT_INDEX_FILE", "")
@@ -3660,6 +3997,11 @@ if index and Path(index).parent.name.startswith("change-review-index"):
         output.write(build_folders.build_folder_state(folder) + "\\n")
 os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
 """)
+        # Only a call with a review index can need the lease check, so the other git calls start no Python process.
+        stand_in = tools / "git"
+        _ = stand_in.write_text('#!/bin/bash\n[[ "${GIT_INDEX_FILE-}" == *change-review-index* ]] && '
+                                + f'exec {shlex.quote(str(lease_check))} "$@"\nexec {shlex.quote(binary)} "$@"\n')
+        stand_in.chmod(0o755)
         self.enterContext(mock.patch.dict(os.environ, {
             "TMPDIR": str(self.repo.parent), "PATH": str(tools) + os.pathsep + os.environ.get("PATH", ""),
         }))
@@ -4733,6 +5075,19 @@ class BranchOwnerLocationTests(StaffTestCase):
         owners = change_review.unit_branches([fixture.doc])
         self.assertEqual(owners[fixture.worktree.name].production, fixture.doc)
         self.assertNotIn("director", owners)
+
+    def test_checkpoint_producer_uses_a_translated_worktree_path(self) -> None:
+        from scripts.worktree import worktree_records
+
+        fixture = self.separated_unit_folders()
+        old = fixture.worktree.with_name("former")
+        commit = "a" * 40
+        event = {"checkpoint_commit": commit, "working_dir": str(old), "unit": fixture.unit.name}
+        record = staff.snapshot()
+        with (mock.patch.object(change_review, "load_events", return_value=([event], 0)),
+              mock.patch.object(worktree_records, "resolve_saved_path", return_value=fixture.worktree) as resolve):
+            self.assertEqual(change_review.checkpoint_producers(record), {commit: (fixture.unit.id, fixture.unit.name)})
+        resolve.assert_called_once_with(old)
 
 
 if __name__ == "__main__":

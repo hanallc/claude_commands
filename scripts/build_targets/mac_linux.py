@@ -72,7 +72,6 @@ GUEST_CLAIM_TARGET = eligibility.MAC_LINUX_CLAIM_TARGET
 ORIGIN_MAIN = 'refs/remotes/origin/main'
 RUNNER_PATH = 'scripts/build_targets/mac_linux.py'
 BOOTSTRAP_DIR = '.git/mac-linux'
-CONNECT_ATTEMPTS = 3
 # Give the guest port forward time to accept a new connection.
 CONNECT_RETRY_SECONDS = 1
 INNER_CONNECT_READY = 'mac-linux inner SSH ready'
@@ -190,6 +189,7 @@ class GuestSettings:
     jobs: int
     run_time_limit_seconds: int
     unreachable_wait_seconds: int
+    connect_attempt_limit: int
     checkout_identity: GuestCheckoutIdentity | GuestCheckoutUnrecorded = GuestCheckoutUnrecorded()
 
     @property
@@ -241,6 +241,7 @@ esac
 def read_settings(registry: conf.ConfigRead) -> GuestSettings:
     settings = conf.read(eligibility.mac_linux_target(registry).settings)
     hops = settings.value('ssh.hops', str.split, recover_invalid=False)
+    connect_attempt_limit = settings.whole('ssh.connect_attempts')
     user = settings.text('guest.user', recover_invalid=False)
     jobs = settings.value('test.jobs', int, recover_invalid=False)
     limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
@@ -251,7 +252,7 @@ def read_settings(registry: conf.ConfigRead) -> GuestSettings:
         raise GuestUnavailable('guest.user must name a Linux user')
     if jobs < 1 or limit < 1:
         raise GuestUnavailable('test.jobs and run.time_limit_seconds must be positive')
-    return GuestSettings((hops[0], hops[1]), user, jobs, limit, proof_wait)
+    return GuestSettings((hops[0], hops[1]), user, jobs, limit, proof_wait, connect_attempt_limit)
 
 
 def mac_linux_reservation(repo: Path, work: SuiteMode | StepJob,
@@ -641,8 +642,8 @@ def inner_connect_failure[Output: (bytes, str)](
 
 
 def retry_guest_connect[Output: (bytes, str)](
-    run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *, bundle_stream: bool = False,
-    on_refusal: Callable[[], None] | None = None,
+    run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *,
+    attempt_limit: int, bundle_stream: bool = False, on_refusal: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[Output]:
     """Retry only when the inner SSH client could not connect."""
     diagnostic = ''
@@ -655,7 +656,7 @@ def retry_guest_connect[Output: (bytes, str)](
             return reply
         if on_refusal is not None:
             on_refusal()
-        if attempts == CONNECT_ATTEMPTS or deadline - monotonic() <= CONNECT_RETRY_SECONDS:
+        if attempts == attempt_limit or deadline - monotonic() <= CONNECT_RETRY_SECONDS:
             break
         sleep(CONNECT_RETRY_SECONDS)
     if not attempts:
@@ -717,7 +718,7 @@ fi'''
     deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
     with guest_probe():
         reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
-                                    deadline)
+                                    deadline, attempt_limit=settings.connect_attempt_limit)
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
             raise failure(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
@@ -937,7 +938,8 @@ def arm_guest(settings: GuestSettings, attempt: str) -> ArmedGuestAttempt:
                 raise
         return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
-    response = retry_guest_connect(send, monotonic() + settings.unreachable_wait_seconds)
+    response = retry_guest_connect(send, monotonic() + settings.unreachable_wait_seconds,
+                                   attempt_limit=settings.connect_attempt_limit)
     if response.returncode:
         diagnostic = response.stderr.decode(errors='replace').strip() or 'no diagnostic'
         raise GuestUnavailable(f'guest arm exited {response.returncode}: {diagnostic}')
@@ -1326,7 +1328,7 @@ class GuestEndWait:
             if remaining <= 0:
                 return
             if self.retry:
-                short_retry = 0 < self.connect_attempts < CONNECT_ATTEMPTS
+                short_retry = 0 < self.connect_attempts < self.settings.connect_attempt_limit
                 pause = CONNECT_RETRY_SECONDS if short_retry else SSH_CONNECT_TIMEOUT_SECONDS
                 sleep(min(pause, remaining))
                 if monotonic() >= deadline:
@@ -1963,7 +1965,7 @@ def settle_guest_dispatch(dispatch: GuestGateDispatch, result: AttemptCompleted 
 
     def warn(reason: str) -> None:
         with suppress(OSError, ValueError):
-            print(f'Mac Linux guest completion report failed: {reason}', file=sys.stderr, flush=True)
+            _report_warning(f'Mac Linux guest completion report failed: {reason}')
 
     with ExitStack() as reports:
         _start_guest_queue_report(send, math.inf, reports, warn)
@@ -1977,8 +1979,18 @@ def save_guest_no_start(dispatch: GuestGateDispatch) -> None:
         print(f'Mac Linux guest settlement report failed: {error}', file=sys.stderr, flush=True)
 
 
+def _report_warning(line: str) -> None:
+    """Write a report thread's warning line and its newline in one write.
+
+    With PYTHONUNBUFFERED, print writes the text and the newline apart, so a line from another thread on a
+    shared pipe can land between them.
+    """
+    _ = sys.stderr.write(line + '\n')
+    _ = sys.stderr.flush()
+
+
 def warn_guest_report(reason: str) -> None:
-    print(f'Mac Linux guest queue report failed: {reason}', file=sys.stderr, flush=True)
+    _report_warning(f'Mac Linux guest queue report failed: {reason}')
 
 
 def start_guest_report(armed: ArmedGuestAttempt, dispatch: GuestGateDispatch, transfer_deadline: float,
@@ -2087,6 +2099,39 @@ def read_mac_gate_load(at: float) -> MacLoadReading | MacLoadAbsent:
     return {'state': 'read', 'load': mac['load'], 'cpus': mac['cpus'], 'written': written}
 
 
+class GuestUseRecord(TypedDict):
+    vcpus: int
+    used: int | None
+    pid: int
+
+
+def guest_used_bytes() -> int | None:
+    """Return the memory in use on the guest: MemTotal minus MemAvailable."""
+    try:
+        fields = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines())
+        return (int(fields['MemTotal'].split()[0]) - int(fields['MemAvailable'].split()[0])) * 1024
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+
+
+def publish_guest_use(sidecar: Path, record: object) -> None:
+    """Publish a guest use record beside the placement sidecar for the Builds page row."""
+    from scripts.build_queue import remote_use
+
+    if not isinstance(record, dict):
+        return
+    fields = cast(dict[str, object], record)
+    vcpus, used, pid = (positive_count(fields.get(name)) for name in ('vcpus', 'used', 'pid'))
+    remote_use.publish(sidecar, remote_use.RemoteUse(
+        remote_use.UnknownVcpus() if vcpus is None else vcpus,
+        remote_use.UnknownUse() if used is None else used,
+        remote_use.PidNotReported() if pid is None else pid, time()))
+
+
+def positive_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def sample_guest_gate() -> GuestGateSample:
     at = time()
     return GuestGateSample(at, read_mac_gate_load(at))
@@ -2155,6 +2200,8 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                         if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
                             progress_profile.publish_counter(Path(sidecar), counter)
                             last_counter = counter
+                    elif isinstance(record, dict):
+                        publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
             reply_line.clear()
         reply_line.extend(tail)
 
@@ -2313,8 +2360,9 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
                                     repo, arguments, bootstrap, settings.transfer_timeout_seconds, link,
                                     armed_for_stream, dispatch, connect_deadline=connect_deadline)
 
-                            stream = retry_guest_connect(send_stream, connect_deadline, bundle_stream=True,
-                                                         on_refusal=record_refusal)
+                            stream = retry_guest_connect(send_stream, connect_deadline,
+                                                         attempt_limit=settings.connect_attempt_limit,
+                                                         bundle_stream=True, on_refusal=record_refusal)
                     if end is None:
                         end = GuestEndWait(settings, armed)
                         cause = first_error.__cause__ if first_error is not None else None
@@ -3414,8 +3462,16 @@ def run_copy(request_path: Path, reply: int) -> None:
     try:
         with (build_folders.inherit_build_lock(RUN_LOCK_FD),
               os.fdopen(reply, 'w', encoding='utf-8') as output):
+            def send_use() -> None:
+                # A progress record that is an object carries the use; a controller that reads only strings skips it.
+                use: GuestUseRecord = {'vcpus': request['jobs'], 'used': guest_used_bytes(), 'pid': os.getpid()}
+                print(GUEST_PROGRESS + json.dumps({'use': use}), file=output, flush=True)
+
             def send_progress(line: str) -> None:
                 print(GUEST_PROGRESS + json.dumps(line), file=output, flush=True)
+                send_use()
+
+            send_use()
 
             # Older gate code can omit these fields.
             if hasattr(gate.WholeMachine, 'rerun_failed_modules'):

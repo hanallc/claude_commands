@@ -55,14 +55,16 @@ from scripts.message import session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
     unit_lookup, unit_move, staff, staff_test_support, unit_config, add_unit, completion_receipt, worker,
-    production_admission, production_doc, production_lifecycle, rename_unit_test_support, update_registration,
+    change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, update_registration,
 )
+from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname,
+    stop_at_staff_write,
     fixture_member,
     fixture_unit_saved_name,
     fixture_worker,
@@ -77,7 +79,7 @@ from scripts.worktree import worktree_records, worktrees
 
 from scripts.production import rename_test_support as support
 from scripts.production.rename_test_support import (
-    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays, stop_at_staff_write,
+    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays,
 )
 from scripts.production.rename_rerun_test_support import file_versions, final_files, saved_fixture
 from scripts.production.cli_fixture import invoke_cli
@@ -287,18 +289,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
              "Example: agents set-model producers fable high", ()),
         )
         for command, usage, guidance, forbidden_text in cases:
-            with self.subTest(command=command):
-                result = subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name("shutdown.py")), command, "--help"],
-                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-                    env={**os.environ, "COLUMNS": "100"},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr, "")
-                lines = [line for line in result.stdout.splitlines() if line]
+            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
+            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
+                status, output, errors = self.invoke([command, "--help"])
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(errors, "")
+                lines = [line for line in output.splitlines() if line]
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, result.stdout)
+                    self.assertNotIn(forbidden, output)
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])
@@ -509,6 +508,12 @@ stall_minutes=5
 # whole: 1..
 max_records=4096
 """,
+    "change_review": """\
+# text: nonempty path
+lists_directory=RENAME_FIXTURE/change-review
+# text: nonempty path
+review_links_directory=RENAME_FIXTURE/review-links
+""",
 }
 
 
@@ -520,13 +525,14 @@ def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
         if not destination.exists():
             if stem == "copies":
                 content = content.replace("~/remote-mirrors", str(root / "remote-mirrors"))
+            elif stem == "change_review":
+                content = content.replace("RENAME_FIXTURE", str(root))
             _ = write_config_fixture(destination, content)
-    return {"CONF_DIR": str(root), "COPIES_CONFIG": str(root / "copies.conf"),
-            "BUILD_TARGETS_CONFIG": str(root / "build_targets.conf")}
+    return {"CONF_DIR": str(root)}
 
 
 def retirement_copies_environment(root: Path) -> dict[str, str]:
-    private = build_copies_test_support.private_copy_config(root)
+    private = build_copies_test_support.private_copy_config(root, configuration=root)
     return {**private.environment, "HOME": str(root), "SCRATCH_COPIES_ROOT": str(root / "copies")}
 
 
@@ -1193,7 +1199,6 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         config = shutdown_fixture_configuration(self.root)
         _ = self.limits()
         environment = retirement_copies_environment(self.root)
-        _ = (Path(environment["CONF_DIR"]) / "build_folders.conf").replace(self.root / "build_folders.conf")
         self.enterContext(mock.patch.dict(os.environ, {**config, **environment, "CONF_DIR": str(self.root)}))
         runs = self.root / "runs"
         self.run_folder = runs / "run-1"
@@ -3485,7 +3490,10 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        with self.assertRaisesRegex(Refusal, GUARD_READY_FILE):
+        # Without an inventory, a legacy document with no receipt is told to capture one, not to prove the guard.
+        captured = form in ("legacy", "migrated")
+        refusal = GUARD_READY_FILE if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
+        with self.assertRaisesRegex(Refusal, refusal):
             production_admission.require_admission(read_production(uncaptured))
 
     def check_rename_refuses_without_receipt(self, owner: staff.StaffRow, destination: Path) -> None:
@@ -3532,6 +3540,52 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertTrue(self.doc.is_file())
         self.assertFalse(self.new_doc.exists())
+
+    def test_showrunner_rename_carries_the_list_and_its_next_number(self) -> None:
+        self.check_review_list_rename("move")
+
+    def test_showrunner_rename_joins_two_review_lists(self) -> None:
+        self.check_review_list_rename("join")
+
+    def test_showrunner_rename_without_a_review_list_keeps_the_folder_empty(self) -> None:
+        self.check_review_list_rename("absent")
+
+    def check_review_list_rename(self, action: str) -> None:
+        folder = self.root / "change-review"
+        folder.mkdir()
+        environment = {"CHANGE_REVIEW_DIR": str(folder), "REVIEW_LINKS_ROOT": str(self.root / "review-links"),
+                       "NEXT_STATE_DIR": str(self.root / "next"), "SCRATCH_HOLDS": str(self.root / "holds.json")}
+        with mock.patch.dict(os.environ, {**self.env, **environment}, clear=True):
+            source = change_review.list_file(OLD)
+            target = change_review.list_file(NEW)
+            before = change_review.skeleton(source, self.doc, change_review.today()).replace(
+                "\n\n## Reviewed", "\n| C20 | Kept change | 2026-11-01 | Read it |\n\n## Reviewed")
+            if action != "absent":
+                _ = source.write_text(before)
+            if action == "join":
+                _ = target.write_text(change_review.skeleton(target, self.doc, change_review.today()).replace(
+                    "\n\n## Reviewed", "\n| C1 | Joined change | 2026-11-01 | Read it |\n\n## Reviewed"))
+            _ = self.doc.write_text(self.doc.read_text() + f"\n- **Change review:** `{source}`\n")
+            self.assert_success(self.run_command(OLD, NEW, **environment))
+            self.assertFalse(source.exists())
+            if action == "absent":
+                self.assertEqual(list(folder.iterdir()), [])
+                return
+            content = target.read_text()
+            self.assertIn(f"showrunner: {NEW}\n", content)
+            self.assertIn(f"# {NEW} showrunner: changes to review\n", content)
+            self.assertIn("| C20 | Kept change |", content)
+            recovered = list(folder.glob(source.name + ".backup-*"))
+            if action == "join":
+                self.assertIn("| C21 | Joined change |", content)
+                self.assertEqual([path.read_text() for path in recovered], [before])
+            else:
+                self.assertEqual(recovered, [])
+            record = staff.snapshot()
+            self.assertEqual(change_review.list_path(self.doc, record=record), target)
+            rows = change_review.append_rows(target, pictured_changes([change_review.Visible("Next", "Read", "See")]),
+                                             change_review.today(), "", self.doc, record=record)
+            self.assertEqual([change_review.row_id(row) for row in rows], ["C22" if action == "join" else "C21"])
 
     def test_taken_staff_name_refuses_before_sources_change(self) -> None:
         _ = fixture_member("showrunner", name=NEW)
@@ -4169,7 +4223,6 @@ class UnitRenameTests(UnitRenameFixture):
         output = build_root / "origin/alpha"
         self.write(output / "director/artifact", "director")
         self.write(output / "review/artifact", "review")
-        self.env["COPIES_CONFIG"] = str(Path(self.env["CONF_DIR"]) / "copies.conf")
         with mock.patch.dict(os.environ, self.env, clear=True):
             with build_copies.take_copy(self.checkout, "HEAD", showrunner="demo", unit="alpha",
                                        work="rename", purpose="fixture") as copy:
@@ -4242,21 +4295,15 @@ class UnitRenameTests(UnitRenameFixture):
         for checkout in (destination, moved_review):
             self.assertEqual((checkout / "target").readlink(), new_output / checkout.name)
             self.assertEqual((checkout / "target/artifact").read_text(), checkout.name)
-        new_internal = destination.with_name(internal.name)
-        self.assertEqual(alias.readlink(), new_internal)
-        self.assertEqual(new_internal.readlink(), destination)
-        self.assertEqual(alias.resolve(), destination)
+        self.assertFalse(os.path.lexists(destination.with_name(internal.name)))
+        self.assertEqual(alias.readlink(), internal)
         self.assertFalse((new_output / "1").exists())
         self.assertFalse((new_output / copy_lock.name).exists())
         self.assertEqual(git_files.at(copy.path).git_dir, copy_git)
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(worktree_records.read_record(worktree_records.record_file(destination)).branch, "gamma-director")
-            journal = worktrees.read_move(worktrees.move_file(alias))
-            self.assertEqual((journal.move.new, journal.move.unit), (new_internal, "gamma"))
-            self.assertFalse(worktrees.move_file(internal).exists())
-            journal = worktrees.read_move(worktrees.move_file(new_internal))
-            self.assertEqual((journal.move.old, journal.move.new), (new_internal, destination))
-            self.assertEqual(journal.stage, worktrees.MoveStage.PLANNED)
+            self.assertEqual(worktree_records.resolve_saved_path(internal), destination)
+            self.assertEqual(worktree_records.resolve_saved_path(alias), destination)
             self.assertEqual(worktrees.worktree_output(destination),
                              worktrees.output_record("origin", "gamma", "director"))
             self.assertFalse(worktree_records.record_file(source).exists())

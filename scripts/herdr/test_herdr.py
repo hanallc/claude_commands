@@ -41,7 +41,7 @@ from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import operation_deadline, session_folder
+from scripts.lib import installed_tools, operation_deadline, session_folder
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, fake_unit_host
@@ -4745,20 +4745,58 @@ class HerdrTests(unittest.TestCase):
         pane: dict[str, object] = {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1",
                                    "agent_session": {"value": current}}
         command = ["codex", "resume", current]
-        fake_unit_host.process(os.environ, 998075, 998070, command, {})
-        for name, parent in (("codex", 998075), ("git", 998070)):
-            with self.subTest(name=name):
-                args = [name, "private-argument"]
-                fake_unit_host.process(os.environ, 998076, parent, args, {})
+        leader, other, shell = 998075, 998076, 998070
+        fake_unit_host.process(os.environ, leader, shell, command, {})
+        leader_status = self.proc / str(leader) / "status"
+        (leader_status.parent / "exe").symlink_to(self.fake)
+        private_command = ["codex", "private-argument"]
+        cases = (
+            ("separate Codex process", "codex", leader, other, private_command, self.fake, True, False),
+            ("unrelated foreground process", "git", shell, other, ["git", "private-argument"], self.fake, True, False),
+            ("Codex thread", "tokio-rt-worker", shell, leader, private_command, self.fake, True, True),
+            ("unverified Codex leader", "tokio-rt-worker", shell, leader, private_command, self.fake, False, False),
+            ("forked child before exec", "tokio-rt-worker", leader, other, command, self.fake, True, True),
+            ("unrelated Codex leaders", "tokio-rt-worker", shell, other, command, self.fake, True, False),
+            ("child with a different executable", "tokio-rt-worker", leader, other, command,
+             self.responses_path, True, False),
+        )
+        for case, name, parent, group, args, executable, leader_verified, owner_proved in cases:
+            with self.subTest(case=case):
+                fake_unit_host.process(os.environ, other, parent, args, {})
+                child_exe = self.proc / str(other) / "exe"
+                child_exe.unlink(missing_ok=True)
+                child_exe.symlink_to(executable)
+                if leader_verified:
+                    _ = leader_status.write_text(f"Tgid:\t{leader}\n")
+                else:
+                    leader_status.unlink()
+                _ = (self.proc / str(other) / "status").write_text(f"Tgid:\t{group}\n")
+                task = self.proc / str(leader) / "task" / str(other)
+                if group == leader:
+                    task.mkdir(exist_ok=True)
+                    _ = (task / "status").write_text(f"Tgid:\t{group}\n")
+                foreground = [{"pid": leader, "name": "codex", "argv": command},
+                              {"pid": other, "name": name, "argv": args}]
+                if group == leader:
+                    foreground.reverse()
+                info: dict[str, object] = {
+                    "shell_pid": shell, "foreground_process_group_id": leader, "foreground_processes": foreground}
                 self.configure_herdr(["pane", "process-info", "--pane", "w1:p1"], json.dumps({
-                    "result": {"process_info": {"shell_pid": 998070, "foreground_process_group_id": 998075,
-                    "foreground_processes": [{"pid": 998075, "name": "codex", "argv": command},
-                                             {"pid": 998076, "name": name, "argv": args}]}}}))
+                    "result": {"process_info": info}}))
                 with fake_unit_host.private_process_registry(), redirect_stderr(io.StringIO()) as errors:
                     scan = self.herdr.scan_row_panes(staff.StaffSnapshot((row,)), [pane])
+                if owner_proved:
+                    self.assertEqual(scan.found[row.id], [pane])
+                    descendants = (herdr.CodexForegroundDescendant(other, name, False),) if group == other else ()
+                    self.assertEqual(herdr.foreground_pane_owner(info), herdr.ProvedCodexForeground(
+                        leader, command, None, descendants))
+                    continue
                 self.assertEqual(scan.found, {})
                 self.assertEqual(len(scan.unknown), 1)
-                self.assertIn(f"Foreground programs are codex, {name}", errors.getvalue())
+                programs = f"{name}, codex" if group == leader else f"codex, {name}"
+                self.assertIn(f"Foreground programs are {programs}", errors.getvalue())
+                if name != "git" and group == other:
+                    self.assertIn("expected one foreground codex process, found 2", errors.getvalue())
                 self.assertNotIn("private-argument", errors.getvalue())
                 self.assertNotIn(current, errors.getvalue())
 
@@ -5786,11 +5824,21 @@ class HerdrTests(unittest.TestCase):
 
     def test_binary_missing_and_override(self) -> None:
         self.assertEqual(herdr.herdr_binary(), str(self.fake))
-        with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None):
+        absent = self.root / "no-profile" / "herdr"
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None),
+              patch.object(installed_tools, "profile_tool_paths", return_value=(absent,))):
             with self.assertRaisesRegex(herdr_types.HerdrMissing, "herdr is not installed"):
                 _ = herdr.herdr_binary()
         with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value="/fixture/herdr"):
             self.assertEqual(herdr.herdr_binary(), "/fixture/herdr")
+        # A system unit PATH has no profile folder; the profile place still finds herdr.
+        profile = self.root / "profile" / "herdr"
+        profile.parent.mkdir()
+        _ = profile.write_text("#!/bin/sh\n")
+        profile.chmod(0o755)
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None),
+              patch.object(installed_tools, "profile_tool_paths", return_value=(absent, profile))):
+            self.assertEqual(herdr.herdr_binary(), str(profile))
 
     def test_argv_and_refusal_preserve_code_and_message(self) -> None:
         self.assertEqual(self.herdr.argv("pane", "list"), [str(self.fake), "--session", "fixture", "pane", "list"])
@@ -8206,6 +8254,7 @@ class LayoutHerdr(herdr.Herdr):
         self.commands: list[tuple[str, ...]] = []
         self.focused_pane: str = ""
         self.focused_workspace: str = ""
+        self.processes: set[tuple[Path, int]] = set()
 
     @override
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
@@ -8269,7 +8318,11 @@ class LayoutHerdr(herdr.Herdr):
                 pane = next(tab for tab in self.tabs if tab["pane_id"] == arguments[-1])
                 if "session_id" in pane and "HERDR_PROC" in os.environ:
                     pid = 992000 + self.tabs.index(pane)
-                    fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                    # The facts of this pid never change, and each write rescans every fixture process.
+                    proc = Path(os.environ["HERDR_PROC"])
+                    if (proc, pid) not in self.processes or not (proc / str(pid) / "stat").exists():
+                        fake_unit_host.process(os.environ, pid, 1, ["claude"], {})
+                        self.processes.add((proc, pid))
                     registry = sessions.sessions_dir() / f"{pid}.json"
                     registry.parent.mkdir(parents=True, exist_ok=True)
                     _ = registry.write_text(json.dumps({"pid": pid, "procStart": "1", "name": pane["label"],

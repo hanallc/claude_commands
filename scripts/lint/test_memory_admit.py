@@ -257,7 +257,7 @@ def setUpModule() -> None:
         "BUILDLOG_LIVE_MEMORY_TRIPWIRE": os.environ.get(
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE", str(root / "live-memory-reads.jsonl")
         ),
-        "LINT_CONFIG_FILE": str(root / "lint.conf"), "CONF_DIR": str(Path(root / "build_admission.conf").parent),
+        "CONF_DIR": str(root),
         "BUILDLOG_BUILDS_CGROUP": str(root / "builds.slice"),
         "USER_ZONE": "America/New_York",
     })))
@@ -285,7 +285,7 @@ class BuildBudgetTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build_admission.conf"
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")), "CONF_DIR": str(Path(self.config).parent)})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)})))
         _ = write_config_fixture(self.config, "build_budget_gib=21")
         commit_config_fixture(self.config)
 
@@ -336,8 +336,8 @@ class BuildBudgetTests(unittest.TestCase):
 
 
 class CloudFinalizationTests(unittest.TestCase):
-    def test_release_removes_cloud_progress_and_module_counter_files(self) -> None:
-        from scripts.build_queue import cloud_progress
+    def test_release_removes_cloud_progress_module_counter_and_remote_use_files(self) -> None:
+        from scripts.build_queue import cloud_progress, remote_use
 
         with AdmissionFixture() as fixture:
             sidecar = fixture.root / "cloud.cgroup"
@@ -347,10 +347,11 @@ class CloudFinalizationTests(unittest.TestCase):
             grant = only_admitted(fixture.server.handle_request(request))
             cloud_progress.publish(sidecar, cloud_progress.CloudProgress("running", 16, 0, fixture.clock.now()))
             progress.publish_counter(sidecar, progress.ProgressCounter("modules", 4, 10))
+            remote_use.publish(sidecar, remote_use.RemoteUse(16, remote_use.UnknownUse(), remote_use.PidNotReported(), 1.0))
             cloud_file = Path(str(sidecar) + ".cloud.json")
             self.assertTrue(cloud_file.exists())
             fixture.release(grant)
-            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json")):
+            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json"), remote_use.use_path(sidecar)):
                 with self.subTest(path=path.name):
                     self.assertFalse(path.exists())
             self.assertFalse(fixture.server.reservations)
@@ -2227,7 +2228,7 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         super().setUp()
         self.enterContext(patch.dict(os.environ, {
             **fake_memory_readings(self.root),
-            "LINT_CONFIG_FILE": str(self.root / "lint.conf"), "CONF_DIR": str(Path(self.root / "build_admission.conf").parent),
+            "CONF_DIR": str(self.root),
         }))
         _ = write_config_fixture(self.root / "build_admission.conf", "")
         commit_config_fixture(self.root / "build_admission.conf")
@@ -3755,7 +3756,6 @@ class HistoryAdmissionTests(MemoryQueueFixture):
         write_memory_config(config)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             **fake_memory_readings(self.root, total_kib=60 * GIB // 1024),
-            "LINT_CONFIG_FILE": str(config),
         })))
 
 
@@ -5254,7 +5254,7 @@ class ProcessMemoryTests(unittest.TestCase):
             environment = fake_memory_readings(root, available_kib=2 * GIB // 1024, total_kib=60 * GIB // 1024)
             config = root / 'build_admission.conf'
             write_memory_config(config)
-            environment.update({'BUILDLOG_DIR': str(root), 'BUILDLOG_PROC': str(proc), 'LINT_CONFIG_FILE': str(config)})
+            environment.update({'BUILDLOG_DIR': str(root), 'BUILDLOG_PROC': str(proc)})
             with patch.dict(os.environ, environment), patch.object(time, 'time', return_value=NOW.timestamp()):
                 inputs = fixture_queue_inputs(directory, gate.process_table(proc), NOW_EPOCH, admission_policy_fixture())
                 inputs = replace(inputs, blockers_for=frozenset({"400-waiter"}))
@@ -6486,6 +6486,32 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(gate.passed_rows(fault.policy.walk, fault.rows[2].owner, inputs.pending_remote_starts),
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
+    def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
+        # The head starts on another machine. It keeps its place and its need on natedev (List 705).
+        _ = self.waiting(300, 20 * GIB, 20)
+        _ = self.waiting(400, 2 * GIB, 10)
+        snapshot = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        head_row = snapshot.ordered[0][1]
+        inputs = replace(snapshot, pending_remote_starts=frozenset({admission_records.waiter_owner(head_row)}))
+        policy = admission_policy_fixture()
+        result = gate.admission_pass(inputs, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "admit"])
+        self.assertEqual(cast(admission_records.HeadAdmissionStatus, result.rows[0].reason).cause,
+                         admission_records.BehindHead("remote startup", head_row["since"], ""))
+        self.assertEqual(self.passed_by_started_owner(inputs, result),
+                         {result.rows[1].owner: gate.PassedRows(0, 0, 1, 0, 0, 0)})
+
+        # A row that fits only without the head's need waits for room, not for the head's order.
+        path, waiter = inputs.ordered[1]
+        large = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 50 * GIB})])
+        alone = replace(large, ordered=large.ordered[1:], pending_remote_starts=frozenset())
+        self.assertEqual([row.decision.state for row in gate.admission_pass(alone, inputs.now, policy).rows], ["admit"])
+        held = gate.admission_pass(large, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in held.rows], ["hold", "hold"])
+        behind = held.policy.walk[1].decision
+        self.assertIsInstance(behind.order_hold, admission_records.NoOrderHold)
+        self.assertIsInstance(behind.room.basis, admission_records.DoesNotFit)
+
     def test_verify_waiting_only_for_its_run_limit_does_not_hold_another_repository(self) -> None:
         _ = self.waiting(300, 2 * GIB, 20, repository_name="hana", step="nextest")
         _ = self.waiting(400, 2 * GIB, 10, repository_name="claude_commands", step="nextest")
@@ -6765,7 +6791,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         super().setUp()
         self.config = self.root / "build_admission.conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **fake_memory_readings(self.root), "LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")),
+            **fake_memory_readings(self.root),
         })))
         self.write_config()
         commit_config_fixture(self.config)

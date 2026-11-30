@@ -3,9 +3,10 @@
 
 The separate asyncRewake Stop entry runs this hook in the background.
 Exit 2 sends the reason from stderr to the agent in a system-reminder.
-The guards permit declared waits, background tasks, and stops without context measurements.
+The guards permit declared waits and stops without context measurements.
+A pending CLI background task permits a stop for every director.
 The hook wakes above the threshold only when the final line differs from the last wake.
-A merge unit with no worker work, background task, or queued message stops without a wake.
+A merge unit with no worker work or queued message stops without a wake.
 Own detached runs supply later notices and do not count as merge work.
 Unknown merge state permits the stop and reports one anomaly line.
 A director can stop while only its own detached runs remain live.
@@ -34,11 +35,13 @@ from scripts.hooks.context_usage import (
     pending_background_tasks,
     trigger_tokens,
 )
+from scripts.direct.turn_wait import NoTurnWait, declared_turn_wait, turn_wait_reason
 from scripts.hooks.direct_run import active_run
 from scripts.hooks.conversation_pause import DirectorTurn, director_turn
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs import report_anomaly
 from scripts.production import staff
+from scripts.production.stall_watch_config import watch_config
 
 REASON = """\
 {command} run active, {tokens:,} / {trigger:,} tokens ({percent}%).
@@ -77,14 +80,12 @@ class MergeWorkUnknown:
 type MergeWorkState = MergeWorkFound | MergeIdle | MergeWorkUnknown
 
 
-def merge_work_state(session_dir: Path, row: staff.StaffRow, payload: StopPayload) -> MergeWorkState:
-    """Only worker work, background tasks, and queued messages count as merge work."""
+def merge_work_state(session_dir: Path, row: staff.StaffRow) -> MergeWorkState:
+    """Check worker work and queued messages for the merge unit."""
     from scripts.agents.detached_runs import DETACHED_RUNS_DIR, live_run_evidence_for_staff
     from scripts.direct.progress_history import ActiveDispatch, ActiveDispatchUnavailable, active_dispatch
     from scripts.message import send
 
-    if pending_background_tasks(payload):
-        return MergeWorkFound("CLI background task")
     errors: list[str] = []
     workers: list[staff.StaffRow] = []
     try:
@@ -153,10 +154,12 @@ def main() -> None:
     # A declared wait is a real stop, including a restated decision after a
     # compaction block. Record before the compaction and background-work guards.
     final_message = payload.get("last_assistant_message", "")
-    from scripts.direct.progress_history import record_turn_wait
+    if not isinstance(declared_turn_wait(final_message), NoTurnWait):
+        # The recorder imports cost more than the rest of the hook; a line without a wait needs none of them.
+        from scripts.direct.progress_history import record_turn_wait
 
-    if record_turn_wait(session_dir, session_id, final_message):
-        return
+        if record_turn_wait(session_dir, session_id, final_message):
+            return
     # Measure first: the window is clamped to the model's own context window, and
     # only the transcript names the model.
     measurement = measure(payload)
@@ -168,27 +171,22 @@ def main() -> None:
     tokens = measurement["tokens"]
     if tokens < handoff_threshold(window):
         return
+    if pending_background_tasks(payload):
+        return
     if command == "/unit:merge" and row is not None:
-        merge = merge_work_state(session_dir, row, payload)
+        merge = merge_work_state(session_dir, row)
         if isinstance(merge, MergeWorkUnknown):
             reason = " ".join("; ".join(merge.errors).splitlines())
             report_anomaly(f"anomaly: stop-direct-continue: {reason}")
         if not isinstance(merge, MergeWorkFound):
             return
 
-    from scripts.production.stall_watch import watch_config
-
-    lines = final_message.strip().splitlines()
-    status = lines[-1].strip().removeprefix("— ") if lines else ""
+    status = turn_wait_reason(final_message)
     if re.search(
         watch_config(status_defaults=True)["paused_status_pattern"].strip(), status, re.IGNORECASE
     ):
         return
 
-    # Other directors can stop while a later task result can start another turn.
-    # A worker heartbeat alone does not prove that another result will arrive.
-    if command != "/unit:merge" and pending_background_tasks(payload):
-        return
     from scripts.agents.detached_runs import DETACHED_RUNS_DIR, live_runs_for_staff
 
     if (command != "/unit:merge" and row is not None
