@@ -31,22 +31,26 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 
 
 INSTALLER = Path(__file__).with_name("codex_hooks.py")
-# Run the registered policy script once for many payloads. The script is the
-# copy_guard module, so the driver imports it once and runs each payload in a forked child.
+# The driver has one fixture environment and one working folder for the batch.
 POLICY_DRIVER = r"""
 import io, json, os, sys
 from pathlib import Path
+from unittest.mock import patch
 from scripts.copies import copy_guard
-from scripts.lib.fork_test_support import forked_main
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.cli_fixture import invoke_cli
+
+def main():
+    copy_guard.main()
+    return 0
+
 script = sys.argv[1]
 assert Path(script).resolve() == Path(copy_guard.__file__).resolve(), script
+environment = dict(os.environ)
+cwd = Path.cwd()
 results = []
 for payload in json.load(sys.stdin):
-    def payload_input(text=payload):
-        sys.stdin = io.StringIO(text)
-    result = forked_main(copy_guard.main, [script], dict(os.environ), Path.cwd(), timeout=TEST_HANG_GUARD_SECS,
-                         prepare=payload_input)
+    with patch.object(sys, 'stdin', io.StringIO(payload)):
+        result = invoke_cli(copy_guard, main, [], environment, cwd)
     results.append([result.returncode, result.stdout, result.stderr])
 print(json.dumps(results))
 """
@@ -265,15 +269,16 @@ class CodexHookInstallerTests(unittest.TestCase):
             capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
 
     def run_bash_policies(self, commands: Sequence[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
-        """Run the registered policy script for each command in one driver process."""
+        """Run the first command through the launcher and batch the policy checks."""
+        first = self.run_bash_policy(commands[0])
         script = self.bash_policy_script()
         result = subprocess.run([str(INSTALLER.parents[1] / "lib/py"), "-c", POLICY_DRIVER, script],
-            input=json.dumps([self.bash_payload(command) for command in commands]),
+            input=json.dumps([self.bash_payload(command) for command in commands[1:]]),
             env={**self.environment, "PATH": os.environ["PATH"]}, text=True,
             capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
-        return [subprocess.CompletedProcess([script], code, stdout, stderr) for code, stdout, stderr in outcomes]
+        return [first, *(subprocess.CompletedProcess([script], code, stdout, stderr) for code, stdout, stderr in outcomes)]
 
     def test_registered_bash_policy_refuses_clones_and_allows_the_checkout_service(self) -> None:
         hook = next(hook for hook in codex_hooks.HOOKS if hook.name == "scratch-guard")
