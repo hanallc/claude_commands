@@ -15,9 +15,36 @@ def git_failure(result: subprocess.CompletedProcess[str]) -> str:
 
 
 @dataclass(frozen=True)
+class PresentTip:
+    commit: str
+
+
+@dataclass(frozen=True)
+class AbsentTip:
+    pass
+
+
+@dataclass(frozen=True)
+class UnreadableTip:
+    reason: str
+
+
+type TipState = PresentTip | AbsentTip | UnreadableTip
+
+
+@dataclass(frozen=True)
 class BranchTips:
-    commits: dict[str, str]
-    unreadable: dict[str, str]
+    local: TipState = AbsentTip()
+    origin: TipState = AbsentTip()
+
+    def commits(self) -> tuple[tuple[str, str], ...]:
+        return tuple((source, tip.commit) for source, tip in self.sources() if isinstance(tip, PresentTip))
+
+    def failures(self) -> tuple[tuple[str, str], ...]:
+        return tuple((source, tip.reason) for source, tip in self.sources() if isinstance(tip, UnreadableTip))
+
+    def sources(self) -> tuple[tuple[str, TipState], ...]:
+        return (("local", self.local), ("origin", self.origin))
 
 
 def local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
@@ -29,12 +56,17 @@ def local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
     commit = run("rev-parse", "--verify", f"{ref}^{{commit}}")
     if commit.returncode:
         raise OSError(git_failure(commit))
-    return commit.stdout.strip()
+    tip = commit.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip):
+        raise OSError(f"invalid local commit for {ref}")
+    return tip
 
 
 def origin_tip(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
     result = run("ls-remote", "--exit-code", "--heads", "--", origin, ref)
-    if result.returncode not in (0, 2):
+    if result.returncode == 2:
+        return ""
+    if result.returncode:
         raise OSError(git_failure(result))
     advertised = [line.partition("\t")[0] for line in result.stdout.splitlines()
                   if line.partition("\t")[2] == ref]
@@ -63,20 +95,20 @@ def read_tips(run: git_merge_tree.GitRunner, branch: str, origin: str = "origin"
     ref = f"refs/heads/{branch}"
     if run("check-ref-format", ref).returncode:
         raise ValueError(f"invalid branch name {branch!r}")
-    commits: dict[str, str] = {}
-    unreadable: dict[str, str] = {}
     try:
-        if local := local_tip(run, ref):
-            commits["local"] = local
+        local = local_tip(run, ref)
+        local_state: TipState = PresentTip(local) if local else AbsentTip()
     except (OSError, subprocess.SubprocessError) as error:
-        unreadable["local"] = str(error)
+        local_state = UnreadableTip(str(error))
     try:
         if tip := origin_tip(run, ref, origin):
             require_commit(run, tip, origin)
-            commits["origin"] = tip
+            origin_state: TipState = PresentTip(tip)
+        else:
+            origin_state = AbsentTip()
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        unreadable["origin"] = str(error)
-    return BranchTips(commits, unreadable)
+        origin_state = UnreadableTip(str(error))
+    return BranchTips(local_state, origin_state)
 
 
 def is_ancestor(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
