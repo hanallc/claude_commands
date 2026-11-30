@@ -125,11 +125,12 @@ Each stop sends a session message to bob and builds. The message gives the stop 
 The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
 The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
 
-On a stop, the watch reads `admission/queue.json` for the local queue steps, promises, and recorded peaks.
-The message gives the snapshot time and says whether the reading is before, at, or after the stop.
-Both recipients get the same message in each send attempt. A retry can use a newer snapshot and labels it by its time.
-The message still goes when the snapshot has no steps, has an invalid time, or is unavailable.
-The queue lifecycle log records admission times and final peaks. It cannot supply the running steps and their peaks at the stop time.
+On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
+`loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.
+The sample comes up to a minute after the stop, so a step that ended in that time is still named (List 889).
+Each line gives the step, folder, PID, need and peak. The peak comes from the memory trace, else from the end record.
+Both recipients get the same message in each send attempt. A retry names the same steps.
+The message still goes when no step ran at the stop or the log is not readable.
 
 An ended queue step with outcome `killed` adds context to the closest journal stop in the same sample window.
 Only minute samples set the window boundaries. The watch sorts them by time.
