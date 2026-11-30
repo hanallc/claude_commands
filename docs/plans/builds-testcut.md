@@ -391,23 +391,13 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 
 ### Phase 13 — Round 12: a config fixture merge runs each layer key search once  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `review_links/test_review_page.py` (99-108 AWS CPU s per run) and the other config-fixture modules use less CPU. Each test and each assertion stays. In the queued cProfile of `test_review_page.py`, `conf_fixture.config_lines` takes 10.1 of 67.2 in-process CPU s: 291 setUps write 2675 config fixtures, and each layer key searches all lines with `str.partition` and `str.strip` (9.15M and 11.6M calls).
+`conf_fixture.config_lines` reads the defaults of its file name, then calls `_config_lines`, one `lru_cache(maxsize=256)` merge. The key holds only strings, the explicit flag and the two module-level readers, so no caller can change a cached input. The merge returns a tuple, and `config_lines` returns a new list on each call. The merge keeps one key for each line in a list, in step with the lines, so each layer key search is one `list.index` scan. The merged lines stay the same: a parity check of the old and new merge on 2490 inputs gives the same lines. Each test and each assertion stays. Nine config-fixture modules use about 4.7 CPU s less on AWS (back-to-back pair on claude-aws, 20 controls of 181 CPU s, control ratio 0.9947): 684.03 to 675.73 CPU s raw.
 
-**Spec:**
-1. `config_lines` reads the defaults of its file name, then calls one `lru_cache` merge function. The key holds only strings, the explicit flag and the two module-level readers. The merge returns a tuple, and `config_lines` returns a new list on each call.
-2. The merge keeps one key for each line in a list, in step with the lines. Each layer key search is one `list.index` scan.
-3. The merged lines stay the same for each input.
+**Files:**
+- `scripts/lib/conf_fixture.py` — `config_lines`, `_config_lines` and `_line_key`.
 
-**Files:** `scripts/lib/conf_fixture.py`.
-
-**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
-
-**State:** none.
-
-**Constraints from prior phases:**
-- builds 10:53 EST: the cache key holds only immutable copies of the inputs.
-- `lib/test_conf.py` patches `TEST_CONFIG_DEFAULTS`, so the defaults text goes in the key, not the file name.
-
-**Acceptance gate:** a parity check of the old and new `config_lines` on each config template gives the same lines. `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair (`--targets claude-aws` on both sides) on `test_review_page.py` plus two other heavy config-fixture modules, with controls that use no config fixtures, shows a gain of 3 CPU s or more with a control ratio near 1.0. Asserts before and after are the same. The Round flow `--affected` run on the tip is green.
+**Gotchas:**
+- `lib/test_conf.py` patches `TEST_CONFIG_DEFAULTS`, so the merge key holds the defaults text, not the file name.
+- cProfile showed 10.1 s in `config_lines` for `review_links/test_review_page.py`; AWS shows about 1.3 s. A profile of millions of small calls overstates the AWS gain.
