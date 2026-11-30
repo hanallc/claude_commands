@@ -83,6 +83,7 @@ scripts/lib/session_folder.py
 scripts/lib/session_paths.py
 scripts/lib/showrunner_state.py
 scripts/lib/suite_runners.py
+scripts/lib/test_hang_guard.py
 scripts/lib/test_phase.py
 scripts/lib/time_limit.py
 scripts/lib/transcripts.py
@@ -96,6 +97,7 @@ scripts/mac_test/claim_state.py
 scripts/mac_test/floor_claims.py
 scripts/mac_test/linux_runner.py
 scripts/mac_test/mirror_root.py
+scripts/message/darwin_test_processes.py
 scripts/message/owner_role.py
 scripts/message/process_identity.py
 scripts/message/process_table.py

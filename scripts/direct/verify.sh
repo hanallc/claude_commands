@@ -3843,7 +3843,8 @@ route_test() {
             printf "verify.sh: waiting for the Mac (%s) or natedev's release.\n" "$last_decline" >&2
             wait_reason=$last_decline
         fi
-        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed ]]; then
+        # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
+        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy ]]; then
