@@ -18,7 +18,10 @@ from scripts.build_queue import admission_records as records, admission_service,
 from scripts.build_queue.queue_fixture import fixture_reservation
 from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import cli, machine_facts, machine_watch, memory, sample, store
+from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import admission_policy_fixture, config_environment
+
+use_test_log()
 
 
 START = 1_800_000_000
