@@ -1664,7 +1664,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             narrow = cast(dict[str, object], self.title_eval(browser, reach))
             self.assertIs(narrow["inCell"], True, narrow)
 
-    def title_mouse(self, browser: _Chrome, kind: str, point: list[float]) -> None:
+    def title_mouse(self, browser: Chrome, kind: str, point: list[float]) -> None:
         _ = browser.command("Input.dispatchMouseEvent", {
             "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
             "clickCount": 0 if kind == "mouseMoved" else 1,
@@ -1695,11 +1695,18 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
             _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
             at = cast(dict[str, list[float]], self.title_eval(browser, points))
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const field=titleRow(1).querySelector('[data-title-editor] input');
+ return [document.activeElement===field,field.selectionStart,field.selectionEnd,field.value.length];
+})()
+"""), [True, 36, 36, 36])
             for end, selected in (("inside", "Studio "), ("out", "Studio title with a drag")):
                 with self.subTest(end=end):
-                    # A first click puts the cursor in the box; a press on selected text would drag the text instead.
-                    self.title_mouse(browser, "mousePressed", at["start"])
-                    self.title_mouse(browser, "mouseReleased", at["start"])
+                    # The first drag follows the pencil at once; a later one starts with a click off the selection.
+                    if end == "out":
+                        self.title_mouse(browser, "mousePressed", at["start"])
+                        self.title_mouse(browser, "mouseReleased", at["start"])
                     self.title_mouse(browser, "mousePressed", at["start"])
                     self.title_mouse(browser, "mouseMoved", at[end])
                     self.title_mouse(browser, "mouseReleased", at[end])
@@ -1752,7 +1759,10 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  titleWait(()=>!priorityPage.isConnected && recordIsOpen(titleRow(1)) &&
                titleRow(1).querySelector('[data-edit-title]'))
 """)
-                    _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+                    _ = self.title_eval(browser, """
+ titleRow(1).querySelector('[data-edit-title]').click();
+ titleRow(1).querySelector('[name="title"]').select();
+""")
                     _ = browser.command("Input.insertText", {"text": revised}, browser.session)
                     _ = self.title_eval(browser, """
 (() => {

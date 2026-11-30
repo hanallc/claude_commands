@@ -2611,7 +2611,7 @@ The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 An expanded item shows a Lucide pencil after its title if the item is open.
-Select the pencil to edit the title.
+Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
 While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
 On a phone the cells stack, and the box keeps its cell width.
 A drag that starts in a text field and ends on the row selects text; it does not close the item.

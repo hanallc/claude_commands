@@ -6772,8 +6772,9 @@ function showTitleEditor(button){
  form.hidden=false;
  reachTitleEditor(form);
  pageRefresh.abandon();
- input.select();
+ // The cursor starts after the title with no selection, so the first drag in the box selects text.
  input.focus({preventScroll:true});
+ input.setSelectionRange(input.value.length,input.value.length);
 }
 async function saveListTitle(key,signed,before,title){
  if(titleSaves.has(key)) return null;
