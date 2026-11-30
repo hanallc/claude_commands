@@ -379,3 +379,17 @@ Constraints from efficiency (23:56 EST):
 linus 05:33 EST Nov 30 (List 779): judge the 10 postmaster-costprobe commits and send one tip joined with origin/linus. The work started Nov 29 01:49 EST as test-time work with no plan phase; this heading records it.
 
 Tip postmaster-costprobe2 9a9cf39bac on origin/linus ad171b092b. Kept: 2be9541d98, d4cea4534c, e85a688f43, 8c4ca5bb6b. Dropped: 6f54b02b0e, 5bbc6a70ab, 2345d6ccff (linus has a newer form), 5cf39c18e3 (copies_config.py is gone), 7943139111 and 8b4038fc63 (each cancels the other).
+
+### Phase 34 — Messages to a showrunner wait while nate types in its tab (L773 follow-on)  · status: gate running (tip 3e6ba413b7)
+
+nate 13:21 EST Nov 30 on item 150, through morty: "whenever Nate interacts with a producer (it should be interacts with any producer or showrunner) that messages get stopped." morty 13:23 EST: a showrunner gets no fixed 15-minute group; its messages wait only while nate interacts, urgent overrides, and they arrive when the interaction timer ends.
+
+Plan:
+
+1. A showrunner row takes the producer group path only while nate's last typed input in its tab is less than `producer_batch_minutes` old.
+2. Its group goes out `producer_batch_minutes` after that input. The first kept message does not move the time.
+3. With no recent input, a message to a showrunner goes at once, as today.
+4. An urgent message goes at once and takes the kept group with it.
+5. The as-built doc and the producer message skills describe the showrunner rule.
+
+Base: phase 32 tip 22ddf73d9a, so the tip in the linus merge line stays as is.
