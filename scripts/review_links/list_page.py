@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
+from itertools import product
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
@@ -212,12 +213,16 @@ SHOW_ALIASES = show_aliases()
 
 def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
               unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False,
-              report: bool = False, question_item: bool = False, open_followup: bool = False) -> ListChip:
+              report: bool = False, question_item: bool = False, open_followup: bool = False,
+              waiting_for_answer: bool = True) -> ListChip:
     """Find the one status chip for this item."""
-    if open_followup:
+    open_question = state is not the_list.ItemState.CLOSED and (open_question or open_followup)
+    if open_question and not parked and (waiting_for_answer or open_followup):
         return ListChip.PRODUCER_ANSWERING
     if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
+    if open_question and parked and not (unread_answer or open_ask):
+        return ListChip.PARKED
     if state is the_list.ItemState.SCHEDULED:
         return ListChip.SCHEDULED
     if state == the_list.ItemState.REPAIRED:
@@ -231,6 +236,20 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
     queue = question_path.queue(base, unread_answer=unread_answer or open_ask, later=parked,
                                 unread_delivery=unread_delivery, waiting_for_answer=open_question)
     return CHIP_BY_QUEUE[queue]
+
+
+def list_chip_script() -> str:
+    """Give the browser the same chip outcomes for local row changes."""
+    chips = list(ListChip)
+    # Keep the flags in the order used by chipFor.
+    outcomes = {
+        state: [chips.index(list_chip(state, parked=parked, open_question=question, unread_delivery=delivery,
+                                      unread_answer=answer, open_ask=ask, report=report, question_item=native,
+                                      waiting_for_answer=waiting))
+                for native, report, ask, answer, delivery, question, waiting, parked in product((False, True), repeat=8)]
+        for state in the_list.ItemState
+    }
+    return f'const chipsByState={json.dumps(outcomes, separators=(",", ":"))};'
 
 
 class ListRecord(NamedTuple):
@@ -1813,9 +1832,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     unread = item.unread_at
     unread_answers = the_list.unread_answer_ids(item)
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
-    open_question = not scheduled and item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
-    visibility = the_list.QuestionAttention() if scheduled else the_list.question_visibility(owner, item, reading)
-    waiting = open_question and isinstance(visibility, the_list.WaitingForAnswer)
+    open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
+    visibility = (the_list.question_visibility(owner, item, reading) if open_question
+                  else the_list.QuestionAttention())
+    waiting = isinstance(visibility, the_list.WaitingForAnswer)
     members = staff.snapshot()
     open_ask = bool(the_list.answerable_asks(item, members))
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
@@ -2941,18 +2961,18 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         return cell, owner.casefold(), normalize_search_text(owner)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
-        scheduled = not isinstance(schedule, the_list.NoSchedule)
         owners.add(entry.item.owner)
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
-        open_question = not scheduled and the_list.has_open_question(entry.item)
-        visibility = (the_list.QuestionAttention() if scheduled
-                      else the_list.question_visibility(entry.keeper, entry.item, status))
+        open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
+        visibility = (the_list.question_visibility(entry.keeper, entry.item, status) if open_question
+                      else the_list.QuestionAttention())
         unread_answers = the_list.unread_answer_ids(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         chip = list_chip(entry.item.state, parked=parked, open_question=open_question, open_ask=open_ask,
                          open_followup=the_list.has_open_followup(entry.item),
+                         waiting_for_answer=isinstance(visibility, the_list.WaitingForAnswer),
                          report=isinstance(entry.item.report, the_list.ListReport),
                          question_item=the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY,
                          unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers))
@@ -3755,9 +3775,7 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + question_path.queue_script() + TAG_SCRIPT + '''
-const queuesByState=''' + json.dumps(QUEUE_BY_STATE) + ''';
-const chipsByQueue=''' + json.dumps(CHIP_BY_QUEUE) + ''';
+''' + list_chip_script() + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
@@ -3789,19 +3807,15 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.openFollowup==='true') return 'producer-answering';
- if(questionNeedsRead(data)) return 'answers';
- if(data.state==='Closed') return;
- if(data.state==='Repaired') return 'needs-me';
- if(data.state==='Scheduled') return 'scheduled';
- const parked=isParked(data);
- if(data.questionItem!==undefined && !parked){
-  if(data.state==='Waiting for nate') return 'questions';
-  if(data.state==='Working') return 'working';
- }
- const queue=data.report && data.state==='Delivered' ? queuesByState.Done : queuesByState[data.state];
- return chipsByQueue[questionQueue(queue,data.openAsk==='true' || data.unread==='true' && data.unreadAnswer==='true',
-  parked,data.unreadDelivery==='true',data.openQuestion==='true')];
+ const native=data.questionItem!==undefined;
+ const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
+ const openFollowup=data.openFollowup==='true';
+ const openQuestion=openFollowup || data.openQuestion==='true';
+ const waiting=openFollowup || data.waitingForAnswer==='true';
+ const index=128*native+64*Boolean(data.report)+32*(data.openAsk==='true')+16*unreadAnswer+
+  8*(data.unreadDelivery==='true')+4*openQuestion+2*waiting+Number(isParked(data));
+ const chip=shows[chipsByState[data.state]?.[index]];
+ if(data.state!=='Closed' || chip==='answers') return chip;
 };
 let content=document.querySelector('[data-list]');
 /** @type {{item: HTMLTableSectionElement, latest: HTMLTableSectionElement, session: number, revision: string} | undefined} */

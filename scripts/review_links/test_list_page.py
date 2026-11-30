@@ -64,6 +64,18 @@ OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "s
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
                         current_session=staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"))
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
+CHIP_AFTER_ANSWER = {
+    the_list.ItemState.NEW: list_page.ListChip.WORKING,
+    the_list.ItemState.WORKING: list_page.ListChip.WORKING,
+    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERS,
+    the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
+    the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
+    the_list.ItemState.WAITING_FOR_NATE: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.REPAIRED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.DELIVERED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.DONE: list_page.ListChip.ALL,
+    the_list.ItemState.PAUSED: list_page.ListChip.BLOCKED,
+}
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
 
@@ -11880,6 +11892,90 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         read = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
         self.assertRegex(read, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
+
+    def test_list_chip_open_question_state_matrix(self) -> None:
+        self.assertEqual(set(CHIP_AFTER_ANSWER), set(the_list.ItemState) - {the_list.ItemState.CLOSED})
+        for state, expected in CHIP_AFTER_ANSWER.items():
+            with self.subTest(state=state):
+                native = state is the_list.ItemState.ANSWERED
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=True, question_item=native),
+                              list_page.ListChip.PRODUCER_ANSWERING)
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=False, question_item=native),
+                              expected)
+        self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, open_question=True),
+                      list_page.ListChip.ALL)
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.REPAIRED):
+            with self.subTest(parked_state=state):
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True), list_page.ListChip.PARKED)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True, unread_answer=True),
+                              list_page.ListChip.NEEDS_ME)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True, open_ask=True),
+                              list_page.ListChip.NEEDS_ME)
+        self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_question=True,
+                                         open_followup=True, question_item=True), list_page.ListChip.PARKED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_list_chip_open_question_state_matrix(self) -> None:
+        base = self.add("Check the question chip")
+        question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
+        answered = replace(question, answer=question_record.Answer("The check passed.", NOW.isoformat()))
+        states = [(state, False, chip) for state, chip in CHIP_AFTER_ANSWER.items()]
+        states.extend(((the_list.ItemState.WORKING, True, list_page.ListChip.PARKED),
+                       (the_list.ItemState.REPAIRED, True, list_page.ListChip.NEEDS_ME)))
+        rows: list[list_page.ListRecord] = []
+        expected: dict[list_page.ListChip, list[int]] = {chip: [] for chip in list_page.ListChip}
+        pending: list[int] = []
+        for state, parked, after_answer in states:
+            item = replace(base, state=state, unread_since=the_list.NoTimestamp.UNSET)
+            if parked:
+                item = replace(item, parked_until=NOW + timedelta(days=1))
+            if state is the_list.ItemState.SCHEDULED:
+                item = replace(item, schedule=the_list.ScheduledRun(NOW + timedelta(days=1), "Run the check."))
+            if state is the_list.ItemState.REPAIRED:
+                item = replace(item, report=the_list.ListReport(the_list.ReportKind.BUG, "L999", "The gate failed."))
+            if state is the_list.ItemState.ANSWERED:
+                item = replace(item, native_question=the_list.NativeQuestionItem(
+                    the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
+            before_answer = list_page.ListChip.PARKED if parked else list_page.ListChip.PRODUCER_ANSWERING
+            pending.append(len(rows) + 1)
+            for saved, chip in ((question, before_answer), (answered, after_answer)):
+                number = len(rows) + 1
+                rows.append(list_page.ListRecord(MORTY.id, replace(item, number=number, questions=(saved,))))
+                expected[list_page.ListChip.ALL].append(number)
+                if chip is not list_page.ListChip.ALL:
+                    expected[chip].append(number)
+        closed = replace(base, number=len(rows) + 1, state=the_list.ItemState.CLOSED, closed=NOW,
+                         closing_words="The work is complete.", questions=(question,))
+        rows.append(list_page.ListRecord(MORTY.id, closed))
+        with (patch.object(list_page, "records", return_value=rows),
+              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+            markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        for chip, numbers in expected.items():
+            self.assertRegex(markup, rf'data-filter-value="{chip}"[^>]*data-filter-count="{len(numbers)}"')
+        probe = r'''<script>
+const [expected,pending]=MATRIX;
+const failures=[];
+const chip=name=>document.querySelector('#filter-show-'+name);
+for(const [name,numbers] of Object.entries(expected)){
+ const button=chip(name);
+ button.click();
+ const visible=[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>Number(row.dataset.number));
+ if(visible.sort((a,b)=>a-b).join()!==numbers.join() || Number(button.dataset.filterCount)!==numbers.length)
+  failures.push(name+' has the wrong rows or count.');
+}
+chip('all').click();
+for(const row of document.querySelectorAll('[data-list-item]')){
+ const note=row.querySelector('[data-open-question-note]');
+ const shown=note?.getClientRects().length && note.textContent==='Producer answering';
+ if(Boolean(shown)!==pending.includes(Number(row.dataset.number)))
+  failures.push('Item '+row.dataset.number+' has the wrong question note.');
+}
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>'''.replace('MATRIX', json.dumps((expected, pending)))
+        self.browser_actions(markup, "", probe)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_moves_a_saved_question_to_producer_answering(self) -> None:
