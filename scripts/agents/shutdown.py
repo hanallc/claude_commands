@@ -1807,6 +1807,12 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
             return 1
     ended = purge.end_finished_worktrees(purge.Retirement(
         unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree))
+    purge_result = ended.results.get(unit.worktree)
+    if ended.mode is purge.PurgeMode.REMOVE and not purge.removed_checkout(purge_result, unit.worktree):
+        count = purge_result.outside_main if purge_result is not None and purge_result.outside_main is not None else "unknown"
+        print(f"refused: worktree purge is pending for {unit.worktree} "
+              + f"(branch {unit.branch or 'unknown'}, {count} commits not on origin/main)")
+        return 1
     if (ended.mode is purge.PurgeMode.REPORT and not isinstance(row.worktree, staff.WorktreeUnfilled)
             and not require_cleanup and unit_machine_is_local(row.worktree.machine) and unit.branch):
         retained = staff.set_worktree(row.id, staff.RemovedWorktree(row.worktree.machine, unit.worktree,
@@ -1853,8 +1859,11 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
                 return 1
             ended = purge.end_finished_worktrees(purge.Retirement(
                 unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree))
-            failed = (retirement_remove(unit, settings=settings) if ended.mode is purge.PurgeMode.REPORT
-                      else retirement_remove(unit, settings=settings, remove_checkout=False))
+            failed: list[str] = []
+            if ended.mode is purge.PurgeMode.REPORT:
+                failed = retirement_remove(unit, settings=settings)
+            elif purge.removed_checkout(ended.results.get(unit.worktree), unit.worktree):
+                failed = retirement_remove(unit, settings=settings, remove_checkout=False)
             if failed:
                 print("\n".join(f"anomaly: {reason}" for reason in failed))
                 return 1

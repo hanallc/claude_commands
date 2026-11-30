@@ -755,6 +755,7 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
     from scripts.production import checkpoint_gate
+    from scripts.worktree import purge
 
     patch = selection.patch
     digest = hashlib.sha256(patch).hexdigest()
@@ -797,6 +798,8 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                         if runner.git(copy, "rev-parse", "origin/main").strip() != base:
                             continue
                         raise Refused(str(error)) from error
+                _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                    repo, purge.PublishedCheckpoint("main", commit)))
                 try:
                     _ = reconcile(runner, repo, unit, finish=True, paths=tuple(paths), published_commit=commit, settings_read=settings_read)
                 except (Refused, OSError, ValueError, KeyError) as error:

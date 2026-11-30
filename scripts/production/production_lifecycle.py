@@ -774,7 +774,8 @@ def push_integration_tip(production: Production, tip: str, step: str) -> None:
 def promote_main(production: Production, lines: list[str], no_ci: bool,
                  ci_green: CommitVerdict | VerdictMissing,
                  smoke_passed: CommitVerdict | VerdictMissing,
-                 checked_tip: CommitVerdict | VerdictMissing = VERDICT_MISSING) -> str:
+                 checked_tip: CommitVerdict | VerdictMissing = VERDICT_MISSING, *,
+                 worktrees_checked: bool = False) -> str:
     state = checkout_ready(production)
     if isinstance(state, PlanPending):
         raise LifecycleStop("promote", "held", "merge branch does not exist")
@@ -809,10 +810,12 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
             approval = publication.CollectedCi(production.doc)
 
         def publish_destinations(approved: publication.ApprovedPromotion) -> None:
+            nonlocal worktrees_checked
             if isinstance(promotion, production_doc.NoPromotion) or not promotion.checkouts:
                 landed = approved.land(production.checkout)
-                _ = purge.end_finished_worktrees(purge.CheckpointPublication(
-                    production.checkout, purge.PublishedCheckpoint("main", approved.sha)))
+                if not worktrees_checked:
+                    _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                        production.checkout, purge.PublishedCheckpoint("main", approved.sha)))
                 detail = f"main pushed to {approved.sha}" if isinstance(landed.push, land_main.Pushed) else f"already at {approved.sha}"
                 report("promote", "ok", detail)
                 report("post-push", "ok", land_main.hook_report(landed.hook))
@@ -825,11 +828,13 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
                 verified.require_current(production.merge_branch, production.checkout)
                 if destination.resolve() == production.merge_checkout:
                     result = promote_local_checkout(destination, production.merge_branch, approved,
-                                                    integration=production.checkout)
+                                                    integration=production.checkout, report_worktrees=not worktrees_checked)
                 else:
-                    result = promote_local_checkout(destination, production.merge_branch, approved)
+                    result = promote_local_checkout(destination, production.merge_branch, approved,
+                                                    report_worktrees=not worktrees_checked)
                 if isinstance(result, PromotionNotPushed):
                     raise LifecycleStop("promote", "held", f"{destination} has main commits outside the merge branch")
+                worktrees_checked = True
                 if isinstance(result, PromotionAlreadyAtTip):
                     detail = f"{destination}: already at {result.tip}"
                 elif isinstance(result, PromotionOriginPushed):
@@ -1156,7 +1161,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
                 production.checkout, purge.PublishedCheckpoint("main", tip)))
         _ = checked(production.checkout, "main", "fetch", "origin", "main")
         commit_count = checked(production.checkout, "main", "rev-list", "--count", f"origin/main..{tip}")
-        tip = promote_main(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip))
+        tip = promote_main(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip),
+                           worktrees_checked=publication.is_main_branch(production.merge_branch))
     if isinstance(status, ProductionRunning):
         _ = capture_release(production.name, record=record)
     record_wrap_merge_branch(production)
@@ -1172,7 +1178,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         _ = unit_config.park(unit.member.id, unit.worktree, item.retirement)
         ended = purge.end_finished_worktrees(purge.Retirement(
             production.checkout, purge.UnitRetirement(unit.member.id), unit.worktree))
-        if ended.mode is purge.PurgeMode.REMOVE and os.path.lexists(unit.worktree):
+        if ended.mode is purge.PurgeMode.REMOVE and not purge.removed_checkout(
+                ended.results.get(unit.worktree), unit.worktree):
             kept.add(unit.worktree)
             continue
         _ = staff.set_worktree(unit.member.id, staff.RemovedWorktree(local_machine(), unit.worktree, staff.ParkedBranch(unit.branch)),

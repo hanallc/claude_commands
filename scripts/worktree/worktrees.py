@@ -184,17 +184,59 @@ def _output_identity_file(checkout: Path) -> Path:
     return state_folder().parent / "outputs" / record_file(checkout).name
 
 
-def record_output_identity(checkout: Path, output: Path, assigned: FolderIdentity) -> None:
+_OUTPUT_TOKEN = ".worktree-output-token"
+
+
+@dataclass(frozen=True)
+class OutputIdentity:
+    folder: FolderIdentity
+    token: str
+
+    def matches(self, output: Path, *, parent: int | None = None) -> bool:
+        name = output if parent is None else output.name
+        with ExitStack() as opened:
+            try:
+                directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            except FileNotFoundError:
+                return False
+            _ = opened.callback(os.close, directory)
+            info = os.fstat(directory)
+            if self.folder != FolderIdentity(info.st_dev, info.st_ino):
+                return False
+            try:
+                fd = os.open(_OUTPUT_TOKEN, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except FileNotFoundError:
+                return False
+            _ = opened.callback(os.close, fd)
+            marker = os.fstat(fd)
+            return (stat.S_ISREG(marker.st_mode) and marker.st_nlink == 1
+                    and marker.st_size == len(self.token) and os.read(fd, len(self.token)) == self.token.encode("ascii"))
+
+
+def _write_output_token(directory: int) -> OutputIdentity:
+    token = uuid4().hex
+    fd = os.open(_OUTPUT_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "w", encoding="ascii") as marker:
+        _ = marker.write(token)
+        marker.flush()
+        os.fsync(marker.fileno())
+    os.fsync(directory)
+    info = os.fstat(directory)
+    return OutputIdentity(FolderIdentity(info.st_dev, info.st_ino), token)
+
+
+def record_output_identity(checkout: Path, output: Path, assigned: OutputIdentity) -> None:
     """Save the identity from the allocation or move that assigned the output."""
     if not _target_matches(checkout / "target", output) or not assigned.matches(output):
         raise ValueError(f"{output}: the assigned output changed")
     evidence = _output_identity_file(checkout)
     evidence.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fields = {"checkout": asdict(FolderIdentity.read(checkout)), "output": str(output), **asdict(assigned)}
+    fields = {"checkout": asdict(FolderIdentity.read(checkout)), "output": str(output),
+              **asdict(assigned.folder), "token": assigned.token}
     write_text_atomic(evidence, json.dumps(fields) + "\n", new_file_mode=0o600)
 
 
-def assigned_output_identity(checkout: Path, output: Path) -> FolderIdentity | None:
+def assigned_output_identity(checkout: Path, output: Path) -> OutputIdentity | None:
     """Read the saved allocation evidence for this pair."""
     evidence = _output_identity_file(checkout)
     try:
@@ -206,10 +248,11 @@ def assigned_output_identity(checkout: Path, output: Path) -> FolderIdentity | N
     if not isinstance(fields, dict):
         return None
     match cast(dict[str, object], fields):
-        case {"checkout": owner, "output": str(path), "device": int(device), "inode": int(inode)}:
+        case {"checkout": owner, "output": str(path), "device": int(device), "inode": int(inode), "token": str(token)}:
             if (path == str(output) and type(device) is int and type(inode) is int
+                    and re.fullmatch(r"[a-f0-9]{32}", token)
                     and (not os.path.lexists(checkout) or owner == asdict(FolderIdentity.read(checkout)))):
-                return FolderIdentity(device, inode)
+                return OutputIdentity(FolderIdentity(device, inode), token)
         case _:
             pass
     return None
@@ -333,9 +376,9 @@ def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = Tr
         _link_with_previous_target(checkout, output, target, record_assignment=record_assignment)
         return
     if output_parent is None:
-        assigned = _ensure_output_folder(output)
+        assigned = _ensure_output_folder(output, record_assignment=record_assignment)
     else:
-        assigned = _mkdir_output(output, output_parent)
+        assigned = _mkdir_output(output, output_parent, record_assignment=record_assignment)
     _set_target_link(checkout, target, output)
     if record_assignment and assigned is not None:
         record_output_identity(checkout, output, assigned)
@@ -420,9 +463,14 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, 
         build_folder_lock.mark_lock(descriptor)
         if not build_folders.allocation_parent_current(output, parent):
             raise ValueError(f"{output}: the build folder parent changed. Rerun when idle")
-        assigned = _mkdir_output(output, parent)
         previous_info = previous.lstat()
         if stat.S_ISDIR(previous_info.st_mode):
+            previous_fd = None
+            if record_assignment:
+                previous_fd = os.open(previous, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                _ = locks.callback(os.close, previous_fd)
+                if not os.path.samestat(previous_info, os.fstat(previous_fd)):
+                    raise ValueError(f"{previous}: the previous output changed")
             # A stop between the rename and the link leaves the checkout with no target.
             with cancellation.defer_cleanup_signals():
                 try:
@@ -438,10 +486,13 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, 
                             raise TargetReappeared(error, output) from error
                         os.rename(output.name, previous, src_dir_fd=parent)
                         raise
-                    if record_assignment:
-                        record_output_identity(checkout, output,
-                                               FolderIdentity(previous_info.st_dev, previous_info.st_ino))
+                    if previous_fd is not None:
+                        if not os.path.samestat(os.fstat(previous_fd),
+                                                os.stat(output.name, dir_fd=parent, follow_symlinks=False)):
+                            raise ValueError(f"{output}: the moved output changed")
+                        record_output_identity(checkout, output, _write_output_token(previous_fd))
                     return
+        assigned = _mkdir_output(output, parent, record_assignment=record_assignment)
         if previous == target:
             _save_target_and_link(target, output)
         else:
@@ -473,18 +524,49 @@ def _save_target_and_link(target: Path, output: Path) -> None:
     report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
 
 
-def _mkdir_output(output: Path, parent: int) -> FolderIdentity | None:
+def _mkdir_output(output: Path, parent: int, *, record_assignment: bool) -> OutputIdentity | None:
     try:
+        if record_assignment:
+            return _allocate_output(output, parent)
         os.mkdir(output.name, dir_fd=parent)
     except FileExistsError:
         mode = os.stat(output.name, dir_fd=parent, follow_symlinks=False).st_mode
         if not stat.S_ISDIR(mode):
             raise ValueError(f"{output}: expected a real output folder") from None
-        return None
-    info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"{output}: the new output folder changed")
-    return FolderIdentity(info.st_dev, info.st_ino)
+    return None
+
+
+def _allocate_output(output: Path, parent: int) -> OutputIdentity:
+    from scripts.lib.session_move import rename_exclusive
+
+    name = f".output-{uuid4().hex}"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    os.mkdir(name, mode=0o700, dir_fd=parent)
+    try:
+        stage = os.open(name, flags, dir_fd=parent)
+        try:
+            os.mkdir(output.name, dir_fd=stage)
+            published = False
+            try:
+                directory = os.open(output.name, flags, dir_fd=stage)
+                try:
+                    assigned = _write_output_token(directory)
+                    rename_exclusive(stage, output.name, parent, output.name)
+                    published = True
+                    os.fsync(parent)
+                    return assigned
+                finally:
+                    if not published:
+                        with suppress(FileNotFoundError):
+                            os.unlink(_OUTPUT_TOKEN, dir_fd=directory)
+                    os.close(directory)
+            finally:
+                if not published:
+                    os.rmdir(output.name, dir_fd=stage)
+        finally:
+            os.close(stage)
+    finally:
+        os.rmdir(name, dir_fd=parent)
 
 
 def ensure_output_folder(output: Path) -> None:
@@ -492,11 +574,11 @@ def ensure_output_folder(output: Path) -> None:
     _ = _ensure_output_folder(output)
 
 
-def _ensure_output_folder(output: Path) -> FolderIdentity | None:
+def _ensure_output_folder(output: Path, *, record_assignment: bool = False) -> OutputIdentity | None:
     for _attempt in range(2):
         with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
             try:
-                assigned = _mkdir_output(output, parent)
+                assigned = _mkdir_output(output, parent, record_assignment=record_assignment)
             except FileNotFoundError:
                 if build_folder_lock.parent_current(output, parent):
                     raise

@@ -373,7 +373,8 @@ def ci_start(production: Production, state_dir: Path, no_ci: bool, cancel_prior:
     push = ("env", f"PUSH_TARGET_BRANCH={production.merge_branch}", f"CI_VALIDATED_BASE={tip}",
             f"CI_PUSH_ORIGIN={remote.url}", f"CI_PUSH_REPO={remote.repo}",
             f"PRODUCTION_INTEGRATION_PUSH={promotion.integration_push_script(production)}",
-            f"CANCEL_PRIOR={str(cancel_prior).lower()}", "bash", str(script.with_name("push_direct.sh")))
+            f"CANCEL_PRIOR={str(cancel_prior).lower()}", "WORKTREE_PURGE_IN_CALLER=1",
+            "bash", str(script.with_name("push_direct.sh")))
     with merge_lock(production.checkout, production.name):
         if ci_push_remote(production.checkout) != remote:
             raise PointFailure("ci start", "origin push URL changed during validation")

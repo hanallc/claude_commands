@@ -200,6 +200,11 @@ if [ "$FOLLOW_PUBLISHED" = false ]; then
   fi
   read -r SHA publication_state <<< "$receipt"
   if [ "$publication_state" = pushed ]; then PUSHED=true; else PUSHED=false; fi
+  if [ "$BRANCH" = main ] && [ "$PUSHED" = true ] && [ "${WORKTREE_PURGE_IN_CALLER:-}" != 1 ]; then
+    if ! "${SCRIPT_DIR}/../lib/py" -m scripts.worktree.purge --published-main "$PWD" "$SHA" >&2; then
+      printf 'worktree purge check failed for %s\n' "$SHA" >&2
+    fi
+  fi
   if [ "$PUBLISH_ONLY" = true ]; then
     printf '%s\n' "$receipt"
     exit 0

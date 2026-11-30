@@ -1430,6 +1430,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
     if cancel_prior:
         command.append("--cancel-prior")
     before_merge_tip = good(git(production.checkout, "rev-parse", "HEAD^1"), "push") if may_undo else ""
+    follow: list[str] = []
+    published_tip = ""
     with push_rollback(production, before_merge_tip, expected_tip=tested_tip) as rollback:
         try:
             paths = production_doc.resolve_production_paths(production.doc)
@@ -1455,7 +1457,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
             if len(published) != 2 or published[1] not in ("pushed", "contained"):
                 raise checkpoint_gate.Stop("push", "failed", "validation returned no publication receipt",
                                            "inspect origin before retrying")
-            _ = run_validation_push([*push, "--follow-published", *published], production.checkout, log, environment)
+            published_tip = published[0]
+            follow = [*push, "--follow-published", *published]
         else:
             action = f"checkpoint validation {uuid4().hex}"
             environment["GIT_REFLOG_ACTION"] = action
@@ -1465,13 +1468,15 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
                 error.formatter_tip = validation_formatter_tip(production, base, action)
                 raise
             tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
+    end_pushed_worktrees(production, published_tip or tip, rollback.previous)
+    if follow:
+        _ = run_validation_push(follow, production.checkout, log, environment)
     checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
-    end_pushed_worktrees(production, tip, rollback.previous)
     return tip
 
 
 def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotion.ApprovedPromotion,
-                           *, integration: Path | None = None) -> (
+                           *, integration: Path | None = None, report_worktrees: bool = True) -> (
         PromotionAlreadyAtTip | PromotionOriginPushed | PromotionAdvanced | PromotionNotPushed |
         PromotionRetainedNewerCheckout):
     """Fast-forward a main checkout and publish the requested commit."""
@@ -1522,7 +1527,8 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
         except land_main.LandError as error:
             raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
         hook = landed.hook
-        _ = purge.end_finished_worktrees(purge.CheckpointPublication(source, purge.PublishedCheckpoint("main", tip)))
+        if report_worktrees:
+            _ = purge.end_finished_worktrees(purge.CheckpointPublication(source, purge.PublishedCheckpoint("main", tip)))
         checkpoint_gate.report("post-push", "warning" if isinstance(hook, land_main.HookFailed) else "ok",
                                land_main.hook_report(hook))
         if head != tip:

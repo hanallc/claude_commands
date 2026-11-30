@@ -214,6 +214,8 @@ def remove_checked_entry(parent: int, path: Path, expected: os.stat_result, *,
         try:
             if mount_id(private) != mount_id(parent):
                 raise Refused(RefusalReason.MOUNT, str(path))
+            if staged is not None:
+                staged(path, path.parent / hidden / name)
             os.rename(name, name, src_dir_fd=parent, dst_dir_fd=private)
             try:
                 found = os.stat(name, dir_fd=private, follow_symlinks=False)
@@ -224,7 +226,6 @@ def remove_checked_entry(parent: int, path: Path, expected: os.stat_result, *,
                 if staged is not None:
                     os.fsync(private)
                     os.fsync(parent)
-                    staged(path, path.parent / hidden / name)
                 if stat.S_ISDIR(found.st_mode):
                     os.rmdir(name, dir_fd=private)
                 else:
@@ -586,15 +587,20 @@ def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *addi
     """Remove the exact entries approved for cleanup."""
     if any(isinstance(item, ProvedCopyCleanup) for item in (approval, *(target.approval for target in additional))):
         raise ChangedEntry("a copy proof requires removal with an approved move target")
-    _remove(checked, approval, None, mode=RemovalPass.CHECK)
-    for target in additional:
-        _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
+    check_cleanup(checked, approval, *additional)
     if before_delete is not None:
         before_delete()
     checked.recheck()
     for target in additional:
         target.checked.recheck()
     _delete_cleanup_entries(checked, approval, additional)
+
+
+def check_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *additional: CleanupTarget) -> None:
+    """Check every approved entry without removing it."""
+    _remove(checked, approval, None, mode=RemovalPass.CHECK)
+    for target in additional:
+        _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
 
 
 def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup,
