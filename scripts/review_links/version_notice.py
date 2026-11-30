@@ -1,5 +1,7 @@
 """Record the List items in a new console version.
 
+The notice lists an item only when its work is finished. A mentioned item that is not finished
+waits in the record and shows at a later start when its work is finished.
 Tabs open before the first deployment need one reload.
 """
 
@@ -13,11 +15,13 @@ import subprocess
 from typing import cast
 
 from scripts.lib import atomic_file, file_lock
+from scripts.production import the_list
 from scripts.review_links import list_page
 
 PATH = "/console/version-notice"
 FILE = ".review-link-version.json"
 LIST_ITEM = re.compile(r"\bList\s+([1-9][0-9]*)\b", re.IGNORECASE)
+FINISHED = frozenset({the_list.ItemState.REPAIRED, the_list.ItemState.DELIVERED, the_list.ItemState.DONE})
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,7 @@ class Change:
 class Notice:
     revision: str = ""
     changes: tuple[Change, ...] = ()
+    pending: tuple[int, ...] = ()
 
     def payload(self, token: str) -> dict[str, object]:
         return {"revision": self.revision, "token": token,
@@ -78,9 +83,10 @@ def read(root: Path) -> Notice:
     try:
         data = cast(dict[str, object], json.loads(raw))
         rows = cast(list[dict[str, object]], data["changes"])
+        pending = cast(list[int], data.get("pending", []))
         return Notice(cast(str, data["revision"]), tuple(Change(
             cast(int, row["number"]), cast(str, row["key"]), cast(str, row["title"]),
-            cast(bool, row["cleared"])) for row in rows))
+            cast(bool, row["cleared"])) for row in rows), tuple(pending))
     except (KeyError, TypeError) as error:
         raise ValueError("Invalid console version record.") from error
 
@@ -96,7 +102,7 @@ def start(root: Path, checkout: Path) -> None:
         previous = read(root)
         if previous.revision == revision:
             return
-        changes: dict[int, Change] = {}
+        messages = ""
         if previous.revision:
             try:
                 messages = git(checkout, "log", "--format=%B%x00", f"{previous.revision}..{revision}")
@@ -104,17 +110,22 @@ def start(root: Path, checkout: Path) -> None:
                 if _can_resolve_commit(checkout, previous.revision):
                     raise
                 # Git cannot resolve the recorded commit. Use HEAD as the new baseline.
-                messages = ""
-            numbers = list_numbers(messages)
-            if numbers:
-                rows = {row.item.number: row for row in list_page.records(include_closed=True)}
-                for number in numbers:
-                    if (row := rows.get(number)) is not None:
-                        changes[number] = Change(number, f"{row.keeper}/{row.item.id}", row.item.title)
-        for change in previous.changes:
-            if not change.cleared:
-                _ = changes.setdefault(change.number, change)
-        _write(root, Notice(revision, tuple(changes.values())))
+        shown = {change.number: change for change in previous.changes if not change.cleared}
+        candidates = dict.fromkeys((*list_numbers(messages), *previous.pending, *shown))
+        changes: dict[int, Change] = {}
+        pending: list[int] = []
+        if candidates:
+            rows = {row.item.number: row for row in list_page.records(include_closed=True)}
+            for number in candidates:
+                if (row := rows.get(number)) is None:
+                    # Keep a shown line whose List record is gone; drop a waiting mention.
+                    if number in shown:
+                        changes[number] = shown[number]
+                elif row.item.state in FINISHED:
+                    changes[number] = Change(number, f"{row.keeper}/{row.item.id}", row.item.title)
+                elif row.item.state is not the_list.ItemState.CLOSED:
+                    pending.append(number)
+        _write(root, Notice(revision, tuple(changes.values()), tuple(pending)))
 
 
 def clear(root: Path, revision: str, scope: ClearOne | ClearAll) -> Notice:
