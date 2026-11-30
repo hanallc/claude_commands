@@ -1822,10 +1822,12 @@ process.stdout.write($("leftover-rows").innerHTML);
                 "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
             _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, granted.claim, execution))
             fixture.clock.advance(2)
-            for attempt, at, cpu, vm in ((None, consumed_at - 1, queue_view.UnknownCpuCount(), None),
-                                         (None, consumed_at, queue_view.UnknownCpuCount(), 4.0),
-                                         ("old-attempt", fixture.clock.now(), queue_view.UnknownCpuCount(), None),
-                                         (assignment.attempt, fixture.clock.now(), 8, 4.0)):
+            for attempt, at, cpu, pid in ((None, consumed_at - 1, queue_view.UnknownCpuCount(),
+                                           admission_records.PidNotRecorded()),
+                                          (None, consumed_at, queue_view.UnknownCpuCount(), 4242),
+                                          ("old-attempt", fixture.clock.now(), queue_view.UnknownCpuCount(),
+                                           admission_records.PidNotRecorded()),
+                                          (assignment.attempt, fixture.clock.now(), 8, 4242)):
                 with self.subTest(attempt=attempt, at=at):
                     report = remote_use.RemoteUse(8, 4 * admission_records.GIB, 4242, at)
                     if attempt is None:
@@ -1839,11 +1841,10 @@ process.stdout.write($("leftover-rows").innerHTML);
                     row, = (row for row in page["walk"] if "counted" in row and row.get("guest_run"))
                     self.assertIsInstance(row["used"], admission_records.RunUseUnavailable)
                     self.assertNotIn("read_at", row)
-                    self.assertEqual((row.get("vcpus"), row.get("guest_vm_used"), row["counted"]), (cpu, vm, 0.0))
+                    self.assertEqual((row.get("vcpus"), row["pid"], row["counted"]), (cpu, pid, 0.0))
                     payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
                     tips, table = self.render_assignment_table(payload)
                     hover = "\n".join(tips["walk"][page["walk"].index(row)])
-                    self.assertEqual("Guest VM uses  4.0 GiB" in hover, vm is not None)
                     self.assertNotIn("Reading age", hover)
                     if cpu == 8:
                         self.assertIn('<td class="vcpus">8</td>', table)

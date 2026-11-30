@@ -1374,8 +1374,7 @@ function runningReadings(data, add) {
       ? target : add(memoryBreakdown(bytes));
     const counted = row.queued && row.reserved > 0 && recorded(used.bytes)
       ? add(memoryBreakdown(used.bytes + reserve.bytes, [['Uses', used], ['+ Build reserved', reserve]])) : null;
-    const guestVm = recorded(row.guest_vm_used) ? add(memoryBreakdown(gibBytes(row.guest_vm_used))) : null;
-    return [row, {used, reserve, counted, guestVm}];
+    return [row, {used, reserve, counted}];
   }));
   const parts = reserved.map(row => amounts.get(row).reserve);
   if (parts.length && !parts.includes(target)) addMemorySum(target, ...parts);
@@ -2110,8 +2109,6 @@ function stepTooltip(key, data) {
     ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || '')] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
     ? detailRows('Because', row.because, row.because_parts) : [];
-  const guestVm = data.stepReadings.get(row)?.guestVm;
-  const guestVmFields = guestVm ? [field('Guest VM uses', guestVm.text)] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, unavailable && !placedRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
@@ -2128,7 +2125,7 @@ function stepTooltip(key, data) {
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
-    ...groupRows(guestVm ? [...guestVmFields, field('In queue cap', 'no')] : []), ...callFields];
+    ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : []), ...callFields];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
       const suffix = [recorded(part.pid) ? part.pid : '', part.started_at > 0 ? ago(part.started_at, data.read_at) : '']
@@ -2174,7 +2171,7 @@ function stepTooltip(key, data) {
     } else if (macRow(row) || guestRow(row) && recorded(row.used)) {
       rows.push(...groupRows([field('Uses', data.stepReadings.get(row).used.text),
         ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
-        ...guestVmFields, field('In queue cap', 'no')]));
+        field('In queue cap', 'no')]));
     } else {
       if (!row.queued && !row.ci) rows.push(field('Started by', 'not the queue'));
       const {used, counted} = data.stepReadings.get(row);

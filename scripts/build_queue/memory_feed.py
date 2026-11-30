@@ -956,7 +956,6 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kill_ref: NotRequired[str]
     read_at: NotRequired[float]
-    guest_vm_used: NotRequired[float]
     machine: NotRequired[str]
     vcpus: NotRequired[int | queue_view.UnknownCpuCount]
     tokens: NotRequired[int]
@@ -3979,8 +3978,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row = {**remote_row, **move_fields(moves.get(step.mac_placement.partition("/")[0]), members, zone)}
             if guest:
                 remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
-                if isinstance(vm_used := remote_used(step, memory.reason), float):
-                    remote_row["guest_vm_used"] = vm_used
                 sample = guest.memory
                 if (isinstance(sample, admission_records.ConfirmedGuestMemory)
                         and admission_records.guest_memory_fresh(sample.read_at, memory_now)):

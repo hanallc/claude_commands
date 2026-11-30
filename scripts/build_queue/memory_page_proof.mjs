@@ -989,17 +989,14 @@ try {
           const shot = clip && await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
           const unavailable = await evaluate(`(() => {
             latest.walk[1].used = {kind:'RunUseUnavailable'};
+            delete latest.walk[1].read_at;
             latest.walk[2].used = {kind:'MacMemoryUnavailable'};
             fitLabels();
             return ${memoryCells};
           })()`);
           assert.deepEqual(unavailable.slice(1).map(({text,memory}) => [text,memory]),
             [['Used unavailable',null],['Used unavailable',null]]);
-          const vmOnly = await evaluate(`(() => {
-            const guest = {...latest.walk[1], guest_vm_used:4};
-            delete guest.read_at;
-            latest = {...latest, walk:[latest.walk[0], guest, latest.walk[2]]};
-            fitLabels();
+          const unavailableGuest = await evaluate(`(() => {
             const key = proofTip('row',1);
             const trigger = document.querySelector('tr[data-tip="' + key + '"] .machine-icon');
             const {left, top} = trigger.getBoundingClientRect();
@@ -1010,11 +1007,10 @@ try {
             const {text,memory} = (${rowCells})('row',1);
             return {text,memory,fields};
           })()`);
-          assert.equal(vmOnly.text, 'Used unavailable');
-          assert.equal(vmOnly.memory, null);
-          assert.equal(vmOnly.fields['Guest VM uses'], '4.0 GiB');
-          assert.equal(vmOnly.fields['In queue cap'], 'no');
-          assert.equal(vmOnly.fields.Uses, undefined);
+          assert.equal(unavailableGuest.text, 'Used unavailable');
+          assert.equal(unavailableGuest.memory, null);
+          assert.equal(unavailableGuest.fields['In queue cap'], 'no');
+          assert.equal(unavailableGuest.fields.Uses, undefined);
           await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
           const compactBadges = await evaluate(`(() => {
             fitLabels();
