@@ -57,7 +57,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.worktree import worktree_links
 from scripts.herdr.fake_herdr import herdr_listener
 from scripts.direct import pass_record, progress_history
 from scripts.agents.test_support import ShutdownTestCase, registry_confirmation
@@ -5930,3 +5931,45 @@ class RetainedSplitRestartTests(RestartTestCase):
             self.assertEqual(staff.snapshot().by_id(row.id), replace(row, role=staff.KnownWorkerRole("impl")))
         self.assertEqual({world.processes[pid].current_identity for pid, _family, _arguments in world.foreground.values()},
                          {row.current_session for row in (holder, *children)})
+
+
+class ConversationPlacementTests(StaffTestCase):
+    def test_restart_moves_a_stopped_conversation_to_its_launch_folder_project(self) -> None:
+        # List 921: hana and spacetime kept writing conversations named for earlier launch folders.
+        account = self.root / "home/.claude"
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        row = fixture_member("showrunner", name="placed")
+        launch = self.root / "launch"
+        earlier = account / "projects" / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        place = cast(Callable[[staff.StaffRow, Path], None], getattr(restart, "_place_conversation"))
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            place(row, launch)
+
+        moved = account / "projects" / worktree_links.project_folder(launch) / transcript.name
+        self.assertEqual(moved.read_text(), "conversation")
+        self.assertIn("placed: conversation moved", output.getvalue())
+
+    def test_a_conflict_keeps_the_conversation_and_reports_it(self) -> None:
+        account = self.root / "home/.claude"
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        row = fixture_member("showrunner", name="kept")
+        launch = self.root / "launch"
+        for folder in (self.root / "earlier", launch):
+            side = account / "projects" / worktree_links.project_folder(folder) / str(row.current_session) / "same.txt"
+            side.parent.mkdir(parents=True)
+            _ = side.write_text(str(folder))
+        transcript = account / "projects" / worktree_links.project_folder(self.root / "earlier") / f"{row.current_session}.jsonl"
+        _ = transcript.write_text("conversation")
+        place = cast(Callable[[staff.StaffRow, Path], None], getattr(restart, "_place_conversation"))
+
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            place(row, launch)
+
+        self.assertEqual(transcript.read_text(), "conversation")
+        self.assertIn("kept: restart anomaly: conversation file kept in place", errors.getvalue())

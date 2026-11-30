@@ -85,45 +85,103 @@ class ProjectFolderRename:
 
 
 @dataclass(frozen=True)
-class SessionFileMove:
-    """Move one session's conversation entry into the project folder of its new launch folder."""
+class CreatedFolder:
+    path: Path
 
+    def apply(self) -> None:
+        self.path.mkdir()
+
+    def restore(self) -> None:
+        self.path.rmdir()
+
+
+@dataclass(frozen=True)
+class MovedEntry:
     source: Path
     destination: Path
-    created_folder: bool
 
     def apply(self) -> None:
         if os.path.lexists(self.destination):
             raise FileExistsError(f"{self.destination}: a conversation entry is already there")
-        if self.created_folder:
-            self.destination.parent.mkdir()
         os.rename(self.source, self.destination)
 
     def restore(self) -> None:
         if os.path.lexists(self.source):
             raise FileExistsError(f"{self.source}: the conversation source is occupied during rollback")
         os.rename(self.destination, self.source)
-        if self.created_folder:
-            self.destination.parent.rmdir()
 
 
-def session_file_moves(session: str, launch: Path) -> tuple[SessionFileMove, ...]:
-    """Find a session's conversation entries that sit outside the project folder of its launch folder."""
+@dataclass(frozen=True)
+class EmptiedFolder:
+    path: Path
+
+    def apply(self) -> None:
+        self.path.rmdir()
+
+    def restore(self) -> None:
+        self.path.mkdir()
+
+
+ConversationStep = CreatedFolder | MovedEntry | EmptiedFolder
+
+
+def _real_folder(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _entry_steps(source: Path, destination: Path) -> list[ConversationStep]:
+    if not os.path.lexists(destination):
+        return [MovedEntry(source, destination)]
+    if _real_folder(source) and _real_folder(destination):
+        steps = [step for child in sorted(source.iterdir()) for step in _entry_steps(child, destination / child.name)]
+        return [*steps, EmptiedFolder(source)]
+    raise FileExistsError(f"{destination}: a different conversation entry is already there")
+
+
+@dataclass
+class ConversationMove:
+    """Put a session's conversation entries in the project folder of its launch folder."""
+
+    steps: tuple[ConversationStep, ...]
+    applied: list[ConversationStep] = field(default_factory=list, init=False)
+
+    def apply(self) -> None:
+        try:
+            for step in self.steps:
+                step.apply()
+                self.applied.append(step)
+        except BaseException:
+            self.restore()
+            raise
+
+    def restore(self) -> None:
+        while self.applied:
+            self.applied.pop().restore()
+
+
+def conversation_move(session: str, launch: Path) -> ConversationMove:
+    """Plan the move of a stopped session's conversation file and side folder to its launch folder's project.
+
+    Claude resumes a conversation from any project folder, but it writes new side entries in the
+    launch folder's project; the move keeps both in one place.
+    """
     if not session:
-        return ()
+        return ConversationMove(())
     target = project_folder(launch)
-    moves: list[SessionFileMove] = []
+    steps: list[ConversationStep] = []
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         destination = projects / target
-        created = not os.path.lexists(destination)
+        planned = False
         for transcript in sorted(projects.glob(f"*/{session}.jsonl")):
             if transcript.parent == destination:
                 continue
+            if not planned and not os.path.lexists(destination):
+                steps.append(CreatedFolder(destination))
+            planned = True
             for entry in (transcript, transcript.with_suffix("")):
                 if os.path.lexists(entry):
-                    moves.append(SessionFileMove(entry, destination / entry.name, created))
-                    created = False
-    return tuple(moves)
+                    steps.extend(_entry_steps(entry, destination / entry.name))
+    return ConversationMove(tuple(steps))
 
 
 @dataclass
@@ -131,7 +189,7 @@ class TranscriptMoves:
     folders: tuple[ProjectFolderRename, ...]
     session: str = ""
     launch: Path = Path()
-    applied: list[ProjectFolderRename | SessionFileMove] = field(default_factory=list, init=False)
+    applied: list[ProjectFolderRename | ConversationMove] = field(default_factory=list, init=False)
 
     def require_idle(self) -> None:
         if not self.folders:
@@ -157,9 +215,9 @@ class TranscriptMoves:
             for folder in self.folders:
                 folder.apply()
                 self.applied.append(folder)
-            for entry in session_file_moves(self.session, self.launch):
-                entry.apply()
-                self.applied.append(entry)
+            conversation = conversation_move(self.session, self.launch)
+            conversation.apply()
+            self.applied.append(conversation)
         except BaseException:
             self.restore()
             raise
