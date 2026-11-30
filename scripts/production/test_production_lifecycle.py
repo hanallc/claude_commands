@@ -1459,16 +1459,16 @@ esac
         owner = staff.by_id(self.owner_id())
         assert owner is not None
         original = self.doc.read_bytes()
-        delete = origin_deletion.delete
+        advanced = self.advanceable_alpha_tip(alpha)
+        ref = "refs/heads/alpha-branch"
+        push = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(origin_deletion, "_git"))
 
-        def retain_alpha(repo: Path, remote_name: str, ref: str, commit: str, *, timeout: float = 30,
-                         expected_push_url: str = "") -> (
-                origin_deletion.Kept | origin_deletion.Deleted | origin_deletion.Absent):
-            if ref == "refs/heads/alpha-branch":
-                return origin_deletion.Kept("fixture retains the alpha ref")
-            return delete(repo, remote_name, ref, commit, timeout=timeout, expected_push_url=expected_push_url)
+        def advance_before_delete(repo: Path, timeout: float, *args: str) -> subprocess.CompletedProcess[str]:
+            if args[0] == "push" and args[-1] == ref:
+                _ = self.git("push", "origin", f"{advanced}:{ref}")
+            return push(repo, timeout, *args)
 
-        with (mock.patch.object(origin_deletion, "delete", retain_alpha),
+        with (mock.patch.object(origin_deletion, "_git", advance_before_delete),
               mock.patch.object(production_lifecycle, "capture_release") as capture):
             result = self.run_lifecycle("wrap", "--no-ci")
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -1478,9 +1478,10 @@ esac
         self.assertEqual(staff.by_id(beta_row.id), beta_row)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.beta), beta)
         self.assertEqual((self.beta / ".unit.toml").read_bytes(), beta_config)
-        self.assertIn("fixture retains the alpha ref", result.stdout)
+        self.assertIn(f"retire: held — {ref} on origin changed after the merged check; retirement is pending",
+                      result.stdout)
         self.assertEqual(self.git("ls-remote", "--heads", "origin", "alpha-branch", "beta-branch"),
-                         f"{alpha}\trefs/heads/alpha-branch\n{beta}\trefs/heads/beta-branch")
+                         f"{advanced}\t{ref}\n{beta}\trefs/heads/beta-branch")
         self.assertNotIn("notifier.sh remove", (self.state / "calls").read_text())
 
     def test_disabled_wrap_uses_legacy_path(self) -> None:
@@ -1534,17 +1535,20 @@ esac
                          f"{alpha}\trefs/heads/alpha-branch\n{beta}\trefs/heads/beta-branch")
         self.assertNotIn("notifier.sh remove", self.calls())
 
-    def assert_wrap_preserves_advanced_origin(self, seam: str, alpha: str, beta: str) -> None:
+    def advanceable_alpha_tip(self, alpha: str) -> str:
         upstream = self.root / "upstream-edit"
         _ = self.git("worktree", "add", "--detach", str(upstream), alpha)
         self.write(upstream / "new-work.txt", "New origin work\n")
         _ = self.git("add", "new-work.txt", cwd=upstream)
         _ = self.git("commit", "-m", "New origin work", cwd=upstream)
-        advanced = self.git("rev-parse", "HEAD", cwd=upstream)
+        return self.git("rev-parse", "HEAD", cwd=upstream)
+
+    def assert_wrap_preserves_advanced_origin(self, seam: str, alpha: str, beta: str) -> None:
+        advanced = self.advanceable_alpha_tip(alpha)
         ref = "refs/heads/alpha-branch"
 
         def advance() -> None:
-            _ = self.git("push", "origin", f"{advanced}:{ref}", cwd=upstream)
+            _ = self.git("push", "origin", f"{advanced}:{ref}")
 
         release = production_lifecycle.retire_reservations
         push = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(origin_deletion, "_git"))
@@ -1559,11 +1563,15 @@ esac
                 advance()
             return push(repository, timeout, *args)
 
+        fetch_head = self.checkout / ".git/FETCH_HEAD"
+        saved_fetch = b""
         if seam == "resume with unmerged origin":
             self.production_doc("wrapped")
             _ = self.git("add", str(self.doc))
             _ = self.git("commit", "-m", "Record the previous wrap")
             advance()
+            _ = self.git("fetch", "origin", "beta-branch")
+            saved_fetch = fetch_head.read_bytes()
         original = self.doc.read_bytes()
         with (mock.patch.object(production_lifecycle, "retire_reservations", after_reservations),
               mock.patch.object(origin_deletion, "_git", before_push)):
@@ -1575,11 +1583,38 @@ esac
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.beta), beta)
         self.assertNotIn("notifier.sh remove", self.calls())
         expected = {"origin advances before lookup": "changed after the merged check",
-                    "origin advances before lease": "stale info",
+                    "origin advances before lease": "changed after the merged check",
                     "resume with unmerged origin": "origin/alpha-branch has work absent from production"}
         self.assertIn(expected[seam], result.stdout)
         if seam == "resume with unmerged origin":
             self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.alpha), alpha)
+            self.assertEqual(fetch_head.read_bytes(), saved_fetch)
+
+    def assert_wrap_reports_origin_timeout(self, alpha: str, beta: str) -> None:
+        ref = "refs/heads/alpha-branch"
+        original = self.doc.read_bytes()
+        runner = staff.by_id(self.owner_id())
+        beta_row = next(row for row in staff.find(kind="unit") if row.name == "beta")
+        beta_config = (self.beta / ".unit.toml").read_bytes()
+        push = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(origin_deletion, "_git"))
+
+        def time_out_delete(repo: Path, timeout: float, *args: str) -> subprocess.CompletedProcess[str]:
+            if args[0] == "push" and args[-1] == ref:
+                raise subprocess.TimeoutExpired(["git", *args], timeout)
+            return push(repo, timeout, *args)
+
+        with mock.patch.object(origin_deletion, "_git", time_out_delete):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        self.assertEqual(self.doc.read_bytes(), original)
+        self.assertEqual(staff.by_id(self.owner_id()), runner)
+        self.assertEqual(staff.by_id(beta_row.id), beta_row)
+        self.assertEqual((self.beta / ".unit.toml").read_bytes(), beta_config)
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "alpha-branch", "beta-branch"),
+                         f"{alpha}\t{ref}\n{beta}\trefs/heads/beta-branch")
+        self.assertNotIn("notifier.sh remove", self.calls())
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"retire: failed — {ref} on origin:", result.stdout)
+        self.assertIn("timed out", result.stdout)
 
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1589,7 +1624,7 @@ esac
             for landed in ("ancestor", "equal-patch", "separate-promotion", "enrolled", "protected local branch",
                            "protected origin ref", "legacy branch from HEAD", "document edit at replace",
                            "integration ref moves at promotion", "origin advances before lookup",
-                           "origin advances before lease", "resume with unmerged origin"):
+                           "origin advances before lease", "resume with unmerged origin", "origin deletion times out"):
                 with self.subTest(landed=landed):
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
@@ -1608,6 +1643,9 @@ esac
                     beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed in ("origin advances before lookup", "origin advances before lease", "resume with unmerged origin"):
                         self.assert_wrap_preserves_advanced_origin(landed, alpha, beta)
+                        continue
+                    if landed == "origin deletion times out":
+                        self.assert_wrap_reports_origin_timeout(alpha, beta)
                         continue
                     if landed == "protected local branch":
                         _ = self.git("push", "origin", "production")
@@ -1766,20 +1804,14 @@ esac
                             continue
                     _ = self.git("push", "origin", "production")
                     result = self.run_lifecycle("wrap", "--no-ci")
-                    if landed == "protected origin ref":
-                        self.assertNotEqual(result.returncode, 0, result.stdout)
-                    else:
-                        self.assert_step(result, "ok")
+                    self.assert_step(result, "ok")
                     self.assert_no_ci_skips(result.stdout)
                     self.assertFalse(self.alpha.exists())
                     refs = self.git("ls-remote", "--heads", "origin", "alpha-branch", "beta-branch")
                     if landed == "protected origin ref":
-                        self.assertEqual(refs, f"{alpha}\trefs/heads/alpha-branch\n{beta}\trefs/heads/beta-branch")
-                        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.beta), beta)
+                        self.assertEqual(refs, f"{alpha}\trefs/heads/alpha-branch")
                         self.assertEqual(self.git("branch", "--list", "alpha-branch"), "")
-                        self.assertIn("refs/heads/alpha-branch on origin", result.stdout)
-                        self.assertIn("running", self.doc.read_text())
-                        continue
+                        self.assertIn("retire: kept — refs/heads/alpha-branch on origin", result.stdout)
                     else:
                         self.assertEqual(refs, "")
                     self.assertFalse(self.beta.exists())

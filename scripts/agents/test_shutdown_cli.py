@@ -1157,7 +1157,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         retirement_git = shutdown.retirement_git
         push_git = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(origin_deletion, "_git"))
 
-        for seam in ("final lookup", "leased push"):
+        for seam in ("final lookup", "leased push", "protected origin"):
             with self.subTest(seam=seam):
                 _ = git(self.checkout, "update-ref", branch, tip)
                 _ = git(self.checkout, "push", "--force", "origin", f"{tip}:{branch}")
@@ -1174,13 +1174,28 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                         _ = git(self.checkout, "push", "origin", f"{advanced}:{branch}")
                     return push_git(repo, timeout, *args)
 
+                if seam == "protected origin":
+                    peer = self.root / "peer"
+                    _ = git(self.root, "clone", "-qb", "alpha-branch", str(origin), str(peer))
+                    document = peer / "production.md"
+                    _ = document.write_text(f"- **Showrunner checkout:** `{peer}`\n- **Merge branch:** `alpha-branch`\n")
+                    _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
+
                 with (mock.patch.object(shutdown, "retirement_git", after_local_delete),
                       mock.patch.object(origin_deletion, "_git", before_push)):
                     code, output = self.retire()
+                if seam == "protected origin":
+                    self.assertEqual(code, 0, output)
+                    self.assertIn(f"Kept origin ref {branch}: peer uses this production merge branch", output)
+                    self.assertEqual(git(origin, "rev-parse", branch), tip)
+                    self.assertEqual(git(self.checkout, "branch", "--list", "alpha-branch"), "")
+                    self.assertEqual(self.unit_worktree(), staff.RemovedWorktree(
+                        remote.local_machine(), self.worktree, staff.ParkedBranch("alpha-branch")))
+                    continue
                 self.assertEqual(git(self.checkout, "ls-remote", "--heads", "origin", branch),
                                  f"{advanced}\t{branch}", output)
                 self.assertEqual(code, 1, output)
-                self.assertIn("changed after the retirement check" if seam == "final lookup" else "stale info", output)
+                self.assertIn("changed after the retirement check; retirement is pending", output)
 
     def test_retirement_refuses_a_failed_worktree_scan_before_inspecting_git_files(self) -> None:
         def fail_scan(argv: list[str], cwd: Path | None = None, *,

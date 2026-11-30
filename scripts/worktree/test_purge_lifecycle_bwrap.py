@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import ModuleType
 from typing import ClassVar, cast, final, override
 import unittest
 from unittest import mock
@@ -181,10 +183,10 @@ class LifecycleFixture(Fixture):
         destination = command[command.index("--to") + 1]
         return git(checkout, "push", "origin", f"HEAD:refs/heads/{destination}")
 
-    def request(self, tree: Tree, *, phase: str = "1") -> merge_checkpoint.MergeRequest:
+    def request(self, tree: Tree, *, phase: str = "1", destination: str = "main") -> merge_checkpoint.MergeRequest:
         tip = git(tree.checkout, "rev-parse", "HEAD")
         _ = git(tree.checkout, "push", "origin", f"HEAD:refs/heads/{tree.record.branch}")
-        production = self.production("main").for_owner(self.staff_row(SHOWRUNNER))
+        production = self.production(destination).for_owner(self.staff_row(SHOWRUNNER))
         unit = merge_checkpoint.Unit("unit", self.root / "plan.md", tree.checkout, tree.record.branch,
                                      staff.StaffId(OWNER))
         return merge_checkpoint.MergeRequest(
@@ -1209,6 +1211,52 @@ def prove_resumed_checkpoint(fixture: LifecycleFixture, *, batch: bool) -> None:
     fixture.check_removed(tree, output.getvalue())
 
 
+def prove_retested_checkpoint(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    _ = fixture.commit(tree, "checkpoint.txt")
+    request = fixture.request(tree, destination="production")
+    checkout = fixture.main
+    _ = git(checkout, "switch", "-c", "production")
+    pushed = fixture.contain(request.commit)
+    _ = git(checkout, "push", "origin", f"{pushed}:refs/heads/production")
+    _ = git(checkout, "switch", "main")
+    canary(checkout / "main-update.txt")
+    _ = git(checkout, "add", "main-update.txt")
+    _ = git(checkout, "commit", "-m", "Advance main before promotion resumes")
+    main_tip = git(checkout, "rev-parse", "HEAD")
+    _ = git(checkout, "push", "origin", "main")
+    _ = git(checkout, "switch", "production")
+    output = io.StringIO()
+    cleanup_reports: list[str] = []
+    tested: list[str] = []
+    end_landed = worktrees.end_landed
+
+    def record_test(production: production_doc.ProductionDocument, paths: tuple[str, ...],
+                    *_arguments: object, **_options: object) -> str:
+        assert paths == ("main-update.txt",), paths
+        tested.append(git(production.checkout, "rev-parse", "HEAD"))
+        return "fixture tests passed"
+
+    def record_end_landed(repository: Path, branch: str) -> list[worktrees.Ended | worktrees.Kept]:
+        cleanup_reports.append(output.getvalue())
+        return end_landed(repository, branch)
+
+    with (quiet_checkpoint(), redirect_stdout(output),
+          mock.patch.object(merge_checkpoint, "checkpoint_tests", record_test),
+          mock.patch.object(worktrees, "end_landed", record_end_landed)):
+        assert merge_checkpoint.run(request) == 0, output.getvalue()
+    published = git(origin(), "rev-parse", "refs/heads/production")
+    assert published != pushed
+    assert git(checkout, "merge-base", "--is-ancestor", main_tip, published) == ""
+    assert tested == [published], tested
+    resumed = f"push: ok — production already pushed at {published}"
+    report = output.getvalue()
+    assert resumed in report, report
+    assert len(cleanup_reports) == 2, report
+    assert f"push: ok — production pushed at {published}" in cleanup_reports[0], report
+    assert resumed not in cleanup_reports[0] and resumed in cleanup_reports[1], report
+
+
 def prove_batch(fixture: LifecycleFixture) -> None:
     first, second = fixture.tree, fixture.make_tree("batch-second")
     requests: list[merge_checkpoint.MergeRequest] = []
@@ -1377,7 +1425,9 @@ def prove_report(fixture: LifecycleFixture, *, nightly: bool) -> None:
     canary(dirty.checkout / "untracked.txt")
     paths = (dirty.checkout, dirty.output, fixture.tree.checkout, fixture.tree.output)
     before = tuple(map(contents, paths))
-    output = fixture.push("production", combined)
+    requests = tuple(fixture.request(tree, destination="production") for tree in (fixture.tree, dirty))
+    with merge_checkpoint.checkpoint_sources(requests):
+        output = fixture.push("production", combined)
     assert tuple(map(contents, paths)) == before
     expect_report(output, fixture.tree, 1)
     expect_report(output, dirty, 2)
@@ -1394,6 +1444,64 @@ def prove_report(fixture: LifecycleFixture, *, nightly: bool) -> None:
     expect_report(output, dirty, 2)
     assert "unstaged: tracked.txt" in output, output
     assert "untracked: untracked.txt" in output, output
+
+
+def prove_nightly_sweeps_without_report(fixture: LifecycleFixture, *, missing_module: bool) -> None:
+    mac_home = fixture.root / "nightly-mac"
+    launcher = mac_home / ".claude/scripts/lib/py"
+    launcher.parent.mkdir(parents=True)
+    _ = launcher.write_text(r"""#!/bin/sh
+case "$*" in
+  "-m scripts.worktree.purge") printf "report\n" >> "$HOME/calls"; exit 1 ;;
+  *"/scripts/lint/sweep.py --unused-folders" | "scripts/lint/sweep.py --unused-folders")
+    printf "sweep\n" >> "$HOME/calls" ;;
+  *) exit 2 ;;
+esac
+""")
+    launcher.chmod(0o700)
+    local_sweeps: list[list[str]] = []
+    run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+    import_module = cast(Callable[..., ModuleType], builtins.__import__)
+    report_error = "No module named 'scripts.worktree.purge'" if missing_module else "fixture report failed"
+
+    def load_module(name: str, *arguments: object, **options: object) -> ModuleType:
+        if missing_module and name == "scripts.worktree" and len(arguments) >= 3 and arguments[2] == ("purge",):
+            raise ModuleNotFoundError(report_error)
+        return import_module(name, *arguments, **options)
+
+    def fail_report(event: purge.Nightly) -> purge.EndResults:
+        assert isinstance(event, purge.Nightly), event
+        raise OSError(report_error)
+
+    def local_sweep(arguments: list[str]) -> int:
+        local_sweeps.append(arguments)
+        return 0
+
+    notice = [sys.executable, "-B", "-c", "pass"]
+
+    def run_queued_sweep(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if any(argument.endswith("/mac_test/mac_queue_run.py") for argument in command):
+            return run(["/bin/sh", "-c", command[-1]], env={**os.environ, "HOME": str(mac_home)},
+                       timeout=10, **options)
+        assert command == notice, command
+        return run(command, **options)
+
+    def notice_command(*_arguments: str) -> list[str]:
+        return notice
+
+    output = io.StringIO()
+    with (redirect_stdout(output), mock.patch.object(builtins, "__import__", load_module),
+          mock.patch.object(purge, "end_finished_worktrees", fail_report),
+          mock.patch.object(sweep, "main", local_sweep),
+          mock.patch.object(subprocess, "run", run_queued_sweep),
+          mock.patch.object(session_send, "send_argv", notice_command)):
+        try:
+            cast(Callable[[], None], getattr(gate, "_sweep_nightly_build_folders"))()
+        except ModuleNotFoundError as error:
+            raise AssertionError(f"Nightly stopped before the sweeps: {error}") from error
+    mac_calls = (mac_home / "calls").read_text().splitlines()
+    assert (local_sweeps, mac_calls) == ([["--unused-folders"]], ["report", "sweep"]), output.getvalue()
+    assert f"Nightly worktree report on natedev failed: {report_error}" in output.getvalue(), output.getvalue()
 
 
 def prove_case(case: str) -> None:
@@ -1415,6 +1523,8 @@ def run_case(fixture: LifecycleFixture, case: str, messages: list[tuple[str, ...
     match case:
         case "report" | "report-nightly":
             prove_report(fixture, nightly=case == "report-nightly")
+        case "report-nightly-missing-module" | "report-nightly-failure":
+            prove_nightly_sweeps_without_report(fixture, missing_module=case == "report-nightly-missing-module")
         case "pending" | "validated":
             tip = pending_pair(fixture)
             _ = git(origin(), "merge-base", "--is-ancestor", tip, "main", status=1)
@@ -1492,6 +1602,8 @@ def run_case(fixture: LifecycleFixture, case: str, messages: list[tuple[str, ...
             reject_publication(fixture)
         case "resumed" | "resumed-batch":
             prove_resumed_checkpoint(fixture, batch=case == "resumed-batch")
+        case "report-retested-resume":
+            prove_retested_checkpoint(fixture)
         case "batch":
             prove_batch(fixture)
         case "legacy":
@@ -1697,7 +1809,9 @@ class PurgeLifecycleSandboxTests(unittest.TestCase):
         self.prove("validated")
 
     def test_pushed_checkpoint_resume_removes_the_pair_once(self) -> None:
-        self.prove("resumed")
+        for case in ("resumed", "report-retested-resume"):
+            with self.subTest(case=case):
+                self.prove(case)
 
     def test_pushed_batch_resume_removes_the_pair_once(self) -> None:
         self.prove("resumed-batch")
@@ -1727,7 +1841,9 @@ class PurgeLifecycleSandboxTests(unittest.TestCase):
         self.prove("report-wrap")
 
     def test_nightly_reports_with_removal_off(self) -> None:
-        self.prove("report-nightly")
+        for case in ("report-nightly", "report-nightly-missing-module", "report-nightly-failure"):
+            with self.subTest(case=case):
+                self.prove(case)
 
     def test_nightly_retries_output_after_lock_release(self) -> None:
         self.prove("held")
