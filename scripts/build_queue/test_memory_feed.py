@@ -7202,7 +7202,7 @@ def write_browser_fixture(folder: Path) -> None:
         with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((research_director,))):
             pages["step_owners"] = json.loads(memory_feed.page_json(fixture.owner_machine_page(owner)))
         cast(dict[str, object], pages["step_owners"])["swap_by"] = fixture.owner_swap_reading(owner).rows
-        _ = (fixture.root / "build_admission.conf").write_text("ci_label=hana CI · {runner} · {job}\n")
+        _ = write_config_fixture(fixture.root / "build_admission.conf", "ci_label=hana CI · {runner} · {job}\n")
         ci_page = fixture.owner_machine_page(owner, ci=True)
         ci_row, = [row for row in ci_page["walk"] if row.get("kind") == "mac-build"]
         ci_waiter = ci_page["waiters"][0]
