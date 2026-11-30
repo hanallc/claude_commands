@@ -2417,6 +2417,13 @@ fi
                 case.setUp()
                 try:
                     row = case.move_to_other_machine()
+                    def read_remote_document(host: remote.MachineAlias, *args: str) -> subprocess.CompletedProcess[str]:
+                        case.assertEqual(host.alias, "natedev")
+                        case.assertEqual(args, ("cat", str(case.doc)))
+                        return subprocess.CompletedProcess(args, 0, case.doc.read_text(encoding="utf-8"), "")
+
+                    _ = case.enterContext(mock.patch.object(production_doc, "_remote_protection_command",
+                                                            side_effect=read_remote_document))
                     remove = shutdown.retirement_remove
                     def blocked_remove(unit: shutdown.RetiringUnit, *, settings: conf.ConfigRead) -> list[str]:
                         case.assertEqual(remote.local_machine(), "mac")
@@ -2485,6 +2492,7 @@ fi
                     case.assertEqual(case.worktree.exists(), failure != "origin")
                     journal = case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
                     if failure == "origin":
+                        case.assertIn("fixture branch deletion failed", output)
                         _ = git(case.checkout, "switch", "--detach", "main")
                         write_text_atomic(case.checkout / "work.txt", "unmerged remote work\n")
                         _ = git(case.checkout, "commit", "-qam", "Unmerged remote work")
@@ -2500,6 +2508,8 @@ fi
                         _ = git(case.checkout, "merge", "-q", "--ff-only", commit)
                     code, output = case.retire()
                     case.assertEqual(code, 0, output)
+                    if failure == "origin":
+                        case.assertEqual(git(case.checkout, "ls-remote", "--heads", "origin", "refs/heads/alpha-branch"), "")
                     case.assertEqual(case.worktree.is_dir(), failure != "origin")
                     case.assertEqual(case.unit_worktree(), staff.RemovedWorktree("mac", case.worktree, staff.ParkedBranch("alpha-branch")))
                     case.assertFalse(journal.exists())
