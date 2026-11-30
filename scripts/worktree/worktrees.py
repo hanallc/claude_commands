@@ -763,6 +763,31 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str) -> str:
     return ""
 
 
+def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
+    """Read the saved branches from the machine that holds the worktrees."""
+    from scripts.agents import remote
+
+    if machine != remote.other_machine():
+        raise OSError(f"machine {machine} has no configured connection")
+    code = (
+        "import json, sys; from pathlib import Path; "
+        "from scripts.worktree.worktree_records import checkout_record; "
+        "print(json.dumps([record.branch if (record := checkout_record(Path(path))) else '' "
+        "for path in json.load(sys.stdin)]))"
+    )
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
+        input=json.dumps([str(path) for path in paths]), capture_output=True, text=True, check=False, timeout=30,
+    )
+    if result.returncode:
+        raise OSError(failure_detail(result))
+    branches = cast(object, json.loads(result.stdout))
+    if (not isinstance(branches, list) or len(cast(list[object], branches)) != len(paths)
+            or not all(isinstance(name, str) for name in cast(list[object], branches))):
+        raise ValueError("invalid saved branch reply")
+    return cast(list[str], branches)
+
+
 def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapshot, *,
                        retiring: staff.StaffId | None = None, removing: Path | None = None) -> str:
     """Check staff and Git for worktrees that use the branch."""
@@ -772,6 +797,7 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
     if branch == "main":
         return "main is long-lived"
     resolver = session_staff.RowResolver(snapshot)
+    remote_units: dict[str, list[tuple[str, Path]]] = {}
     for row in snapshot.rows:
         if row.id == retiring:
             continue
@@ -782,22 +808,31 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                 return f"{row.name}: owner branch is unreadable"
             if owner_branch.name == branch:
                 return f"{row.name} has a present worktree on this branch"
-            if row.kind == "unit" and row.worktree.machine == remote.local_machine():
-                saved = checkout_record(row.worktree.path)
-                if saved is not None and saved.branch == branch:
-                    return f"{row.name} uses this unit branch"
+            if row.kind == "unit":
+                if row.worktree.machine == remote.local_machine():
+                    saved = checkout_record(row.worktree.path)
+                    if saved is not None and saved.branch == branch:
+                        return f"{row.name} uses this unit branch"
+                else:
+                    remote_units.setdefault(row.worktree.machine, []).append((row.name, row.worktree.path))
         if (row.kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
                 and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
             return f"{row.name} uses this unit branch"
     for path, name in worktree_branches(checkout).items():
         if name == branch and path != removing:
             return f"worktree {path} uses this branch"
-    if path := merged_branch.rebase_worktree(partial(git, checkout, check=False), branch):
-        return f"worktree {path} is rebasing this branch"
     try:
         reject_branch_in_use(git_files.at(checkout).common_dir, branch)
     except Refused as error:
         return str(error)
+    for machine, units in remote_units.items():
+        try:
+            saved = remote_saved_branches(machine, [path for _, path in units])
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return f"{machine}: cannot read saved unit branches: {error}"
+        for (name, _), saved_branch in zip(units, saved, strict=True):
+            if saved_branch == branch:
+                return f"{name} uses this unit branch"
     return ""
 
 
@@ -877,10 +912,11 @@ def end_absent_record(record: WorktreeRecord) -> Ended | Kept:
     if reason := protection():
         return Kept(path, reason)
     local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
-    if isinstance(tips.origin, merged_branch.PresentTip):
+    if isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")
-        deletion = origin_deletion.delete(repo, "origin", ref, tips.origin.commit, expected_push_url=evidence.origin)
+        deletion = origin_deletion.delete(repo, "origin", ref, evidence.push_tip.commit,
+                                          expected_push_url=evidence.push_url)
         if isinstance(deletion, origin_deletion.Kept):
             return Kept(path, " ".join(deletion.reason.splitlines()))
         if reason := protection():

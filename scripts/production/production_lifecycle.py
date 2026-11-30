@@ -1093,14 +1093,14 @@ def require_unused_wrap_branch(production: Production, unit: UnitRow, *, removin
 def retire_wrap_branch(production: Production, unit: UnitRow, evidence: merged_branch.CleanupTips) -> None:
     checkout = production.checkout
     ref = f"refs/heads/{unit.branch}"
-    local, origin = evidence.branches.local, evidence.branches.origin
+    local, origin = evidence.branches.local, evidence.push_tip
     expected = local.commit if isinstance(local, merged_branch.PresentTip) else ""
     require_unused_wrap_branch(production, unit)
     run = partial(git, checkout, "--no-replace-objects")
     if merged_branch.local_tip(run, ref) != expected:
         raise LifecycleStop("retire", "held", f"{unit.branch}: the local tip changed during wrap")
     if isinstance(origin, merged_branch.PresentTip):
-        result = origin_deletion.delete(checkout, "origin", ref, origin.commit, expected_push_url=evidence.origin)
+        result = origin_deletion.delete(checkout, "origin", ref, origin.commit, expected_push_url=evidence.push_url)
         if isinstance(result, origin_deletion.Kept):
             detail = f"{ref} on origin: {' '.join(result.reason.splitlines())}"
             if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
@@ -1183,7 +1183,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
                 if worktree_status:
                     raise LifecycleStop("worktree", "failed", f"{unit.name} at {unit.worktree} is dirty: {worktree_status}")
             evidence = check_wrap_branch(production, unit, integration_tip=tip)
-            if not evidence.branches.commits():
+            if not evidence.commits():
                 report("worktree", "ok", f"{unit.name} already retired")
                 continue
             report("worktree", "ok", f"{unit.name} clean and merged")

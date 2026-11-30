@@ -201,14 +201,15 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         _ = copy_config_file_fixture(checkout / "config/staff.conf", config)
         self.env["WORKTREES_STATE_DIR"] = str(records)
         _ = self.git("remote", "set-head", "origin", "production")
+        _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
         checkpoint = self.checkpoint()
         workspace = self.root / "workspace"
         build = self.root / "build"
         _ = write_config_fixture(self.root / "build_folders.conf",
                                  f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
                                  + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
-        trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty")}
-        for unit in ("landed", "dirty"):
+        trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
+        for unit in ("landed", "dirty", "absent"):
             branch = f"{unit}-work"
             tree = trees[branch]
             with mock.patch.dict(os.environ, self.env):
@@ -218,6 +219,9 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             self.assertEqual(made, tree)
             _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
             _ = self.git("push", "-u", "origin", branch, cwd=tree)
+        absent = trees.pop("absent-work")
+        _ = self.git("worktree", "remove", str(absent))
+        self.assertNotIn(checkpoint, self.git("rev-list", "main", cwd=self.origin).splitlines())
         self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
         retained = self.git("rev-parse", "HEAD")
         _ = self.git("update-ref", "refs/remotes/origin/other-production", retained)
@@ -233,6 +237,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertIn("worktrees: kept", result.stdout)
         self.assertIn(f"{trees['landed-work']}: the checkout landed and requires manual review", result.stdout)
         self.assertIn(str(trees["dirty-work"]), result.stdout)
+        self.assertIn(f"worktrees: ended — {absent}; branch absent-work", result.stdout)
+        self.assertIn(checkpoint, self.git("rev-list", "main", cwd=self.origin).splitlines())
         self.assertEqual(self.git("rev-parse", "HEAD"),
                          self.git("rev-parse", "refs/heads/production", cwd=self.origin))
         tree_listing = self.git("worktree", "list", "--porcelain")
@@ -244,6 +250,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             branches = self.git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=folder).splitlines()
             self.assertIn("refs/heads/landed-work", branches)
             self.assertIn("refs/heads/dirty-work", branches)
+            self.assertNotIn("refs/heads/absent-work", branches)
         remaining = [cast(dict[str, object], json.loads(path.read_text()))
                      for path in (records / "made").glob("*.json")]
         self.assertEqual({(row["path"], row["branch"]) for row in remaining},
@@ -1210,7 +1217,7 @@ raise SystemExit(1)
                         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase"), sha)
                     reasons = {"live-owner": "uses this unit branch", "recorded-unit": "alpha uses this unit branch",
                                "staff-owner": "beta has a present worktree on this branch",
-                               "linked-rebase": "is rebasing this branch",
+                               "linked-rebase": "a registered worktree holds this branch for a Git operation",
                                "linked-worktree": "uses this branch",
                                "merge-branch": "production merge branch",
                                "enrolled-merge-branch": "other uses this production merge branch",

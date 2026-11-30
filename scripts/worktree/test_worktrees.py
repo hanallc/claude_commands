@@ -5326,9 +5326,9 @@ raise SystemExit(2)
         self.assert_ended(tree, branch)
 
     def test_absent_worktree_keeps_a_unit_branch_and_plan_only_commits(self) -> None:
-        for case in ("parked unit", "plan-only"):
+        for case in ("parked unit", "remote unit", "plan-only", "push-only tip"):
             with self.subTest(case=case):
-                if case == "plan-only":
+                if case != "parked unit":
                     self.setUp()
                 tree, branch = self.trees / "work", "work"
                 self.make(tree, branch)
@@ -5336,6 +5336,8 @@ raise SystemExit(2)
                 self.publish(tree, branch)
                 self.land(branch)
                 _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                push_origin: Path | None = None
+                push_tip = ""
                 if case == "parked unit":
                     with patch.dict(os.environ, self.environment, clear=True):
                         unit, = staff.snapshot().find(kind="unit")
@@ -5343,14 +5345,46 @@ raise SystemExit(2)
                                                        self.root / "parked-unit", staff.ParkedBranch(branch))
                         _ = staff.set_worktree(unit.id, parked, expected=unit.worktree)
                     reason = "fixture-unit uses this unit branch"
-                else:
+                elif case == "remote unit":
+                    unit_tree = self.root / "remote-unit"
+                    remote_state = self.root / "remote-records"
+                    _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(unit_tree))
+                    _ = self.git(unit_tree, "switch", "-c", "different-branch")
+                    with patch.dict(os.environ, {**self.environment, "WORKTREES_STATE_DIR": str(remote_state)},
+                                    clear=True):
+                        unit, = staff.snapshot().find(kind="unit")
+                        _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.other_machine(), unit_tree),
+                                               expected=unit.worktree)
+                        worktrees.write_record(worktrees.new_record(unit_tree, branch, unit_tree, self.base,
+                                                                   unit.name, "integration"))
+                    bin_dir = self.root / "bin"
+                    bin_dir.mkdir()
+                    ssh = bin_dir / "ssh"
+                    _ = ssh.write_text("#!/bin/sh\nexport WORKTREES_STATE_DIR=" + shlex.quote(str(remote_state))
+                                       + '\nexec /bin/sh -c "$4"\n')
+                    ssh.chmod(0o755)
+                    self.environment["PATH"] = str(bin_dir) + os.pathsep + self.environment["PATH"]
+                    reason = "fixture-unit uses this unit branch"
+                elif case == "plan-only":
                     tip = self.commit(tree, "docs/plans/phase.md", "# Completed phase\n")
                     self.publish(tree, branch)
                     reason = f"{branch}: work has not reached main (local, origin): {tip}"
+                else:
+                    push_origin = self.root / "push.git"
+                    _ = self.git(self.root, "init", "--bare", str(push_origin))
+                    writer = self.root / "writer"
+                    _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(writer))
+                    push_tip = self.commit(writer, "push-only.txt", "Work only at the push URL.\n")
+                    _ = self.git(writer, "push", str(push_origin), branch)
+                    _ = self.git(self.origin, "update-ref", "-d", f"refs/heads/{branch}")
+                    _ = self.git(self.repository, "remote", "set-url", "--push", "origin", str(push_origin))
+                    reason = f"{branch}: work has not reached main (push URL): {push_tip}"
                 _ = self.git(self.repository, "worktree", "remove", str(tree))
                 before = self.repository_state()
                 self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree), "detail": reason}])
                 self.assertEqual(self.repository_state(), before)
+                if push_origin is not None:
+                    self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
 
 
 if __name__ == "__main__":

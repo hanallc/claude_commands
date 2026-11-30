@@ -593,7 +593,7 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
         run = partial(git, checkout, "--no-replace-objects")
         evidence = merged_branch.read_cleanup_tips(run, branch)
         tips = evidence.branches
-        if not (commits := tips.commits()):
+        if not (commits := evidence.commits()):
             return
         replacements = [source for source, tip in commits
                         if not merged_branch.is_ancestor(run, request.commit, tip)]
@@ -610,12 +610,12 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
             keep(reason)
             return
         local_tip = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
-        origin_tip = tips.origin.commit if isinstance(tips.origin, merged_branch.PresentTip) else ""
+        origin_tip = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
         if origin_tip:
             if merged_branch.local_tip(run, ref) != local_tip:
                 keep("the local tip changed during cleanup")
                 return
-            result = origin_deletion.delete(checkout, "origin", ref, origin_tip, expected_push_url=evidence.origin)
+            result = origin_deletion.delete(checkout, "origin", ref, origin_tip, expected_push_url=evidence.push_url)
             if isinstance(result, origin_deletion.Kept):
                 keep(result.reason)
                 return
@@ -1248,7 +1248,6 @@ def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
         require_live_files_clear(checkout, tip, "push")
         promotion.push_checkpoint(production, tip, run_push=run_push)
     checkpoint_gate.report("push", "ok", f"{production.merge_branch} pushed at {tip}")
-    end_pushed_worktrees(production)
     return tip
 
 
@@ -1524,7 +1523,6 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
                 raise
             tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
     checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
-    end_pushed_worktrees(production)
     return tip
 
 
@@ -1667,6 +1665,7 @@ def promote(request: MergeRequest | ChildHandoffRequest, tip: str, *, local_only
 
 
 def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication) -> None:
+    end_pushed_worktrees(request.production)
     finish_promotion_targets(request.promotion, source=request.production.checkout,
                              label=promotion_label(request), result=result)
 
@@ -2197,7 +2196,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                             if tested_tip != tip:
                                 tip = push_git(request.production, tested_tip)
                             checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
-                            end_pushed_worktrees(request.production)
                         else:
                             push_base = before_merge_tip if not already else ""
                             if isinstance(push_scope, ResumedBatchPush):
@@ -3052,6 +3050,8 @@ def finish_handoff_promotion(request: ChildHandoffRequest, merge_head: str,
                                            "rerun the handoff")
             _ = prepared.replace(done)
             sync_folder(done.parent)
+    else:
+        end_pushed_worktrees(request.production)
 
 
 def notify_published_style(production: ProductionDocument, merge_head: str, tip: str) -> None:

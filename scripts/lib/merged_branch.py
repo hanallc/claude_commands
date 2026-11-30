@@ -1,9 +1,7 @@
 """Read branch tips and check their Git ancestry."""
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
-from pathlib import Path
 import re
 import subprocess
 
@@ -121,29 +119,55 @@ def is_ancestor(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
 
 @dataclass(frozen=True)
 class CleanupTips:
-    origin: str
+    fetch_url: str
     branches: BranchTips
+    push_url: str
+    push_tip: TipState
+
+    def commits(self) -> tuple[tuple[str, str], ...]:
+        commits = self.branches.commits()
+        if self.push_url != self.fetch_url and isinstance(self.push_tip, PresentTip):
+            return (*commits, ("push URL", self.push_tip.commit))
+        return commits
 
 
 def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str) -> CleanupTips:
-    """Read the exact tips and the origin URL that supplied them."""
+    """Read the exact tips at the local, fetch, and push refs."""
     result = run("remote", "get-url", "origin")
     if result.returncode:
         raise OSError(git_failure(result))
     origin = result.stdout.removesuffix("\n")
     if not origin:
         raise OSError("origin has no fetch URL")
-    resolved = run("ls-remote", "--get-url", "--", origin)
-    if resolved.returncode or resolved.stdout.removesuffix("\n") != origin:
-        raise OSError("Git rewrites the resolved origin URL")
+    result = run("remote", "get-url", "--push", "--all", "origin")
+    if result.returncode:
+        raise OSError(git_failure(result))
+    urls = result.stdout.splitlines()
+    if len(urls) != 1 or not urls[0]:
+        raise OSError("origin deletion requires one push destination")
+    push_url = urls[0]
+    for url in dict.fromkeys((origin, push_url)):
+        resolved = run("ls-remote", "--get-url", "--", url)
+        if resolved.returncode or resolved.stdout.removesuffix("\n") != url:
+            raise OSError("Git rewrites a resolved origin URL")
     branches = read_tips(run, branch, origin)
     if failures := branches.failures():
         raise OSError(", ".join(f"cannot read {source} tip: {reason}" for source, reason in failures))
-    return CleanupTips(origin, branches)
+    push_tip = branches.origin
+    if push_url != origin:
+        try:
+            if tip := origin_tip(run, f"refs/heads/{branch}", push_url):
+                require_commit(run, tip, push_url)
+                push_tip = PresentTip(tip)
+            else:
+                push_tip = AbsentTip()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise OSError(f"cannot read push URL tip: {error}") from error
+    return CleanupTips(origin, branches, push_url, push_tip)
 
 
 def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: str, label: str) -> None:
-    unmerged = [(source, tip) for source, tip in tips.branches.commits() if not is_ancestor(run, tip, target)]
+    unmerged = [(source, tip) for source, tip in tips.commits() if not is_ancestor(run, tip, target)]
     if unmerged:
         sides = ", ".join(source for source, _ in unmerged)
         commits = ", ".join(dict.fromkeys(tip for _, tip in unmerged))
@@ -151,53 +175,12 @@ def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: 
 
 
 def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "") -> None:
-    if not tips.branches.commits():
+    if not tips.commits():
         return
-    main = origin_tip(run, "refs/heads/main", tips.origin)
+    main = origin_tip(run, "refs/heads/main", tips.fetch_url)
     if not main:
         raise OSError("origin has no main branch")
-    require_commit(run, main, tips.origin)
+    require_commit(run, main, tips.fetch_url)
     if publication and not is_ancestor(run, publication, main):
         raise ValueError("this merge has not reached main")
     require_ancestors(run, tips, main, "main")
-
-
-def rebase_worktree(run: git_merge_tree.GitRunner, branch: str) -> Path | None:
-    """Find a checkout that is rebasing the branch."""
-    listed = run("worktree", "list", "--porcelain", "-z")
-    if listed.returncode:
-        raise OSError(f"cannot list Git worktrees: {git_failure(listed)}")
-    checkouts: list[Path | None] = []
-    for section in listed.stdout.split("\0\0"):
-        entry, *fields = section.split("\0")
-        if entry.startswith("worktree "):
-            checkouts.append(None if "bare" in fields else Path(entry.removeprefix("worktree ")))
-    if not checkouts:
-        return None
-    primary, *linked = checkouts
-    resolved = run("rev-parse", "--path-format=absolute", "--git-common-dir")
-    if resolved.returncode:
-        raise OSError(f"cannot read the common Git folder: {git_failure(resolved)}")
-    common = Path(resolved.stdout.removesuffix("\n"))
-    try:
-        entries = tuple((common / "worktrees").iterdir())
-    except FileNotFoundError:
-        entries = ()
-    expected = f"refs/heads/{branch}"
-    for git_dir in (common, *entries):
-        if git_dir == common and primary is None:
-            continue
-        for operation in ("rebase-merge", "rebase-apply"):
-            try:
-                head_name = (git_dir / operation / "head-name").read_text(encoding="utf-8").removesuffix("\n")
-            except FileNotFoundError:
-                continue
-            if head_name != expected:
-                continue
-            if git_dir == common:
-                return primary
-            pointer = (git_dir / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").removesuffix("\n")
-            checkout = Path(os.path.abspath(git_dir / pointer)).parent
-            if checkout in linked:
-                return checkout
-    return None

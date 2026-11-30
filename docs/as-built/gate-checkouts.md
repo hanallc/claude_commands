@@ -418,15 +418,18 @@ It accepts patch-equivalent commits, merge commits, and commits that change only
 It checks changed paths outside `docs/plans/` when HEAD is not an ancestor of the merge branch.
 Each path must match the merge branch or have a newer change on the merge branch.
 
-After a successful merge-branch push, `merge_checkpoint.py` calls `end_landed(repo, merge_branch)`.
+After promotion, `merge_checkpoint.py` calls `end_landed(repo, merge_branch)`.
+If the production has no promotion, it scans after the merge-branch push.
 It reports `Ended` or `Kept` as a `worktrees` step.
 It keeps a staff-held tree, a dirty tree, a different checked-out branch, and work that has not landed.
 For a present or registered worktree, it uses the integration branch to check eligibility for manual review.
-It keeps unit branches and branches in use by a Git worktree.
-For an absent worktree, `merged_branch.py` checks both branch tips against main on origin.
+It keeps branches in use by Git worktrees and the saved branches of active units.
+For a remote unit, it reads the saved branch on the machine that holds the worktree.
+If the remote read fails, cleanup keeps the branch.
+For an absent worktree, `merged_branch.py` checks the local tip and the tip at each origin URL against main.
 Git must prove that each existing tip is an ancestor of main.
 If a tip fails the check, the report names the branch and the record stays for a retry.
-Origin deletion uses a lease on the checked origin tip.
+Origin deletion uses a lease on the checked tip at the push URL.
 Local deletion uses `update-ref -d` with the checked local tip.
 After deletion, the step removes the branch config and the worktree record.
 The main checkout is the first entry from `git worktree list`.
