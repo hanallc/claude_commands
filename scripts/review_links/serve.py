@@ -1951,6 +1951,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def encoded_response(self, status: int, content: bytes, content_type: str,
                          headers: dict[str, str], prepared: bytes = b"", *, cache_gzip: bool = False) -> None:
+        if content_type.startswith("text/html"):
+            themed = settings_page.with_theme(content, settings_page.theme(cast(ReviewLinksServer, self.server).store_folder))
+            if themed is not content:
+                content, prepared = themed, b""
         headers.update(self.gzip_headers())
         if "Content-Encoding" in headers:
             compress = _cached_gzip_content if cache_gzip else gzip_content
@@ -3595,7 +3599,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {**response, "state": "saved"})
 
     def settings_post(self, query: str) -> None:
-        """Save the selected Undo time from the console form."""
+        """Save the selected Undo time or theme from the console form."""
         started = time.monotonic()
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Settings on this console."})
@@ -3611,9 +3615,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(tokens) != 1 or not self.valid_request_token(tokens[0]):
                 self.json_response(403, {"reason": "The Settings token expired. Reload Settings."})
                 return
+            server = cast(ReviewLinksServer, self.server)
+            if set(fields) == {"theme"} and len(fields["theme"]) == 1:
+                try:
+                    chosen = settings_page.save_theme(server.store_folder, fields["theme"][0])
+                except OSError as error:
+                    self.browser_failure(503, "The theme could not be saved.", error)
+                else:
+                    self.json_response(200, {"theme": chosen.value})
+                return
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")
-            server = cast(ReviewLinksServer, self.server)
             saved = settings_page.save(server.store_folder, conf.read("review_links"), fields["seconds"][0])
         except settings_page.SaveSyncUnconfirmed as error:
             print(f"review-links settings sync: {error.__cause__}", file=sys.stderr)
