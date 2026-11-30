@@ -5,15 +5,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 import json
-import os
 from pathlib import Path
-import pwd
 import re
 import subprocess
 from typing import cast
 
 from scripts.agents import catch_up
-from scripts.lib import transcripts
+from scripts.lib import prompt_ledger, transcripts
 from scripts.lib.showrunner_state import state_root
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.review_links import review_events
@@ -149,20 +147,23 @@ def _prompt_words(content: object, moment: datetime) -> Iterator[NateWords]:
 
 def transcript_words(path: Path) -> Iterator[NateWords]:
     source = transcripts.transcript_source(path).resolve()
-    projects = source.parent.parent
-    account = projects.parent
-    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    if projects.name != "projects" or not account.name.startswith(".claude") or account.parent != home:
+    if not transcripts.in_account_projects(source):
         return
     if not source.is_file():
         return
+    session_id = transcripts.uncompressed_path(source).stem
+    record: prompt_ledger.Index | None = None
     with transcripts.open_transcript(source) as stream:
         for line in stream:
             try:
                 row = cast(object, json.loads(line))
             except (ValueError, UnicodeError):
                 continue
-            yield from typed_turn(row)
+            # A typed prompt counts only when the hook recorded it; one row alone can be written by any agent.
+            for words in typed_turn(row):
+                record = record or prompt_ledger.Index.current()
+                if record.has(session_id, words.text, words.time):
+                    yield words
             yield from queued_turn(row)
 
 

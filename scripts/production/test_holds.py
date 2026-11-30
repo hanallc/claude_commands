@@ -9,12 +9,13 @@ from types import SimpleNamespace
 from typing import Literal, cast, override
 from unittest.mock import patch
 import io
+import json
 import os
 import pwd
 import tempfile
 import unittest
 
-from scripts.lib import atomic_file, conf, transcripts
+from scripts.lib import atomic_file, conf, prompt_ledger, transcripts
 from scripts.production import behavior_request, holds
 from scripts.production.cli_fixture import invoke_cli
 
@@ -206,3 +207,21 @@ class TranscriptLocationTests(HoldFixture):
                       patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_record):
                     self.assertEqual(list(behavior_request.transcript_words(source)), [])
                 self.assertEqual(open_record.call_count, int(allowed))
+
+    def test_a_typed_quote_counts_only_with_its_prompt_record_line(self) -> None:
+        words = "Pause the fixture workers."
+        ledger = self.root / "ledger"
+        _ = (self.root / "config" / "prompt_ledger.conf").write_text(
+            f"# text: nonempty path\ndirectory={ledger}\n# whole: 1..120\nmatch_seconds=10\n")
+        source = self.root / ".claude" / "projects" / "fixture" / "s1.jsonl"
+        source.parent.mkdir(parents=True)
+        row = {"type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
+               "timestamp": self.now.isoformat(), "message": {"role": "user", "content": words}}
+        _ = source.write_text(json.dumps(row) + "\n")
+        with patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.root))):
+            self.assertEqual(behavior_request.verified_dates(source, {words}), {})
+            prompt_ledger.append("s2", words, self.now)
+            prompt_ledger.append("s1", words, self.now - timedelta(minutes=1))
+            self.assertEqual(behavior_request.verified_dates(source, {words}), {})
+            prompt_ledger.append("s1", words, self.now + timedelta(seconds=2))
+            self.assertEqual(behavior_request.verified_dates(source, {words}), {words: self.now.date()})
