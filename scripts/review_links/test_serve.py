@@ -2951,7 +2951,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((item.reviews, item.latest_status), ((key,), words))
         else:
             assert isinstance(item.report, the_list.ListReport)
-            self.assertEqual((item.report.evidence_key, item.report.words), (key, words))
+            mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
+                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+            self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 
     def test_restart_recovers_a_list_notice_after_the_row_exists(self) -> None:

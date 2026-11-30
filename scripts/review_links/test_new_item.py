@@ -568,6 +568,15 @@ class NewItemTests(ServerFixture):
         self.assertEqual((request.kind, request.recipient_id, request.page_recipient),
                          (new_item_dialog.SubmissionKind.PROPOSAL, BOB.id, new_item_dialog.PageRecipient.PRODUCER))
 
+    def test_bug_and_enhancement_bodies_carry_the_mockup_choice(self) -> None:
+        self.map_row(MODELS, BOB)
+        cases = (("bug", "Fix the chart.", True), ("enhancement", "Add a chart. No mockup.", False))
+        for kind, words, mockup_first in cases:
+            with self.subTest(kind=kind):
+                code, _, _ = self.run_main(kind, "models", words)
+                self.assertEqual(code, 0)
+                self.assertIs(self.server.posts[-1]["mockup_first"], mockup_first)
+
     def test_pending_command_keeps_its_legacy_recipient_and_assignee(self) -> None:
         request_id = "r6-" + "a" * 32
         words = "Check the chart."
@@ -949,7 +958,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertIsInstance(item.report, the_list.ListReport)
                     assert isinstance(item.report, the_list.ListReport)
                     self.assertEqual((item.report.kind, item.report.evidence_key, item.report.words),
-                                     (report_kind, key, words))
+                                     (report_kind, key, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
                     self.assertIs(item.state, the_list.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
