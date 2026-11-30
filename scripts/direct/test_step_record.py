@@ -243,6 +243,25 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
                 self.assertEqual(current.call_id, "legacy")
                 self.assertEqual(steps.live_records(), [current])
 
+    def test_record_from_before_list_846_reads_the_home_only_location(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            process = root / "proc/42"
+            process.mkdir(parents=True)
+            _ = (process / "stat").write_text("42 (verify) S " + "0 " * 18 + "123 0\n")
+            old = dict(v=1, call_id="old", pid=42, proc_start="123", repo=folder, kind="lint", package=None,
+                       eligible_targets=["natedev"], runs_on={"kind": "natedev_only", "reason": "disk"},
+                       state="waiting_hold", updated="2026-11-30T10:00:00Z")
+            with patch.dict(os.environ, {"VERIFY_STEPS_DIR": folder, "VERIFY_PROC_ROOT": str(root / "proc")}):
+                _ = (root / "old.json").write_text(json.dumps(old))
+                decoded = steps.read("old")
+                self.assertIsInstance(decoded, steps.StepRecord)
+                if not isinstance(decoded, steps.StepRecord):
+                    self.fail("A record from before List 846 must remain readable")
+                self.assertEqual(decoded.runs_on, steps.NatedevOnly("disk"))
+                steps.write(decoded)
+                self.assertIn('"kind": "home_only"', (root / "old.json").read_text())
+
     def test_record_lifecycle_preserves_decision_and_changes_location(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

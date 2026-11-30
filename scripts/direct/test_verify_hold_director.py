@@ -13,7 +13,7 @@ from scripts.production import staff
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def test_director_verification_uses_its_claude_owner_and_single_active_phase(self) -> None:
-        self.set_hold_routing("natedev_only")
+        self.set_hold_routing("home_only")
         history = self.record_phase_for_worker("")
         director = staff.caller_identity() or "claude-director"
         self.fixture.environment.update({"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director,
@@ -30,7 +30,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.assertNotIn("pass_instance_id", wait)
 
     def test_director_verification_with_two_active_phases_records_one_miss_for_both(self) -> None:
-        self.set_hold_routing("natedev_only")
+        self.set_hold_routing("home_only")
         history = self.record_phase_for_worker("")
         session = self.fixture.environment["UNIT_RUN_DIR"]
         result = invoke_recorder(["start-phase", "--session-dir", session, "--phase-id", "7", "--phase-title", "Concurrent"],

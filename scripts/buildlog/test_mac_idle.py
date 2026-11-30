@@ -1001,7 +1001,7 @@ done
                     notify.assert_called_once()
                     push.assert_not_called()
 
-    def test_disk_evidence_does_not_make_natedev_only_steps_wait_for_the_mac(self) -> None:
+    def test_disk_evidence_does_not_make_home_only_steps_wait_for_the_mac(self) -> None:
         for kind, reason in (("lint", "step writes the tree"), ("test", "local files"),
                              ("build", "creates a Linux install"), ("final", "full gate runs on natedev")):
             with self.subTest(kind=kind, reason=reason):
@@ -1258,7 +1258,7 @@ done
                 for path in (self.root / "buildlog").glob("*/*.jsonl"):
                     path.unlink()
 
-    def test_natedev_only_and_running_records_do_not_trigger_repairs(self) -> None:
+    def test_home_only_and_running_records_do_not_trigger_repairs(self) -> None:
         for allowed, state in ((False, step_record.StepState.WAITING_HOLD),
                                (False, step_record.StepState.WAITING_MAC),
                                (True, step_record.StepState.ON_MAC),

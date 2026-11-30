@@ -1000,7 +1000,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
     def test_local_only_configuration_keeps_build_and_gate_routes(self) -> None:
         _ = self.write_config("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         for kind, reason in (("build", "any_target"),
-                             ("final", "natedev_only full gate runs on natedev")):
+                             ("final", "home_only full gate runs on natedev")):
             with self.subTest(kind=kind):
                 self.assertEqual(self.kind_output(kind), f"{reason}\nnatedev\teligible\t-\t-\t-\n")
 
@@ -1008,7 +1008,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         for kind in ("check", "doc", "lint", "test", "example", "build"):
             with self.subTest(kind=kind):
                 self.assertEqual(self.kind_answer(kind, "portable"), "any_target\n")
-        self.assertEqual(self.kind_answer("final"), "natedev_only full gate runs on natedev\n")
+        self.assertEqual(self.kind_answer("final"), "home_only full gate runs on natedev\n")
 
     def test_workspace_linux_only_member_refuses_workspace_verbs_but_not_other_package_tests(self) -> None:
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\n')

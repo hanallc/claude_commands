@@ -122,8 +122,8 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assertTrue(all(row["call_id"] == "" for row in decisions))
         self.assert_removed()
 
-    def test_natedev_only_waits_for_release_before_running(self) -> None:
-        # A check is natedev_only only through --local; linux_only never keeps a check off the Mac.
+    def test_home_only_waits_for_release_before_running(self) -> None:
+        # A check is home_only only through --local; linux_only never keeps a check off the Mac.
         self.fixture.environment["TEST_MAC_ALLOWED"] = "0"
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request

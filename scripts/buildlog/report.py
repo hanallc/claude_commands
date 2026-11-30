@@ -963,7 +963,7 @@ def sample_counter_reading(row: dict[str, object], column: str) -> CounterReadin
 
 
 def timed_samples(
-    connection: sqlite3.Connection, bounds: UsageWindow, *, natedev_only: bool = False,
+    connection: sqlite3.Connection, bounds: UsageWindow, *, home_only: bool = False,
 ) -> list[tuple[datetime, dict[str, object]]]:
     """Filter and order with the same parsed instants used by hour buckets.
 
@@ -972,7 +972,7 @@ def timed_samples(
     """
     query = ("SELECT * FROM samples WHERE julianday(at) >= julianday(?)"
              + " AND julianday(at) <= julianday(?)")
-    if natedev_only:
+    if home_only:
         query += " AND " + natedev_host_predicate("samples")
     cursor = connection.execute(query, ((bounds.start - timedelta(seconds=1)).isoformat(),
                                         (bounds.end + timedelta(seconds=1)).isoformat()))
@@ -989,7 +989,7 @@ def timed_samples(
 
 def sample_counter_deltas(
     connection: sqlite3.Connection, day: str, columns: tuple[str, ...], *, window: UsageWindow | None = None,
-    natedev_only: bool = False,
+    home_only: bool = False,
 ) -> list[SampleCounterInterval]:
     """Pair once per host; resets, identity changes and gaps are unknown.
 
@@ -1002,7 +1002,7 @@ def sample_counter_deltas(
         datetime.combine(date.fromisoformat(day) + timedelta(days=1), datetime.min.time(), user_zone()).astimezone(UTC))
     samples = timed_samples(connection, UsageWindow(bounds.start - timedelta(seconds=MAX_SAMPLE_GAP_S),
                                                     bounds.end + timedelta(seconds=MAX_SAMPLE_GAP_S)),
-                            natedev_only=natedev_only)
+                            home_only=home_only)
     previous: dict[str, tuple[datetime, dict[str, object]]] = {}
     intervals: list[SampleCounterInterval] = []
     for ended, row in samples:
@@ -1087,7 +1087,7 @@ def hourly_usage(connection: sqlite3.Connection, day: str = "") -> list[HourUsag
     while at < window.end:
         hours[at] = HourUsage(at)
         at += timedelta(hours=1)
-    for instant, row in timed_samples(connection, window, natedev_only=True):
+    for instant, row in timed_samples(connection, window, home_only=True):
         if instant >= window.end:
             continue
         at = instant.replace(minute=0, second=0, microsecond=0)
@@ -1103,7 +1103,7 @@ def hourly_usage(connection: sqlite3.Connection, day: str = "") -> list[HourUsag
         for pool, reading in json_object(row.get("jobserver")).items():
             hour.add(pool + "_tokens", json_object(reading).get("free_pool_tokens"))
     columns = ("builds_cpu_usage_usec", "ci_cpu_usage_usec", "builds_io_rbytes", "builds_io_wbytes", "ci_io_rbytes", "ci_io_wbytes")
-    for interval in sample_counter_deltas(connection, day, columns, window=window, natedev_only=True):
+    for interval in sample_counter_deltas(connection, day, columns, window=window, home_only=True):
         if interval.elapsed_s <= 0:
             continue
         start = max(interval.started_at.astimezone(UTC), window.start)
@@ -1466,7 +1466,7 @@ def memory_window_rows(connection: sqlite3.Connection, start: datetime, end: dat
         others = sum(not kill.is_build for kill in kills) / days
         outside = sum(kill.outside_build_gate for kill in kills) / days
     intervals = sample_counter_deltas(connection, "", ("stall_full_us",),
-                                     window=UsageWindow(start, end), natedev_only=True)
+                                     window=UsageWindow(start, end), home_only=True)
     stall_us = sampled_s = 0.0
     for interval in intervals:
         delta = interval.deltas["stall_full_us"]

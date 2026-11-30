@@ -1281,7 +1281,7 @@ STEP_RECORD_PATH=""
 STEP_STATE_PATH=""
 STEP_RECORD_TEXT=""
 STEP_MAC_DISK_EXCLUSIONS=""
-STEP_RUNS_ON=natedev_only
+STEP_RUNS_ON=home_only
 STEP_TARGET_TABLE=""
 HOLD_LINT=0
 
@@ -3162,7 +3162,7 @@ initialize_step_record() {
     line=${answer%%$'\n'*}
     case "$line" in
         any_target) STEP_RUNS_ON=any_target; table=${answer#*$'\n'} ;;
-        natedev_only\ *) decision_reason=${line#natedev_only }; table=${answer#*$'\n'} ;;
+        home_only\ *) decision_reason=${line#home_only }; table=${answer#*$'\n'} ;;
         *)
             printf 'verify.sh: target eligibility check returned no decision; step refused\n' >&2
             exit 2 ;;
@@ -3180,7 +3180,7 @@ initialize_step_record() {
             mac_disk_exclusions+="${mac_disk_exclusions:+,}$name"
         fi
         if [[ "$settings" != - && "$eligibility" == eligible ]]; then
-            if [[ "$eligibility" == eligible && "$STEP_RUNS_ON" == natedev_only && "$decision_reason" != disk ]]; then
+            if [[ "$eligibility" == eligible && "$STEP_RUNS_ON" == home_only && "$decision_reason" != disk ]]; then
                 printf 'verify.sh: target eligibility answer differs from its targets; step refused\n' >&2
                 exit 2
             fi

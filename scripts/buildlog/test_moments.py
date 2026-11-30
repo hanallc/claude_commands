@@ -670,7 +670,7 @@ with index.read_only() as connection:
         self.assertEqual(after["retries"].stopped, 1)
         for invocation in counters.call_args_list:
             arguments = cast(dict[str, object], invocation.kwargs)
-            self.assertTrue(arguments["natedev_only"])
+            self.assertTrue(arguments["home_only"])
             self.assertIsInstance(arguments["window"], report.UsageWindow)
         cells = self.memory_cells(lines)
         self.assertEqual(cells["Earlyoom kills/day, builds"]["Before"], "1.0 (0.1 outside the build gate)")

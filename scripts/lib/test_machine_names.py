@@ -23,15 +23,14 @@ SCANNED_SUFFIXES = frozenset({"", ".py", ".sh", ".zsh", ".bash", ".json", ".html
 # Test code and test data use a machine name as data.
 TEST_PATH = re.compile(r"(^|/)(test_|fake_)|_test_support\.|/tests?/|fixture")
 COMMENT_STARTS = ("#", "//", "<!--")
-NAME_WAITS_FOR_NATE = "name, waits for nate"
 OLD_NAME_STILL_READ = "old saved name, still read"
-# A saved field or config key name that holds a machine name. Each one keeps its name until nate gives the new one.
+# A saved field, config key or title that holds a machine name, with the reason it keeps the name.
 ALLOWED_NAMES: Mapping[str, str] = {
-    "natedev_only": NAME_WAITS_FOR_NATE,
+    "natedev_only": OLD_NAME_STILL_READ,
     "natedev_won": OLD_NAME_STILL_READ,
     "on_natedev": OLD_NAME_STILL_READ,
-    "copy_natedev_s": NAME_WAITS_FOR_NATE,
-    "_natedev_hold": NAME_WAITS_FOR_NATE,
+    "copy_natedev_s": "buildlog index column; a rename needs a full index rebuild (28 GB raw logs, over 2 GB memory)",
+    "_natedev_hold": "queue renames, List 846",
     "aws - natedev - console-admin account": "title of a 1Password item",
 }
 # The files that still name a machine in code, with the owner unit that removes each one (List 846).
@@ -78,7 +77,6 @@ OPEN_FILES: Mapping[str, str] = {
     "scripts/buildlog/mac_outcome.py": "report",
     "scripts/buildlog/mac_report.py": "report",
     "scripts/buildlog/machine_facts.py": "report",
-    "scripts/buildlog/machine_watch.py": "report",
     "scripts/buildlog/memory.py": "report",
     "scripts/buildlog/moments.py": "report",
     "scripts/buildlog/record.py": "report",

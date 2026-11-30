@@ -30,7 +30,7 @@ WORKER_FREE_ENVIRONMENT = {
 def classifier_functions() -> str:
     # Keep routing outside these classifier tests. Token tests cover admission.
     functions = [
-        'route_compiling_step() { STEP_RAN_ON_MAC=0; STEP_RUNS_ON=natedev_only; }',
+        'route_compiling_step() { STEP_RAN_ON_MAC=0; STEP_RUNS_ON=home_only; }',
         'step_state() { :; }',
         'step_stopped_by_hold() { return 1; }',
         'collect_hold_wait() { :; }',

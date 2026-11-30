@@ -591,7 +591,7 @@ run_once cargo check
 
     def test_local_build_hold_names_its_holder_and_closes_before_the_step(self) -> None:
         isolate_run_sources(self.fixture.environment, self.fixture.root)
-        self.set_hold_routing("natedev_only")
+        self.set_hold_routing("home_only")
         self.hold(FIRST_SESSION)
         _ = self.record_phase()
         session = Path(self.fixture.environment["UNIT_RUN_DIR"])

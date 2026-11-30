@@ -48,7 +48,7 @@ if sys.argv[1] == "acquire":
     records = Path(os.environ["VERIFY_STEPS_DIR"]).glob("*.json")
     with open(Path.home() / ".claude/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
     from scripts.direct.step_row_test_support import read_step_row
-    if any(read_step_row(path.stem)["runs_on"]["kind"] == "natedev_only" for path in records):
+    if any(read_step_row(path.stem)["runs_on"]["kind"] == "home_only" for path in records):
         (Path(os.environ["TEST_RUNNER_STATE"]) / "local-token-wait").touch()
 ''')
         self.write_executable(direct / "board.sh", '''#!/bin/bash

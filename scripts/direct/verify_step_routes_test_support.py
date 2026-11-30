@@ -52,7 +52,7 @@ def main() -> object:
         return real_main()
     if command == "eligible":
         allowed = os.environ.get("TEST_MAC_ALLOWED", "1") == "1"
-        print("any_target" if allowed else "natedev_only creates a Linux install")
+        print("any_target" if allowed else "home_only creates a Linux install")
         print("natedev\teligible\t-\t-\t-")
         if allowed:
             print("mac\teligible\t-\t" + os.environ["MAC_TEST_CONFIG"] + "\tmacos")

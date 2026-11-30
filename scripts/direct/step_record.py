@@ -30,6 +30,8 @@ KINDS = ("check", "lint", "doc", "test", "build", "example", "final")
 STATES = ("waiting_hold", "waiting_mac", "waiting_ssh", "on_ssh", "on_mac", "on_home", "local_noncompiling")
 # A step that started before List 846 names the home machine state with its machine name.
 OLD_STATES = {"on_natedev": "on_home"}
+# A step that started before List 846 names the home-only run location with the machine name.
+OLD_RUNS_ON = {"natedev_only": "home_only"}
 # Each rule holds the argument name, requirement, default and choices.
 COMMAND_ARGUMENTS: dict[str, tuple[tuple[str, bool, str, tuple[str, ...]], ...]] = {
     "start": (("pid", True, "", ()),),
@@ -106,11 +108,11 @@ def execute_cli(args: dict[str, str]) -> int:
             write_fields(call_id, row)
             print(path.read_text(), end="")
         else:
-            pid, kind, location = int(args["pid"]), args["kind"], args["runs_on"]
-            if kind not in KINDS or location not in ("any_target", "natedev_only"):
+            pid, kind, location = int(args["pid"]), args["kind"], OLD_RUNS_ON.get(args["runs_on"], args["runs_on"])
+            if kind not in KINDS or location not in ("any_target", "home_only"):
                 raise ValueError("invalid step kind or run location")
-            if location == "natedev_only" and not args["reason"]:
-                raise ValueError("natedev-only step needs a reason")
+            if location == "home_only" and not args["reason"]:
+                raise ValueError("home-only step needs a reason")
             args["state"] = OLD_STATES.get(args["state"], args["state"])
             if args["state"] not in STATES:
                 raise ValueError("invalid step state")
@@ -119,7 +121,7 @@ def execute_cli(args: dict[str, str]) -> int:
             if location == "any_target":
                 eligible = list(filter(None, args["eligible_targets"].split(",")))
                 runs_on["mac_targets"] = list(filter(None, args["mac_targets"].split(",")))
-            elif location == "natedev_only":
+            elif location == "home_only":
                 runs_on["reason"] = args["reason"]
             row: dict[str, object] = dict(v=1, call_id=call_id, pid=pid, proc_start=process_start(pid),
                 repo=str(Path(args["repo"]).resolve()), kind=kind, package=args["package"] or None,
@@ -186,6 +188,8 @@ def validated_fields(value: object, call_id: str) -> dict[str, object]:
     if not isinstance(target, dict):
         raise ValueError("invalid run location")
     location = cast(dict[str, object], target)
+    if isinstance(location_kind := location.get("kind"), str):
+        location["kind"] = OLD_RUNS_ON.get(location_kind, location_kind)
     if location.get("kind") == "any_target":
         targets, macs = row.get("eligible_targets"), location.get("mac_targets", [])
         if (not isinstance(targets, list) or not isinstance(macs, list)
@@ -193,7 +197,7 @@ def validated_fields(value: object, call_id: str) -> dict[str, object]:
                 or not all(isinstance(item, str) and item for item in cast(list[object], macs))):
             raise ValueError("invalid eligible targets")
         eligible = cast(list[str], targets)
-    elif location.get("kind") == "natedev_only":
+    elif location.get("kind") == "home_only":
         _ = _text(location.get("reason"))
         eligible = ["natedev"]
     else:
@@ -452,7 +456,7 @@ def _read_open(call_id: str, state_file: TextIO | None) -> ReadResult:
             row = cast(dict[str, object], value)
             value = row
             if words and words[0] == "writes_tree":
-                row["runs_on"] = {"kind": "natedev_only", "reason": "step writes the tree"}
+                row["runs_on"] = {"kind": "home_only", "reason": "step writes the tree"}
                 if row.get("pinned_target"):
                     row["pinned_target"] = "natedev"
                 words = words[1:]
@@ -472,7 +476,7 @@ def live_records() -> list[StepRecord]:
 def write(record: StepRecord) -> None:
     location = ({"kind": "any_target", "mac_targets": list(record.runs_on.mac_targets)}
                 if isinstance(record.runs_on, AnyTarget)
-                else {"kind": "natedev_only", "reason": record.runs_on.reason})
+                else {"kind": "home_only", "reason": record.runs_on.reason})
     row = dict(v=record.v, call_id=record.call_id, pid=record.pid, proc_start=record.proc_start,
                repo=str(record.repo), kind=record.kind, package=package_name(record.package) or None,
                eligible_targets=list(record.eligible_targets), selected_target=record.selected_target,

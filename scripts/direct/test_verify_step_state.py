@@ -203,7 +203,7 @@ if "--version" not in arguments and ("fmt" in arguments or ("mend" in arguments 
         trees = [index for index, row in enumerate(rows) if row["event"] == "tree"]
         self.assertEqual(len(trees), 2, rows)
         for index in trees:
-            self.assertEqual(cast(dict[str, object], rows[index]["runs_on"])["kind"], "natedev_only")
+            self.assertEqual(cast(dict[str, object], rows[index]["runs_on"])["kind"], "home_only")
             restored = next(row for row in rows[index + 1:] if row["event"] == "run")
             self.assertEqual(restored["runs_on"], initial["runs_on"])
             self.assertEqual(restored["state"], "local_noncompiling")

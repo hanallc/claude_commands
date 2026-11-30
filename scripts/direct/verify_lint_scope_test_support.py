@@ -288,7 +288,7 @@ import sys
 from pathlib import Path
 def main():
     if sys.argv[1] == "eligible":
-        print("natedev_only test target\\nnatedev\\teligible\\t-\\t-\\t-")
+        print("home_only test target\\nnatedev\\teligible\\t-\\t-\\t-")
     else:
         if sys.argv[1] == "constraints":
             sys.argv.extend(("--local", "test target"))

@@ -15,7 +15,7 @@ from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, 
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def test_reused_server_wait_uses_the_slots_open_phase_after_its_old_phase_closed(self) -> None:
-        self.set_hold_routing("natedev_only")
+        self.set_hold_routing("home_only")
         history = self.record_phase()
         session = Path(self.fixture.environment["UNIT_RUN_DIR"])
         for arguments in (
@@ -41,7 +41,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.assertEqual((wait["phase_id"], wait["phase_instance_id"]), ("7", phase["phase_instance_id"]))
 
     def test_review_with_an_empty_slot_records_its_active_pass_wait(self) -> None:
-        self.set_hold_routing("natedev_only")
+        self.set_hold_routing("home_only")
         history = self.record_phase_for_worker("fixture-review")
         runner = staff.caller_identity() or fixture_runtime_id("thread-review")
         self.fixture.environment.update({"UNIT_TEAM_ROLE": "", "CODEX_THREAD_ID": runner})
@@ -66,7 +66,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.assertEqual(wait["phase_instance_id"], phase["phase_instance_id"])
 
     def test_probe_verification_waits_without_phase_wait_events(self) -> None:
-        self.set_hold_routing("natedev_only")
+        self.set_hold_routing("home_only")
         history = self.record_phase()
         self.fixture.environment["CLAUDE_PROBE_SESSION"] = "1"
         self.hold()

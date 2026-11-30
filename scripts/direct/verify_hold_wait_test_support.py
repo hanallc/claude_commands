@@ -425,8 +425,8 @@ exit "$status"
             raise
         return process.returncode, self.wait_output.pop(process.pid, "") + output + self.wait_diagnostics.pop(process.pid, "") + errors
 
-    def set_hold_routing(self, runs_on: Literal["natedev_only", "any_target"]) -> None:
-        targets = "natedev" if runs_on == "natedev_only" else "natedev,mac"
+    def set_hold_routing(self, runs_on: Literal["home_only", "any_target"]) -> None:
+        targets = "natedev" if runs_on == "home_only" else "natedev,mac"
         settings = Path(self.fixture.environment["MAC_TEST_CONFIG"])
         _ = (self.fixture.root / "build_targets.conf").write_text(
             f"targets={targets}\nkind.natedev=local\nplatform.natedev=linux\n"
