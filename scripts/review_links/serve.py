@@ -57,7 +57,6 @@ QUEUE_MOVE_PATH = "/console/builds/queue-move"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                             images.PAGE_PATH, review_page.NEW_ITEM_PATH))
-LIST_ACTION_BODY_LIMIT = 100000
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -3754,7 +3753,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         commit = self.headers.get(send_hold.LIST_COMMIT_HEADER)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= LIST_ACTION_BODY_LIMIT:
+            if not 0 < length <= 100000:
                 raise ValueError("invalid List request size")
             body = self.rfile.read(length).decode("utf-8")
             if commit is not None:
@@ -4229,7 +4228,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         original = body
 
         def validate_list() -> None:
-            if size > LIST_ACTION_BODY_LIMIT:
+            if size > 100000:
                 raise ValueError("invalid List request size")
             list_page.validate_held_action(server.root, original.decode("utf-8"))
 
