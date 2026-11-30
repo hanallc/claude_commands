@@ -348,7 +348,7 @@ The stub `codex app-server` and the interrupted installer child start with less 
 **Gotchas:**
 - The gate sets `PYTHONDONTWRITEBYTECODE=1` and compiles each non-test module once. `runpy.run_path` compiles the source again in each child; `runpy.run_module` reads the compiled file.
 
-### Phase 11 — Round 10: the Chrome tests of the review server share one fixture Chrome  · status: todo
+### Phase 11 — Round 10: the Chrome tests of the review server share one fixture Chrome  · status: done
 
 #### Work Order
 
