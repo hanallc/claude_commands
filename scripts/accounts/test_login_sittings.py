@@ -28,6 +28,9 @@ from scripts.whoami import agent_accounts, usage_store
 from scripts.whoami.quota_alert import PushFailed, PushSent
 
 
+READ_CLAUDE_CREDENTIALS = agent_accounts.claude_credentials
+
+
 class LoginSittingsTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -48,6 +51,8 @@ class LoginSittingsTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "USER_ZONE": "America/New_York"})))
         _ = self.enterContext(mock.patch.object(remote, "this_machine", return_value="natedev"))
+        _ = self.enterContext(mock.patch.object(agent_accounts, "claude_credentials",
+            side_effect=agent_accounts.ClaudeCredentialsUnavailable("fixture has no current date")))
         self.config = self.root / "accounts.conf"
         _ = self.config.write_text(
             "login_sitting_machine=natedev\nlogin_sitting_first=2026-11-17T10:00:00-05:00\n"
@@ -120,6 +125,52 @@ class LoginSittingsTests(unittest.TestCase):
         self.assertEqual(self.peer_calls, [("mac", 30)])
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.state().sitting, self.now)
+
+    def read_now(self, at: datetime) -> sittings.LoginDatesRead | sittings.PeerReadFailed | ScheduleBusy | sittings.LoginReadOnOtherMachine:
+        return sittings.read_now(at, configuration=conf.read(self.config), machine=lambda: "natedev",
+            peer_machine=lambda: "mac", read_local=self.read_local, read_peer=self.read_peer)
+
+    def test_read_now_replaces_recent_peer_and_local_dates_under_the_timer_lock(self) -> None:
+        local_end = self.end("claude1", 2)
+        mac_end = self.end("claude2", 2, "mac")
+        sittings.save_state(sittings.reminder_state_path(), sittings.ReminderState(
+            sitting=self.now, named={local_end, mac_end}, local=(local_end,), peer=(mac_end,),
+            peer_read=self.now, peer_attempt=self.now))
+        self.local = (self.end("claude1", 30),)
+        self.peer = (self.end("claude2", 30, "mac"),)
+        at = self.now + timedelta(minutes=1)
+        read_peer = self.read_peer
+
+        def overlap(machine: str, timeout: int,
+                    reminder_copy: sittings.ReminderStateCopy) -> sittings.PeerLoginDates | sittings.PeerReadFailed:
+            self.assertIsInstance(self.read_now(at), ScheduleBusy)
+            self.assertEqual(self.run_pass(at), [])
+            return read_peer(machine, timeout, reminder_copy)
+
+        with (mock.patch.object(self, "read_local", wraps=self.read_local) as local,
+              mock.patch.object(self, "read_peer", side_effect=overlap)):
+            self.assertEqual(self.read_now(at), sittings.LoginDatesRead())
+        local.assert_called_once_with("natedev")
+        self.assertEqual(self.peer_calls, [("mac", 30)])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.state().named, set())
+        self.assertEqual(self.state().local, self.local)
+        self.assertEqual(self.state().peer, self.peer)
+        self.assertEqual(self.state().peer_read, at)
+
+    def test_read_now_keeps_last_peer_dates_when_the_peer_read_times_out(self) -> None:
+        mac_end = self.end("claude2", 2, "mac")
+        sittings.save_state(sittings.reminder_state_path(), sittings.ReminderState(
+            named={mac_end}, peer=(mac_end,), peer_read=self.now, peer_attempt=self.now))
+        at = self.now + timedelta(minutes=1)
+        self.local = (self.end("claude1", 30),)
+        self.peer = sittings.PeerReadFailed("fixture timeout")
+        self.assertEqual(self.read_now(at), self.peer)
+        self.assertEqual(self.state().named, {mac_end})
+        self.assertEqual(self.state().peer, (mac_end,))
+        self.assertEqual(self.state().local, self.local)
+        self.assertEqual(self.state().peer_read, self.now)
+        self.assertEqual(self.state().peer_attempt, at)
 
     def test_saves_drop_named_dates_only_when_the_same_machine_and_account_have_a_different_date(self) -> None:
         at = self.now - timedelta(days=2)
@@ -621,7 +672,7 @@ class LoginSittingsTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual(copy_path.read_text(), new.encode())
 
-    def test_local_dates_use_the_same_stored_rows_as_account_status(self) -> None:
+    def test_local_dates_use_stored_rows_when_current_metadata_is_unavailable(self) -> None:
         reports = [agent_accounts.Report("Claude", email="fixture-one",
             source=agent_accounts.ClaudeDirectorySource(self.root / ".claude1"),
             login_ends_at=agent_accounts.LoginEndKnown(self.end("claude1", 5).at)),
@@ -636,6 +687,26 @@ class LoginSittingsTests(unittest.TestCase):
         with mock.patch.object(accounts, "read_status", return_value=self.status_reading(self.end("claude1", 5))) as read:
             self.assertEqual(sittings.local_dates("natedev"), (self.end("claude1", 5),))
         read.assert_called_once_with(source=accounts.StoredUsageOnly())
+
+    def test_exchange_reads_a_renewed_end_when_account_status_still_has_the_old_end(self) -> None:
+        old = self.end("claude1", 2)
+        renewed = self.end("claude1", 30)
+        directory = self.root / ".claude1"
+        directory.mkdir()
+        _ = (directory / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"refreshTokenExpiresAt": int(renewed.at.timestamp() * 1000)},
+        }), encoding="utf-8")
+        output = io.StringIO()
+        with (mock.patch.object(accounts, "read_status", return_value=self.status_reading(old)) as read,
+              mock.patch.object(agent_accounts, "claude_credentials", new=READ_CLAUDE_CREDENTIALS),
+              mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
+              mock.patch.object(remote, "local_machine", return_value="mac")):
+            self.assertEqual(sittings.local_dates("natedev"), (renewed,))
+            self.assertEqual(sittings.main(["exchange"], io.StringIO("{}"), output, io.StringIO()), 0)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[0]), {
+            "accounts": [{"label": "claude1", "login_ends_at": renewed.at.isoformat()}],
+        })
 
     def test_deleted_account_has_no_date_even_when_its_stored_directory_link_remains(self) -> None:
         current, removed = self.root / ".claude1", self.root / ".claude2"

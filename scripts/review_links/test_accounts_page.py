@@ -734,7 +734,7 @@ window.fetch=(path,options)=>{
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertNotIn("<button", card)
+        self.assertIn('<button type="button" data-read-logins>Read now</button>', card)
         status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
@@ -758,12 +758,54 @@ window.fetch=(path,options)=>{
         self.assertIn("/login in a claude2 session on mac", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
-    def test_login_card_shows_the_empty_line_without_a_table(self) -> None:
+    def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)
-        card = accounts_page.logins_board(reading)
-        self.assertIn('<p class="lg-next next-muted">No login request.</p>', card)
-        self.assertNotIn("<table", card)
-        self.assertNotIn("Next request:", card)
+        self.assertEqual(accounts_page.logins_board(reading), "")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_read_now_sends_one_post_shows_peer_failure_and_removes_the_empty_card(self) -> None:
+        reading = self.login_card_reading()
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page().decode()
+            login_sittings.save_state(self.reminder_state, login_sittings.ReminderState(sitting=AT))
+            after = accounts_page.page().decode()
+        setup = f"""<script>
+const realFetch=window.fetch.bind(window), requests=[];
+const after={json.dumps(after).replace("<", "\\u003c")};
+window.fetch=(url,options)=>{{
+ if(url!==location.pathname) return realFetch(url,options);
+ if(options?.method==='POST') return new Promise(reply=>{{
+  requests.push({{reply,body:new URLSearchParams(options.body).toString()}});
+ }});
+ return Promise.resolve({{ok:true,text:async()=>after}});
+}};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const button=document.querySelector('[data-read-logins]');
+  const message=document.querySelector('[data-login-read-error]');
+  const rows=document.querySelector('.lg-card tbody').textContent;
+  button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
+  check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
+  requests[0].reply({ok:false,json:async()=>({reason:'The Mac login dates could not be read.'})});
+  await paint();
+  check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
+  check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
+  check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
+  button.click();
+  requests[1].reply({ok:true,json:async()=>({state:'saved'})});
+  await paint();
+  check(!document.querySelector('.lg-card'),'A successful read removes the empty card.');
+  check(document.querySelector('.accounts-table'),'The Accounts table stays on the page.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_login_card_shows_safety_before_the_next_sitting(self) -> None:
         reading = self.login_card_reading()
@@ -792,6 +834,8 @@ window.fetch=(path,options)=>{
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
               patch.object(remote, "sys", SimpleNamespace(platform="darwin")),
               patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
+              patch.object(agent_accounts, "claude_credentials",
+                           side_effect=agent_accounts.ClaudeCredentialsUnavailable("fixture has no current date")),
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
             self.assertEqual(remote.local_machine(), "fixture-mac-host")
             self.assertEqual(remote.this_machine(), "mac")
@@ -813,7 +857,9 @@ window.fetch=(path,options)=>{
             stale = accounts_page.logins_board(replace(mac_reading, checked_at=boundary + timedelta(seconds=1)))
             self.assertIn("Login requests unavailable.", stale)
             self.assertNotIn("<table", stale)
-        self.assertEqual(card, accounts_page.logins_board(leader_reading))
+        self.assertNotIn("Read now", card)
+        leader_card = accounts_page.logins_board(leader_reading)
+        self.assertEqual(card.split("<table", 1)[1], leader_card.split("<table", 1)[1])
 
     def test_page_reads_quota_clear_state_from_the_fixture_root(self) -> None:
         reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),

@@ -103,12 +103,13 @@ It runs in parallel with the other independent parts.
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
 The module sends only on `login_sitting_machine`.
-It reads local dates through `accounts.read_status(source=StoredUsageOnly())`.
-It uses the same numbered Claude rows and `login_ends_at` values that stored status exports.
+It selects the numbered Claude rows through `accounts.read_status(source=StoredUsageOnly())`.
+It reads the current Claude login end from the same credential source as a live status read.
+If the current end is unavailable, it uses the stored date.
 Removed accounts cannot retain a date through an old usage-store directory link.
 This shared status path inspects account readiness but does not refresh usage.
 The timer runs `login_sittings exchange` through `ssh -o BatchMode=yes` and `remote.other_machine()`.
-One call sends the current reminder state and returns the peer's stored login dates.
+One call sends the current reminder state and returns the peer's login dates.
 The peer writes and flushes the date record before it tries to save the copy.
 It writes `copy_status` on a separate last line.
 The timer saves a complete date record even if the copy status misses the deadline.
@@ -124,7 +125,7 @@ The last successful peer read time and dates remain available after a failed dat
 | `login_sitting_first` | `2026-11-17T10:00:00-05:00` | The first sitting. |
 | `login_sitting_interval_days` | `5` | The interval between sittings. |
 | `login_safety_margin_days` | `3` | The immediate reminder margin. |
-| `login_peer_read_minutes` | `60` | The minimum interval between peer calls. |
+| `login_peer_read_minutes` | `60` | The minimum interval between timer peer calls. |
 | `login_peer_read_timeout_seconds` | `30` | The peer command limit. |
 
 Each pass reads these settings through `conf.read`.
@@ -156,6 +157,13 @@ If the directory sync fails after replacement, the reply marks the new copy's du
 The copy reflects the sending machine's state at the start of the call.
 The next call sends reminders that the timer records after the previous call starts.
 The Accounts page uses the timer's next request selector and reads only local data for the Logins card.
+The page hides the card when no login is due.
+**Read now** on the reminder host uses the Accounts POST action.
+The action reads both machines under the timer lock and ignores the timer interval.
+A busy lock causes the action to refuse the request.
+The action updates the card in place when the read succeeds.
+The button stays disabled during the read.
+If the peer read fails, the card keeps the rows and shows a message.
 The other machine uses the copied dates for the next request.
 The timer and card match login dates by SSH alias.
 A changed local date can clear its own reported row before the next copy.

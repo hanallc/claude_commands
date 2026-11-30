@@ -24,6 +24,10 @@ For the selected account, follow these steps.
 1. Sign out of claude.ai in the browser.
 2. Sign in as that account.
 3. On each named machine, run `/login` in a Claude session on that account.
+4. On the natedev Accounts page, click **Read now** to check both machines.
+
+A renewed login leaves the Logins part. When no login is due, the part is hidden.
+If the Mac read fails, the part keeps the rows and shows a message.
 
 A token refresh does not extend the server end date.
 The timer records when it first sees a later stored end on each machine.
