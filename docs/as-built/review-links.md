@@ -144,7 +144,8 @@ These paths save the List number, owner, and producer in one row write.
 The List keeps the report type and shows the original words and picture.
 The state shows when the item entered New, Working, Repaired, or Delivered.
 The producer uses `the_list.py update --state Repaired --next-step "How to try the repair"` after testing.
-Needs me shows the repair instructions and the Works and Not fixed buttons.
+Needs me shows the repair instructions and the Works and Not fixed buttons on a Repaired item.
+An unread answer moves the item to Answers. Mark read returns the item to Needs me for a verdict.
 Works records Delivered after the Undo timer expires.
 Not fixed sends a notice to the owner and producer through the same Undo control.
 The notice includes any words the user enters.
@@ -152,6 +153,7 @@ An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict returns the item to Working.
+The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
 A confirmed Undo of the original hold or an exact refusal ends the request before acceptance.
@@ -1740,8 +1742,8 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, Needs me, Producer answering, Working, Blocked, Parked, and Scheduled.
-The List excludes Closed records from rows, filters, and counts.
+The chip order is All, Needs me, Questions, Answers, Producer answering, Working, Blocked, Parked, and Scheduled.
+The List includes a Closed question item while it has an unread answer.
 
 Tags appear as chips under each item title.
 The Tag row counts open items that match the words and the other filters.
@@ -1771,8 +1773,11 @@ Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
+Answers includes an ordinary unparked item with an unread answer to Nate's question in any open state.
+Mark read clears the unread mark and applies the chip for the saved state.
 Parked includes items with an active park, no unread answer, and no open Go request.
-Needs me includes items that need nate's attention for an unread answer or an open Go request.
+An unread answer on an ordinary parked item shows under Needs me until Mark read returns it to Parked.
+Needs me includes items with an open Go request.
 It also includes each unparked item with an unread delivery release.
 Producer answering includes each unparked item with an open question that waits for the producer.
 This applies in every state except Closed, including Repaired and Scheduled.
