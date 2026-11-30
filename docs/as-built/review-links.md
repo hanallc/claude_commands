@@ -2612,8 +2612,10 @@ Each other open item of an active producer has the **Make top priority** button.
 An item of a retired or unknown producer has no priority button or flag.
 `list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
 **Make top priority** posts `top` and replaces the producer's top item.
-The save reply updates the band at once.
-The next refresh updates the flag and the signed form.
+Studio updates the band, both row flags, and the button labels as soon as the user presses the button.
+The save reply confirms the change and renders one band from the saved item and its producer.
+Studio restores the previous display when the save fails and shows the save error.
+Clear needs a signed form from the save reply or the next snapshot.
 If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
@@ -2633,16 +2635,18 @@ When Remove reports Closed in the reply or readback, Studio removes the item's b
 Studio also updates the row and blocks form submissions when the panel reopened during Remove.
 Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
-After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
-Clear keeps the form disabled until Studio applies a snapshot.
+A Clear request keeps its form disabled until Studio applies a snapshot.
 Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
 The Producer filter sets `data-selected-producer` on the list root.
-CSS shows the matching band without a request.
+The snapshot includes CSS rules for each Producer tab.
+The rules show the matching band when the user selects a tab.
+A matching band hides the empty band that follows it.
 The Later menu and keyboard focus on an ETA field set `data-park-overflow` on the table wrapper and row group.
 This attribute lets the picker and full ETA extend beyond those containers.
 Dialog state on the document root controls scroll lock, the scrollbar gutter, and scroll anchoring.
