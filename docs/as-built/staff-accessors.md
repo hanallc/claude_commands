@@ -98,11 +98,11 @@ These staff functions write the record. The `agents` program owns process contro
 Failed continuation delivery restores the pause. A failed start retains the exit record.
 The production forms use `--production SHOWRUNNER` and accept repeated `--except UNIT` values for pause and exit.
 An unmatched exclusion refuses the production command before any write.
-Repeated holds retain the original metadata. Rename, move, retire, and restore retain the hold fields.
+Repeated holds keep the original metadata. Rename, move, and retirement of a live unit keep the hold fields.
 
 Rows, locations, and hold records keep fields that the reader does not know in `unknown_fields`.
 Writes preserve these fields unchanged. Row changes also preserve them.
-The owner keeps an existing location's unknown fields when its path or state changes, including retirement and restore.
+The owner keeps an existing location's unknown fields when its path or state changes.
 Changes from the Mac use the same owner setters.
 A new hold record starts with no unknown fields.
 Staff storage uses schema 2.
@@ -154,7 +154,12 @@ It reads the current branch from Git in the showrunner folder.
 The reader refuses a detached HEAD.
 `Merge checkout` gives the path of the separate integration worktree in the same Git repository.
 Git in that worktree supplies the branch that receives checkpoints.
-Resolve the relative `Log` from the document's Git top level.
+The showrunner staff row stores `showrunner_log` as a relative path.
+`session_staff.showrunner_log` resolves the path below the document's Git top level.
+The log must be a separate file in that checkout.
+`session_staff.showrunner_log_binding` reads the legacy document field when the staff row has no path.
+`staff.py migrate-showrunner-logs` records those paths under the staff lock.
+`agents rename` renames the log and saves the new path with the staff name.
 Worktree migration uses the staff document for live and wrapped showrunners.
 
 The folder change updates these files.
@@ -194,6 +199,7 @@ The shared pane launch builder uses `set_home`.
 | `docs/producer/morty-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
+| `docs/as-built/staff-accessors.md` | write | staff.py migrate-showrunner-logs (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
@@ -341,7 +347,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/next_item.py` | read | snapshot |
 | `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
-| `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, set_doc, set_worktree, snapshot |
+| `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, retire_unit, set_doc, snapshot |
 | `scripts/production/production_lifecycle_test_support.py` | read | find, pane, register_production, session_transcript |
 | `scripts/production/promote_showrunner.py` | read | cli_result, find, native_id, operation, promote_unit, runtime_id, snapshot |
 | `scripts/production/promotion.py` | read | snapshot, LiveDoc; identifies the owner of the live document |
@@ -352,7 +358,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/record_store.py` | read | none (StaffId type for the record owner folder) |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
-| `scripts/agents/shutdown.py` | write | by_id, cli_result, initial_snapshot, operation, operation_fds, remove_retired_unit, rename, restore_unit, row_operation, set_doc, set_worktree, snapshot |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_staff.py` | read | active, snapshot |
@@ -425,7 +430,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/session_types.py` | read | snapshot |
 | `scripts/agents/status_entry.py` | read | is_owner, peer_status_authority, decode_peer_status_authority, status_authority, PeerStatusAuthority, ReadStatusAuthority, StaffNotFound, StaffRefused; the staff owner supplies staff and roles to the peer status read |
 | `scripts/agents/set_model.py` | read | initial_snapshot and active select members by role. by_id checks each member's current conversation on the peer. |
-| `scripts/agents/shutdown.py` | write | initial_snapshot, pause, exit, resume, set_hold |
+| `scripts/agents/shutdown.py` | write | begin_resume, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
 | `scripts/agents/shutdown_record.py` | read | snapshot |
 | `scripts/agents/stop_results.py` | read | StaffRow and backend types (type check only) |
 | `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment |
@@ -476,10 +481,25 @@ No other copy of the staff facts is allowed without the user's approval. Remake 
 Both `Herdr._codex_launch` and `pane_record.seed` use this method.
 `pane_record.py` still reads staff for saved launch references and resume operations.
 
-A removed worktree retains its branch in `rows[].worktree.branch`.
-`staff.RemovedWorktree.branch` uses `ParkedBranch` or `BranchUnrecorded`.
-The lifecycle writers retain the branch before they remove its last Git evidence.
+An old staff record can contain a removed worktree with a `ParkedBranch` or `BranchUnrecorded`.
+Production wrap saves the branch before it removes the worktree.
+Wrap, deferred retirement, and demotion read branch names from the staff row, the wrap record, and the retirement journal.
+Git checks the local ref and the fetch origin ref for each name.
+The local merge tip or the published merge tip can prove that a branch is merged.
+Wrap validates the push destination before cleanup and pins the exact push URL for branch deletion.
+Deferred retirement and wrap retain the row if any named branch is unmerged or its state is unknown.
+Demotion refuses known unmerged branches and reports unknown branch evidence.
+Wrap removes the unit row after cleanup and the phase note archive when no worker rows remain.
+Tidy uses the saved unit IDs to preserve open Review items and clean up copies after an interrupted wrap.
+Deferred retirement checks that the unit has stopped and has no worker rows.
+Deferred retirement removes the row when the checkout is absent and Git proves that all recorded branches are merged or absent.
+Deferred retirement reports remote units as waiting on their worktree host.
 Parked configuration files retain only the retirement date and session.
+
+The staff authority saves a design claim in the worker row when it admits the worker.
+The authority preserves the link from the claim to the staff ID after it removes the row.
+A sealed claim prevents late admission when the design has no worker.
+
 Folder moves use the staff row lock.
 Git stores the move lock at `<git-common-dir>/worktrees/<worktree-id>/locked`.
 `unit_move._lock_move` writes `staff:<unit-id>` through `git worktree lock`.

@@ -1,8 +1,8 @@
 """Read branch tips and check their Git ancestry."""
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -117,6 +117,75 @@ def is_ancestor(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
     if result.returncode not in (0, 1):
         raise OSError(git_failure(result))
     return result.returncode == 0
+
+
+@dataclass(frozen=True)
+class CleanupTips:
+    fetch_url: str
+    branches: BranchTips
+    push_url: str
+    push_tip: TipState
+
+    def commits(self) -> tuple[tuple[str, str], ...]:
+        commits = self.branches.commits()
+        if self.push_url != self.fetch_url and isinstance(self.push_tip, PresentTip):
+            return (*commits, ("push URL", self.push_tip.commit))
+        return commits
+
+
+def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str) -> CleanupTips:
+    """Read the exact tips at the local, fetch, and push refs."""
+    result = run("remote", "get-url", "origin")
+    if result.returncode:
+        raise OSError(git_failure(result))
+    origin = result.stdout.removesuffix("\n")
+    if not origin:
+        raise OSError("origin has no fetch URL")
+    result = run("remote", "get-url", "--push", "--all", "origin")
+    if result.returncode:
+        raise OSError(git_failure(result))
+    urls = result.stdout.splitlines()
+    if len(urls) != 1 or not urls[0]:
+        raise OSError("origin deletion requires one push destination")
+    push_url = urls[0]
+    for url in dict.fromkeys((origin, push_url)):
+        resolved = run("ls-remote", "--get-url", "--", url)
+        if resolved.returncode or resolved.stdout.removesuffix("\n") != url:
+            raise OSError("Git rewrites a resolved origin URL")
+    branches = read_tips(run, branch, origin)
+    if failures := branches.failures():
+        raise OSError(", ".join(f"cannot read {source} tip: {reason}" for source, reason in failures))
+    push_tip = branches.origin
+    if push_url != origin:
+        try:
+            if tip := origin_tip(run, f"refs/heads/{branch}", push_url):
+                require_commit(run, tip, push_url)
+                push_tip = PresentTip(tip)
+            else:
+                push_tip = AbsentTip()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise OSError(f"cannot read push URL tip: {error}") from error
+    return CleanupTips(origin, branches, push_url, push_tip)
+
+
+def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: str, label: str) -> None:
+    unmerged = [(source, tip) for source, tip in tips.commits() if not is_ancestor(run, tip, target)]
+    if unmerged:
+        sides = ", ".join(source for source, _ in unmerged)
+        commits = ", ".join(dict.fromkeys(tip for _, tip in unmerged))
+        raise ValueError(f"work has not reached {label} ({sides}): {commits}")
+
+
+def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "") -> None:
+    if not tips.commits():
+        return
+    main = origin_tip(run, "refs/heads/main", tips.fetch_url)
+    if not main:
+        raise OSError("origin has no main branch")
+    require_commit(run, main, tips.fetch_url)
+    if publication and not is_ancestor(run, publication, main):
+        raise ValueError("this merge has not reached main")
+    require_ancestors(run, tips, main, "main")
 
 
 def rebase_worktree(run: git_merge_tree.GitRunner, branch: str) -> Path | None:

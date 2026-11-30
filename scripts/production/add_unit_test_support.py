@@ -366,7 +366,7 @@ class AddUnitTestCase(ShutdownTestCase):
         messaging.bind(str(socket_path))
         self.env["FAKE_CLAUDE_SOCKET"] = str(socket_path)
         self.env["HERDR_PANE_RECORD_DIR"] = str(self.staff.source_root / "panes")
-        _ = self.staff.record_production("build-followups", self.doc)
+        _ = self.staff.record_production("build-followups", self.doc, log=self.log.relative_to(self.checkout))
         self.herdr_overrides = {}
         fake_path = self.bin / "fake-herdr"
         source = (SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text()
@@ -575,7 +575,6 @@ def submit_command(argv):
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"
                 f"- **Merge branch:** `{merge_branch}` — unit checkpoints merge here\n"
-                "- **Log:** `docs/plans/build-followups-log.md` — git-excluded\n"
                 "- **User zone:** America/Los_Angeles — reports use PDT\n")
 
     def git(self, *args: str, cwd: Path | None = None) -> str:

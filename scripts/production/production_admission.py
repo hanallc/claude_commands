@@ -203,7 +203,7 @@ def _new_inventory(identities: frozenset[staff.StaffId]) -> dict[str, dict[str, 
             raise Refusal(f"{identity}: expected an existing showrunner staff ID")
         if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
             raise Refusal(f"{identity}: expected a local live document")
-        production = read_new_production(row.doc.path, row.name)
+        production = read_new_production(row.doc.path, row.name, log=row.showrunner_log)
         if not isinstance(production.enrolled_main, LegacyProduction):
             raise Refusal(f"{identity}: expected a legacy production")
         entries[identity] = AdmissionReceipt(production.doc, row.doc.machine, "rollout inventory").fields()
@@ -429,7 +429,7 @@ def _admit(production: Production, machine: str, path: Path) -> AdmissionReceipt
                           + f"productions once, at the approval terminal: {command}, "
                           + "with one --staff-id for each existing legacy production") from None
         before = production.doc.read_bytes()
-        document = read_new_production(production.doc, production.name)
+        document = read_new_production(production.doc, production.name, log=production.owner.showrunner_log)
         require_new_document(document)
         if production.doc.read_bytes() != before or document.for_owner(production.owner) != production:
             raise Refusal(f"{production.doc}: document changed during admission")

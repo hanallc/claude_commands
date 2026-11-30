@@ -66,8 +66,7 @@ def setUpModule() -> None:
 
 def doc_text() -> str:
     return ("# Production\n\n"
-            + "- **Merge branch:** main\n"
-            + "- **Log:** log.md\n")
+            + "- **Merge branch:** main\n")
 
 
 def repo(path: Path) -> Path:
@@ -463,10 +462,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
             before = self.staff.staff_file.read_bytes()
 
             def interrupted(identity: staff.StaffId, *, name: str, parent: staff.StaffId,
-                            doc: staff.LiveDoc) -> staff.StaffRow:
+                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog) -> staff.StaffRow:
                 self.assertEqual(identity, unit.id)
                 if after:
-                    _ = original(identity, name=name, parent=parent, doc=doc)
+                    _ = original(identity, name=name, parent=parent, doc=doc, showrunner_log=showrunner_log)
                 raise RuntimeError("stopped at native promotion")
 
             with mock.patch.object(staff, "promote_unit", side_effect=interrupted):
@@ -668,7 +667,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
         write_text_atomic(path, doc_text().replace("- **Merge branch:** main\n", "")
                           + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_integration}\n")
         with (self.worktree / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
-            _ = excluded.write(f"\n/{path.relative_to(self.worktree).as_posix()}\n/log.md\n")
+            relative = path.relative_to(self.worktree)
+            for name in (relative, relative.with_name("child-log.md"), relative.with_name("demo-log.md")):
+                _ = excluded.write(f"\n/{name.as_posix()}\n")
 
     def test_a_tracked_child_live_doc_is_refused(self) -> None:
         _ = subprocess.run(["git", "-C", str(self.worktree), "add", "-f", str(self.child_doc)],

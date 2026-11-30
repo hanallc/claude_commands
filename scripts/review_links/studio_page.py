@@ -102,14 +102,9 @@ STYLE = '''<style>
  /* Include the tab margin and the frozen header's 8 px bottom padding. */
  --studio-tab-band:calc(var(--studio-tab-size) + var(--studio-tab-bottom) + 8px);
 }
-[data-studio-inline-search]>.page-top{
- background:linear-gradient(var(--bg),var(--bg)) top / 100% calc(100% - var(--studio-tab-band)) no-repeat,
- linear-gradient(var(--bg),var(--bg)) left bottom / calc(100% - var(--studio-search-space)) var(--studio-tab-band) no-repeat;
- pointer-events:none
-}
-[data-studio-inline-search]>.page-top>*{pointer-events:auto}
 [data-studio-inline-search] [data-page-top-controls]{margin-inline-end:var(--studio-search-space)}
-[data-studio-inline-search]>.studio-search{position:relative;height:0}
+/* The filter stays in the frozen header band; it paints above the header that it follows. */
+[data-studio-inline-search]>.studio-search{position:sticky;top:calc(var(--page-top-height,0px) + 12px);z-index:4;height:0}
 [data-studio-inline-search]>.studio-search .record-filter-words{
  position:absolute;inset-inline-end:0;margin:0;
  /* Include the frozen header's 12 px bottom margin. */
