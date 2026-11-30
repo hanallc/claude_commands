@@ -20,7 +20,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import fields, replace
 import io
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, final, override
+from typing import TYPE_CHECKING, ClassVar, cast, final, override
 from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
@@ -52,9 +52,10 @@ from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.production.cli_fixture import invoke_cli
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
+from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
 from scripts.mac_test.offload_test_commands import install_nextest_log_writer
 from scripts.mac_test.offload_test_support import (
-    CLAIM_STUB, CommandEvent, OffloadCommandFixture, FILTER, FIXTURE_MIRROR_ROOT, HANA, HANA_COMMAND_PATTERN,
+    CLAIM_STUB, CommandEvent, FILTER, FIXTURE_MIRROR_ROOT, HANA, HANA_COMMAND_PATTERN,
     split_mac_run_command, write_mac_target_registry,
 )
 from scripts.mac_test.test_floor_sweep import install_floor_sweep_stub
@@ -660,21 +661,38 @@ class CompletedRunSyncTests(unittest.TestCase):
 class OffloadSettingsTests(unittest.TestCase):
     root: Path = Path()
     settings: Path = Path()
+    fixture_root: ClassVar[Path]
+    fixture_seed: ClassVar[Path]
+    fixture_environment: ClassVar[dict[str, str]]
 
+    @classmethod
     @override
-    def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.settings = self.root / "mac_test.conf"
-        _ = write_config_fixture(self.settings,
+    def setUpClass(cls) -> None:
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.fixture_root = directory / "case"
+        cls.fixture_seed = directory / "seed"
+        root = cls.fixture_root
+        settings = root / "mac_test.conf"
+        _ = write_config_fixture(settings,
             "offload=on\nhost=mac\nmirror_root=~/.local/state/mac-test/test-mirror\n"
             + "linux_only.cargo-liner=\nmac_budget_gib=24\nconnect_timeout_s=6\n"
             + "probe_timeout_s=15\nleftover_timeout_s=10\nunreachable_backoff_s=300\nfree_floor_gib=100\n")
-        _ = write_config_fixture(self.root / "build_targets.conf", "platform.mac=macos\nunreachable_wait_seconds=45\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **copies_environment(self.root, configuration=self.settings.parent),
-            "MAC_TEST_CONFIG": str(self.settings),
-            "MAC_TEST_STATE_DIR": str(self.root / "state"),
-        })))
+        _ = write_config_fixture(root / "build_targets.conf", "platform.mac=macos\nunreachable_wait_seconds=45\n")
+        cls.fixture_environment = {
+            **copies_environment(root, configuration=root),
+            "MAC_TEST_CONFIG": str(settings),
+            "MAC_TEST_STATE_DIR": str(root / "state"),
+        }
+        _ = root.rename(cls.fixture_seed)
+
+    @override
+    def setUp(self) -> None:
+        self.root = self.fixture_root
+        self.settings = self.root / "mac_test.conf"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
+        _ = shutil.copytree(self.fixture_seed, self.root, dirs_exist_ok=True)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.fixture_environment)))
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
         _ = self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError("No external command expected")))
         _ = self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError("No external command expected")))
@@ -1241,7 +1259,7 @@ class HanaCleanupEvidenceTests(unittest.TestCase):
         self.assertIsNone(attempt["unresolved_count"])
 
 
-class OffloadCommandTests(OffloadCommandFixture):
+class OffloadCommandTests(SeededCleanupFixture):
     def test_stalled_transfers_report_failure(self) -> None:
         self.config["probe_timeout_s"] = "0.5"
         self.sync_config()
