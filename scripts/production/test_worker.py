@@ -497,16 +497,23 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent = DispatchAgent(self.fixture)
         self.agent.pane_commands(self)
         self.run_dir = self.fixture.root / "unit" / "run"
-        self.run_dir.mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.run_dir.parent))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"SCRATCH_ROOT": str(self.fixture.root / "scratch")})))
-        _ = staff.set_run(self.fixture.parent.id, staff.OpenRun(self.run_dir))
-        atomic_file.write_text_atomic(Path.home() / ".codex/sessions" / f"{self.fixture.parent.current_session}.jsonl",
-                                      json.dumps({"type": "turn_context", "payload": {
-                                          "model": "fixture", "effort": "high"}}) + "\n")
+        director = self.fixture.parent
+        transcript = Path(os.environ["CODEX_HOME"]) / "sessions" / f"{director.current_session}.jsonl"
+        atomic_file.write_text_atomic(transcript, json.dumps({"type": "turn_context", "payload": {
+            "model": "fixture", "effort": "high"}}) + "\n")
         self.prompt = self.run_dir / "prompt.md"
-        atomic_file.write_text_atomic(self.prompt, "Read the source and preserve its behavior.\n")
         self.reply = self.run_dir / "reply.md"
+        self.prepare_run()
+        _ = staff.set_run(director.id, staff.OpenRun(self.run_dir))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": str(director.current_session),
+            "UNIT_PASS_OWNER": "launcher", "UNIT_TEAM_ROLE": "impl", "UNIT_SYNC_WRITES": "0"})))
+        _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.agent.run))
+
+    def prepare_run(self) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        atomic_file.write_text_atomic(self.prompt, "Read the source and preserve its behavior.\n")
         history = pane_fixtures.prepare_recorder_history(self.run_dir / "history.jsonl")
         atomic_file.write_text_atomic(self.run_dir / "progress_history_state.json", json.dumps({
             "open_phases": [{"id": "8", "title": "Workers", "instance_id": "phase-eight", "status": "active", "started_at": 1}],
@@ -516,9 +523,6 @@ class WorkerCommandTests(unittest.TestCase):
             "main_agent": {"session_id": str(self.fixture.parent.current_session),
                            "family": "claude", "model": "fixture", "effort": "high"},
         }))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": str(self.fixture.parent.current_session),
-            "UNIT_PASS_OWNER": "launcher", "UNIT_TEAM_ROLE": "impl", "UNIT_SYNC_WRITES": "0"})))
-        _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.agent.run))
 
     def opened(self, name: str = "impl", role: staff.WorkerRole = "impl") -> worker_panes.OpenWorker:
         result = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse(name), role)
@@ -2516,6 +2520,9 @@ class WorkerCommandTests(unittest.TestCase):
                         "recover first confirmation failure", "confirmed before uncertainty notice",
                         "pass replaced after read failure"):
             with self.subTest(outcome=outcome):
+                # Each outcome reads only its own passes and history.
+                shutil.rmtree(self.run_dir)
+                self.prepare_run()
                 if outcome == "new worker":
                     self.check_new_worker_before_pass()
                     continue
