@@ -47,6 +47,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
@@ -136,6 +137,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.env["CONF_DIR"] = os.environ["CONF_DIR"]
+        _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "accounts.conf", "claude_credit_accounts=all\n")
         self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
         registry = models_registry.registry_path(self.env)
         registry.parent.mkdir(parents=True, exist_ok=True)
