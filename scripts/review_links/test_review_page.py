@@ -147,12 +147,26 @@ function showReview(){
  return waitForFixtureRefresh(()=>dispatchEvent(
   new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'})));
 }
-let onSaveRefresh;
+// The trace only adds words to the failure message; it changes no wait and no check.
+const fixtureSaveTrace=[];
+function traceFixtureSave(stage){
+ fixtureSaveTrace.push(Math.round(performance.now())+' '+stage);
+ if(fixtureSaveTrace.length>40) fixtureSaveTrace.shift();
+}
+function fixtureSaveState(){
+ let page;
+ try{page=window.fixtureSavePage?.();}catch(error){page={error:String(error)};}
+ return JSON.stringify({...page,animations:document.getAnimations().map(animation=>animation.playState),
+  visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
+}
+let onSaveRefresh,saveRefreshStep=0;
 function nextSaveRefresh(){
+ const step=++saveRefreshStep;
+ traceFixtureSave('arm '+step);
  return new Promise((resolve,reject)=>{
   const timeout=setTimeout(()=>{
    onSaveRefresh=undefined;
-   reject(new Error('The Review save did not request a refresh.'));
+   reject(new Error('The Review save did not request a refresh. Step '+step+': '+fixtureSaveState()));
   },8000);
   onSaveRefresh=refresh=>{
    clearTimeout(timeout);
@@ -161,6 +175,7 @@ function nextSaveRefresh(){
  });
 }
 function refreshAfterSave(pageRefresh){
+ traceFixtureSave('refresh '+(onSaveRefresh ? 'armed' : 'unarmed'));
  const notify=onSaveRefresh;
  onSaveRefresh=undefined;
  if(notify) notify(waitForFixtureRefresh(()=>pageRefresh.refresh(true)));
@@ -269,12 +284,36 @@ window.fetch=async(url,options={})=>{
     script = '<script>' + BODY_READY_SCRIPT + refresh_script + bridge + '</script><script>'
     pages = {show: snapshot.render(show=show).decode().replace('<script>', script, 1) for show in shows}
     if track_refresh:
-        return {show: (page.replace('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',
-                                    'createPageRefresh(trackFixtureRefresh(refresh),()=>content.dataset.refreshSeconds)')
-                       .replace('if(!pendingSaves.size) void pageRefresh.refresh(true);',
-                                'if(!pendingSaves.size) refreshAfterSave(pageRefresh);'))
+        return {show: _traced_saves(page.replace('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',
+                                                 'createPageRefresh(trackFixtureRefresh(refresh),()=>content.dataset.refreshSeconds)')
+                                    .replace('if(!pendingSaves.size) void pageRefresh.refresh(true);',
+                                             "traceFixtureSave('settled saves='+pendingSaves.size);"
+                                             + 'if(!pendingSaves.size) refreshAfterSave(pageRefresh);'))
                 for show, page in pages.items()}
     return pages
+
+
+# Each mark records one save stage for the failure message of nextSaveRefresh.
+SAVE_STAGE_MARKS = {
+    'const pendingSaves=new Map(),recovering=new Map();':
+        'const pendingSaves=new Map(),recovering=new Map();'
+        + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
+    'await saved(result);': "traceFixtureSave('saved start');await saved(result);traceFixtureSave('saved end');",
+    'await finished(conflict);':
+        "traceFixtureSave('finished start');await finished(conflict);traceFixtureSave('finished end');",
+    "if(outcome==='later') await afterRowAnimations(applySaved);":
+        "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
+        + "traceFixtureSave('later applied');}",
+}
+
+
+def _traced_saves(page: str) -> str:
+    """Add the save stage marks; each page anchor must occur once."""
+    for anchor, marked in SAVE_STAGE_MARKS.items():
+        if page.count(anchor) != 1:
+            raise AssertionError(f'The save stage anchor is not unique in the page: {anchor}')
+        page = page.replace(anchor, marked)
+    return page
 
 
 class ReviewPageTests(unittest.TestCase):
