@@ -48,7 +48,7 @@ from scripts.review_links import accounts_page, branch_page, change_page, change
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import version_notice
-from scripts.whoami import usage_store
+from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
@@ -3555,12 +3555,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def accounts_post(self) -> None:
         """Apply one Accounts page action."""
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
+        credit_fields = {"credit_account", "credit_use"}
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 4096:
                 raise ValueError("Invalid accounts request size.")
             fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-            if (set(fields) not in ({"key", "value"}, {"group", "to"}, {"group", "clear"}, quota_fields)
+            if (set(fields) not in ({"key", "value"}, {"group", "to"}, {"group", "clear"}, quota_fields, credit_fields)
                     or any(len(values) != 1 for values in fields.values())
                     or ("clear" in fields and fields["clear"] != ["first"])):
                 raise ValueError("Send one Accounts action with its required fields.")
@@ -3570,15 +3571,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         result = (accounts_page.clear_quota(server.root, fields["quota_account"][0], fields["quota_level"][0],
                                             fields["quota_reset"][0]) if set(fields) == quota_fields
+                  else accounts_page.save_credit_use(fields["credit_account"][0], fields["credit_use"][0]) if set(fields) == credit_fields
                   else accounts_page.save_color(fields["key"][0], fields["value"][0]) if "key" in fields
                   else accounts_page.clear_next_move(fields["group"][0]) if "clear" in fields
                   else accounts_page.save_next_move(fields["group"][0], fields["to"][0]))
         if isinstance(result, accounts_page.Refused):
             self.json_response(400, {"reason": result.reason})
+        elif isinstance(result, accounts_page.CreditUseSaveFailed):
+            reply: dict[str, object] = {"reason": result.reason}
+            if not isinstance(result.live, conf.UnavailableValue):
+                reply["credit_use"] = isinstance(result.live, agent_accounts.CreditsOn)
+                server.accounts_cache = AccountsPageCache()
+            self.json_response(503, reply)
         elif isinstance(result, accounts_page.SaveFailed):
             self.json_response(503, {"reason": result.reason})
         else:
-            cast(ReviewLinksServer, self.server).accounts_cache = AccountsPageCache()
+            server.accounts_cache = AccountsPageCache()
             self.json_response(200, {"state": "saved"})
 
     def list_counts(self, *, include_linked_reviews: bool) -> None:
