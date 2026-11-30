@@ -45,13 +45,15 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, list_page, page_frame, serve, staff_names,
                                   studio_page)
-from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, question_record
+from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
 from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
                                                        assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
+from scripts.review_links.browser_test_support import newer_script_reload_results
 from scripts.review_links.test_record_table import save_notice_failures
+from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.statusline import counts_row, rebuild_row
@@ -406,11 +408,11 @@ class ListPageTests(unittest.TestCase):
         config = cls.browser_root / "config"
         config.mkdir()
         _ = (config / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
-        _ = (config / "production.conf").write_text("# whole: 20..\nquestion_title_max_chars=100\n")
+        _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
-        _ = (config / "review_links.conf").write_text(
+        _ = write_config_fixture(config / "review_links.conf",
             "# whole: 1..20\ndelivery_tries=3\n# range: 0..300\ndelivery_pause_seconds=0\n"
             + "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
             + "# whole: 1..1440\nlater_soon_minutes=60\n"
@@ -1190,6 +1192,55 @@ if(example.filterOn){
 }
 ''')
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        # The probe types "typed words", so every title matches it as a search.
+        for number in range(30):
+            _ = self.add(f"Check typed words {number}")
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        self.assertEqual(markup.count(f'data-script-version="{list_page.SCRIPT_VERSION}"'), 1)
+        newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve({ok:true,text:async()=>NEWER_PAGE}) : undefined"
+        newer = newer.replace("NEWER_PAGE", json.dumps(markup.replace(list_page.SCRIPT_VERSION, "newer-script"))
+                              .replace("</", "<\\/"))
+        row = "[...document.querySelectorAll('[data-list-item]')][20]"
+        toggle = (f"{row}.querySelector('.list-toggle').click();"
+                  + "await new Promise(resolve=>setTimeout(resolve,500));")
+        place = toggle + f"scrollTo({{top:{row}.getBoundingClientRect().top+scrollY-40,behavior:'instant'}});"
+        words = f"recordDetails({row}).querySelector('textarea[name=words]')"
+        opened = f"recordIsOpen({row})"
+        with self.subTest(hold="the words of an open item"):
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, placed=opened, start=f"type({words},'typed words');",
+                end=f"type({words},'');"), [[]])
+        with self.subTest(hold="none, for the words of a closed item"):
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, holds=False,
+                start=f"type({words},'typed words');" + toggle + f"check(!{opened},'the item closes with its words');"),
+                [[]])
+        with self.subTest(hold="search words while the field has focus"):
+            # The address keeps the search words only after a short wait, so the field holds while it has focus.
+            # A headless frame never has focus, so the probe gives it focus as a user's typing does.
+            search = ("(field=>{document.hasFocus=()=>true;field.focus({preventScroll:true});type(field,'typed words');})"
+                      + "(document.querySelector('#list-search'));")
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, placed=opened, start=search, end="document.hasFocus=()=>false;"),
+                [[]])
+        with self.subTest(hold="an open Park picker"):
+            picker = f"recordDetails({row}).querySelector('[data-later-toggle]')"
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, placed=opened,
+                start=f"{picker}.click();check(dateTimePickerOpen(document),'the picker opens');",
+                end=f"{picker}.click();check(!dateTimePickerOpen(document),'the picker closes');"), [[]])
+        with self.subTest(hold="a Mark read save that never answers"):
+            # The save has no visible edit, so only the save holds the reload.
+            short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
+            self.assertNotEqual(short, markup)
+            save = (f"const form=recordDetails({row}).querySelector('form');"
+                    + "form.requestSubmit(form.querySelector('[value=\"read\"]'));")
+            self.assertEqual(newer_script_reload_results(
+                short, newer=newer, place=place, placed=opened, start=CONTROL_SAVE_TIMEOUT+save,
+                saves=True, end=EXPIRE_SAVE), [[]])
+
     def studio_avatars(self, *producers: staff.StaffId) -> Path:
         """Point the Studio at a temporary avatar root with one picture for All and for each producer."""
         root = self.root / "avatars"
@@ -1197,7 +1248,13 @@ if(example.filterOn){
             (root / folder).mkdir(parents=True)
             for size in studio_page.SIZES:
                 _ = (root / folder / f"01-{size}.webp").write_bytes(b"RIFF")
+        _ = write_config_fixture(self.root / "config/review_links.conf", f"studio_avatar_root={root}\n")
         return root
+
+    def test_script_version_includes_the_schedule_templates(self) -> None:
+        self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
+            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.DIALOGS,
+            list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
 
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
         items = self.fixture_items()
@@ -4185,7 +4242,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const ask=form.querySelector('[value="question"]');
  check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
- check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='sdlc','Ask a follow-up shows the assignee.');
+ check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const originalFetch=window.fetch.bind(window);
  let posts=0;
@@ -4578,6 +4635,378 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                         owner=OWNER.id, members=members)
 
+    def studio_question_with_followup(self, *, two_followups: bool = False) -> the_list.ListItem:
+        asked = NOW - timedelta(minutes=18)
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/updates", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width should the Review page use?", asked, list_exchange.Nate.USER,
+            OWNER.id, list_exchange.ExchangeAnswer("Use 800 pixels.", NOW - timedelta(minutes=4),
+                                                   list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            destination = the_list.file_exchanges(source, (exchange,), "Check the Review layout",
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=staff.snapshot())
+        identity = f"L{destination.number}"
+        question = question_record.Question("Q1", (NOW - timedelta(minutes=10)).isoformat(),
+                                            "Do the controls fit at that width?")
+        questions = (question,)
+        if two_followups:
+            questions += (question_record.Question("Q2", (NOW - timedelta(minutes=8)).isoformat(),
+                                                   "Do the controls fit on mobile?"),)
+        path = the_list.folder(destination.keeper) / f"{identity}.md"
+        stored = path.read_text().replace("\n---\n", "\nquestions: "
+                                         + json.dumps(json.dumps([question_record.stored(question)
+                                                                  for question in questions])) + "\n---\n", 1)
+        _ = path.write_text(stored)
+        item = the_list.load(destination.keeper, identity)
+        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        self.assertEqual(item.questions, questions)
+        return item
+
+    def answer_studio_followup(self, item: the_list.ListItem, *,
+                               question_id: str = "Q1", words: str = "Yes. All controls fit at 800 pixels.",
+                               minutes_ago: int = 2) -> None:
+        moment = NOW - timedelta(minutes=minutes_ago)
+        clock = Mock(wraps=datetime)
+        clock.configure_mock(**{"now.return_value": moment})
+        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+              patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
+
+    def browser_studio_question_updates(
+            self, scenario: Literal["refresh", "second update", "stale read", "two answers"]) -> None:
+        item = self.studio_question_with_followup(two_followups=scenario == "two answers")
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        self.answer_studio_followup(item)
+        answered = list_page.render(root, include_counts=False).decode()
+        latest = ""
+        if scenario == "second update":
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "The narrow layout also fits."}, source="morty")
+        elif scenario == "two answers":
+            self.answer_studio_followup(item, question_id="Q2", words="The narrow layout also fits.", minutes_ago=1)
+        if scenario in ("second update", "two answers"):
+            latest = list_page.render(root, include_counts=False).decode()
+        steps = r"""
+ const detail=()=>recordDetails(row);
+ const field=()=>detail().querySelector('textarea[name="words"]');
+ const read=()=>detail().querySelector('[value="read"]');
+ const toast=()=>detail().querySelector('[data-studio-question-update]:not([hidden])');
+ const originalQuestion=detail().querySelector('[data-question="Q1"]');
+ const oldText=originalQuestion.textContent,oldLog=detail().querySelector('.list-log').textContent;
+ const originalToggle=row.querySelector('.list-row').textContent;
+ const words='Please check the narrow layout too.';
+ const secondUpdate=SECOND_UPDATE,staleRead=STALE_READ;
+ field().value=words;field().dispatchEvent(new Event('input'));
+ scrollTo({top:120,behavior:'instant'});
+ const top=scrollY;
+ const snapshotReplaced=()=>{
+  const list=document.querySelector('[data-list]');
+  return new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(!list.isConnected){observer.disconnect();resolve();}
+   });
+   observer.observe(list.parentElement,{childList:true});
+  });
+ };
+ const refresh=async markup=>{
+  const replaced=snapshotReplaced();
+  refreshMarkup=markup;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await replaced;
+ };
+ if(staleRead){
+  const replaced=snapshotReplaced();
+  refreshMarkup=ANSWERED;
+  read().click();
+  finishPost({reason:'The question changed. Check it again before marking it read.'});
+  await flush();
+  if(pageReads) await replaced;
+  check(!detail().querySelector('[data-send-status]').textContent,'The stale read shows no refusal.');
+ }else await refresh(ANSWERED);
+ const offered=toast();
+ if(secondUpdate){
+  await refresh(secondUpdate);
+  check(offered && toast()===offered && detail().querySelectorAll('[data-studio-question-update]').length===1,
+   'A second update keeps the same toast.');
+ }
+ check(offered?.textContent==='New updatesShow','The open question offers New updates and Show.');
+ check(read()?.disabled && !detail().querySelector('[value="question"]').disabled,
+  'Only Mark read is disabled.');
+ read()?.click();
+ check(requests.length===(staleRead ? 1 : 0),'Mark read sends no request while updates are pending.');
+ check(detail().querySelector('[data-question="Q1"]')===originalQuestion && originalQuestion.textContent===oldText &&
+  detail().querySelector('.list-log').textContent===oldLog && row.querySelector('.list-row').textContent===originalToggle,
+  'The open item and its log stay unchanged.');
+ check(field().value===words && scrollY===top,'The pending update keeps the draft and scroll position.');
+ offered?.querySelector('button').click();
+ const question=detail().querySelector('[data-question="Q1"]');
+ check(question?.textContent.includes('Yes. All controls fit at 800 pixels.') &&
+  question.querySelector('.question-unread')?.textContent==='New' &&
+  question.querySelector('time:last-of-type')?.textContent==='Nov 16 12:58 EST',
+  'Show draws the new answer with its mark and time.');
+ check(!toast() && read()?.disabled===false,'Show hides the toast and enables Mark read.');
+ check(field().value===words && scrollY===top,'Show keeps the draft and scroll position.');
+ if(secondUpdate) check(detail().textContent.includes('The narrow layout also fits.'),'Show draws the latest update.');
+ if(TWO_ANSWERS) check(detail().querySelector('[data-question="Q2"] .question-unread')?.textContent==='New',
+  'Show marks the second incoming answer New.');
+""".replace('ANSWERED', json.dumps(answered).replace('<', r'\u003c')).replace(
+            'SECOND_UPDATE', json.dumps(latest).replace('<', r'\u003c')).replace(
+            'STALE_READ', json.dumps(scenario == "stale read")).replace(
+            'TWO_ANSWERS', json.dumps(scenario == "two answers"))
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
+                                     window_size=(1440, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_shows_an_open_question_update_on_request(self) -> None:
+        with self.subTest(reply="List follow-up"):
+            self.browser_studio_question_updates("refresh")
+        with self.subTest(reply="first filed answer"):
+            self.browser_studio_filed_reply("first answer")
+        with self.subTest(reply="next filed answer"):
+            self.browser_studio_filed_reply("new mark")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_keeps_one_toast_for_two_question_updates(self) -> None:
+        self.browser_studio_question_updates("second update")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_keeps_one_toast_for_two_incoming_answers(self) -> None:
+        self.browser_studio_question_updates("two answers")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_offers_updates_after_a_stale_mark_read(self) -> None:
+        with self.subTest(reply="List follow-up"):
+            self.browser_studio_question_updates("stale read")
+        with self.subTest(reply="filed answer"):
+            self.browser_studio_filed_reply("stale read")
+
+    def browser_studio_filed_reply(self, scenario: Literal["first answer", "stale read", "new mark"]) -> None:
+        key = "submission/question/filed-update/" + scenario.replace(" ", "-")
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW - timedelta(minutes=5),
+            list_exchange.Nate.USER, OWNER.id, list_exchange.QuestionWithoutAnswer.OPEN)
+        first = replace(exchange, answer=list_exchange.ExchangeAnswer(
+            "Use 800 pixels.", NOW - timedelta(minutes=4), list_exchange.AnswerRead.UNREAD))
+        second = replace(exchange, exchange_id="followup:2", question="What about mobile?",
+            answer=list_exchange.ExchangeAnswer(
+                "Use the compact layout.", NOW - timedelta(minutes=2), list_exchange.AnswerRead.UNREAD))
+        members = staff.snapshot()
+        with the_list.lock_exchange_source(key) as source:
+            shown = exchange if scenario == "first answer" else first
+            destination = the_list.file_exchanges(source, (shown,), exchange.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        identity = f"L{destination.number}"
+        shown_item = the_list.load(destination.keeper, identity)
+        self.assertEqual(shown_item.questions, ())
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        with the_list.lock_exchange_source(key) as source:
+            incoming = first if scenario == "first answer" else second
+            _ = the_list.file_exchanges(source, (incoming,), exchange.question, linked=destination,
+                                        owner=OWNER.id, members=members)
+        self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
+        updated = list_page.render(root, include_counts=False).decode()
+        refusal = ""
+        if scenario == "stale read":
+            with self.assertRaises(the_list.ListError) as rejected:
+                _ = list_page.submit(root, urlencode(self.fields(shown_item, "read")))
+            refusal = str(rejected.exception)
+            self.assertEqual(refusal, "A new answer arrived. Read it, then press Mark read again.")
+        assert isinstance(incoming.answer, list_exchange.ExchangeAnswer)
+        steps = r"""
+ const detail=()=>recordDetails(row);
+ const reply=()=>[...detail().querySelectorAll('.page-question p')].find(p=>p.textContent===NEW_WORDS);
+ const toast=()=>detail().querySelector('[data-studio-question-update]');
+ const oldLog=detail().querySelector('.list-log').textContent;
+ const previousMark=detail().querySelector('.question-unread');
+ const content=document.querySelector('[data-list]');
+ const replaced=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!content.isConnected){observer.disconnect();resolve();}
+  });
+  observer.observe(content.parentElement,{childList:true});
+ });
+ refreshMarkup=UPDATED_PAGE;
+ const refusal=READ_REFUSAL;
+ if(refusal){
+  detail().querySelector('[value="read"]').click();
+  finishPost({reason:refusal});
+  await flush();
+  if(pageReads) await replaced;
+  check(!detail().querySelector('[data-send-status]').textContent,'The stale read shows no refusal.');
+ }else{
+  document.dispatchEvent(new Event('visibilitychange'));
+  await replaced;
+ }
+ check(toast()?.textContent==='New updatesShow','A filed reply offers Show.');
+ check(!reply() && detail().querySelector('.list-log').textContent===oldLog,'Show controls when the reply and log appear.');
+ toast()?.querySelector('button').click();
+ check(reply(),'Show reveals the filed reply.');
+ if(CHECK_MARK){
+  check(reply()?.closest('.page-question').querySelector('.question-unread')?.textContent==='New',
+   'Show marks the new filed reply New.');
+  check(detail().querySelector('.question-unread')?.textContent===previousMark?.textContent,
+   'Show keeps the mark on the earlier answer.');
+ }
+""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
+            'NEW_WORDS', json.dumps(incoming.answer.text)).replace('READ_REFUSAL', json.dumps(refusal)).replace(
+            'CHECK_MARK', json.dumps(scenario == "new mark"))
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
+                                     open_number=destination.number)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_shows_the_update_before_asking_a_followup(self) -> None:
+        item = self.studio_question_with_followup()
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        self.answer_studio_followup(item)
+        updated = list_page.render(root, include_counts=False).decode()
+        with self.subTest(reply="fresh draft"):
+            self.browser_studio_asks_after_update(initial, updated)
+        with self.subTest(reply="lost reply"):
+            self.browser_studio_retries_followup_after_answer(item)
+
+    def browser_studio_asks_after_update(self, initial: str, updated: str) -> None:
+        steps = r"""
+ const detail=()=>recordDetails(row);
+ const toast=()=>detail().querySelector('[data-studio-question-update]');
+ const words='Do the controls fit on mobile?';
+ form.elements.words.value=words;form.elements.words.dispatchEvent(new Event('input'));
+ refreshMarkup=UPDATED_PAGE;
+ const updated=new DOMParser().parseFromString(refreshMarkup,'text/html').querySelector('[data-feedback-form]');
+ const content=document.querySelector('[data-list]');
+ await new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!content.isConnected){observer.disconnect();resolve();}
+  });
+  observer.observe(content.parentElement,{childList:true});
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+ const ask=detail().querySelector('[value="question"]');
+ check(toast() && !ask.disabled,'Ask a follow-up stays enabled while the toast shows.');
+ ask.click();
+ const sent=requests[0];
+ check(requests.length===1 && sent.get('action')==='question' && sent.get('words')===words,
+  'Ask a follow-up submits the draft once.');
+ check(sent?.get('request').split('.')[0]===updated.elements.request.value &&
+  sent?.get('token')===updated.elements.token.value,'The follow-up sends the new signed fingerprint.');
+ check(!toast() && detail().querySelector('[data-question="Q1"] .question-unread')?.textContent==='New' &&
+  detail().querySelector('textarea[name="words"]').value===words,'Ask draws the answer and keeps the draft during the save.');
+ if(sent) finishPost({item_state:'Answered',parked:'false'});
+""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c'))
+        self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
+
+    def browser_studio_retries_followup_after_answer(self, item: the_list.ListItem) -> None:
+        words = "Do the controls fit on mobile?"
+        answer = "All controls fit on mobile."
+        with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=answers")
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('.list-toggle').click();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const post=window.fetch.bind(window);
+ let lostReplies=2;
+ window.followupPosts=[];
+ window.fetch=async (path,options)=>{
+  const body=new URLSearchParams(options?.body);
+  if(options?.method!=='POST' || body.get('action')!=='question') return post(path,options);
+  followupPosts.push(body);
+  const response=await post(path,options);
+  if(lostReplies>0 && response.ok){
+   lostReplies--;
+   throw new Error('Fixture lost response');
+  }
+  return response;
+ };
+ form.elements.words.value=FOLLOWUP_WORDS;
+ form.elements.words.dispatchEvent(new Event('input'));
+ form.querySelector('[value="question"]').click();
+ await until(()=>!form.dataset.sending);
+ check(followupPosts.length===2 && lostReplies===0,'The first send and its transport retry lose their replies.');
+ check(form.querySelector('[data-send-status]').textContent.includes('Fixture lost response'),
+  'Studio leaves the first follow-up unconfirmed.');
+""".replace("FOLLOWUP_WORDS", json.dumps(words)))
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertEqual([(question.question_id, question.words) for question in saved.questions
+                              if question.words == words], [("Q2", words)])
+            self.answer_studio_followup(item, question_id="Q2", words=answer, minutes_ago=1)
+            self.studio_review_check(r"""
+ const detail=()=>recordDetails(row(1));
+ const toast=()=>detail().querySelector('[data-studio-question-update]');
+ const list=document.querySelector('[data-list]');
+ document.dispatchEvent(new Event('visibilitychange'));
+ await until(()=>!list.isConnected);
+ const ask=detail().querySelector('[value="question"]');
+ if(!toast() || !ask || ask.disabled) throw new Error('The answer must offer Show and enable Ask.');
+ ask.click();
+ const form=detail().querySelector('[data-question-read]');
+ check(!toast() && detail().querySelector('[data-question="Q2"]')?.textContent.includes(FOLLOWUP_ANSWER),
+  'Ask reveals the new answer before it sends the retry.');
+ check(form?.elements.words.value===followupPosts[0].get('words'),'Show keeps the draft during Retry.');
+ await until(()=>!form?.dataset.sending);
+ check(followupPosts.length===3 && form.elements.words.value==='','Retry confirms the saved follow-up.');
+""".replace("FOLLOWUP_ANSWER", json.dumps(answer)))
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertEqual([(question.question_id, question.words) for question in saved.questions
+                              if question.words == words], [("Q2", words)])
+            send.assert_called_once()
+            self.studio_review_check(r"""
+ const [first,...retries]=followupPosts;
+ check(retries.every(retry=>first.get('request')===retry.get('request') && first.get('token')===retry.get('token')),
+  'Both retries use the original signed request.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_ask_followup_names_the_producer(self) -> None:
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, "L1", {"producer": DWIGHT.id}, source="fixture")
+        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('.list-toggle').click();
+ await paint();
+ const ask=recordDetails(item).querySelector('[data-question-read] [value="question"]');
+ check(sendReceiver(ask)==='dwight','Ask a follow-up names the item producer.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_saved_followup_updates_producer_answering(self) -> None:
+        self.file_answered_studio_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const count=value=>show(value).dataset.filterCount;
+ const item=row(1);
+ check(count('answers')==='1' && count('producer-answering')==='0','Start with one answer.');
+ item.querySelector('.list-toggle').click();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
+   return Promise.reject(new Error('Use the action response for this test.'));
+  return fetchPage(url,options);
+ };
+ const words=form.elements.words;
+ words.value='What fits on a phone?';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="question"]').click();
+ await until(()=>item.dataset.openFollowup==='true');
+ await paint();
+ check(count('answers')==='0','Remove the row from the Answers count.');
+ check(count('questions')==='0','Keep the Questions count at zero.');
+ check(count('producer-answering')==='1','Count the row under Producer answering.');
+ check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
+  'Show the Producer answering note after the save.');
+ show('producer-answering').click();
+ await paint();
+ check(!item.hidden,'Show the row under Producer answering.');
+""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:
         _ = self.studio_team_question()
@@ -4589,7 +5018,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  answer.querySelector('.list-toggle').click();
  await paint();
  const followUp=recordDetails(answer).querySelector('[data-question-read] [value="question"]');
- check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, sdlc',
+ check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, morty',
   'The answered row names the follow-up button.');
  document.querySelector('[data-filter-row="show"] [data-filter-value="questions"]').click();
  await paint();
@@ -4654,7 +5083,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         item = self.studio_team_question()
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -4687,7 +5116,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> str:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
@@ -4826,7 +5255,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -6224,6 +6653,7 @@ document.body.append(result);
         with (config / "review_links.conf").open("a") as settings:
             _ = settings.write(f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
+        _ = write_config_fixture(config / "statusline.conf", f"rebuild.cache={self.root / 'rebuild-cache'}\n")
         _ = (config / "change_review.conf").write_text(
             f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
@@ -7619,7 +8049,7 @@ window.fetch=(url,options)=>{
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
                 self.assertIn('value="works">Works</button>', page)
-                self.assertIn('value="not works" disabled>Not fixed</button>', page)
+                self.assertIn('value="not works">Not fixed</button>', page)
                 self.assertEqual(repaired.state_entered, NOW + timedelta(minutes=2))
                 stale = self.fields(repaired, "works")
                 with self.assertRaisesRegex(question_record.AnswerRefused, "List token"):
@@ -7693,7 +8123,7 @@ window.fetch=(url,options)=>{
                 recover = False
 
                 def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                         key: str) -> Literal["pending", "skipped"] | None:
+                         key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
                     self.assertTrue(message.endswith(words))
                     if not recover:
                         if recipient == OWNER.id and scenario.startswith("owner failed"):
@@ -12540,7 +12970,7 @@ window.fetch=async(_url,options)=>{
     def test_list_repair_undo_restores_the_draft_and_works_leaves_needs_me(self) -> None:
         _ = self.file_repaired_report("Fix the menu", "Open the menu and count all six choices.")
         steps = r"""
- document.querySelector('[data-undo-enabled]').dataset.undoEnabled='true';
+ document.querySelector('[data-undo-seconds]').dataset.undoSeconds='30';
  const originalFetch=window.fetch;let undos=0;
  const undoOutcome=UNDO_OUTCOME;
  let undoPath='';
@@ -12580,7 +13010,13 @@ window.fetch=async(_url,options)=>{
  show('needs-me');
  check(row.getClientRects().length && recordIsOpen(row),'Needs me contains the open Repaired item.');
  check(recordDetails(row).textContent.includes('Open the menu and count all six choices.'),'The panel shows how to try it.');
- check(!reject.disabled,'Not fixed is available without words.');
+ check(!reject.disabled,'Not fixed accepts an empty box.');
+ for(const action of ['tell','question']){
+  const button=form.querySelector('[value="'+action+'"]');
+  check(button.disabled,action+' requires words.');
+  form.requestSubmit(button);
+  check(!requests.length,action+' sends no empty request.');
+ }
  words.value=text;words.dispatchEvent(new Event('input'));
  const store=Storage.prototype.setItem;
  Storage.prototype.setItem=function(){throw new Error('Storage unavailable');};
@@ -12631,10 +13067,148 @@ window.fetch=async(_url,options)=>{
                                              add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_list_not_fixed_uses_the_configured_request_timeout(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=4\n")
+        _ = self.file_repaired_report("Fix the menu")
+        steps = r"""
+ const originalFetch=window.fetch,deadlines=new Map();
+ const configured=Number(document.querySelector('[data-list]').dataset.requestTimeoutSeconds)*1000;
+ AbortSignal.timeout=milliseconds=>{
+  const {signal}=new AbortController();
+  deadlines.set(signal,milliseconds);
+  return signal;
+ };
+ let heldPost,resultRead,resumedRead,receiptRead,retryPost,holdReads=0;
+ const button=form.querySelector('[value="not works"]');
+ const until=async(condition,message)=>{
+  const end=performance.now()+4000;
+  while(!condition()){
+   if(performance.now()>end) throw new Error(message);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ window.fetch=async(path,options={})=>{
+  const timeout=deadlines.get(options.signal);
+  if(String(path).startsWith('/send-hold/')){
+   if(++holdReads===1){
+    resultRead=timeout;
+    return Response.json({reason:'The fixture lost the result.'},{status:503});
+   }
+   resumedRead=timeout;
+   return Response.json({}, {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+  }
+  if(new URL(path,location.href).searchParams.has('not-fixed-request')){
+   receiptRead=timeout;
+   return Response.json({not_fixed_receipt:{request:requests[0].get('request'),state:'accepted'}});
+  }
+  if(options.method!=='POST') return originalFetch(path,options);
+  requests.push(new URLSearchParams(options.body));
+  if(requests.length===1){
+   heldPost=timeout;
+   const hold=new Headers(options.headers).get('X-Undo-Request');
+   return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  retryPost=timeout;
+  check(!new Headers(options.headers).has('X-Undo-Hold'),'An accepted send retries without a new hold.');
+  return Response.json({reason:'The fixture did not confirm delivery.'},{status:503});
+ };
+ form.elements.words.value='The last menu choice still disappears.';
+ form.elements.words.dispatchEvent(new Event('input'));
+ submit('not works');
+ await until(()=>!form.dataset.sending && !button.disabled,'The first send did not finish.');
+ button.click();
+ await until(()=>requests.length===2 && !form.dataset.sending,'The accepted retry did not finish.');
+ check(heldPost===configured,'The held POST uses the configured timeout.');
+ const allowsGrace=timeout=>timeout>configured && timeout<=configured+RELEASE_GRACE_MS;
+ check(allowsGrace(resultRead),
+  'The held result uses the configured timeout plus the remaining Undo grace.');
+ check(allowsGrace(resumedRead),
+  'The resumed result uses the configured timeout plus the remaining Undo grace.');
+ check(receiptRead===configured,'The receipt read uses the configured timeout.');
+ check(retryPost===configured,'The accepted retry POST uses the configured timeout.');
+"""
+        self.browser_action_sequence(steps.replace("RELEASE_GRACE_MS", str(send_hold.RELEASE_GRACE_SECONDS * 1000)),
+                                     add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_list_not_fixed_recovers_when_the_held_post_response_is_lost(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=4\nundo_seconds=10\n")
+        settings = conf.read("review_links")
+        undo_seconds = settings.whole("undo_seconds")
+        wait_seconds = settings.whole("page_request_timeout_seconds") + undo_seconds + send_hold.RELEASE_GRACE_SECONDS
+        item = self.file_repaired_report("Fix the menu")
+        root = self.root / "reviews"
+        script = r"""
+(async()=>{
+ const row=document.querySelector('[data-number="ITEM_NUMBER"]');
+ row.querySelector('.list-toggle').click();
+ const form=recordDetails(row).querySelector('[data-feedback-form]');
+ const button=form.querySelector('[value="not works"]'),words=form.elements.words;
+ const actualFetch=window.fetch,postedHolds=[];
+ let result;
+ window.fetch=async(path,options={})=>{
+  const response=await actualFetch(path,options);
+  if(options.method==='POST' && new URLSearchParams(options.body).get('action')==='not works'){
+   if(response.status!==202) throw new Error('The server did not hold the Not fixed POST.');
+   const held=await response.json();
+   if(!postedHolds.length && held.seconds!==UNDO_SECONDS) throw new Error('The server used the wrong Undo time.');
+   postedHolds.push(held.hold);
+   throw new TypeError('The fixture lost the held POST response.');
+  }
+  if(String(path)==='/send-hold/'+postedHolds[0] && response.status===200){
+   result=await response.clone().json();
+  }
+  return response;
+ };
+ const settled=async()=>{
+  const deadline=performance.now()+WAIT_SECONDS*1000;
+  while(form.dataset.sending){
+   if(performance.now()>deadline) throw new Error('The Not fixed request did not settle.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ words.value='The last menu choice still disappears.';
+ words.dispatchEvent(new Event('input'));
+ button.click();
+ await settled();
+ if(postedHolds.length!==2 || postedHolds[0]!==postedHolds[1] || result)
+  throw new Error('Both lost responses must refer to the same hold.');
+ button.click();
+ await settled();
+ return {posts:postedHolds.length,state:result?.not_fixed_receipt?.state ?? 'no result'};
+})()
+""".replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
+        script = script.replace("WAIT_SECONDS", str(wait_seconds))
+        with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(list_page, "counts_strip", return_value=""),
+              patch.object(list_page, "recover_pending"),
+              patch.object(change_page, "send_to_staff", return_value=None) as send,
+              started_review_server(("127.0.0.1", 0), root) as server):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            chrome = self.chrome()
+            try:
+                chrome.navigate(f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}")
+                reply = chrome.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
+                                       "returnByValue": True}, chrome.session)
+                self.assertNotIn("exceptionDetails", reply)
+                self.assertEqual(cast(dict[str, object], reply["result"])["value"],
+                                 {"posts": 2, "state": "delivered"})
+            finally:
+                chrome.navigate("about:blank")
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+        self.assertCountEqual([call.args[0] for call in send.call_args_list], (OWNER.id, DWIGHT.id))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_not_fixed_undo_times_out_while_reading_the_body(self) -> None:
         _ = self.file_repaired_report("Fix the menu")
-        self.browser_action_sequence(r"""
+        steps = r"""
  const deadlines=new Map(),originalFetch=window.fetch;
+ const configured=Number(document.querySelector('[data-list]').dataset.requestTimeoutSeconds)*1000;
+ const undoSeconds=30;
  AbortSignal.timeout=milliseconds=>{
   const controller=new AbortController();
   deadlines.set(controller.signal,{controller,milliseconds});
@@ -12673,7 +13247,7 @@ window.fetch=async(_url,options)=>{
   if(options.method!=='POST' || requests.length) return originalFetch(path,options);
   requests.push(new URLSearchParams(options.body));
   const hold=new Headers(options.headers).get('X-Undo-Request');
-  return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+  return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
  };
  words.value=text;words.dispatchEvent(new Event('input'));
  const initial=submit('not works');
@@ -12694,12 +13268,15 @@ window.fetch=async(_url,options)=>{
   'The card reports the timeout.');
  button.click();
  await until(()=>requests.length===2,'Retry did not send the original request.');
- check(deadline.milliseconds===deadlines.get(resultSignal)?.milliseconds,
-  'Undo and hold result reads use the same time limit.');
+ const resumed=deadlines.get(resultSignal)?.milliseconds;
+ check(resumed>configured+RELEASE_GRACE_MS && resumed<=configured+undoSeconds*1000+RELEASE_GRACE_MS,
+  'The resumed result deadline allows the remaining Undo time and grace.');
  check(requests[1].toString()===requests[0].toString(),'Retry uses the original signed payload.');
  finishPost({status:503,reason:'The fixture did not confirm delivery.'});
  await until(()=>!form.dataset.sending,'Retry did not finish.');
-""", add_item=False, reduced_motion=True)
+"""
+        self.browser_action_sequence(steps.replace("RELEASE_GRACE_MS", str(send_hold.RELEASE_GRACE_SECONDS * 1000)),
+                                     add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_not_fixed_keeps_the_draft_until_delivery_is_confirmed(self) -> None:
@@ -12809,7 +13386,7 @@ window.fetch=async(_url,options)=>{
                                include_detail=include_detail, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                 key: str) -> Literal["pending", "skipped"] | None:
+                 key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
             if tell_after_failure and message.endswith(tell_words):
                 self.assertEqual(recipient, DWIGHT.id)
                 tells.append(message)
@@ -14056,7 +14633,8 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
+                 **_options: bool) -> Literal["pending"] | None:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
@@ -15782,7 +16360,9 @@ window.fetch=async(_path,options={})=>{
         self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id)),
                          {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
-        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str,
+                         urgent: bool = False) -> None:
+            self.assertFalse(urgent)
             self.assertTrue(key.startswith("review:"))
             if recipient == MORTY.id:
                 raise RuntimeError("fixture offline")
@@ -15867,7 +16447,7 @@ window.fetch=async(_path,options={})=>{
         other = self.add("Mark this item read")
         delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Keep these words.")))
         entered, release = threading.Event(), threading.Event()
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
@@ -16313,12 +16893,15 @@ try{
  const refusedForm=recordDetails(refreshed).querySelector('form');
  holdPost=true;
  const refused=submitted(refusedForm,refusedForm.querySelector('[value="tell"]'));
- dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- check(reads.length===3,'The shared status event makes no List request during a row save.');
+ // A refresh during a save checks the script version and keeps the current rows.
+ const heldRows=rows();
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
+ check(reads.length===4 && rows().length===heldRows.length && rows().every((row,i)=>row===heldRows[i]),
+  'The shared status event reads the page and keeps the rows during a row save.');
  finishPost({headers:new Headers(),ok:false,status:409,json:async()=>({reason:'The row save was refused.'})});
  holdPost=false;finishPost=undefined;
  await refused;
- check(reads.length===3 && refreshed.isConnected,'A refused row save makes no List request after the event.');
+ check(reads.length===4 && refreshed.isConnected,'A refused row save makes no List request after the event.');
  check(refreshed.dataset.unread==='true' && refusedForm.elements.words.value==='Keep my draft' &&
        refusedForm.querySelector('[data-send-status]').textContent==='Not saved: The row save was refused.',
        'A refusal restores the unread state and shows the reason beside the draft.');

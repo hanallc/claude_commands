@@ -20,7 +20,7 @@ from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -36,6 +36,10 @@ OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
 MAY_BE_FILED = "The item may be filed. Check the List before a retry."
+
+
+class AssignmentSender(Protocol):
+    def __call__(self, recipient: staff.StaffRow, text: str, *, urgent: bool) -> None: ...
 
 
 def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
@@ -718,7 +722,7 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
     try:
         outcome, error = unrouted_alert.message_outcome(
             notice.recipient, "morty", message, "--recipient-kind", notice.role,
-            *change_page.review_send_options(key, notice.recipient))
+            *change_page.review_send_options(key, notice.recipient, urgent=True))
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:
@@ -737,7 +741,8 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
+def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
+                     live_words_limit: int) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
     if request.producer_route:
@@ -746,6 +751,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
@@ -753,7 +759,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
-            filing = prepare_scheduled(owner, request.words, members, producer=producer)
+            filing = prepare_scheduled(owner, words, members, producer=producer)
             notices, warning = _assignment_notices(
                 filing.title, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
@@ -790,7 +796,7 @@ def scheduled_notice(item: the_list.ListItem, keeper: staff.StaffId, members: st
     if member is None:
         return "The owner is unavailable. The List item is saved."
     notices, warning = _assignment_notices(item.title, item.producer, keeper, member, members)
-    send = cast(Callable[[staff.StaffRow, str], None], getattr(the_list, "_send_assignment_notice"))
+    send = cast(AssignmentSender, getattr(the_list, "_send_assignment_notice"))
     if warning and notices:
         print(f"the_list: {item.id} was saved. The showrunner notice to {item.owner} failed. "
               + "the owner has no current showrunner staff row", file=sys.stderr)
@@ -798,7 +804,8 @@ def scheduled_notice(item: the_list.ListItem, keeper: staff.StaffId, members: st
         recipient = members.by_id(notice.recipient)
         assert recipient is not None
         try:
-            send(recipient, _assignment_message(notice, item.id))
+            # A Scheduled item that nate files passes the review hold at once.
+            send(recipient, _assignment_message(notice, item.id), urgent=True)
         except (ValueError, OSError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"new_item: {item.id} notice to {notice.recipient}: {error}", file=sys.stderr)
             warning = "At least one assignment notice failed. The List item is saved."

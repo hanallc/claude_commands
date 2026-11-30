@@ -553,6 +553,8 @@ def repo_word(repository: Path) -> str:
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise InvalidFolderForm(f"{repository}: cannot read the origin URL") from error
     word = _form_name(location.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
+    if word != word.lower():
+        return word  # A configuration key is lower case, so this word has no alias.
     key = f"repo_word.{word}"
     return _form_name(_settings().values(key).get(key, word))
 
@@ -801,9 +803,7 @@ def repository_git_timeout() -> float:
     """Keep the copies Git deadline when the maker creates a numbered copy."""
     from scripts.lib import conf
 
-    path = os.environ.get("COPIES_CONFIG")
-    settings = conf.read(Path(path).expanduser()) if path else conf.read_or_repository("copies")
-    return settings.number("git_timeout_seconds")
+    return conf.read_or_repository("copies").number("git_timeout_seconds")
 
 
 def repository_key_for(name: str, identity: str) -> str:

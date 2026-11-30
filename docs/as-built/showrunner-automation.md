@@ -62,6 +62,11 @@ The command keeps Git refs and folders.
   Registration and the log and question commands call it before their work.
   Scheduled prompt delivery reads the current owner and document schedule without adopting state.
 
+### Showrunner write guard
+
+`max_shell_target_scopes` in `config/showrunner_write_guard.conf` defaults to 32.
+The guard merges alternative shell states when their count exceeds this limit.
+
 ### Unit start: `add_unit.py` and `/showrunner:add_unit`
 
 `add_unit.py` runs through `scripts/lib/py`.
@@ -123,7 +128,7 @@ Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume
 `scripts/lib/conf.py` owns Python reads of `config/*.conf`.
 `conf.read(file) -> ConfigRead` reads and parses one file for a pass.
 Callers pass that read to helpers instead of reading each setting again.
-`ConfigRead` provides `text`, `number`, `whole`, `words`, `values`, and `origin(key, convert)`.
+`ConfigRead` provides `text`, `number`, `whole`, `words`, `values`, `keys` and `origin(key, convert)`. `keys()` names each key, from the recovered file when the live file is unreadable, and checks no value.
 `UseConfiguredValue.CURRENT` selects a fresh read when a helper receives no operation read.
 It lives beside `ConfigRead` in `conf.py`.
 Helpers use `ConfigRead | UseConfiguredValue` with that named default.

@@ -13,8 +13,11 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, override
+from unittest.mock import patch
 
 from scripts.agents import remote
+from scripts.copies import shell_syntax
+from scripts.hooks import showrunner_guard
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -30,6 +33,7 @@ CODEX_COMMANDS = {
             + f'"$HOME/.claude/scripts/hooks/{prefix}-tool-use-showrunner-guard-codex.py"')
     for event, prefix in (("PreToolUse", "pre"), ("PostToolUse", "post"))
 }
+CODEX_MATCHER = "Bash|apply_patch"
 AGENT_REASON = (
     "An enrolled showrunner may write only through the permitted paths and routes below. "
     "Refuse built-in `Agent` launches, including read-only launches. "
@@ -621,11 +625,15 @@ class ShowrunnerGuardTests(GuardFixture):
                     front, "Bash", {"command": "git config --worktree core.fixture value"}, cwd=linked))
 
     def test_shell_limits_keep_completed_git_writes(self) -> None:
+        _ = (Path(self.environment["CONF_DIR"]) / "copies.conf").write_text(
+            "# whole: 1..\nmax_shell_work=1024\n\n"
+            + "# whole: 1..\nmax_syntax_depth=8\n")
         recursive = 'bash -c "$script"'
+        long_input = "x" * 1200
         for front in ("claude", self.codex_front):
             for tail, limit in (
-                ("# " + "x" * 140_000, "work limit"),
-                ("(" * 40 + "true" + ")" * 40, "nesting limit"),
+                ("# " + long_input, "work limit"),
+                ("( " * 12 + "true" + " )" * 12, "nesting limit"),
                 (f"script={shlex.quote(recursive)}; {recursive}", "nesting limit"),
             ):
                 with self.subTest(front=Path(front).name, suffix=tail[:55]):
@@ -637,9 +645,22 @@ class ShowrunnerGuardTests(GuardFixture):
                     self.assertIn(limit, result.stderr)
 
             with self.subTest(front=Path(front).name, suffix="later heredoc"):
-                script = "cat <<FIRST; cat <<LATE\n$(git add source.py)\nFIRST\n" + "x" * 140_000 + "\nLATE"
+                script = "cat <<FIRST; cat <<LATE\n$(git add source.py)\nFIRST\n" + long_input + "\nLATE"
                 result = self.run_front(front, "Bash", {"command": script})
                 self.assertIn("Git add changes a protected checkout", self.assert_deny(result))
+
+    def test_shell_target_scope_limit_merges_alternative_states(self) -> None:
+        directory = Path(self.environment["CONF_DIR"])
+        command = "if fixture; then value=a; else value=b; fi; git add source.py"
+        with patch.dict(os.environ, self.environment, clear=True):
+            for limit, operation_count in ((1, 1), (2, 2)):
+                with self.subTest(limit=limit):
+                    _ = (directory / "showrunner_write_guard.conf").write_text(
+                        f"# whole: 1..\nmax_shell_target_scopes={limit}\n")
+                    targets = showrunner_guard.ShellTargets(self.main, shell_syntax.ShellBudget())
+                    changes = tuple(operation for operation in targets.scan(command)
+                                    if isinstance(operation, showrunner_guard.GitChange))
+                    self.assertEqual(changes, (showrunner_guard.GitChange("add", (self.main,)),) * operation_count)
 
     def test_agent_refusal_names_the_review_route_and_permitted_paths(self) -> None:
         result = self.run_front("claude", "Agent", {"subagent_type": "Explore"}, cwd=self.outside)
@@ -745,9 +766,9 @@ class GuardReadinessFixture(GuardFixture):
         launcher.symlink_to(ROOT / "scripts/lib/py")
         return self.git("rev-parse", "HEAD")
 
-    def prepare_app_server(self) -> None:
+    def prepare_app_server(self, source: str = STUB) -> None:
         app_server = self.root / "codex"
-        _ = app_server.write_text(STUB.replace("__PYTHON__", sys.executable))
+        _ = app_server.write_text(source.replace("__PYTHON__", sys.executable))
         app_server.chmod(0o755)
         state = self.root / "codex-state.json"
         self.environment.update(CODEX_BIN=str(app_server), STUB_STATE=str(state))
@@ -856,7 +877,7 @@ class GuardReadinessTests(GuardReadinessFixture):
                 } for path in settings for event, command in CLAUDE_COMMANDS.items()])
                 codex = cast(list[dict[str, str]], proof["codex"])
                 self.assertCountEqual(codex, [{"codex_home": str(home), "event": event,
-                                               "tool": tool, "command": command}
+                                               "tool": tool, "matcher": tool, "command": command}
                                               for home in codex_homes for event, command in CODEX_COMMANDS.items()
                                               for tool in ("Bash", "apply_patch")])
 
@@ -876,7 +897,7 @@ class GuardReadinessTests(GuardReadinessFixture):
         guard = hooks / "showrunner_guard.py"
         for folders, filename, matcher, commands in (
             (claude_dirs, "settings.json", CLAUDE_MATCHER, CLAUDE_COMMANDS),
-            (codex_homes, "hooks.json", "Bash|apply_patch", CODEX_COMMANDS),
+            (codex_homes, "hooks.json", CODEX_MATCHER, CODEX_COMMANDS),
         ):
             registration = {"hooks": {event: [guard_group(matcher, command)] for event, command in commands.items()}}
             for folder in folders:
@@ -916,7 +937,7 @@ runpy.run_path(guard, run_name="__main__")
             "settings": str(folder / "settings.json"), "event": event, "matcher": CLAUDE_MATCHER, "command": command,
         } for folder in claude_dirs for event, command in CLAUDE_COMMANDS.items()])
         self.assertCountEqual(cast(list[dict[str, str]], proof["codex"]), [{
-            "codex_home": str(home), "event": event, "tool": tool, "command": command,
+            "codex_home": str(home), "event": event, "tool": tool, "matcher": CODEX_MATCHER, "command": command,
         } for home in codex_homes for event, command in CODEX_COMMANDS.items() for tool in ("Bash", "apply_patch")])
 
 

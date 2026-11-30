@@ -1991,11 +1991,6 @@ class DeliveryReadView:
         return self.status.slots(page, row)
 
 
-def script_version(script: str) -> str:
-    """Name a page script by its content; an open page reloads, not updates, when the server's script differs."""
-    return hashlib.sha256(script.encode()).hexdigest()[:12]
-
-
 CHANGE_IMAGE_STYLE = """main:not(:has(>.page-status)):has(.change-image){max-width:1056px}
 :is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
 .change-text{min-width:0}.change-image{display:block;width:280px;max-width:100%}
@@ -2038,6 +2033,10 @@ summary{min-height:44px;align-content:center;cursor:pointer}button:focus-visible
 </style><style>''' + page_frame.COPY_STYLE + '''</style></head><body><main>''' + content
         + "</main><script>" + page_frame.ZOOM_SCRIPT + page_frame.COPY_SCRIPT + "</script><script>"
         + page_frame.CONSOLE_READY_SCRIPT + "</script></body></html>").encode("utf-8")
+
+
+# The static style and script that `document` puts around each page, for `page_version.script_version`.
+DOCUMENT_ASSETS = document("", "").decode()
 
 
 def answer_notice(page: ReviewPage, body: str, reason: str) -> AnswerNotice:
@@ -2468,25 +2467,30 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str) -> None: .
 
 
 @overload
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str) -> Literal["skipped", "pending"] | None: ...
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str,
+                  urgent: bool = False) -> Literal["skipped", "pending"] | None: ...
 
 
-def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "") -> Literal["skipped", "pending"] | None:
-    """Resolve the current conversation immediately before each send."""
+def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "",
+                  urgent: bool = False) -> Literal["skipped", "pending"] | None:
+    """Resolve the current conversation immediately before each send.
+
+    An urgent keyed send passes the recipient's review hold at once.
+    """
     member = staff.snapshot().by_id(identity)
     if member is None:
         raise RuntimeError(f"no staff record for {identity}")
     address = f"session:{member.current_session}"
     if key:
-        return send_message(address, sender, message, key=key, recipient_key=identity)
+        return send_message(address, sender, message, key=key, recipient_key=identity, urgent=urgent)
     _ = send_message(address, sender, message)
     return None
 
 
-def review_send_options(key: str, recipient_key: str) -> tuple[str, ...]:
+def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000")
+            "--repeat-minutes", "52560000", *(("--urgent",) if urgent else ()))
 
 
 class UnconfirmedSend(RuntimeError):
@@ -2498,11 +2502,12 @@ class FinalSendFailure(RuntimeError):
 
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
-                 recipient_key: str = "") -> Literal["skipped", "pending"] | None:
+                 recipient_key: str = "", urgent: bool = False) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
-    outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    outcome, error = unrouted_alert.message_outcome(recipient, sender, message,
+                                                    *review_send_options(key, recipient_key, urgent=urgent))
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):
         raise UnconfirmedSend(error)
     result = outcome.header.outcome
@@ -2900,7 +2905,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       skipped: set[staff.StaffId] | None = None,
                       pending_recipients: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
-                      confirm: bool = False) -> list[DeliveryFailure]:
+                      confirm: bool = False, urgent: bool = False) -> list[DeliveryFailure]:
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
     remaining = recipients
     failures: list[DeliveryFailure] = []
@@ -2910,7 +2915,8 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         failures = []
         for target in remaining:
             try:
-                result = send_to_staff(target, sender, message() if callable(message) else message, key=key)
+                result = send_to_staff(target, sender, message() if callable(message) else message, key=key,
+                                       urgent=urgent)
                 if result == "pending":
                     if confirm:
                         failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery."))
@@ -3288,6 +3294,8 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     page = delivery.page
     studio = studio_review_delivery(page)
     confirm = studio or (isinstance(page, ReviewMessagePage) and page.needs_confirmation())
+    # A question, bug or item that nate files passes the review hold at once.
+    submission = isinstance(page, ReviewMessagePage) and bool(page.saved.get("submission_request"))
     tries, pause = 0, 0.0
     with status.locked():
         slots = status.slots(delivery.page, delivery.row)
@@ -3340,7 +3348,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         studio_ask = studio and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question"
         message = current_question_text if studio_ask else outbound.text
         failures = (send_with_retries(SENDER, delivery.recipients, message, tries, pause,
-                                       key=key, confirm=confirm) if delivery.recipients
+                                       key=key, confirm=confirm, urgent=submission) if delivery.recipients
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
     if studio and failures:

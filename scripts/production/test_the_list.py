@@ -807,10 +807,11 @@ class TheListTests(unittest.TestCase):
         root = self.root / case
         list_config = root / self.list_config.relative_to(self.root)
         list_config.parent.mkdir(parents=True)
+        _ = shutil.copyfile(self.list_config.with_name("console.conf"), list_config.with_name("console.conf"))
         _ = list_config.write_text(config)
         # The case HOME needs the console file that names the List keeper.
         console = self.list_config.with_name("console.conf")
-        _ = list_config.with_name(console.name).write_text(console.read_text())
+        _ = list_config.with_name(console.name).write_bytes(console.read_bytes())
         sender = root / "send.py"
         sent = root / "sent.jsonl"
         attempted = root / "attempted.jsonl"

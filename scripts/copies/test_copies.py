@@ -193,6 +193,46 @@ class LeaseMaker:
         return result.returncode
 
 
+class RemoteMirrorLeaseTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
+    def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
+        registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
+        with mock.patch.object(copies, "remote_registry", return_value=registry):
+            copies.register_remote(mirror)
+            record = copies.remote_record_path(mirror)
+            previous = record.read_bytes()
+        program = dedent("""
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+            from unittest import mock
+            from scripts.copies import copies
+
+            registry, program, session = sys.argv[1:]
+            mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
+            with mock.patch.object(copies, "remote_registry", return_value=Path(registry)):
+                if session == "live":
+                    with copies.remote_lease(mirror):
+                        subprocess.run([sys.executable, "-c", program, registry, program, "contender"],
+                                       env={**os.environ, "CLAUDE_CODE_SESSION_ID": "contender"}, check=True)
+                else:
+                    try:
+                        with copies.remote_lease(mirror):
+                            raise AssertionError("The contender acquired the lease.")
+                    except copies.BusyRemoteMirror as error:
+                        print(error)
+            """)
+        environment = {**os.environ, "CLAUDE_CODE_SESSION_ID": "live"}
+        for name in ("UNIT_RUN_DIR", "PLAN_DELEGATE_BOARD_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_SESSION_DIR"):
+            _ = environment.pop(name, None)
+        result = subprocess.run([sys.executable, "-c", program, str(registry), program, "live"], env=environment,
+                                check=True, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(record.read_bytes(), previous)
+        self.assertIn("busy; held by session live", result.stdout)
+
+
 class StandingTests(unittest.TestCase):
     source_seed: ClassVar[ImmutableGitSeed]
     base: Path = Path()
@@ -301,7 +341,7 @@ remote_start_hold_seconds=1200
 # range: 5e-324..
 source_check_seconds=1
 """ + ADMISSION_CONFIG_FIXTURE.read_text())
-        self.configuration = self.base / "copies.conf"
+        self.configuration = configuration / "copies.conf"
         self.settings = {"owner.verify": "verify",
                          "remote_registry": str(self.base / "remote-mirrors"),
                          "git_timeout_seconds": "10",
@@ -311,7 +351,7 @@ source_check_seconds=1
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith(("GIT_", "COPIES_STEP_")) and key not in (
                            "UNIT_RUN_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "COPIES_RUN_PID",
-                           "BASH_ENV", "STAFF_CONFIG", admission_client.RESERVED_STEP_ENV)}
+                           "BASH_ENV", admission_client.RESERVED_STEP_ENV)}
         environment.update({
             **copy_configuration.environment,
             "HOME": str(home),
@@ -322,7 +362,6 @@ source_check_seconds=1
             "SCRATCH_ROOT": str(self.base / "scratch"),
             "SCRATCH_HOLDS": str(self.base / "holds.json"),
             "SCRATCH_COPIES_ROOT": str(self.base / "workspaces"),
-            "COPIES_CONFIG": str(self.configuration),
             # A child's fresh copy goes in the test folder, so a killed child leaves nothing outside it.
             "TMPDIR": str(temporary),
         })
@@ -2091,6 +2130,15 @@ with patch.object(subprocess, 'run', pause_clone):
                     self.assertTrue((tree / '.git').is_file())
                     self.assertTrue((tree / 'tracked.txt').is_file())
                     self.assertEqual(self.lease(tree)['unit'], tree.parent.name)
+
+    def test_copies_settings_select_the_fixture_or_the_code_checkout(self) -> None:
+        path, values = copies.config_settings()
+        self.assertEqual(path, self.configuration)
+        self.assertEqual(values["remote_registry"], str(self.base / "remote-mirrors"))
+        with mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            path, _ = copies.config_settings()
+        self.assertEqual(path, Path(copies.__file__).resolve().parents[2] / "config/copies.conf")
 
     def test_missing_or_invalid_required_configuration_refuses_before_clone(self) -> None:
         variants = [

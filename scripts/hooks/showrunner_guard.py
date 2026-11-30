@@ -44,7 +44,6 @@ GIT_WORKTREE_WRITES = frozenset(("checkout", "switch", "reset", "restore", "clea
                                 "cherry-pick", "revert", "am", "stash", "apply", "mv", "rm"))
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
-MAX_SHELL_TARGET_SCOPES = 32
 SHELL_BUILTINS = frozenset(("cd", "pushd", "popd", "dirs", "export", "declare", "typeset", "unset", "command", "builtin", "exec"))
 TARGET_ENV = GIT_ENV_PATHS | {"PATH"}
 AGENT_REFUSAL = (
@@ -206,6 +205,14 @@ def policy_timeout() -> float:
     if not math.isfinite(timeout) or timeout < 0.001:
         raise ValueError("invalid showrunner guard policy timeout")
     return timeout
+
+
+def _max_shell_target_scopes() -> int:
+    from scripts.lib import conf
+
+    with conf.diagnostics(report=False):
+        config = conf.read_or_repository("showrunner_write_guard", missing_keys_from_repository=True)
+        return config.value("max_shell_target_scopes", conf.positive_whole, recover_invalid=False)
 
 
 def hook_timeout() -> float:
@@ -1064,14 +1071,15 @@ def _merge_shell_scopes(left: ShellScope, right: ShellScope) -> ShellScope:
 class ShellTargets:
     """Collect direct operations without running the command."""
 
-    def __init__(self, cwd: Path | Unknown) -> None:
+    def __init__(self, cwd: Path | Unknown, budget: shell.ShellBudget) -> None:
         self.scope = ShellScope(cwd, {"HOME": str(Path.home()), **{
             name: os.environ[name] for name in TARGET_ENV | {"OLDPWD", "CDPATH"} if name in os.environ
         }})
         if isinstance(cwd, Path):
             self.scope.variables["PWD"] = str(cwd)
         self.operations: list[TargetCandidate] = []
-        self.budget = shell.ShellBudget()
+        self.budget = budget
+        self.max_scopes = _max_shell_target_scopes()
 
     def _word(self, word: shell.Word, variables: dict[str, str]) -> str:
         pieces: list[str] = []
@@ -1105,7 +1113,7 @@ class ShellTargets:
                         continue
                     key = (branch.cwd, branch.directories, tuple(sorted(branch.variables.items())))
                     next_scopes[key] = branch
-                    if len(next_scopes) > MAX_SHELL_TARGET_SCOPES:
+                    if len(next_scopes) > self.max_scopes:
                         states = iter(next_scopes.values())
                         combined = next(states)
                         for state in states:
@@ -1249,9 +1257,12 @@ def _operations(tool: str, payload: dict[str, object], cwd: Path | Unknown) -> t
         vector = _items(command)
         if vector and all(isinstance(word, str) for word in vector):
             command = shlex.join(cast(list[str], vector))
-        if not isinstance(command, str) or (len(command) <= shell.MAX_SHELL_WORK and not command.strip()):
+        if not isinstance(command, str):
             return (Unknown("target", "Bash has no command"),)
-        return ShellTargets(cwd).scan(command)
+        budget = shell.ShellBudget()
+        if len(command) <= budget.remaining and not command.strip():
+            return (Unknown("target", "Bash has no command"),)
+        return ShellTargets(cwd, budget).scan(command)
     writes: list[Operation | Unknown] = []
     try:
         for value in _file_values(tool, inputs):
@@ -1644,6 +1655,7 @@ class CodexRegistration(TypedDict):
     codex_home: str
     event: GuardEvent
     tool: str
+    matcher: str
     command: str
 
 
@@ -1694,15 +1706,6 @@ def _registrations(path: Path, checkout: Path, event: GuardEvent, script: str,
                 yield RegisteredGuard(matcher, command, handler.get("timeout"))
 
 
-def _matched_tools(matcher: str, tools: frozenset[str]) -> set[str]:
-    if matcher in ("", "*"):
-        return set(tools)
-    try:
-        return {tool for tool in tools if re.fullmatch(matcher, tool)}
-    except re.error:
-        return set()
-
-
 def _longer_timeout(timeout: object, policy_seconds: float) -> bool:
     return (isinstance(timeout, (float, int)) and not isinstance(timeout, bool)
             and math.isfinite(timeout) and timeout > policy_seconds)
@@ -1715,7 +1718,7 @@ def _claude_registrations(
     entries: list[ClaudeRegistration] = []
     argument = "pre_tool_use" if event == "PreToolUse" else "post_tool_use"
     for registration in _registrations(settings, checkout, event, "hook_dispatch.py", (argument,)):
-        tools = _matched_tools(registration.matcher, CLAUDE_TOOLS)
+        tools = showrunner_guard_writes.matched_tools(registration.matcher, CLAUDE_TOOLS)
         if not tools:
             continue
         covered.update(tools)
@@ -1740,7 +1743,7 @@ def _codex_registrations(
         covered: set[str] = set()
         prefix = "pre" if event == "PreToolUse" else "post"
         for registration in _registrations(path, checkout, event, f"{prefix}-tool-use-showrunner-guard-codex.py"):
-            tools = _matched_tools(registration.matcher, CODEX_TOOLS)
+            tools = showrunner_guard_writes.matched_tools(registration.matcher, CODEX_TOOLS)
             if not tools:
                 continue
             covered.update(tools)
@@ -1750,7 +1753,8 @@ def _codex_registrations(
                                 + f"for {', '.join(sorted(tools))}")
                 continue
             registrations.append((event, registration.matcher, registration.command, timeout))
-            entries.extend({"codex_home": str(home), "event": event, "tool": tool, "command": registration.command}
+            entries.extend({"codex_home": str(home), "event": event, "tool": tool,
+                            "matcher": registration.matcher, "command": registration.command}
                            for tool in sorted(tools))
         if missing := CODEX_TOOLS - covered:
             problems.append(f"{path}: missing Codex {event} guard for {', '.join(sorted(missing))}")

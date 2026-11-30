@@ -153,7 +153,25 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual(approval["status"], {"kind": "open"})
         self.assertEqual(approval["executor_staff_id"], executor.id)
         self.assertEqual(approval["destinations"], {"live_doc": str(live_doc), "log": str(self.log)})
+        approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
+        original_approval = approval_path.read_bytes()
         _ = self.env.pop("CODEX_THREAD_ID", None)
+        for caller, changes, diagnostic in (
+            (target, {}, "approval must name this production, executor, and both destinations"),
+            (executor, {"destinations": {"live_doc": str(live_doc), "log": str(self.checkout / "other.log")}},
+             "approval must name this production, executor, and both destinations"),
+            (executor, {"window_start": (now.astimezone(UTC) + timedelta(minutes=1)).isoformat()},
+             "requires an open approval within its window"),
+        ):
+            with self.subTest(caller=caller.name, changes=changes):
+                self.env["CLAUDE_CODE_SESSION_ID"] = caller.current_session
+                _ = approval_path.write_text(json.dumps({**approval, **changes}))
+                refused = self.run_lifecycle("move-files", "--production", target.name)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(diagnostic, refused.stdout + refused.stderr)
+                self.assertFalse(live_doc.exists())
+                self.assertEqual(self.log.read_bytes(), original_log)
+        _ = approval_path.write_bytes(original_approval)
         self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
         peer_bytes = b"Document published by another writer.\n"
         link = os.link
@@ -171,9 +189,11 @@ class LifecycleTests(LifecycleFixture):
         moved = self.run_lifecycle("move-files", "--production", target.name)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertEqual(worktrees.read_record(made_path), replace(made, merge_branch=f"{merge_name}-integration"))
-        approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
         saved = cast(dict[str, object], json.loads(approval_path.read_text()))
         self.assertEqual(cast(dict[str, object], saved["status"])["kind"], "closed")
+        retry = self.run_lifecycle("move-files", "--production", target.name)
+        self.assertNotEqual(retry.returncode, 0, retry.stdout)
+        self.assertIn("requires an open approval within its window", retry.stdout + retry.stderr)
         self.assertEqual((self.doc.read_bytes(), self.log.read_bytes(), self.log.stat().st_ino),
                          (original_doc, original_log, inode))
         _ = staff.set_doc(target.id, staff.LiveDoc(remote.local_machine(), live_doc))

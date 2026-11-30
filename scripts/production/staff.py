@@ -28,6 +28,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from functools import cached_property
 from importlib import import_module
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
 from uuid import UUID, uuid4
@@ -37,6 +38,7 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
+    from scripts.lib import lock_holder
     import argparse
     from scripts.accounts import role_map
     from scripts.lib.models_registry import ProducerProfile
@@ -113,8 +115,7 @@ class BackendUnavailable:
 def _seconds(key: str) -> float:
     from scripts.lib import conf
 
-    source = Path(os.environ["STAFF_CONFIG"]) if os.environ.get("STAFF_CONFIG") else "staff"
-    return conf.read(source).number(key)
+    return conf.read("staff").number(key)
 
 
 def _wait_seconds(key: str) -> float:
@@ -210,10 +211,11 @@ class RetiredUnitRemovalUnconfirmed(StaffUnreadable):
 class StaffRefused(Exception):
     """A requested change would break the staff rules."""
 
-    def __init__(self, *args: object, holder: str = "") -> None:
+    def __init__(self, *args: object, holder: str = "", slot_key: str = "") -> None:
         super().__init__(*args)
         # The process that holds a busy row, as "pid N: command"; empty when unknown.
         self.holder: str = holder
+        self.slot_key: str = slot_key
 
 
 class StaffSlotBusy(StaffRefused):
@@ -828,6 +830,11 @@ def declares_merge_checkout(lines: Sequence[str]) -> bool:
     return any(line.startswith(f"- **{MERGE_CHECKOUT_FIELD}:**") for line in lines)
 
 
+class UnresolvedStaffName(Enum):
+    UNLISTED = "unlisted"
+    AMBIGUOUS = "ambiguous"
+
+
 @dataclass(frozen=True)
 class StaffSnapshot:
     rows: tuple[StaffRow, ...]
@@ -914,6 +921,18 @@ class StaffSnapshot:
         """Resolve a persisted fixed member id or its current conversation."""
         row = self.rows_by_id.get(StaffId(reference)) or self.by_current_session(reference)
         return None if row is not None and row.awaits_legacy_removal else row
+
+    def resolve_member_reference(self, reference: str) -> StaffRow | UnresolvedStaffName:
+        """Resolve a staff ID, current session ID, or unique exact name."""
+        if not reference:
+            return UnresolvedStaffName.UNLISTED
+        member = self.by_id(StaffId(reference)) or self.by_current_session(reference)
+        if member is not None:
+            return member
+        matches = [row for row in chain(self.rows, self.retired_producers) if row.name == reference]
+        if len(matches) == 1:
+            return matches[0]
+        return UnresolvedStaffName.AMBIGUOUS if matches else UnresolvedStaffName.UNLISTED
 
     def by_path(self, names: str) -> StaffRow | None:
         return _row_by_path(self.find(), names)
@@ -1212,7 +1231,9 @@ def row_operation(reference: str) -> Generator[None]:
 
 
 def _holder_fields() -> dict[str, object]:
-    return {"pid": os.getpid(), "command": shlex.join(sys.argv)}
+    from scripts.lib import lock_holder
+
+    return lock_holder.own_fields()
 
 
 def _write_slot_holder(lock: IO[bytes]) -> None:
@@ -1227,20 +1248,24 @@ def _clear_slot_holder(lock: IO[bytes]) -> None:
         os.ftruncate(lock.fileno(), 0)
 
 
-def _slot_holder(lock: IO[bytes]) -> tuple[int, str] | None:
-    try:
-        _ = lock.seek(0)
-        line = lock.read(4096).partition(b"\n")[0]
-        holder = cast(object, json.loads(line))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(holder, dict):
-        return None
-    record = cast(dict[str, object], holder)
-    pid, command = record.get("pid"), record.get("command")
-    if type(pid) is not int or pid <= 0 or not isinstance(command, str) or not command:
-        return None
-    return pid, command
+def _slot_holder(lock: IO[bytes]) -> lock_holder.HolderRecord | None:
+    from scripts.lib import lock_holder
+
+    return lock_holder.read_record(lock)
+
+
+def prove_slot_holder(key: str) -> lock_holder.ProvedLockHolder | None:
+    """Prove a holder of the current row lock."""
+    from scripts.lib import lock_holder
+
+    path, _ = _row_lock(key)
+    with path.open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = _slot_holder(lock)
+            return lock_holder.prove(path, [holder] if holder is not None else [])
+    return None
 
 
 _UPKEEP_LOCK_WAIT: ContextVar[float | None] = ContextVar("_UPKEEP_LOCK_WAIT", default=None)
@@ -1255,15 +1280,16 @@ def upkeep_lock_wait(seconds: float) -> Generator[None]:
         _UPKEEP_LOCK_WAIT.reset(token)
 
 
-def _upkeep_pid(holder: tuple[int, str]) -> int | None:
+def _upkeep_pid(holder: lock_holder.HolderRecord) -> int | None:
     with suppress(ValueError):
-        arguments = shlex.split(holder[1])
+        arguments = shlex.split(holder.command)
         if "--work" in arguments and any(Path(arg).name == "herdr_upkeep.py" for arg in arguments):
-            return holder[0]
+            return holder.pid
     return None
 
 
-def _acquire_slot(lock: IO[bytes], name: str, *, wait_deadline: float | Literal["no_wait"] = "no_wait") -> None:
+def _acquire_slot(lock: IO[bytes], name: str, *, wait_deadline: float | Literal["no_wait"] = "no_wait",
+                  slot_key: str = "") -> None:
     seconds = _UPKEEP_LOCK_WAIT.get()
     deadline = time.monotonic() + seconds if seconds is not None else 0.0
     upkeep_pid: int | None = None
@@ -1291,9 +1317,9 @@ def _acquire_slot(lock: IO[bytes], name: str, *, wait_deadline: float | Literal[
                         raise UpkeepRowBusy(f"Herdr upkeep still holds {name} (pid {upkeep_pid})") from error
                     time.sleep(min(0.05, remaining))
                     continue
-            named = f"pid {holder[0]}: {holder[1]}" if holder else ""
+            named = holder.description if holder else ""
             raise StaffSlotBusy(f"{name}: another operation holds this row" + (f" ({named})" if named else ""),
-                               holder=named) from error
+                                holder=named, slot_key=slot_key) from error
 
 
 def wait_for_upkeep_row(row: StaffRow, deadline: float) -> None:
@@ -1341,7 +1367,7 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b", buffering=0) as lock:
-        _acquire_slot(lock, name, wait_deadline=wait_deadline)
+        _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
         previous = os.environ.get(variable)
         _write_slot_holder(lock)
         try:
@@ -1471,8 +1497,6 @@ def row_activity(key: str) -> RowAvailable | RowBusy | RowMoving:
 @contextmanager
 def mark_row_move(key: str, target: str) -> Generator[None]:
     """Publish the move while the caller holds the row lock."""
-    from scripts.lib import process_start
-
     path, variable = _row_lock(key)
     if not _joined_operation(path, variable):
         raise StaffRefused("the move does not hold the row")
@@ -1484,8 +1508,7 @@ def mark_row_move(key: str, target: str) -> Generator[None]:
             stream.flush()
 
         holder = _holder_fields()
-        owner = process_start.process_start(os.getpid())
-        write(holder | {"start": owner.start, "target": target} if isinstance(owner, process_start.Started) else holder)
+        write(holder | {"target": target} if holder.get("start") else holder)
         try:
             yield
         finally:

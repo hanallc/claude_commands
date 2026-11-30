@@ -17,6 +17,79 @@ from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, 
 
 
 class CodexHardStopTests(unittest.TestCase):
+    def test_claude_stop_uses_the_config_folder_and_verified_executable(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude"
+        home.mkdir()
+        other = root / ".claude2"
+        other.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        default = b"HOME=" + os.fsencode(root)
+        native = str(root / ".local/share/claude/versions/2.1.99")
+        for pid, command, environment, executable in (
+            (41, b"/opt/claude", account, native),
+            (42, b"/opt/claude", default, ""),
+            (43, b"/bin/node\0/opt/@anthropic-ai/claude-code/cli.js", account, ""),
+            (44, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(other), ""),
+            (45, b"/opt/claude", account, "/bin/bash"),
+            (46, b"/opt/codex", account, ""),
+            (47, b"/opt/claude", account + b"\0" + account, ""),
+            (48, b"/opt/claude", b"CLAUDE_CONFIG_DIR=.claude", ""),
+            (49, b"/opt/claude", b"OTHER_" + account, ""),
+            (50, b"/opt/claude", account + b"\0CLAUDE_CODE_OAUTH_TOKEN=", ""),
+            (51, b"/opt/claude", account + b"\0ANTHROPIC_API_KEY=", ""),
+            (52, b"/opt/claude", account + b"\0OTHER_ANTHROPIC_API_KEY=", ""),
+            (53, b"/opt/claude", account + b"\0ANTHROPIC_AUTH_TOKEN=", ""),
+        ):
+            _ = write_process(root, pid, 1, command, environment, executable=executable)
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertCountEqual(attempted, [ProcessLifetime(pid, str(pid)) for pid in (41, 42, 43, 52)])
+        self.assertCountEqual(report.killed, [41, 42, 43, 52])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48, 50, 51, 53])
+
+    def test_claude_stop_treats_provider_overrides_as_unverified(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude"
+        home.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        for pid, override in (
+            (41, b"CLAUDE_CODE_USE_BEDROCK=1"),
+            (42, b"CLAUDE_CODE_USE_VERTEX=0"),
+            (43, b"ANTHROPIC_BASE_URL="),
+        ):
+            _ = write_process(root, pid, 1, b"/opt/claude", account + b"\0" + override)
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertEqual(attempted, [])
+        self.assertEqual(report.killed, ())
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 42, 43])
+
+    def test_live_claude_stop_rechecks_authentication_override_after_pinning(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        _ = self.enterContext(mock.patch.object(conf, "read", return_value=conf.read(shutdown)))
+        home = root / ".claude"
+        home.mkdir()
+        pid = 12001
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        environment = write_process(root, pid, 1, b"/opt/claude", account)
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            self.assertEqual(process, ProcessLifetime(pid, str(pid)))
+            _ = environment.write_bytes(account + b"\0ANTHROPIC_AUTH_TOKEN=\0")
+            yield 1
+
+        with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send):
+            report = codex_hard_stop.stop_live(home, agent="claude")
+
+        send.assert_not_called()
+        self.assertEqual(report.killed, ())
+        self.assertEqual([failure.pid for failure in report.unverified], [pid])
+
     def test_stops_only_readable_processes_with_the_matching_home_except_claude(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex2"
@@ -59,13 +132,14 @@ class CodexHardStopTests(unittest.TestCase):
             (31, 1, b"/opt/codex", b"HOME=" + os.fsencode(root / "legacy")),
             (32, 1, b"/opt/codex", b"HOME=" + os.fsencode(remote)),
             (33, 1, b"/opt/codex", other + b"\0HOME=" + os.fsencode(root / "legacy")),
+            (34, 25, b"/usr/bin/git", account),
         ):
             environ = write_process(root, pid, parent, command, environment,
                                      executable="/bin/bash" if pid == 27 else "")
             if pid == 19:
                 environ.unlink()
                 environ.mkdir()
-            if pid in (28, 30):
+            if pid in (28, 30, 34):
                 process_root = environ.with_name("root")
                 process_root.unlink()
                 if pid == 28:
