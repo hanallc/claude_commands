@@ -2008,7 +2008,7 @@ function stageText(row) {
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
-// bob, 11-30 (List 913): a Mac, guest or AWS row with no memory sample shows its Stage word, or nothing.
+// bob, 11-30 (List 913): a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
 function unsampledState(row) {
   const stage = stageText(row);
   return stage === "—" ? "" : stage;
@@ -2103,7 +2103,7 @@ function stepTooltip(key, data) {
     ? detailRows('Because', row.because, row.because_parts) : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
-    : stepTitle(row, unavailable && !placedRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
+    : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
@@ -4221,8 +4221,7 @@ function placeMemoryBars(d) {
     if (run.kind !== "cloud") {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
-      else if (!recorded(run.used)) row.querySelector(".amounts").textContent =
-        macRow(run) || placedRow(run) ? unsampledState(run) : `Use unavailable: ${run.used.reason}`;
+      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
     }
   }
   const roomTrack = document.querySelector(".wrow.room .track");

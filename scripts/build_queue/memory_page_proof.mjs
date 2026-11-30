@@ -999,15 +999,19 @@ try {
           })()`) : null;
           const shot = clip && await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
           const unavailable = await evaluate(`(() => {
+            latest.walk[0].used = {kind:'RunUseUnavailable', reason:'memory.stat is missing'};
             latest.walk[1].used = {kind:'RunUseUnavailable'};
             delete latest.walk[1].read_at;
             latest.walk[2].used = {kind:'MacMemoryUnavailable'};
             fitLabels();
             return ${memoryCells};
           })()`);
-          // List 913: a row with no memory sample shows its Stage word, never "Used unavailable".
-          assert.deepEqual(unavailable.slice(1).map(({text,memory}) => [text,memory]),
-            [['testing',null],['building',null]]);
+          // List 913: a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
+          // The local natest row has no Stage, so its memory column is empty.
+          assert.deepEqual(unavailable.map(({text,memory}) => [text,memory]),
+            [['',null],['testing',null],['building',null]]);
+          assert.ok(!(await evaluate("document.querySelector('#walk').innerText")).includes('unavailable'),
+            'A Builds row says unavailable.');
           const unavailableGuest = await evaluate(`(() => {
             const key = proofTip('row',1);
             const trigger = document.querySelector('tr[data-tip="' + key + '"] .machine-icon');

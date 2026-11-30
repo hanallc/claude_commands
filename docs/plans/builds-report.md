@@ -2066,9 +2066,11 @@ From bob (11-30, List 913): a Mac, guest or AWS row with no memory sample showed
 
 As built:
 
-- `unsampledState(row)` in `memory_live.html` gives the memory column text. It is the row's Stage word, such as `testing` or `building`, or nothing when the Stage is `—`.
-- A local row with no sample keeps `Use unavailable: <reason>`. Only Mac, guest and AWS rows change.
-- Tests: `memory_page_proof.mjs` checks the Mac `testing` and `building` rows, the guest `testing` row, the AWS `testing` row, and an AWS row with no progress, which shows nothing.
+- bob's ruling (11-30): a row with no memory sample shows its true run state in the page's current words; with no known state, the memory column is empty. No row says unavailable.
+- `unsampledState(row)` in `memory_live.html` gives the memory column text for every row with no sample. It is the row's Stage word, such as `testing` or `building`, or nothing when the Stage is `—`.
+- The row tooltip title shows the run state and duration, such as `running 10s`, in place of `unavailable`.
+- The Mac reading row with no reading yet shows `Mac not read yet`, in place of `Mac reading is old · age unavailable`.
+- Tests: `memory_page_proof.mjs` checks the local row with no Stage (empty), the Mac `testing` and `building` rows, the guest `testing` row, the AWS `testing` row, an AWS row with no progress (empty), and no `unavailable` text in the Running table. `test_memory_hover.py` checks the tooltip titles and the Mac reading row.
 
 ### L919 — The Moved column is removed · status: in progress
 

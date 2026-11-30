@@ -1090,7 +1090,9 @@ class MemoryHoverTests(unittest.TestCase):
         html = self.page_expression("buildsTooltipHtml('row:hana', data)",
                                     {"read_at": 400, "walk": [unavailable]}, walk=True)
         tip = ElementTree.fromstring(str(html))
-        self.assertEqual(tip.findtext("./dd[@class='title']"), "unavailable")
+        # bob, 11-30 (List 913): a row with no memory sample shows its state, never unavailable.
+        self.assertEqual(tip.findtext("./dd[@class='title']"), "running 10s")
+        self.assertNotIn("unavailable", "".join(tip.itertext()))
         self.assertEqual([section.findtext("div/h2") for section in tip.findall("./dd/section")],
                          ["Compile", "Test"])
         self.assertEqual(len(tip.findall("./dd/section/svg")), 2)
@@ -1199,15 +1201,17 @@ class MemoryHoverTests(unittest.TestCase):
                     lines.append("Order  slowest first")
                 self.assertEqual(hover[1], "\n".join(lines))
         for row, expected in (({"between_steps": True, "used": 1, "reserved": 2}, "between steps"),
-                              ({"used": {"kind": "RunUseUnavailable", "reason": "private memory.stat is missing"}, "reserved": 2}, "unavailable"),
+                              ({"used": {"kind": "RunUseUnavailable", "reason": "private memory.stat is missing"}, "reserved": 2}, "running"),
                               ({"used": 1, "reserved": 0, "started_at": 100}, "running 5m")):
             with self.subTest(row=row):
                 hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [{
                     "name": "gate", "unit": "fixture", "queued": True, "keep_text": "", "counted": 1,
                     "need": 4.0, "need_part": False, **row}]}))
                 self.assertIn(expected, hover[0])
-                if expected == "unavailable":
+                if "used" in row and isinstance(row["used"], dict):
+                    # List 913: no unavailable words, in the title or in the lines.
                     self.assertEqual(hover[1], "")
+                    self.assertNotIn("unavailable", hover[0])
                 else:
                     self.assertIn("Uses  1.0 GiB", hover[1])
                     self.assertEqual("+ Build reserved" in hover[1], bool(row["reserved"]))
@@ -1896,7 +1900,7 @@ document.querySelector('#result').textContent = JSON.stringify([
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
             "kind": "mac-unavailable", "name": "Mac builds", "unit": "—", "machine": "mac",
             "started_at": 0, "read_at": 0, "used": {"kind": "MacMemoryUnavailable"},
-            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac reading is old · age unavailable"}]}
+            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac not read yet"}]}
         result = cast(list[str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
         root = ElementTree.fromstring(f"<root>{result[0]}</root>")
@@ -1905,7 +1909,9 @@ document.querySelector('#result').textContent = JSON.stringify([
         for column in ("place", "duration", "pid", "vcpus"):
             self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
         self.assertEqual(step_text(row, "th[@class='step']"), "")
-        self.assertEqual(result[1].count("unavailable"), 1)
+        # List 913: the Mac row and its tooltip show the reading state, never unavailable.
+        self.assertNotIn("unavailable", result[0] + result[1])
+        self.assertEqual(result[1].count("Mac not read yet"), 1)
 
     def test_queue_notes_appear_once_in_their_row_tooltips(self) -> None:
         room = {"unavailable": "", "rows": [{"label": "Queue cap", "gib": 11.3},
@@ -3250,14 +3256,20 @@ renderWalk = reading => { painted = reading; };
                 if because:
                     self.assertEqual(html.count(because), 1)
 
-    def test_missing_run_use_has_a_page_hover_reason(self) -> None:
-        hover = self.page_expression("tipText('row:fixture-run-0', data)", {"read_at":200_000, "walk":[{
-            "name":"fixture", "unit":"", "showrunner":"", "used":{
-                "kind":"RunUseUnavailable", "reason":"private memory.stat is missing"},
+    def test_missing_run_use_shows_the_run_state_and_never_unavailable(self) -> None:
+        # bob, 11-30 (List 913): a local row with no sample shows its state, or nothing when no state is known.
+        row = {"name":"fixture", "unit":"", "showrunner":"", "used":{
+            "kind":"RunUseUnavailable", "reason":"private memory.stat is missing"},
             "reserved":4, "counted":4, "queued":True, "keep_text":"full reservation", "progress":{
-                "kind":"NoProgress", "reason":"no counter"}}]})
-        self.assertEqual(hover, ["fixture  unavailable", ""])
+                "kind":"NoProgress", "reason":"no counter"}}
+        hover = self.page_expression("tipText('row:fixture-run-0', data)", {"read_at":200_000, "walk":[row]})
+        self.assertEqual(hover, ["fixture  running", ""])
         self.assertNotIn("NaN", str(hover))
+        testing = {**row, "progress": {"kind": "RowProgress", "phase": "testing", "done": 2, "total": 4,
+                                       "unit": "tests", "percent": 50}}
+        self.assertEqual(self.page_expression("data.walk.map(unsampledState)", {"walk": [row, testing]}), ["", "testing"])
+        page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        self.assertNotIn("Use unavailable", page)
 
     def test_the_queue_cap_tooltip_names_what_is_outside_the_cap(self) -> None:
         hover = self.page_expression("tipText('cap', data)", {"cap": 31})

@@ -350,6 +350,7 @@ The page displays the memory reading from the feed.
 The Builds page shows the guest's measured memory in the same bar as a Mac run.
 The guest tooltip shows Uses, Reading age, and In queue cap.
 When the guest has no fresh sample, the memory column shows the row's Stage word, such as `testing`, or nothing when the stage is unknown (List 913).
+Every row with no memory sample follows the same rule, and its tooltip title shows the run state. No Builds page row says unavailable.
 The guest uses the same progress bar as other runs when it has a counter.
 The gate caller saves the CPU count from the guest request with the placement attempt.
 The vCPU column shows the count after the service confirms the attempt.
