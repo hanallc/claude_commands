@@ -225,13 +225,14 @@ It keeps requests for workers with busy locks.
 The quota pass retains one exit record for each leader whose session it cannot read.
 A later pass retries owner lookup even after credits return.
 Each worker request tracks exits for its captured session.
-Cleanup requires a saved SIGKILL result for the leader and confirmed exits for the recorded processes.
-The quota pass marks the worker killed after the leader receives SIGKILL and the recorded processes exit.
+New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
+Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
 It checks pane evidence for the recorded worker.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-Cleanup queues the kill notice for the saved director and session before it checks the current worker.
+After the worker check, cleanup queues one kill notice for the saved director.
+The notice includes canceled passes and the result and log paths for continuing detached runs.
 The message service accepts each notice once. A sent or queued notice ends its report retry.
 The quota pass retries failed reports separately from cleanup.
 Only a zero cleanup result records completion.

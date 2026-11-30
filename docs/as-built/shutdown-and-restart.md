@@ -730,13 +730,14 @@ It keeps requests for workers with busy locks.
 It retains one record for each leader whose session it cannot read.
 A later pass retries owner lookup even after credits return.
 Each worker request tracks exits for its captured session.
-Cleanup requires a saved SIGKILL result for the leader and confirmed exits for the recorded processes.
+New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
+Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
 It uses pane evidence for that worker.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The cleanup saves its report before it sends the report.
-Cleanup queues the kill notice for the saved director and session before it checks the current worker.
+After the worker check, cleanup queues one kill notice for the saved director.
+The notice includes canceled passes and the result and log paths for continuing detached runs.
 The message service accepts each notice once. A sent or queued notice ends its report retry.
 The quota pass retries failed reports separately from cleanup.
 The cleanup records completion after it finishes the worker records.

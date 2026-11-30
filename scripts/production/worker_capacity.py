@@ -418,11 +418,17 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, 
                     outcome = WorkerNotStopped(row.name, " ".join(str(error).split()))
                 if not isinstance(outcome, StopSkipped):
                     faults.extend(_fault_lines(parent, [outcome]))
+        if director and target.get("killed"):
+            stopped = outcome if isinstance(outcome, WorkerStopped) else WorkerStopped(name, "stopped", 0)
+            text = report_text([stopped]) + f"\nKilled Codex session: {target['session']}."
+            if isinstance(stopped.canceled_passes, int) and stopped.canceled_passes and (pass_id := target.get("open_pass")):
+                text += f"\nCanceled pass ID {pass_id}."
+            notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
+        elif director and isinstance(outcome, WorkerStopped) and (text := report_text([outcome])):
+            notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
         if isinstance(outcome, WorkerWithUnknownPane) and director:
             text = f"Codex worker {name} has unknown process evidence in pane {outcome.pane}. Cleanup will retry."
             notices.append(CleanupNotice(director, text, f"{request}:{identity}:unknown-pane"))
-        if director and not target.get("killed") and isinstance(outcome, WorkerStopped) and (text := report_text([outcome])):
-            notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
     if faults:
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
@@ -460,7 +466,13 @@ def _queue_account_notices(path: Path, notices: tuple[CleanupNotice, ...]) -> No
     if not notices:
         return
     with file_lock.exclusive(path.with_suffix(".lock")):
-        pending = {notice.key: notice for notice in _report_at(path).notices}
+        try:
+            pending = {notice.key: notice for notice in _report_at(path).notices}
+        except ValueError:
+            invalid = path.with_suffix(f".invalid-{time.time_ns()}")
+            _ = path.rename(invalid)
+            print(f"worker-capacity: saved the malformed report in {invalid}", file=sys.stderr, flush=True)
+            pending = {}
         for notice in notices:
             _ = pending.setdefault(notice.key, notice)
         AccountCleanupReport(tuple(pending.values())).save(path)
@@ -501,17 +513,12 @@ def _run_account_cleanup(home: Path, token: str) -> int:
 
         def cleanup(workers: list[codex_hard_stop.WorkerCleanupTarget]) -> int:
             request = f"worker-capacity:{digest}"
-            killed: list[CleanupNotice] = []
-            for target in workers:
-                if target.get("killed") and (director := target.get("director")):
-                    identity = target["worker"]
-                    worker = WorkerStopped(target.get("worker_name", identity), "stopped", 0)
-                    text = report_text([worker]) + f"\nKilled Codex session: {target['session']}."
-                    killed.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
-            _queue_account_notices(path, tuple(killed))
             scope = ExhaustedAccountCleanup(home, {target["worker"]: target for target in workers})
             result, report = _account_report(scope, request)
-            _queue_account_notices(path, report.notices)
+            try:
+                _queue_account_notices(path, report.notices)
+            except OSError as error:
+                print(f"worker-capacity: cannot save the report: {error}", file=sys.stderr, flush=True)
             return result
 
         result = quota_alert.run_weekly_zero_cleanup(home, token, cleanup)

@@ -280,16 +280,9 @@ class WorkerCapacityTests(StaffTestCase):
                 scan = herdr.RowPaneScan({self.parent.id: [owner_pane]},
                                          [herdr.UnknownPane("unknown", tab, "pane evidence is incomplete; absence is unproved")])
                 launch = {"unknown": {"staff_id": same_home.id}} if change == "unrelated unknown pane" else {}
-                selected_observation = mock.Mock(return_value=selected)
                 if change == "new process in killed session":
-                    def observe_restarted(*_arguments: object) -> worker_panes.OpenWorker:
-                        digest = hashlib.sha256(token.encode()).hexdigest()
-                        path = self.root / "quota-stop-reports" / f"{digest}.json"
-                        notice, = worker_capacity.AccountCleanupReport.read(path).notices
-                        self.assertEqual((notice.recipient, notice.text), (stop_notice[0], stop_notice[2]))
-                        return self.open_worker()
-
-                    selected_observation.side_effect = observe_restarted
+                    selected = self.open_worker()
+                selected_observation = mock.Mock(return_value=selected)
                 with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
                                                   codex_hard_stop.CLEANUP_REQUEST_ENV: token, "CODEX_HOME": str(home)}),
                       mock.patch.object(quota_alert, "STATE", self.root / "quota.json"),
@@ -499,6 +492,8 @@ class WorkerCapacityTests(StaffTestCase):
             ("failed", ((3, "FAILED: no such session"), (0, "SENT: delivered"))),
             ("sent", ((0, "SENT: delivered"),)),
             ("queued", ((1, "QUEUED: durable acceptance. recipient offline"),)),
+            ("malformed", ((0, "SENT: delivered"),)),
+            ("live detached run", ((3, "FAILED: no such session"), (0, "SENT: delivered"))),
         ):
             with self.subTest(check=check):
                 if check == "no-worker mode":
@@ -509,10 +504,25 @@ class WorkerCapacityTests(StaffTestCase):
                 home = self.root / "codex"
                 token = "cleanup-" + check
                 digest = hashlib.sha256(token.encode()).hexdigest()
+                report_path = self.root / "quota-stop-reports" / f"{digest}.json"
                 self.active.return_value = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
                 target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
                     run=str(self.run_dir), open_pass="stopped-pass", director=self.parent.id, worker_name=self.codex.name)
+                killed = check in ("malformed", "live detached run")
+                if killed:
+                    target["killed"] = True
+                self.live_runs.return_value = ([{"run_id": "run-7", "log": "/logs/run-7.log"}]
+                                               if check == "live detached run" else [])
                 pending = iter(responses)
+
+                if check == "malformed":
+                    report_path.parent.mkdir(exist_ok=True)
+                    _ = report_path.write_text("{broken report")
+
+                def observe(*_args: object) -> worker_panes.ClosedWorker:
+                    if check == "malformed":
+                        self.assertEqual(report_path.read_text(), "{broken report")
+                    return closed
 
                 def send_command(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
                     code, output = next(pending)
@@ -528,7 +538,7 @@ class WorkerCapacityTests(StaffTestCase):
                 with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
                                                   codex_hard_stop.CLEANUP_REQUEST_ENV: token}),
                       mock.patch.object(quota_alert, "STATE", self.root / "quota.json"),
-                      mock.patch.object(worker_capacity, "_observe_account_worker", return_value=closed) as observed,
+                      mock.patch.object(worker_capacity, "_observe_account_worker", side_effect=observe) as observed,
                       mock.patch.object(worker_capacity, "run_message_command", side_effect=send_command) as send):
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
@@ -541,12 +551,23 @@ class WorkerCapacityTests(StaffTestCase):
                     with mock.patch.object(quota_alert, "_start_detached", side_effect=start_report) as start:
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(start.call_count, int(check == "failed"))
+                    self.assertEqual(start.call_count, int(len(responses) == 2))
+                    if check == "malformed":
+                        saved, = report_path.parent.glob(f"{digest}.invalid-*")
+                        self.assertEqual(saved.read_text(), "{broken report")
                     argv = cast(list[str], send.call_args.args[0])
                     self.assertEqual(argv[argv.index("--to") + 1], str(self.parent.id))
                     self.assertEqual(argv[argv.index("--from") + 1], worker_capacity.SENDER)
-                    self.assertEqual(argv[argv.index("--text") + 1], "\n".join([
-                        HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))
+                    lines = [HEADING]
+                    if killed:
+                        lines.append("Stopped: implementer.")
+                    lines.append("Passes ended as canceled: implementer. Continue that work yourself from the worktree.")
+                    if check == "live detached run":
+                        result = self.run_dir / detached_runs.DETACHED_RUNS_DIR / "run-7.json"
+                        lines.append(f"Detached run of implementer continues: run-7: result {result}; log /logs/run-7.log.")
+                    if killed:
+                        lines.extend([f"Killed Codex session: {self.codex.current_session}.", "Canceled pass ID stopped-pass."])
+                    self.assertEqual(argv[argv.index("--text") + 1], "\n".join(lines))
                     self.assertEqual(send.call_args_list, [send.call_args_list[0]] * len(responses))
                     self.assertIn("--once-per-key", argv)
                     observed.assert_called_once()
