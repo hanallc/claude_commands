@@ -114,6 +114,13 @@ The page owner button names the default recipient and opens one shared dialog.
 Settings uses the shared owner corner and New item dialog.
 `page.settings.owner` names morty in the shipped config.
 The New item dialog captures Settings as `/console/settings.html`.
+Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
+The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
+Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
+A choice changes the shell and every open console page at once, without a reload.
+`console_theme.palette` gives each color token its light, dark and High contrast values.
+High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
 The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
