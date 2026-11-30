@@ -3101,9 +3101,12 @@ function refreshImages() {
         if expire:
             self.assertEqual(self.http("POST", path + "/send")[0], 200)
             self.assertEqual(self.http("GET", path)[0], 200)
-            with patch.object(send_hold, "RESULT_KEEP_SECONDS", 0.0):
+            # The replay handler keeps the hold active for a short time after its reply, and expire skips an active hold.
+            deadline = time.monotonic() + 5
+            with patch.object(send_hold, "RESULT_KEEP_SECONDS", -1.0):
                 assert self.holds is not None
-                self.holds.expire()
+                while self.http("GET", path)[0] != 404 and time.monotonic() < deadline:
+                    self.holds.expire()
             self.assertEqual(self.http("GET", path)[0], 404)
         browser.loaded.clear()
         _ = browser.command("Page.reload", {}, browser.session)
