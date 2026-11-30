@@ -632,13 +632,53 @@ sweep_after_step() {
         # A gate forces its checks, not this background sweep: sweep=off stops it.
         # An assignment, not unset: unset can uncover an exported value below a call prefix.
         LINT_CONFIG_FORCE=0
+        if [[ "${RUN_LOG_STDERR:-}" == 76 ]]; then exec 76>&-; fi
+        local pin=""
+        if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "$BUILD_HELPER_ROOT" == "$VERIFY_SCRIPT_PIN/scripts" ]]; then
+            pin="$VERIFY_SCRIPT_PIN"
+            exec 75<"$pin/.sweep-lock" || exit 2
+            flock -s 75 || exit 2
+        fi
         TOKEN_HELD=0
         run() { run_once "$@"; }
-        if command -v systemd-cat >/dev/null 2>&1; then
-            invoke_sweep </dev/null 2>&1 | { systemd-cat -t lint-sweep || cat; } >/dev/null 2>&1 &
-        else
-            invoke_sweep </dev/null >/dev/null 2>&1 &
-        fi
+        (
+            local sweep_pid="" previous_job=${!:-}
+            if [[ -n "$pin" ]]; then
+                # Put the sweep and the journal reader in one process group.
+                set -m
+                stop_pin_sweep() {
+                    local child="${sweep_pid:-${!:-}}"
+                    trap '' INT TERM HUP
+                    if [[ -n "$child" && "$child" != "$previous_job" ]]; then
+                        "$BASH" "$pin/scripts/lib/py" "$pin/scripts/lib/process_group.py" "$child" "$1" 2>/dev/null || true
+                        wait "$child" || true
+                    fi
+                    exit "$2"
+                }
+                trap '
+                    trap "" INT TERM HUP
+                    exec 75<&-
+                    # Verify leaves this marker when the sweep holds the copy.
+                    if [[ -f "$pin/.removing" ]]; then
+                        flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin" || true
+                    fi
+                ' EXIT
+                trap 'stop_pin_sweep INT 130' INT
+                trap 'stop_pin_sweep TERM 143' TERM
+                trap 'stop_pin_sweep HUP 129' HUP
+            fi
+            (
+                set +m
+                if [[ -n "$pin" ]]; then trap - HUP; fi
+                if command -v systemd-cat >/dev/null 2>&1; then
+                    invoke_sweep 2>&1 | { systemd-cat -t lint-sweep || cat; }
+                else
+                    invoke_sweep
+                fi
+            ) &
+            sweep_pid=$!
+            wait "$sweep_pid" || true
+        ) </dev/null >/dev/null 2>&1 &
     )
 }
 

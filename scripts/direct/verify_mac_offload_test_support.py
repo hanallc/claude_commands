@@ -88,7 +88,7 @@ def stub_build_tool_path(directory: Path) -> str:
         "bash", "sh", "python3", "git", "awk", "sed", "grep", "tee", "date",
         "sleep", "mktemp", "dirname", "basename", "cat", "head", "uname", "tr",
         "cut", "find", "xargs", "ps", "kill", "readlink", "stat", "mkdir", "rm",
-        "mv", "cp", "sort", "wc", "touch", "env", "chmod", "id", "hostname",
+        "mv", "cp", "tar", "sort", "wc", "touch", "env", "chmod", "id", "hostname",
         "flock", "timeout", "seq", "tail", "realpath", "perl", "nproc", "getconf",
         "lscpu", "du", "df", "journalctl", "which", "setsid", "ln", "printf",
         "cmp", "rmdir", "true", "false", "install", "readelf", "file", "sha256sum", "shasum",
@@ -1389,7 +1389,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         if not library.is_symlink():
             library.symlink_to(VERIFY.parent.parent / "lib", target_is_directory=True)
         functions = shell_functions(VERIFY,
-            "collect_child", "remove_tool_folder", "verify_helper",
+            "collect_child", "remove_tool_folder", "verify_helper", "exec_verify_live_python",
             "try_mac_test", "find_mac_runner_pid", "forward_mac_runner_signal", "target_for_settings", "target_platform",
             "release_token", "stop_token_renewer",
             "step_state", "publish_step_state", "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change",
@@ -1397,7 +1397,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "record_mac_pass", "cache_record", "user_clock", "finish_mac_pass", "note_event",
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
-            "placement_once", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
+            "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
             "route_compiling_step", "sync_token_state",
             "pinned_target_refuse", "record_token_wait", "renew_token", "start_token_renewer",
             "try_reserved_target", "mac_only_refuse",
@@ -1409,6 +1409,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         script = direct / "verify.sh"
         setup = r'''
 set -euo pipefail
+VERIFY_START_DIR=$TEST_REAL_DIRECT
 PY=$TEST_REAL_DIRECT/../lib/py
 VERIFY_START_DIR=$TEST_REAL_DIRECT
 CMD=test PKG=sample ARGS=(sample) NEXTEST_ARGS=(-p sample --no-tests=warn)
