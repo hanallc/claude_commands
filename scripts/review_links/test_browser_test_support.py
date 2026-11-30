@@ -40,9 +40,9 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
 
 
 def dev_shm_files(group: int) -> set[str]:
-    """Name the files directly in /dev/shm that the processes of one group map or hold open.
+    """Name the files directly in DEV_SHM that the processes of one group map or hold open.
 
-    A gate TMPDIR can be under /dev/shm. Files in that TMPDIR are not shared memory files.
+    A gate TMPDIR can be under DEV_SHM. Files in that TMPDIR are not shared memory files.
     """
     paths: set[str] = set()
     for entry in Path("/proc").iterdir():
