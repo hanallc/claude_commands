@@ -7894,7 +7894,7 @@ addEventListener('DOMContentLoaded', async () => {
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_tell_keeps_the_card_visible_during_undo(self) -> None:
+    def test_browser_version_notice_tell_hides_the_item_during_undo(self) -> None:
         with capture_sender("send_to_staff") as send:
             _ = self.check_version_notice_browser(version_probe(br"""
   const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
@@ -7928,24 +7928,18 @@ addEventListener('DOMContentLoaded', async () => {
   const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
-  const list=item().closest('[data-list]');
   tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
-  const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
-  check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
-  await until(()=>!list.isConnected && dialog()?.textContent.includes('Tell from the notice.'),
-   'The notice did not refresh after Tell.');
-  check(!empty() && item().getClientRects().length,'The notice must show its saved item.');
-  dialog().querySelector('[data-close]').click();
-  await until(()=>!card(),'Close did not dismiss the saved item.');
-  check(studio().contentDocument===page && visibleRows().length===51,'Close keeps the filtered Studio.');
+  check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
+  await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
+  check(studio().contentDocument===page && visibleRows().length===51,'The saved Tell keeps the filtered Studio.');
 """), undo_seconds=2, extra_items=49)
         tells = [cast(str, call.args[2]) for call in send.call_args_list]
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
         self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_closes_one_second_after_tell(self) -> None:
+    def test_browser_version_notice_tell_closes_the_item_and_clears_its_row(self) -> None:
         self.check_browser_close_during_tell(from_notice=True, seconds=1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
@@ -7957,12 +7951,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.check_browser_close_during_tell(from_notice=False, seconds=1, escape=True, undo=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_preserves_tell_undo(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True, undo=True)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_saves_tell_once(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True)
+    def test_browser_version_notice_undo_brings_back_the_item_and_row(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, undo=True)
 
     def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
                                        escape: bool = False, undo: bool = False) -> None:
@@ -7993,25 +7983,26 @@ addEventListener('DOMContentLoaded', async () => {
   await until(undo,'Tell did not show Undo.');
   if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
-  const noticeClosed=()=>!source.isConnected || source.hidden;
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
+  const noticeRow=()=>noticeLink()?.closest('li');
+  const notice=document.querySelector('.version-notice');
   if(fromNotice){
-   const control=page.querySelector('[data-version-list-dialog] [data-close]');
-   check(control.getClientRects().length && !control.disabled,'The close control must be available.');
-   if(escape) pressEscape(control);
-   else control.click();
-   check(noticeClosed(),'The first Close or Escape must hide the notice item during Undo.');
-   check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+   check(source.hidden && noticeRow()?.hidden,'The notice item and its row leave when the Undo toast appears.');
+   check(notice.hidden===!notice.querySelector('li:not([hidden])'),'The notice leaves with its last row.');
   }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
-  await until(()=>!undo() && (fromNotice ? !source.isConnected : !form.hasAttribute('data-sending')),
-   'The held action did not finish.');
-  if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
+  await until(()=>!undo() && (fromNotice ? (undoSend ? !source.hidden : !source.isConnected)
+   : !form.hasAttribute('data-sending')),'The held action did not finish.');
+  if(fromNotice && !undoSend){
+   await until(()=>!noticeLink(),'The saved Tell did not clear its notice row.');
+   check(!frame(),'The saved Tell closes the notice item.');
+  }
+  if(fromNotice && undoSend)
+   check(frame()===source && !notice.hidden && !noticeRow().hidden,'Undo brings back the notice item and its row.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');

@@ -427,7 +427,7 @@ _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
  const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
- const listDrafts=new Map(),hiddenCards=new Map();
+ const listDrafts=new Map(),hiddenCards=new Map(),heldKeys=new Set(),pendingClears=[];
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
  let refreshPending=false;
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
@@ -447,8 +447,14 @@ _VERSION_SCRIPT = r'''(() => {
   card=null;
   requested='';
   selectItem('');
-  itemLink(opener)?.focus({preventScroll:true});
+  const link=itemLink(opener);
+  if(link && !link.closest('li').hidden) link.focus({preventScroll:true});
   opener='';
+ }
+ // A held action hides its row until Undo, a failure or the row clear.
+ function syncRows(){
+  for(const row of rows.children) row.hidden=heldKeys.has(row.querySelector('a').dataset.versionItem);
+  notice.hidden=![...rows.children].some(row=>!row.hidden) && failure.hidden;
  }
  function render(data){
   current=data;
@@ -460,7 +466,7 @@ _VERSION_SCRIPT = r'''(() => {
    visible=signature;
    renderRows(data.changes);
   }
-  notice.hidden=!data.changes.length && failure.hidden;
+  syncRows();
   if(focused && position>=0){
    const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
    (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
@@ -505,14 +511,12 @@ _VERSION_SCRIPT = r'''(() => {
    if(refreshPending) void refresh();
   }
  }
- form.addEventListener('submit',async event=>{
-  event.preventDefault();
-  if(clearing || !current) return;
+ async function clearChange(clear,heldKey=''){
   clearing=true;
   edit++;
   showActionFailure(failure);
   try{
-   const {revision,token}=current,clear=event.submitter.value;
+   const {revision,token}=current;
    const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
    const data=await response.json();
    if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
@@ -521,9 +525,22 @@ _VERSION_SCRIPT = r'''(() => {
    reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
   }finally{
    clearing=false;
-   if(refreshPending && !reading) void refresh();
+   if(heldKey){heldKeys.delete(heldKey);syncRows();}
+   const next=pendingClears.shift();
+   if(next) void clearChange(...next);
+   else if(refreshPending && !reading) void refresh();
   }
+ }
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!clearing && current) void clearChange(event.submitter.value);
  });
+ function clearHeldRow(key){
+  const change=current?.changes.find(change=>change.key===key);
+  if(!change){heldKeys.delete(key);syncRows();return;}
+  if(clearing) pendingClears.push([String(change.number),key]);
+  else void clearChange(String(change.number),key);
+ }
  function openCard(key){
   if(cardBusy() || key===requested) return false;
   const hidden=hiddenCards.get(key);
@@ -539,6 +556,24 @@ _VERSION_SCRIPT = r'''(() => {
    const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
    frame.listDrafts=listDrafts;
    frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-held',event=>{
+    const key=frame.dataset.versionKey;
+    if(event.detail){
+     heldKeys.add(key);
+     if(card===frame) closeCard();
+    }else{
+     heldKeys.delete(key);
+     if(hiddenCards.get(key)===frame && openCard(key)) opener=key;
+    }
+    syncRows();
+   });
+   frame.addEventListener('version-card-saved',()=>{
+    const key=frame.dataset.versionKey;
+    heldKeys.add(key);
+    syncRows();
+    if(card===frame) closeCard();
+    clearHeldRow(key);
+   });
    frame.addEventListener('version-card-idle',()=>{
     if(!frame.hidden) return;
     for(const [key,hidden] of hiddenCards){
@@ -561,6 +596,7 @@ _VERSION_SCRIPT = r'''(() => {
    });
   }
   requested=key;
+  card.dataset.versionKey=key;
   selectItem('');
   const url=itemURL(key);
   url.searchParams.set('version-card','1');

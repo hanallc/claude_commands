@@ -5495,7 +5495,19 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
+   // A notice item leaves with its notice row when a held action shows Undo, as a Studio row leaves.
+   const versionDismiss=Boolean(versionHost) && key===versionItem && !changesPriority &&
+    action!=='unpark' && action!=='unschedule';
+   let versionSaved=false;
+   const markVersionSaved=()=>{
+    if(!versionDismiss || versionSaved) return;
+    versionSaved=true;
+    versionHost.dispatchEvent(new Event('version-card-saved'));
+   };
+   const hold=holdCard(item,hidden=>{
+    if(hidden) view.applyAction();
+    if(versionDismiss && !versionSaved) versionHost.dispatchEvent(new CustomEvent('version-card-held',{detail:hidden}));
+   },{hideDuringUndo:!versionHost || versionDismiss});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     const unparked=result.unpark_outcome==='cleared';
@@ -5630,6 +5642,7 @@ function bindFeedbackForm(form,view=tableView){
      retainDraft();persistDraft();
      return;
     }
+    markVersionSaved();
     clearStudioQuestionUpdate(item);
     const reopened=stale && view.openItem?.dataset.key===key;
     if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
@@ -5720,6 +5733,7 @@ function bindFeedbackForm(form,view=tableView){
     if(undone) refused=true;
     if(saved){
      clearConfirmedDraft();
+     if(parkingReceipt || action==='remove') markVersionSaved();
      if(stale) return;
      if(hold.restore()) view.applyAction();
      view.preserveRecordRowTop(()=>{
@@ -5765,6 +5779,7 @@ function bindFeedbackForm(form,view=tableView){
         if(action!=='remove' || (receipt===true && !reopened)) clearConfirmedDraft();
        }
        if(!stale) presentListDetail(item,current,view);
+       if(confirmedByReadback || removeConfirmedClosed) markVersionSaved();
        if((!stale && confirmedByReadback) || removeConfirmedClosed) closeSavedCard();
        if(confirmedByReadback) view.applyAction();
       }else{
