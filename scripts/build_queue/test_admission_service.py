@@ -1066,6 +1066,38 @@ class PlacementStatusTests(unittest.TestCase):
                             "--attempt", granted.assignment.attempt]), 1)
                     self.assertEqual(output.getvalue().split("\t")[0], "closed")
 
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, assignment_for, confirm_scaler_absent, consume_permission, publish_candidate,
+            scaler_gate_request, scaler_launch,
+        )
+        provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=mock.Mock())
+        with (self.subTest(ending="aws-cancelled"), PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(service, "scaler_provider", return_value=provider)):
+            request = scaler_gate_request(fixture)
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, folder = scaler_launch(fixture, request, assignment)
+            self.assertIsInstance(fixture.server.handle_request(consume_permission(
+                "aws-launch", assignment, binding.claim))[0], wire.FirstAuthorization)
+            cancel = wire.CancelPlacement("aws-cancel", request.episode, request.owner, "caller cancelled")
+            pending, = fixture.server.handle_request(cancel)
+            # The consumed AWS claim stays open until the provider settlement closes it.
+            assert isinstance(pending, wire.DispatchStatus), pending
+            self.assertEqual((pending.state, pending.reason), (placement.CurrentAssignment(), service.AWS_CANCEL_PENDING))
+            status = self.read_only_status(fixture, assignment)
+            assert isinstance(status, status_wire.KnownPlacementStatus)
+            self.assertEqual(status.state, placement.CurrentAssignment())
+            confirm_scaler_absent(binding, folder, fixture.clock.now())
+            worker = fixture.server.host_targets.get(("scaler", assignment.destination.target))
+            assert isinstance(worker, ManualEvidenceWorker), worker
+            _ = worker.probe_next()
+            _ = fixture.run_pass()
+            status = self.read_only_status(fixture, assignment)
+            assert isinstance(status, status_wire.KnownPlacementStatus)
+            self.assertIsInstance(status.state, placement.ClosedAssignment)
+            self.assertEqual(fixture.server.handle_request(cancel), [wire.Ok()])
+
     def test_released_mac_claim_answers_closed_from_cached_evidence(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
         from scripts.build_queue.placement_test_support import (
@@ -3089,7 +3121,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                         "keep": [] if key == "second" and holds == "blocking-second" else keep,
                     }))
                 _ = (fixture.root / "build_targets.conf").write_text(
-                    "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                    "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 write_process(fixture.proc.path, os.getpid(), start="1")
                 write_process(fixture.proc.path, 110, start="1100")
                 destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WholeMacScope())
@@ -3228,7 +3261,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 "release_eta": "unknown", "keep": [{"pid": 110, "start_time": "1100"}],
             }))
             _ = (fixture.root / "build_targets.conf").write_text(
-                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             for pid, parent in ((110, 1), (111, 110), (120, 1), (121, 120)):
                 write_process(fixture.proc.path, pid, parent=parent, start=str(pid * 10))
                 _ = (fixture.proc.path / str(pid) / "comm").write_text(
