@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import signal
 import unittest
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
+from collections.abc import Generator
 from typing import cast
 from unittest import mock
 
+from scripts.lib import conf
+from scripts.lib.process_stop import ProcessLifetime
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import codex_hard_stop, staff
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert
 from scripts.whoami import agent_accounts
@@ -17,9 +28,10 @@ from scripts.whoami import agent_notes
 from scripts.whoami import session_table
 from scripts.whoami import note_file
 from scripts.whoami import account
+from scripts.whoami import usage_store
+from scripts.whoami.account_test_support import create_claude_account
 from scripts.whoami.note_file import read_note
-from scripts.accounts import accounts, next_moves
-from scripts.lib import conf
+from scripts.accounts import accounts, moves, next_moves
 from scripts.notify.user_action import ActionRequired
 from scripts.whoami.quota_alert_test_support import Notes
 
@@ -44,8 +56,213 @@ class QuotaFixtureTests(unittest.TestCase):
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
+    def claude_zero_fixture(self, credit_accounts: str, *, left: float = 0,
+                            at: datetime | None = None, reset: datetime | None = None
+                            ) -> tuple[quota_alert.AgentNote, agent_accounts.NumberedAccount, ClaudeAccountsInUse]:
+        _ = write_config_fixture(conf.path("accounts"), f"claude_credit_accounts={credit_accounts}\n")
+        label, login = "claude3", "empty@example.invalid"
+        create_claude_account(label, login)
+        home = accounts.account_dir(label)
+        note = self.note(f"{label}.md", "active", str(left), login=login)
+        owner = agent_accounts.NumberedAccount(label, home, login)
+        usage_store.save([Report("Claude", email=login, quotas=[
+            Quota("Weekly", 100 - left, reset or self.now + timedelta(days=2))])], at or self.now)
+        selection = ClaudeAccountsInUse(owner, True, (), frozenset({login}))
+        return note, owner, selection
+
+    def test_claude_weekly_zero_moves_with_the_prepared_entry(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        target, login = "claude2", "target@example.invalid"
+        create_claude_account(target, login)
+        usage_store.save([Report("Claude", email=login, quotas=[
+            Quota("Weekly", 10, self.now + timedelta(days=2))])], self.now)
+        target_home = accounts.account_dir(target)
+        _ = (target_home / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "fixture", "expiresAt": int((self.now + timedelta(days=1)).timestamp() * 1000)}}))
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        _ = accounts.set_group_account("showrunners", owner.label, why="fixture", now=self.now)
+        entry = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), target, self.now)
+        next_moves.write_next_moves((entry,))
+        member = accounts.LiveGroupMember("fixture-session", "fixture", "units", owner.home)
+        staff_row = staff.StaffRow(staff.StaffId("fixture-staff"), "unit", member.name, staff.STAFF_ROOT,
+                                   current_session=staff.StaffId(member.session_id))
+        progress = moves.MoveProgress("fixture-batch", "units", target, "fixture", moves.MoveInitiator.AUTOMATIC, self.now, (
+            moves.MoveMemberProgress(moves.MoveMember(staff_row.id, member.name), moves.MemberMoving(self.now, target),
+                                     moves.MoveMemberKind.STAFF),
+            moves.MoveMemberProgress(moves.MoveMember("queued-session", "queued"), moves.MoveQueued()),
+            moves.MoveMemberProgress(moves.MoveMember("failed-session", "failed"),
+                                     moves.MemberMoveFailed(self.now, timedelta(), "fixture failure")),
+        ))
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            yield process.pid
+
+        sessions = {2001: member.session_id, 2002: "showrunner-session", 2003: "failed-session", 2004: "queued-session"}
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2002, select.POLLIN), (2003, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
+              mock.patch.object(accounts, "move_sessions", return_value=()) as move,
+              mock.patch.object(moves, "read_move_progress", return_value=(progress,)),
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((staff_row,))),
+              mock.patch.object(staff, "runtime_id", side_effect=sessions.__getitem__),
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            for pid in sessions:
+                _ = write_process(proc, pid, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home))
+            _ = self.alert([note], self.now, selection=selection)
+        move.assert_called_once_with(("fixture-session",), target, why=f"{owner.label} at 0%", cause="auto",
+                                     intent=moves.FollowGroupAccount("units"))
+        self.assertCountEqual(send.call_args_list, [mock.call(2002, signal.SIGKILL), mock.call(2003, signal.SIGKILL)])
+        self.assertEqual(accounts.group_accounts().get("units"), target)
+        self.assertEqual(accounts.group_accounts().get("showrunners"), owner.label)
+        self.assertEqual(next_moves.read_next_moves(), ())
+
+    def test_claude_weekly_zero_stops_and_records_only_the_exhausted_account(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("claude2")
+        other = self.root / "other-home"
+        other.mkdir()
+        stopped: list[int] = []
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            self.assertEqual(process, ProcessLifetime(2001, "2001"))
+            yield 51
+
+        def send(descriptor: int, sent: signal.Signals) -> None:
+            self.assertEqual(sent, signal.SIGKILL)
+            saved = cast(quota_alert.StoredState, json.loads(quota_alert.STATE.read_text()))
+            request, = saved.get("weekly_zero_stop_cleanups", {}).values()
+            self.assertEqual(request, {"agent": "claude", "home": str(owner.home), "workers": [],
+                                       "awaiting_exit": [{"pid": 2001, "start": "2001"}]})
+            stopped.append(descriptor)
+
+        with isolated_hard_stop() as proc:
+            environment = b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home)
+            _ = write_process(proc, 2001, 1, b"/opt/claude", environment)
+            _ = write_process(proc, 2002, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(other))
+            _ = write_process(proc, 2003, 1, b"/opt/codex", environment)
+            observer = mock.Mock(register=mock.Mock(), unregister=mock.Mock(),
+                                 poll=mock.Mock(return_value=[(51, select.POLLIN)]))
+            with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+                  mock.patch.object(signal, "pidfd_send_signal", side_effect=send, create=True),
+                  mock.patch.object(select, "poll", return_value=observer),
+                  redirect_stdout(StringIO()) as log):
+                _ = self.alert([note], self.now, selection=selection)
+            self.assertIn(f"quota-alert: sent SIGKILL to pid 2001 for {owner.label}.", log.getvalue())
+        self.assertEqual(stopped, [51])
+        self.assertEqual(self.broadcasts.stops, [])
+
+    def test_busy_claude_group_defers_only_its_members_before_claims_are_published(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        create_claude_account("claude2", "target@example.invalid")
+        _ = write_config_fixture(conf.path("shutdown"), "# whole: 1..\nkill_grace_seconds=2\n")
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        unit = staff.StaffRow(staff.StaffId("unit-row"), "unit", "unit", staff.STAFF_ROOT,
+                              current_session=staff.StaffId("unit-session"))
+        runner = staff.StaffRow(staff.StaffId("runner-row"), "showrunner", "runner", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("runner-session"))
+        sessions = {2001: unit.current_session, 2002: runner.current_session}
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            yield process.pid
+
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2002, select.POLLIN)]))
+        with (accounts.claim_group_selection("units") as claim, isolated_hard_stop() as proc,
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, runner))),
+              mock.patch.object(staff, "runtime_id", side_effect=sessions.__getitem__),
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = accounts.set_group_account("units", "claude2", why="fixture", now=self.now, held_claim=claim)
+            self.assertEqual(moves.read_move_progress(), ())
+            for pid in sessions:
+                _ = write_process(proc, pid, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home))
+            _ = self.alert([note], self.now, selection=selection)
+        send.assert_called_once_with(2002, signal.SIGKILL)
+
+    def test_unreadable_staff_defers_uncertain_processes_and_continues_other_accounts(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        label, login = "claude4", "other-empty@example.invalid"
+        create_claude_account(label, login)
+        other = accounts.account_dir(label)
+        other_note = self.note(f"{label}.md", "active", "0", login=login)
+        usage_store.save([Report("Claude", email=login, quotas=[Quota("Weekly", 100, self.now + timedelta(days=2))])],
+                         self.now)
+        other_account = agent_accounts.NumberedAccount(label, other, login)
+        selection = ClaudeAccountsInUse(owner, True, (agent_accounts.CheckedNamedClaudeAccount(label, other, other_account),),
+                                        frozenset({owner.login, login}))
+        _ = write_config_fixture(conf.path("shutdown"), "# whole: 1..\nkill_grace_seconds=2\n")
+        member = moves.MoveMemberProgress(moves.MoveMember("unit-row", "unit"), moves.MoveQueued(),
+                                          moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress("fixture-batch", "units", "claude2", "fixture", moves.MoveInitiator.AUTOMATIC,
+                                      self.now, (member,))
+        sessions = {2001: "unit-session", 2002: "", 2003: ""}
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            yield process.pid
+
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2003, select.POLLIN)]))
+        with (isolated_hard_stop() as proc, redirect_stderr(StringIO()) as errors,
+              mock.patch.object(moves, "read_move_progress", return_value=(progress,)),
+              mock.patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff unreadable")),
+              mock.patch.object(staff, "runtime_id", side_effect=sessions.__getitem__),
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            for pid, directory, command in ((2001, owner.home, b"/opt/claude"), (2002, owner.home, b"/opt/claude"),
+                                             (2003, other, b"/opt/claude\0--print")):
+                _ = write_process(proc, pid, 1, command, b"CLAUDE_CONFIG_DIR=" + os.fsencode(directory))
+            _ = self.alert([note, other_note], self.now, selection=selection)
+        send.assert_called_once_with(2003, signal.SIGKILL)
+        self.assertEqual(errors.getvalue().count("cannot check Claude move coverage: fixture staff unreadable"), 1)
+
+    def test_invalid_claude_credit_policy_reports_once_and_disables_enforcement(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        note, owner, selection = self.claude_zero_fixture("all claude2")
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        with (redirect_stderr(StringIO()) as errors, mock.patch.object(refusal_watch, "run_auto_moves") as move,
+              mock.patch.object(codex_hard_stop, "stop_live") as stop):
+            self.assertIsInstance(agent_accounts.claude_credits_setting("claude1"), agent_accounts.CreditsOn)
+            self.assertIsInstance(agent_accounts.claude_credits_setting("claude2"), agent_accounts.CreditsOn)
+            _ = self.alert([note], self.now, selection=selection)
+        self.assertEqual(errors.getvalue().count("Credits stay on for every Claude account."), 1)
+        move.assert_not_called()
+        stop.assert_not_called()
+
+    def test_claude_weekly_zero_with_credits_on_does_not_move_or_stop(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        note, owner, selection = self.claude_zero_fixture("claude3")
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        for value in ("claude3", "all"):
+            with self.subTest(value=value):
+                _ = write_config_fixture(conf.path("accounts"), f"claude_credit_accounts={value}\n")
+                with (mock.patch.object(refusal_watch, "run_auto_moves") as move,
+                      mock.patch.object(codex_hard_stop, "stop_live") as stop):
+                    _ = self.alert([note], self.now, selection=selection)
+                move.assert_not_called()
+                stop.assert_not_called()
+
+    def test_claude_stop_requires_a_current_zero_reading(self) -> None:
+        stale_after = conf.read("accounts").whole("usage_stale_minutes")
+        old = self.now - timedelta(minutes=stale_after + 1)
+        note, owner, selection = self.claude_zero_fixture("none", at=old)
+        for at, reset, left in ((old, self.now + timedelta(days=1), 0),
+                                (self.now, self.now, 0),
+                                (self.now, self.now + timedelta(days=1), 1)):
+            with self.subTest(at=at, reset=reset, left=left):
+                usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100 - left, reset)])], at)
+                with mock.patch.object(codex_hard_stop, "stop_live") as stop:
+                    _ = self.alert([note], self.now, selection=selection)
+                stop.assert_not_called()
+
     def test_claude_reminder_pushes_once_at_two_percent_without_session_repeat_or_restore(self) -> None:
-        _ = quota_alert.CONFIG.write_text(quota_alert.CONFIG.read_text().replace("threshold_percent=1", "threshold_percent=2"))
+        _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
         _ = self.alert([self.note("claude2.md", "active", "3")], self.now)
         self.assertEqual(self.noted, [])
         _ = self.alert([self.note("claude2.md", "active", "2")], self.now + timedelta(minutes=2))
@@ -89,7 +306,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
     def test_self_targeting_entry_does_not_silence_the_two_percent_claude_reminder(self) -> None:
-        _ = quota_alert.CONFIG.write_text(quota_alert.CONFIG.read_text().replace("threshold_percent=1", "threshold_percent=2"))
+        _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
         entry = next_moves.add_next_move("units", 1, "claude2")
         note = self.note("claude2.md", "active", "2")
         for minute in (0, 2, 32):
