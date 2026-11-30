@@ -206,7 +206,7 @@ ShowrunnerLookup = ShowrunnersFound | ShowrunnerLookupFailed
 
 
 def registered_showrunners(*, resolver: session_staff.RowResolver | None = None) -> ShowrunnerLookup:
-    """Every registered showrunner with its production doc's units, as the production tooling finds them."""
+    """Read registered showrunners and their unit rows from staff."""
     from scripts.message import unit_labels
 
     try:

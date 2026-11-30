@@ -62,11 +62,11 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
-    change_review, change_routing, delivery_state, investigation, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
@@ -429,6 +429,15 @@ class ReviewLinksServerTests(unittest.TestCase):
         assert self._server is not None
         return self._server
 
+    def finish_background_writes(self) -> None:
+        """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+        self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        for delivery in self.new_item_deliveries:
+            delivery.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
+
     @override
     def setUp(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-server-test-")))
@@ -461,6 +470,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         server.review_cache.synchronize()
         self._server = server
+        # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
+        self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
         new_item_posts = self.new_item_posts
         self.new_item_deliveries.clear()
@@ -510,7 +521,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
         case.configure_review()
+        _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case
+
+    @contextmanager
+    def isolated_tidy(self) -> Generator[None]:
+        """Keep tidy off the live backup folder, whose lock the hourly backup holds."""
+        backup_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-backups-")))
+        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
+              patch.object(log_backup, "production_backup_root", return_value=backup_root),
+              patch("scripts.copies.copies.remove_trees")):
+            yield
 
     def configure_list_keeper(self) -> staff.StaffRow:
         keeper = fixture_member("producer", name="morty")
@@ -1724,6 +1745,33 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post_undo_time("20", token="wrong")[0], 403)
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
+    def test_settings_saves_a_theme_that_marks_every_console_document(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            page = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(page.status, 200, page.body)
+            self.assertIn(b'<html lang="en"><head>', page.body)
+            self.assertLess(page.body.index(b'id="theme"'), page.body.index(b'id="undo-time"'))
+            self.assertRegex(page.body, rb'value="dark" aria-pressed="false">Dark</button>.*'
+                             + rb'value="light" aria-pressed="false">Light</button>.*'
+                             + rb'value="contrast" aria-pressed="false">High contrast</button>')
+            body = urlencode({"theme": "contrast", "token": self.server.new_item_token}).encode()
+            form = {"Content-Type": "application/x-www-form-urlencoded"}
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            self.assertEqual((status, saved), (200, {"theme": "contrast"}))
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
+            for path in (settings_page.PAGE_PATH, "/console/"):
+                with self.subTest(path=path):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertIn(b'<html data-theme="contrast" lang="en">', response.body)
+            self.assertIn(b'value="contrast" aria-pressed="true">High contrast</button>',
+                          self.request(settings_page.PAGE_PATH).body)
+            refused = urlencode({"theme": "blue", "token": self.server.new_item_token}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, refused, headers=form)[0], 400)
+            expired = urlencode({"theme": "light", "token": "wrong"}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, expired, headers=form)[0], 403)
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
+
     def test_studio_tag_undo_uses_the_saved_settings_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -2163,6 +2211,60 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """)
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
+
+    def test_browser_settings_theme_changes_the_shell_and_the_page_at_once(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+            evaluate(r"""
+(async()=>{
+ window.themeCheck=(ok,message)=>{if(!ok) throw new Error(message);};
+ window.themeWhen=find=>new Promise((resolve,reject)=>{
+  const started=performance.now();
+  (function poll(){
+   if(find()) resolve();
+   else if(performance.now()-started>4000) reject(new Error('The theme did not change.'));
+   else requestAnimationFrame(poll);
+  })();
+ });
+ const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
+ await themeWhen(()=>frame.contentDocument?.querySelector('#theme button'));
+ window.themeDocument=frame.contentDocument;
+ window.themeBackgrounds=()=>[getComputedStyle(document.body).backgroundColor,
+  getComputedStyle(themeDocument.body).backgroundColor].join(' ');
+ const form=themeDocument.getElementById('theme'), undo=themeDocument.getElementById('undo-time');
+ themeCheck(form.compareDocumentPosition(undo) & Node.DOCUMENT_POSITION_FOLLOWING,'Theme is above Undo time.');
+ window.themeChoices=[...form.querySelectorAll('button')];
+ themeCheck(themeChoices.map(button=>button.textContent+':'+button.getAttribute('aria-pressed')).join(',')===
+  'Dark:true,Light:false,High contrast:false','With no saved theme, the dark system mode selects Dark.');
+ themeCheck(themeBackgrounds()==='rgb(16, 21, 30) rgb(18, 18, 17)','The pages follow the dark system mode.');
+ themeChoices[1].click();
+ await themeWhen(()=>themeBackgrounds()==='rgb(255, 255, 255) rgb(246, 245, 242)');
+ themeCheck(document.documentElement.dataset.theme==='light' && themeChoices[1].getAttribute('aria-pressed')==='true',
+  'Light changes the shell and Settings at once.');
+ themeChoices[2].click();
+ await themeWhen(()=>themeBackgrounds()==='rgb(0, 0, 0) rgb(0, 0, 0)');
+ themeCheck(themeChoices[2].getAttribute('aria-pressed')==='true' && !themeDocument.getElementById('theme-error').textContent,
+  'High contrast is selected with no error.');
+})();
+""")
+            if proof := os.environ.get("THEME_PROOF"):
+                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def held_new_item(self) -> tuple[test_review_page.ReviewPageTests, staff.StaffRow, bytes]:
         case = self.review_fixture()
@@ -2676,6 +2778,25 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(keeper.id)
         self.assertIn('The owner is offline.', bug.question)
         self.assertEqual(len(items), 2)
+
+    def test_a_held_send_after_the_test_body_writes_no_state(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = fixture_member('producer', name='morty')
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        form = case.card_body(cache.get(), "page-owner/C1", "not works", "The proof failed.")
+        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")) as sender):
+            status, hold, _fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
+            self.assertEqual((status, hold), (202, "held"))
+            # The cleanup runs before the Undo time ends, as a test that ends at once does.
+            self.finish_background_writes()
+            time.sleep(1.5)
+        sender.assert_not_called()
+        self.assertEqual(investigation.records(keeper.id), [])
 
     def test_list_owner_control_and_sends_use_the_configured_producer(self) -> None:
         case = self.review_fixture()
@@ -3796,8 +3917,7 @@ addEventListener('DOMContentLoaded', async () => {
             wrapped = replace(members, rows=tuple(children.get(row.id, row) for row in members.rows))
             _ = staff.record_path().write_text(wrapped.encode())
             def transfer() -> None:
-                with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-                      patch("scripts.copies.copies.remove_trees")):
+                with self.isolated_tidy():
                     for child in children.values():
                         assert isinstance(child.doc, staff.WrappedDoc)
                         _ = tidy_wrapped.tidy(child.name, child.doc.path,
@@ -6090,23 +6210,35 @@ addEventListener('DOMContentLoaded', async () => {
         </style><button autofocus>First</button>
         <button id="focused" data-capture-focus="visible">Second</button>"""
 
+        stalls: list[str] = []
+
         def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
             output = command[command.index("--screenshot") + 1]
-            return run_process_group(
-                ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
-                 f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
-                timeout=timeout,
-            )
+            started = time.monotonic()
+            try:
+                result = run_process_group(
+                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+                     f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome alive at the {timeout:g} s limit"))
+                raise
+            if result.returncode != 0:
+                stalls.append(browser_stall_text("Chrome --screenshot failed", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome exited {result.returncode}"))
+            return result
 
         self.server.verified_tailscale_address = "127.0.0.1"
         with (patch.object(shutil, "which", side_effect=fake_firefox),
               patch.object(serve, "run_process_group", side_effect=capture_in_active_browser)):
             key = self.start_page_capture(document=document)
             image = self.page_capture_preview(key)
-        self.assertEqual((image.status, image.content_type), (200, "image/png"))
+        self.assertEqual((image.status, image.content_type), (200, "image/png"), "; ".join(stalls))
         pixel = subprocess.run(
             ["magick", "-", "-alpha", "on", "-format", "%[hex:p{98,110}]", "info:"],
             input=image.body, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS,
@@ -6304,8 +6436,7 @@ addEventListener('DOMContentLoaded', async () => {
         members = staff.local_snapshot()
         wrapped = replace(members, rows=tuple(wrapped_child if row.id == child.id else row for row in members.rows))
         _ = staff.record_path().write_text(wrapped.encode())
-        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-              patch("scripts.copies.copies.remove_trees")):
+        with self.isolated_tidy():
             _ = tidy_wrapped.tidy(child.name, child_doc, identities=update_registration.QuestionStaff.for_record(wrapped))
         self.assertFalse(filed.saved.path.exists())
 
@@ -7975,11 +8106,13 @@ addEventListener('DOMContentLoaded', async () => {
   const frame=()=>document.querySelector('iframe[data-version-card]');
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   const row=page=>page?.querySelector('[data-number="504"]');
+  // The row can parse before the frame's script defines recordDetails.
+  const ready=f=>row(f?.contentDocument) && typeof f.contentWindow.recordDetails==='function';
   if(fromNotice){
    await publish();await until(noticeLink,'The notice did not load.');
    noticeLink().click();
-   await until(()=>row(frame()?.contentDocument),'The notice card did not open.');
-  }else await until(()=>row(studio?.contentDocument),'Studio did not open.');
+   await until(()=>ready(frame()),'The notice card did not open.');
+  }else await until(()=>ready(studio),'Studio did not open.');
   const source=fromNotice ? frame() : studio;
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
@@ -8011,7 +8144,7 @@ addEventListener('DOMContentLoaded', async () => {
    'The held action did not finish.');
   if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
+   if(fromNotice){noticeLink().click();await until(()=>ready(frame()),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');
@@ -14053,6 +14186,95 @@ addEventListener('DOMContentLoaded', async () => {
                 finally:
                     restarted.server_close()
 
+    def held_repair(self) -> tuple[str, dict[str, str], str]:
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("showrunner", name="repair-owner")
+        members = staff.StaffSnapshot((keeper, owner))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
+        _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        native = investigation.file(owner.id, "Check the menu", "The menu hides a choice.",
+                                    waiting_why="The owner checks the menu.")
+        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        target = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
+                                     unit="", source="nate", state=the_list.ItemState.WORKING)
+        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.REPAIRED,
+                                                              "next_step": "Check the menu."}, source=keeper.name)
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
+                                                      list_page.form_secret(self.root))
+        fields = {"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                  "action": "not works", "words": "The choice is still missing.", "until": ""}
+        hold = send_hold.new_hold_id()
+        endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold,
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)[:2],
+                         (202, "held"))
+        return endpoint, fields, hold
+
+    def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
+        _ = self.enterContext(patch.object(self.server, "service_actions"))
+        endpoint, fields, hold = self.held_repair()
+        started, release = threading.Event(), threading.Event()
+        module = self.root / "changed.py"
+
+        def send(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with patch.object(change_page, "send_to_staff", side_effect=send):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            try:
+                self.assertTrue(started.wait(5), "The held replay did not start the sender.")
+                headers = {send_hold.REQUEST_HEADER: hold}
+                status, marker, preview = self.held_http("GET", endpoint, headers=headers)
+                with (patch.object(serve, "loaded_module_stamps", return_value={module: (serve.STARTED_NS, 1)}),
+                      patch.object(self.server, "next_code_check", 0.0)):
+                    serve.ReviewLinksServer.service_actions(self.server)
+                self.assertEqual((status, marker, preview.get("item_state")), (202, "pending", "Working"))
+            finally:
+                release.set()
+            status, _, reply = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["not_fixed_receipt"], {"request": fields["request"],
+                                                        "state": "delivered"})
+            with (patch.object(serve, "loaded_module_stamps", return_value={module: (serve.STARTED_NS, 1)}),
+                  patch.object(self.server, "next_code_check", 0.0), self.assertRaises(serve.CodeChanged)):
+                serve.ReviewLinksServer.service_actions(self.server)
+
+    def test_not_fixed_hold_keeps_the_refusal_after_restart(self) -> None:
+        endpoint, _, hold = self.held_repair()
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        restarted = send_hold.Holds(self.root / send_hold.HOLD_FOLDER, Mock())
+        restarted.recover()
+        reply = restarted.result(hold, wait=0)
+        self.assertIsInstance(reply, send_hold.HeldResponse)
+        assert isinstance(reply, send_hold.HeldResponse)
+        self.assertEqual(json.loads(reply.body)["send_failure"], f"Delivery failed: {reason}")
+
+    def test_not_fixed_refusals_need_no_memory_sweep(self) -> None:
+        endpoint, fields, hold = self.held_repair()
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, reply = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200)
+            check = reply.get("delivery", hold)
+            query = urlencode({"item-state": fields["id"], "keeper": fields["keeper"],
+                               "not-fixed-request": fields["request"], "delivery": check})
+            with (patch.object(self.server, "next_sweep", 0.0),
+                  patch.object(self.server.send_holds, "expire", side_effect=OSError("Sweep failed."))):
+                self.server.service_actions()
+                current = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
+                self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
+
     def test_list_not_fixed_with_empty_or_blank_words_sends_only_the_notice(self) -> None:
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -14075,12 +14297,16 @@ addEventListener('DOMContentLoaded', async () => {
                                     "action": "not works", "words": words, "until": ""})
                 with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "send_to_staff", return_value=None) as send):
-                    self.assertEqual(self.post(studio_page.PAGE_PATH, fields)[0], 200)
                     code, body = self.post(studio_page.PAGE_PATH, fields)
                     self.assertEqual(code, 200)
-                    result = cast(list_page.SavedActionState, json.loads(body))
-                    self.assertEqual(result.get("not_fixed_receipt"), {"request": request, "state": "delivered"})
-                    self.assertIn("<p>Not fixed</p>", result.get("detail_html", ""))
+                    result = cast(dict[str, object], json.loads(body))
+                    receipt = {"request": request, "state": "delivered"}
+                    self.assertEqual(result.get("not_fixed_receipt"), receipt)
+                    self.assertFalse(result["delivery_pending"])
+                    self.assertIn("<p>Not fixed</p>", cast(str, result.get("detail_html", "")))
+                    code, repeated = self.post(studio_page.PAGE_PATH, fields)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt)
                     notice = f"Studio: Not fixed for item {number}"
                     self.assertCountEqual([(sent.args[0], sent.args[2]) for sent in send.call_args_list],
                                           [(producer.id, notice), (owner.id, notice)])
@@ -14115,7 +14341,9 @@ addEventListener('DOMContentLoaded', async () => {
                                       "action": "not works", "words": words, "until": ""})
                     code, reply = self.post(list_page.PAGE_PATH, body)
                     self.assertEqual(code, 200, reply)
-                    self.assertEqual(json.loads(reply)["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    result = cast(dict[str, object], json.loads(reply))
+                    self.assertEqual(result["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    self.assertFalse(result["delivery_pending"])
                     saved = the_list.load(keeper.id, identity)
                     self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
                     self.assertEqual(the_list.feedback_requests(saved)[request].words, "")

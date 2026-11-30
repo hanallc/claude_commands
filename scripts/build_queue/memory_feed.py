@@ -57,7 +57,7 @@ from scripts.build_queue import cloud_progress, limits_view, person_actions, pla
 from scripts.build_targets import targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_client, admission_protocol as wire, head_facts, kill_action, queue_view
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import age, blocking_step_name, plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
@@ -848,12 +848,14 @@ def staff_unit(identity: unit_labels.UnitLabels, *, missing: Literal["", "—"] 
 
 def page_owner_labels(identity: unit_labels.UnitLabels, *, ci_label: str = "",
                       unit: UnitCell = "", caller: str = "") -> PageOwnerLabels:
-    """Show the resolved owner and unit, or the CI label."""
+    """Show the resolved owner and unit. Keep the CI label for the tooltip."""
     runner = unit_labels.Runner.UNKNOWN if ci_label else identity.runner
     showrunner = "—" if identity.owner_text == "—" else public_queue_text(identity.owner_text)
-    fields: PageOwnerLabels = {"showrunner": "" if ci_label else showrunner,
+    if ci_label:
+        showrunner = codec.ci_showrunner(conf.read_or_repository("build_admission").text("ci_label"))
+    fields: PageOwnerLabels = {"showrunner": showrunner,
             "unit": "" if ci_label else unit, "ci_label": ci_label, "runner": runner,
-            "owner_text": codec.select_queue_name(caller, ci_label, showrunner),
+            "owner_text": codec.select_queue_name(caller, showrunner),
             "worker": public_queue_text(identity.session) if runner is unit_labels.Runner.WORKER else ""}
     if caller:
         fields["caller"] = caller
@@ -1200,18 +1202,31 @@ class HeldPlaceRow(TypedDict):
     kept_until: str
     ended: admission_records.HeldPlaceEnd
     match_rule: str
+    # The move member of the kept place (List 835). The page draws its handle from it.
+    move: NotRequired[admission_records.QueueMoveMember]
+    # The Verify and Step cells of the kept run, in the form of a run row.
+    verify: str
+    step: str
 
 
-def held_place_row(place: admission_records.HeldPlace, zone: tzinfo) -> HeldPlaceRow:
+def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: StepNames,
+                   move: admission_records.QueueMoveMember | None = None) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
-    return {"kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
-            "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
-            "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
-            "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
-            "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
+    verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
+    step = build_row_step(place.failed_step, "", "", "", names)
+    row: HeldPlaceRow = {
+        "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
+        "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
+        "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+        "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
+        "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
+        "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
+    if move is not None:
+        row["move"] = move
+    return row
 
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
@@ -1719,7 +1734,7 @@ def step_page_owner(step: admission_records.RunningStep | admission_records.Wait
     """Use the caller name and current staff labels."""
     if ci_label:
         identity = feed_step_labels(step, labels, runners)
-        return StepPageOwner(replace(identity, showrunner="", unit=""), ci_label)
+        return StepPageOwner(identity)
     machine = admission_records.execution_host(step, local_host) if isinstance(step, admission_records.RunningStep) else local_host
     member = members.labels_for(step.session_id, machine, Path(step.folder))
     caller = codec.resolve_queue_caller(
@@ -1834,11 +1849,16 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                                 kind=QueueKind.MAC, what=what)
     shown_step = title_step if what else recorded_step(verb, names)
     ci = build.origin is queue_view.MacBuildOrigin.CI
+    observed_name = build.source_name if placed_step is None and not source_folder else ""
+    if observed_name:
+        identity = unit_labels.UnitLabels("")
     unit = staff_unit(identity, missing="—")
-    caller = "" if label or public_queue_text(identity.owner_text) else codec.select_queue_name(
-        public_owner_name(identity.session, build.session))
+    caller = observed_name or ("" if label or public_queue_text(identity.owner_text) else codec.select_queue_name(
+        public_owner_name(identity.session, build.session)))
     if ci:
         who = QueueKind.CI.value
+    elif observed_name:
+        who = observed_name
     elif verify_source_missing:
         who = ""
     else:
@@ -4080,6 +4100,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
+    kept_members = ({member.row_id: member for member in move_line.kept}
+                    if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
     positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
@@ -4350,7 +4372,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone) for place in held_places],
+        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)))
+                        for place in held_places],
         "priority_text": head_facts.priority_text(explanation.priority),
         "queued_priority_units": queued_priority_units,
         "bump_notices": bump_notices(admission, zone, bump_progress),
@@ -4409,6 +4432,24 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 
+def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
+    """Report each Mac script without a named source through the shared ledger."""
+    if reading.error:
+        return
+    for build in reading.builds:
+        script = build.script_source
+        if script is None:
+            continue
+        source = admission_service.SourceLocation(build.repository, build.folder)
+        command = admission_service.source_command_text(build.command)
+        process = f"{build.pid} {admission_service.source_observed_program(build.command)}"
+        parent = f"{script.parent_pid} {admission_service.source_observed_program(script.parent_command)}"
+        message = admission_service.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
+            command=command, process=process, parent=parent)
+        admission_service.start_source_refusal_alert(
+            admission_service.SourceAlert(source.alert_key("", script.program), message))
+
+
 def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
@@ -4455,8 +4496,9 @@ def main(argv: Sequence[str]) -> int:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()
                 if not args.once:
-                    # A one-time proof run reads the Mac but sends no alert.
-                    notify_unplaced_mac_runs(queue_view.read_mac_builds(), notified_mac_runs)
+                    mac_reading = queue_view.read_mac_builds()
+                    notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
+                    notify_mac_script_sources(mac_reading)
                 next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.

@@ -2208,6 +2208,12 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(orders["next"], [3, 1, 0, 2])
         self.assertEqual(orders["next-reverse"], [0, 1, 3, 2])
 
+    def test_last_rise_rate_names_its_longer_span(self) -> None:
+        usage = run_out.ObservedUsage(1, timedelta(minutes=90), AT - timedelta(minutes=90), AT)
+        title = accounts_page._usage_rate_title(run_out.LastStepRate(usage), ZoneInfo("America/New_York"))  # pyright: ignore[reportPrivateUsage]
+        span = "readings from Sun 11-15 08:30 EST to Sun 11-15 10:00 EST."
+        self.assertEqual(title, f"No rise in the last hour. Since the last rise: {span}")
+
     def test_weekly_forecast_columns_use_recent_history_for_both_tools(self) -> None:
         lookback = 50
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")

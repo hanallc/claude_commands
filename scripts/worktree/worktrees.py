@@ -258,6 +258,16 @@ def output_record(repo: str, unit: str, short_name: str) -> RecordedWorktreeOutp
 UNIT_WORKTREE_NAME = "worktree"
 
 
+def main_unit_branch(unit: str) -> str:
+    """Name a unit's main branch."""
+    return unit
+
+
+def extra_unit_branch(unit: str, short_name: str) -> str:
+    """Name a branch for an extra unit worktree."""
+    return f"{unit}-{short_name}"
+
+
 def unit_checkout_output(path: Path, repo: str, unit: str) -> RecordedWorktreeOutput:
     """Use the checkout's short name or the default for a legacy path."""
     default = build_folders.worktree_path(repo, unit, UNIT_WORKTREE_NAME)
@@ -935,7 +945,12 @@ def create_checkout(path: Path, source: Path,
         elif record.stage is MakeStage.DONE:
             if exists:
                 raise FileExistsError(f"{path}: editable repository destination is occupied")
-            base = record.base if fixed_base else checkout_base(source, start)
+            if fixed_base:
+                base = record.base
+            else:
+                # A make again after removal keeps the branch work.
+                tip = local_branch_tip(repo, record.branch)
+                base = tip.sha if isinstance(tip, CheckedLocalTip) else checkout_base(source, start)
             record = replace(record, base=base, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
         if record.stage is MakeStage.DONE:
             record = replace(record, stage=MakeStage.MAKING)
@@ -1064,7 +1079,7 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
         source = main_checkout_for_word(repo)
         owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
         start = "HEAD"
-    branch = f"{unit}-{short_name}"
+    branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
         refusal = origin_branches.taken_refusal(source, branch, start, origin_branches.deadline())
@@ -2606,9 +2621,11 @@ def _live_migration_repos(units: list[staff.StaffRow], repos: dict[Path, Reposit
 def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames,
                            short_names: MigrationShortNames) -> WorktreePathNames | UnrecognizedUnitName:
     model = _worktree_path_names(tree.path, copy_record.worktree_root())
-    if (isinstance(model, WorktreePathNames) and model.repo == repo.word
-            and tree.branch == f"{model.unit}-{model.short_name}"):
-        return model
+    if isinstance(model, WorktreePathNames) and model.repo == repo.word:
+        if tree.branch == extra_unit_branch(model.unit, model.short_name):
+            return model
+        if model.short_name == UNIT_WORKTREE_NAME and tree.branch == main_unit_branch(model.unit):
+            return model
     short_name = short_names.for_tree(tree, repo, "")
     suffix = f"-{short_name}"
     if tree.branch.endswith(suffix) and (unit := tree.branch.removesuffix(suffix)):

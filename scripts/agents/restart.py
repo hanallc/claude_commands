@@ -1135,7 +1135,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             herdr.conversation_note(live)
         if row.kind == "worker":
             return restore_workers(row, record, observed=observed, target_account=target_account)
-        machine, folder = shutdown_record.row_folder(row, record, resolver=resolver)
+        machine, folder = shutdown_record.launch_folder(row, record, resolver=resolver)
         from scripts.agents import remote
         if machine != remote.local_machine():
             raise ValueError(f"{row.name}: session is on {machine}")
