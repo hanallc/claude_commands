@@ -88,7 +88,7 @@ class RegistryFixture(unittest.TestCase):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
         _ = write_registry(self.registry, base_text=DEFAULTS)
         self.environment = {**os.environ, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home),
-                            "CONF_DIR": str(self.registry.parent),
+                            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "CONF_DIR": str(self.registry.parent),
                             "MODELS_CONFIG_PUBLISH": "1" if publishing else "0",
                             "MODELS_CONFIG_TIER_ONLY": "1", "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
                             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
