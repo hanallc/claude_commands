@@ -13851,6 +13851,131 @@ window.fetch=async(_url,options)=>{
             self.assertEqual(pending, "Saved. Delivery is pending.")
             self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent.startsWith("sent to ")')
 
+    def open_not_fixed_probe(self, origin: str, item: the_list.ListItem) -> None:
+        self.open_studio_review_fixture(origin, "?show=all")
+        selector = json.dumps(f'[data-number="{item.number}"]')
+        _ = self.studio_evaluate(f"""
+ window.repairRow=()=>document.querySelector({selector});
+ window.repairForm=()=>recordDetails(repairRow()).querySelector('[data-feedback-form]');
+ window.repairButton=()=>repairForm().querySelector('[value="not works"]');
+ window.repairStatus=()=>repairForm().querySelector('[data-send-status]').textContent;
+ repairRow().querySelector('.list-toggle').click();
+ repairForm().elements.words.value='The last choice is still missing.';
+ repairForm().elements.words.dispatchEvent(new Event('input'));
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_retry_follows_the_original_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as sent,
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actualFetch=window.fetch;
+ window.repairPosts=0;
+ window.followedRepairChecks=[];
+ window.fetch=async(path,options)=>{
+  const query=new URL(path,location.href).searchParams;
+  if(query.has('not-fixed-request') && query.has('delivery'))
+   followedRepairChecks.push(query.get('delivery'));
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='not works')
+   window.repairPosts++;
+  const response=await actualFetch(path,options);
+  if(String(path).startsWith('/send-hold/') && response.ok && !window.originalRepairCheck){
+   const result=await response.clone().json();
+   if(result.delivery_pending){
+    window.originalRepairCheck=result.delivery;
+    return Response.json({reason:'The fixture lost the held result.'},{status:503});
+   }
+  }
+  return response;
+ };
+ repairButton().click();
+""")
+                self.studio_wait("window.originalRepairCheck && repairStatus().includes('lost the held result')")
+                _ = self.studio_evaluate("repairButton().click()")
+                self.studio_wait("followedRepairChecks.length && repairRow().dataset.state==='Working'")
+                self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
+                              True)
+                release.set()
+                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+            finally:
+                release.set()
+        self.assertCountEqual([call.args[0] for call in sent.call_args_list], [OWNER.id, DWIGHT.id])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_delivery_after_the_status_window(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=0\npage_request_timeout_seconds=4\npage_delivery_window_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actualFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  const response=await actualFetch(path,options);
+  const query=new URL(path,location.href).searchParams;
+  if(query.has('not-fixed-request') && query.has('delivery')){
+   const result=await response.clone().json();
+   if(result.delivery_pending) window.repairWindowEnded=true;
+  }
+  return response;
+ };
+ repairButton().click();
+""")
+                self.studio_wait("window.repairWindowEnded && repairStatus()==='Saved. Delivery is pending.'")
+                self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairRow().hidden"), True)
+                release.set()
+                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("Sender timed out.")),
+              self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("repairButton().click()")
+            self.studio_wait("repairStatus().includes('has not confirmed delivery')")
+            self.assertEqual(self.studio_evaluate("repairStatus()"), "Saved. The sender has not confirmed delivery.")
+            self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairButton().disabled"), True)
+            _ = self.studio_evaluate('document.querySelector("#filter-show-needs-me").click()')
+            self.assertEqual(self.studio_evaluate('document.querySelector("[data-hidden-action-status]").textContent'), "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_the_sender_refusal_reason(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("repairButton().click()")
+            self.studio_wait("repairStatus() && repairStatus()!=='Saved. Delivery is pending.'")
+            self.assertEqual(self.studio_evaluate("repairStatus()"), f"Delivery failed: {reason}")
+            self.assertEqual(self.studio_evaluate("repairRow().dataset.state"), "Working")
+
     def test_repair_and_not_fixed_keep_links_in_the_open_item(self) -> None:
         repair_url = "https://example.test/repair"
         feedback_url = "https://example.test/feedback"

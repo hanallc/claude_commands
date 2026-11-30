@@ -161,6 +161,10 @@ A confirmed Undo of the original hold or an exact refusal ends the request befor
 A refusal keeps the draft so the user can correct it and start a new request.
 A retry sends the original words and keeps any newer edits in the draft.
 The List receipt identifies the exact request and distinguishes acceptance from confirmed delivery.
+If delivery is pending, a retry follows the current attempt.
+The page reads the status again when a status request ends while delivery is pending.
+A sender timeout shows that the item was saved and delivery is unconfirmed.
+A definite delivery failure shows the sender's reason.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.

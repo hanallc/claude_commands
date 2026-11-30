@@ -4215,9 +4215,24 @@ const repairRequests=(()=>{
   const delivered=receiptState(result,id)==='delivered' && !result.send_failure && !result.delivery_pending;
   return {result,delivered,clearDraft:delivered && complete(key,id,true)};
  }
- async function followDelivery(key,id,read){
+ async function readStatus(url,body,check){
+  const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),
+   'not-fixed-request':body.get('request')});
+  if(check) query.set('delivery',check);
+  const seconds=Number(content.dataset.deliveryWindowSeconds)+2*listRequestSeconds();
+  const signal=check ? AbortSignal.timeout(seconds*1000) : listRequestSignal();
+  const response=await fetch(url+'?'+query,{cache:'no-store',signal});
+  return response.ok ? await response.json() : null;
+ }
+ async function followDelivery(key,payload,url,check){
   active.add(key);
-  try{return deliveryResult(key,id,await read());}
+  try{
+   const body=new URLSearchParams(payload.body);
+   let result;
+   do{result=await readStatus(url,body,check);}
+   while(result?.delivery_pending && receiptState(result,payload.request)==='accepted');
+   return deliveryResult(key,payload.request,result ?? {});
+  }
   finally{active.delete(key);}
  }
  function begin(key,body,receiver,draft){
@@ -4254,26 +4269,26 @@ const repairRequests=(()=>{
   }
   try{
    if(resume){
-    let missing=false;
+    let missing=false,previousOutcome;
     if(!accepted){
      try{
       const previous=await heldFetch.resume(holdId,{
        requestTimeoutSeconds:listRequestSeconds(),configuredUndoSeconds:Number(content.dataset.undoSeconds)});
-      const outcome=await reply(previous);
-      if(outcome.delivered || outcome.refusal) return outcome;
+      previousOutcome=await reply(previous);
+      if(previousOutcome.delivered || previousOutcome.refusal) return previousOutcome;
       missing=previous.status===404 && previous.headers.get('X-Send-Hold-Outcome')==='missing';
      }catch(error){
       if(!(error instanceof SendUndone) || undoEndsRequest) throw error;
      }
     }
-    const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),'not-fixed-request':id});
-    const current=await fetch(url+'?'+query,{cache:'no-store',signal:listRequestSignal()})
-     .then(response=>response.ok ? response.json() : null).catch(()=>null);
+    const current=await readStatus(url,body).catch(()=>null);
     const state=receiptState(current,id);
-    if(state==='delivered'){
-     return {result:current,delivered:true,clearDraft:complete(key,id,true)};
+    if(state==='delivered') return deliveryResult(key,id,current);
+    if(state==='accepted'){
+     accept();
+     if(current.delivery_pending && current.delivery) return deliveryResult(key,id,current);
     }
-    if(state==='accepted') accept();
+    if(!current && previousOutcome?.result?.delivery_pending) return previousOutcome;
     if(!accepted){
      if(state!=='absent') throw new Error('The Not fixed receipt is unavailable.');
      if(!missing) holdId=heldFetch.newId();
@@ -5486,19 +5501,17 @@ function bindFeedbackForm(form,view=tableView){
     const message=delivered ? 'sent to '+repair.payload.receiver+(result.unread==='true' ? '; update remains unread' : '') :
      result.delivery_pending ? 'Saved. Delivery is pending.' :
      !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
-     result.send_failure || 'The sender has not confirmed delivery.';
-    const kind=delivered || result.delivery_pending || !result.not_fixed_receipt ? 'success' : 'failure';
+     result.send_failure || 'Saved. The sender has not confirmed delivery.';
+    const kind=result.send_failure ? 'failure' : 'success';
     resultView.showActionResult(row,submission,'Item #'+row.dataset.number,{kind,message});
    };
    const followRepairDelivery=async check=>{
-    const repairData=new URLSearchParams(repair.payload.body);
     function currentCard(){
      const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
      return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
     }
     const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
-    const pending=repairRequests.followDelivery(key,repair.payload.request,
-     ()=>checkActionWords(item,submission,repairData,{check,notFixed:true}));
+    const pending=repairRequests.followDelivery(key,repair.payload,actionPath,check);
     sync();
     const outcome=await pending.catch(()=>({result:{},delivered:false,clearDraft:false}));
     if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
@@ -5985,7 +5998,7 @@ async function restoreSavedWordsRetries(item,source){
   readingSavedWords.delete(key);
  }
 }
-async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,notFixed=false,
+async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,
  priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
@@ -6002,11 +6015,6 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   if(priority && retry) request.set('priority-words','1');
   if(check) request.set('delivery',check);
   options={...options,method:'POST',body:request};
- }else if(notFixed){
-  const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),'not-fixed-request':identity,delivery:check});
-  path+='?'+query;
-  const seconds=Number(content.dataset.deliveryWindowSeconds)+2*listRequestSeconds();
-  options={cache:'no-store',signal:AbortSignal.timeout(seconds*1000)};
  }else{
   const query=new URLSearchParams({'item-state':data.get('id'),'words-status':'1'});
   for(const field of ['keeper','id','request','token']) query.set(field,data.get(field));
@@ -6022,14 +6030,12 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    throw new Error('The saved words status is unavailable.');
   result=payload;
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
-  if(notFixed) return result;
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
   if(!Object.hasOwn(result,'words_receipt')){
    if(checking) throw new Error('The saved words status is unavailable.');
    return;
   }
  }catch(failure){error=failure.message;}
- if(notFixed) return {};
  const records=unresolvedActionWords.get(key) ?? new Map();
  if(checking && records.get(identity)!==checking) return;
  readingSavedWords.get(key)?.add(identity);

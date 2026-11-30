@@ -3761,9 +3761,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             (park_request,) = fields.get("park-request", [""])
             (not_fixed_request,) = fields.get("not-fixed-request", [""])
             delivery = fields.get("delivery", [""])[0] if not_fixed_request else ""
+            delivery_fields = {}
             if delivery:
                 server.await_item_delivery(delivery, follow_window=True)
-            delivery_pending = bool(delivery) and server.item_delivery_pending(delivery)
+            if not_fixed_request:
+                prefix, retry = list_page.ListFormRequestPrefix.parse(not_fixed_request)
+                repair = list_page.ListFeedbackDelivery(staff.StaffId(keeper), identity, prefix.format() + retry)
+                delivery_fields = server.repair_delivery_status(repair, delivery)
             tag_removal: list_page.TagRemoval | list_page.NoTagRemoval = list_page.NoTagRemoval.CHECK_CURRENT_TAGS
             if "tag-removal-request" in fields:
                 (request,) = fields["tag-removal-request"]
@@ -3783,7 +3787,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             if park_request and current["item_state"] == the_list.ItemState.CLOSED:
                 server.clear_staff_snapshot()
-            self.json_response(200, {**current, "delivery_pending": delivery_pending} if delivery else current)
+            receipt = current.get("not_fixed_receipt")
+            if receipt is None or receipt["state"] != list_page.NotFixedReceiptState.ACCEPTED:
+                delivery_fields = {}
+            self.json_response(200, {**current, **({"delivery_pending": False} if delivery else {}), **delivery_fields})
 
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""
@@ -3906,7 +3913,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             reply["not_fixed_receipt"] = list_page.NotFixedReceipt(
                 request=delivery.request, state=list_page.NotFixedReceiptState.ACCEPTED)
-        if self.headers.get(send_hold.REPLAY_HEADER) == "1" and not repair_feedback:
+            with server.track_item_delivery(delivery) as (check, attempt_record):
+                try:
+                    self.json_response(200, {**reply, "delivery": check})
+                finally:
+                    if attempt_record is not None:
+                        attempt_record.outcome = server.deliver_list_notice(delivery)
+            return
+        if self.headers.get(send_hold.REPLAY_HEADER) == "1":
             try:
                 outcome = list_page.deliver_with_outcome(original)
             except OSError as error:
@@ -4403,6 +4417,16 @@ class StaffSnapshotAttempt:
     result: staff.StaffSnapshot | staff.ReadStaffAuthority
 
 
+@dataclass
+class ItemDelivery:
+    """Track a send until it ends. Keep a repair refusal for status reads."""
+
+    repair: list_page.ListFeedbackDelivery | None
+    done: threading.Event = field(default_factory=threading.Event)
+    outcome: change_page.DeliveryOutcome | None = None
+    finished_at: float | None = None
+
+
 class ReviewLinksServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
                  initialize_review: bool = False) -> None:
@@ -4416,7 +4440,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._tailscale_address_lock: threading.Lock = threading.Lock()
         self.news_items: console.NewsItemCache = console.NewsItemCache(self.root)
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
-        self._item_deliveries: dict[str, threading.Event] = {}
+        self._item_deliveries: dict[str, ItemDelivery] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
         self._studio_notice_retries: set[review_actions.StudioNoticeDelivery] = set()
         self.studio_notice_recovery: threading.Thread | None = None
@@ -4560,20 +4584,56 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if not pending:
             yield ''
             return
-        check = secrets.token_urlsafe()
-        done = threading.Event()
-        with self._item_delivery_lock:
-            self._item_deliveries[check] = done
-        try:
+        with self.track_item_delivery() as (check, _):
             yield check
+
+    def _pending_repair_check(self, repair: list_page.ListFeedbackDelivery) -> str:
+        return next((check for check, entry in self._item_deliveries.items()
+                     if entry.repair == repair and not entry.done.is_set()), "")
+
+    @contextmanager
+    def track_item_delivery(self, repair: list_page.ListFeedbackDelivery | None = None
+                            ) -> Generator[tuple[str, ItemDelivery | None]]:
+        """Share the active check when the same repair is submitted again."""
+        with self._item_delivery_lock:
+            check = self._pending_repair_check(repair) if repair is not None else ""
+            attempt = None
+            if not check:
+                check = secrets.token_urlsafe()
+                attempt = self._item_deliveries[check] = ItemDelivery(repair)
+        try:
+            yield check, attempt
         finally:
-            with self._item_delivery_lock:
-                done.set()
-                del self._item_deliveries[check]
+            if attempt is not None:
+                with self._item_delivery_lock:
+                    if isinstance(attempt.outcome, change_page.FailedDelivery):
+                        attempt.finished_at = time.monotonic()
+                    else:
+                        del self._item_deliveries[check]
+                    attempt.done.set()
+
+    def repair_delivery_status(self, repair: list_page.ListFeedbackDelivery, check: str) -> dict[str, object]:
+        with self._item_delivery_lock:
+            check = check or self._pending_repair_check(repair)
+            attempt = self._item_deliveries.get(check)
+            if attempt is not None and attempt.repair == repair:
+                if not attempt.done.is_set():
+                    return {"delivery_pending": True, "delivery": check}
+                if isinstance(attempt.outcome, change_page.FailedDelivery):
+                    return held_delivery_result(attempt.outcome)
+        return {}
 
     def item_delivery_pending(self, check: str) -> bool:
         with self._item_delivery_lock:
-            return check in self._item_deliveries
+            attempt = self._item_deliveries.get(check)
+            return attempt is not None and not attempt.done.is_set()
+
+    def expire_item_deliveries(self) -> None:
+        oldest = time.monotonic() - send_hold.RESULT_KEEP_SECONDS
+        with self._item_delivery_lock:
+            for check, attempt in tuple(self._item_deliveries.items()):
+                if attempt.finished_at is not None and attempt.finished_at < oldest:
+                    del self._item_deliveries[check]
 
     def deliver_list_notice(self, delivery: review_actions.ListFeedbackDelivery) -> change_page.DeliveryOutcome:
         if isinstance(delivery, review_actions.StudioNoticeDelivery) and delivery.alert_status is not self.delivery_status:
@@ -4606,13 +4666,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def await_item_delivery(self, check: str, *, follow_window: bool = False) -> None:
         """Wait for delivery before reading a receipt."""
         with self._item_delivery_lock:
-            done = self._item_deliveries.get(check)
-        if done is not None:
+            attempt = self._item_deliveries.get(check)
+        if attempt is not None and not attempt.done.is_set():
             settings = conf.read("review_links")
             seconds = settings.whole("page_request_timeout_seconds")
             if follow_window:
                 seconds += record_table.delivery_window_seconds(settings)
-            _ = done.wait(seconds)
+            _ = attempt.done.wait(seconds)
 
     def list_review_records(self) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
@@ -4857,6 +4917,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 _ = sweep_snapshots(self.root, time.time())
                 self.page_captures.expire()
                 self.send_holds.expire()
+                self.expire_item_deliveries()
             except OSError as error:
                 print(f"review-links sweep: {error}", file=sys.stderr)
         if now >= self.next_code_check:
