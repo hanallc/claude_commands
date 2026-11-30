@@ -306,7 +306,7 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 
 **Acceptance gate:** the Phase 1 gate, on these files.
 
-### Phase 5 — Round 5: shared costs first, then the next files of each group  · status: todo
+### Phase 5 — Round 5: shared costs first, then the next files of each group  · status: done
 
 #### Work Order
 
@@ -345,3 +345,30 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 - Product modules copy_guard.py and record_store.py changed in Phase 3. Do not edit them. bob rejected the List row cache in record_store.py (04:33 EST: "13-14 CPU s do not justify a new cache and two keys in production code"); it is out of the branch.
 
 **Acceptance gate:** the Phase 1 gate, on these files.
+
+### Phase 6 — Build log index: one parse per repeated folder and build command  · status: todo
+
+#### Work Order
+
+**Goal:** `buildlog/test_mac_report.py` and `buildlog/test_report.py` use less AWS CPU through a product change in `scripts/buildlog/index.py` that keeps its behavior.
+
+**Spec:**
+1. `index.folder_name` and `index.build_keys` run once per record of an index update. The `test_mac_report` growth test makes 45,578 `build_keys` calls (1.49 s in a profile); the `test_report` growth test imports 67,607 rows. Repeated inputs repeat the same work.
+2. Reuse the result for a repeated input. Bound the saved results. Add no config key.
+3. Each caller gets the same value as before. A cached value must be one no caller can change.
+4. Change no test file unless a test must name the cache. Each test and each assertion stays.
+5. Profile both growth tests before and after. Give the calls, the time in the two functions and the test CPU.
+6. Builds approved this change at 05:05 EST, on the count that only these two modules index a large log (05:09 EST: "go as planned").
+
+**Files:**
+- `scripts/buildlog/index.py` — queue
+
+**Workers:** 1 writer — `queue`, as impl.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- bob rejected a List row cache in record_store.py (04:33 EST): "13-14 CPU s do not justify a new cache and two keys in production code". This cache adds no key; its AWS pair decides if it stays (3 CPU s bar).
+- Resources keeps the origin detector lever (builds, 05:09 EST).
+
+**Acceptance gate:** the Phase 1 gate, on `buildlog/test_mac_report.py`, `buildlog/test_report.py` and `buildlog/test_index.py`, plus an AWS pair with the 10 control modules.
