@@ -372,12 +372,19 @@ The launcher restores the caller's `HOME` after the shell loads.
 It then applies account variables, so the folder cannot change the selected account.
 Claude labels and groups pass arguments to `claude`.
 Numbered labels set `CLAUDE_CONFIG_DIR` to their numbered folder.
+Launch preparation refuses a numbered account with credit use off and a fresh weekly reading of 0% for the current window.
+The refusal names the account and shows the weekly reset in the user zone.
+A stale or missing reading allows the launch. Credit use on also allows the launch.
+Native staff restart and producer admission check the selected Claude home before Herdr starts it.
 `exec claude` uses `~/.claude` and removes inherited account, remote-memory and OAuth-token overrides.
 It does not select a group.
+`exec --bare claude` keeps the caller's Claude home.
+Both exec paths apply the same refusal when the home maps to a numbered account.
 Put `--probe` before the label: `accounts.py exec --probe claude3 -n check-idle` sets `CLAUDE_PROBE_SESSION=1` for a probe session.
 Its shutdown record has `probe: true` and `alerts: "none"`.
 Restart and move preserve the marker.
 A direct `send.py --to user` from that session sends no phone push.
+Login renewal reports the weekly credit refusal from its probe.
 
 `scripts/accounts/hello.sh <claudeN>` starts a throwaway probe session on that account, sends hello, prints the reply and exits. It needs no prompt; an allow rule covers it.
 
@@ -464,7 +471,7 @@ The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
 
-A fresh exhausted usage window without credits refuses the move.
+A fresh exhausted weekly or 5-hour window refuses the move when credit use is off or the target has no usable credit balance.
 A missing or stale usage reading permits the move with a notice.
 
 `--dry-run` changes nothing. It uses the lightweight session listing and prints each selected name/id, source account and planned target. It starts no stop or resume.
@@ -744,6 +751,8 @@ Each refusal-watch pass starts a quiet probe session for each local noted Claude
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 
 Entries require fresh readings, room above the first entry's threshold, and no unresolved target quota refusal for the group's model family.
+The watcher also checks the destination's current weekly and 5-hour usage before it records the choice.
+The entry stays queued if included usage is gone and the destination cannot use paid credits.
 A group that already moved this pass waits.
 Recording the group choice removes its entry under the log lock.
 Recorded `auto: <id>` history prevents a repeated move after an interrupted queue write.

@@ -42,7 +42,7 @@ from scripts.lib.boot_identity import boot_identity
 from scripts.lib.file_lock import LockResult
 from scripts.message import send_result
 from scripts.production import change_review as change_review
-from scripts.production import investigation, proposal_issue, unit_lookup, record_store
+from scripts.production import investigation, proposal_issue, session_staff, unit_lookup, record_store
 from scripts.production.issues import Issue
 from scripts.production import update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, next_item, showrunners, staff
@@ -55,7 +55,7 @@ from scripts.production.delivery_state import (
 )
 from scripts.lib import atomic_file, conf, urgency
 from scripts.lib.user_zone import user_zone
-from scripts.production.production_doc import Refusal as Refusal, production_field, read_production
+from scripts.production.production_doc import Refusal as Refusal, read_production
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links import (console_theme, image_store, new_item_dialog, page_frame, question_record, review_events,
@@ -2583,12 +2583,10 @@ def feature_review_id(page: ReviewPage, doc: Path, row_id: str) -> str:
     lines = doc.read_text(encoding="utf-8").splitlines()
     try:
         paths = change_review.enrolled_review_checkouts(doc, lines)
+        repo = (paths.main if isinstance(paths, change_review.EnrolledReviewCheckouts)
+                else session_staff.showrunner_folder(doc))
     except Refusal as error:
         raise RuntimeError(str(error)) from error
-    if isinstance(paths, change_review.EnrolledReviewCheckouts):
-        repo = paths.main
-    else:
-        repo = Path(production_field(lines, "Showrunner checkout")).expanduser()
     project = feature_log.project_of(str(repo))
     if project not in {name for name, spec in feature_log.PROJECTS.items() if spec.closes_by_change_review}:
         return ""
@@ -2683,6 +2681,14 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             change_review.record_review_log(page.review_list, row_id, f"moved to List item {destination.number}",
                                             message_page.production)
 
+    # A saved Works verdict ends an older check even if its slot remains.
+    if linked is not None and change_review.lands(row.get('Verdict', '')):
+        with status.locked():
+            slots = status.slots(page, row_id)
+            if slots.validation_requested:
+                pending = NoQuestion() if isinstance(slots.question, OpenQuestion) else slots.question
+                status.write_slots(page, row_id, replace(slots, validation=NoDelivery(), question=pending))
+
     if outcome in CHANGE_HANDOFFS:
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
@@ -2712,6 +2718,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
             destination = file_work(current)
+            if linked is not None and outcome in ("question", "validate"):
+                retain_linked_answer(status, page, current, slots, message_page.production)
             if outcome == "validate":
                 _ = next_item.move_to_end(next_item.CHANGE, page.production, key=queue_key(page, row_id), prepared=prepared)
                 change_review.record_review_log(page.review_list, row_id,
@@ -2835,6 +2843,25 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         message = verdict_message(message_page, row, change_review.display_id(row, owner.tab), production_name, verdict, *details)
     return (MessageDelivery(message_page, row_id, recipients, message, attempt, owner.showrunner_recipients, result.cleanup)
             if recipients else NoMessageDelivery(result.cleanup))
+
+
+def retain_linked_answer(status: DeliveryStatus, page: ReviewPage, row: dict[str, str], slots: DeliverySlots,
+                         production: Path) -> None:
+    """Keep the previous answer before a new request replaces its slot."""
+    question = slots.question
+    if not isinstance(question, AnsweredQuestion) or isinstance(question, CompletedFeedback):
+        return
+    row_id = row["#"]
+    answer_id = answer_log_id(question.question_id)
+    if any(event.feedback_request_id in (answer_id, question.question_id) and event.words.startswith("Answer: ")
+           for event in review_events.decode(row.get("Review log", ""))):
+        return
+    metadata = saved_delivery_metadata(status.path(page, row_id))
+    stamp = metadata.get("answered_at")
+    if stamp:
+        change_review.record_review_log(page.review_list, row_id, "Answer: " + question.answer, production,
+                                        metadata.get("answered_by", ""), feedback_request_id=answer_id,
+                                        event_time=datetime.fromisoformat(stamp))
 
 
 def clear_saved_verdict_wait(status: DeliveryStatus,

@@ -38,6 +38,7 @@ class LogBackupTests(unittest.TestCase):
         with (TemporaryDirectory() as folder,
               patch.dict(os.environ, fixture_git_environment(Path(folder)), clear=True)):
             root = Path(folder)
+            _ = log_backup.git(root, "init", "-q", "--initial-branch=integration")
             document = root / "production.md"
             check = Path(__file__).with_name("production_check.sh")
             state = root / "state"
@@ -59,8 +60,7 @@ class LogBackupTests(unittest.TestCase):
                          ("after wrap", "wrapped", 2, 2),
                          ("while paused", "paused", 1, 2))
                 with self.subTest(stage="wrap while the first copy holds the lock"):
-                    _ = document.write_text(f"- **Showrunner checkout:** `{root}`\n"
-                                            + "- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
+                    _ = document.write_text("- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
                     _ = log.write_bytes(b"LOG during wrap\n")
                     state_file = state / owner.id / "state.json"
                     state_file.parent.mkdir(parents=True)
@@ -104,7 +104,6 @@ class LogBackupTests(unittest.TestCase):
                             expected = {path.name: path.read_bytes() for path in legacy.iterdir()}
                             self.assertEqual({path.name: path.read_bytes() for path in migrated.iterdir()}, expected)
                         _ = document.write_text(f"> **Status: PRODUCTION — {status}.**\n"
-                                                + f"- **Showrunner checkout:** `{root}`\n"
                                                 + "- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
                         _ = log.write_text(stage)
                         result = subprocess.run(["zsh", str(check), owner.id], capture_output=True, text=True,
@@ -121,12 +120,12 @@ class LogBackupTests(unittest.TestCase):
             state = root / "staff-state"
             checkout = root / "worktree"
             checkout.mkdir()
+            _ = log_backup.git(checkout, "init", "-q", "--initial-branch=integration")
             document = checkout / "demo-production.md"
             log = checkout / "LOG.md"
             notes = root / "staged-notes"
             notes.mkdir()
-            document_bytes = (f"- **Showrunner checkout:** `{checkout}`\r\n"
-                              "- **Merge branch:** `integration`\r\n- **Log:** `LOG.md`\r\n").encode()
+            document_bytes = b"- **Merge branch:** `integration`\r\n- **Log:** `LOG.md`\r\n"
             _ = document.write_bytes(document_bytes)
             _ = log.write_bytes(b"First entry\r\n")
             note = notes / "review.txt"

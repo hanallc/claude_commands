@@ -1947,23 +1947,23 @@ def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
 @dataclass(frozen=True)
 class EnrolledReviewCheckouts:
     main: Path
-    integration: Path
+    repositories: tuple[Path, ...]
 
 
 def enrolled_review_checkouts(doc: Path, lines: list[str], *, record: staff.StaffSnapshot | None = None
                               ) -> EnrolledReviewCheckouts | LegacyProduction:
-    """Read historical checkout paths from the exact wrapped document."""
+    """Read the checkouts available for an enrolled production review."""
     if not staff.declares_merge_checkout(lines):
         return LegacyProduction()
     record = staff.snapshot() if record is None else record
     machine = remote.local_machine()
     if any(isinstance(row.doc, staff.WrappedDoc) and row.doc.machine == machine and row.doc.path == doc.absolute()
            for row in record.find(kind="showrunner")):
-        return EnrolledReviewCheckouts(Path(production_field(lines, MERGE_CHECKOUT_FIELD)).expanduser(),
-                                       Path(production_field(lines, "Showrunner checkout")).expanduser())
+        main = session_staff.showrunner_folder(doc)
+        return EnrolledReviewCheckouts(main, (main,))
     paths = resolve_production_paths(doc)
     if isinstance(paths, EnrolledPaths):
-        return EnrolledReviewCheckouts(paths.main, paths.integration)
+        return EnrolledReviewCheckouts(paths.main, (paths.main, paths.integration))
     raise ProductionPathsError(f"{doc}: enrollment changed during review")
 
 
@@ -1987,14 +1987,17 @@ class Tree:
             except Refusal as error:
                 raise ChangeReviewError(str(error)) from error
             if isinstance(paths, EnrolledReviewCheckouts):
-                repositories = (paths.main, paths.integration)
+                repositories = paths.repositories
             else:
                 legacy: list[Path] = []
-                for field in ("Repository", "Showrunner checkout"):
-                    try:
-                        legacy.append(Path(production_field(lines, field)).expanduser())
-                    except Refusal:
-                        continue
+                try:
+                    legacy.append(Path(production_field(lines, "Repository")).expanduser())
+                except Refusal:
+                    pass
+                try:
+                    legacy.append(session_staff.showrunner_folder(doc))
+                except Refusal:
+                    pass
                 repositories = tuple(legacy)
             for repo in repositories:
                 if repo not in self.repos:
@@ -3311,6 +3314,9 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     publish=publish, superseded=superseded,
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+        if slots.validation_requested and not isinstance(result, VerdictConflict):
+            with clear_change_later(path, local_row):
+                write_text_atomic(delivery, _cleared_validation(delivery, slots))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
@@ -3927,6 +3933,9 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             result = change_verdict.write(lines)
             if isinstance(result, VerdictConflict):
                 raise ChangeReviewError(f'{target.row} has the verdict "{result.recorded}" from {result.day}')
+
+            if slots.validation_requested:
+                cleared_validations[target] = _cleared_validation(delivery, slots)
 
             def after() -> list[str]:
                 change_verdict.after()

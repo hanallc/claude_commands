@@ -39,7 +39,8 @@ The section counts the changes with a **Works** verdict.
 **Does not work** keeps the change open and returns the List item to **Working**.
 The same verdict sends the user's words to the item owner and producer.
 An unread change answer marks the change and the List item with **New answer**.
-The item appears under **Answers** until the user marks the answer read.
+An unparked item appears under **Answers** until the user selects **Mark read** on the item.
+A parked item with an unread change answer appears under **Needs me**.
 For the standalone Review action, the item log records the verdict words before Review saves the verdict.
 An item with a report for another source keeps that report.
 When a join moves a change row, it updates all review links and report evidence keys for the row.

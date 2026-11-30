@@ -290,6 +290,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
+                    "unlink-item", "undo-unlink-item", "edit-title",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -5083,6 +5084,38 @@ def update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source
     return _update(keeper, identity, changes, source=source, schedule_edits={}).item
 
 
+def save_title(keeper: staff.StaffId, identity: str, request: str, before: str, title: str) -> ListItem:
+    """Save the title at the shown value and keep a receipt for retries."""
+    receipt = PageRequest(request, "edit-title", title, before)
+    return _update(keeper, identity, {"title": title}, source="nate", schedule_edits={}, title_edit=receipt).item
+
+
+def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Remove a link at the shown revision or restore it from its removal receipt."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        removal = request if request.action == "unlink-item" else _page_requests(item).get(request.words)
+        if not isinstance(removal, PageRequest) or removal.action != "unlink-item":
+            raise ListError("The Unlink request is unavailable.")
+        data = cast(object, json.loads(removal.words))
+        if not isinstance(data, list):
+            raise ListError("Use a linked item shown on this page.")
+        fields = cast(list[object], data)
+        if len(fields) != 2:
+            raise ListError("Use a linked item shown on this page.")
+        number, entries = fields
+        before = _related(entries)
+        if type(number) is not int or number not in before:
+            raise ListError("Use a linked item shown on this page.")
+        after = tuple(link for link in before if link != number)
+        expected, related = (before, after) if request.action == "unlink-item" else (after, before)
+        if item.related_to != expected:
+            raise ListError("The linked items changed. Open the item again.")
+        return replace(item, related_to=related)
+
+    return _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"related_to": item.related_to}),
+                   PAGE_SOURCE, page_action=request).item
+
+
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
                            "owner", "related_to", "blocked_by", "evidence", "add_evidence")
@@ -5145,7 +5178,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_edits: ScheduleChanges, add_evidence: str = "",
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
-            say_schedule: bool = False) -> ListEdit:
+            say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
@@ -5164,6 +5197,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
+        if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
+            raise ListError("The title changed. Open the item again.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
@@ -5214,7 +5249,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if add_evidence:
             fields["evidence"] = changed.evidence
         return FieldChange("Updated", fields)
-    return _change(keeper, identity, edit, event, source, assigned_to=scope)
+    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=title_edit)
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -5967,7 +6002,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if receipt:
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
-        if action not in ("read", "remove", "park", "unpark", "question", "works"):
+        if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
+                          "undo-unlink-item", "edit-title"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")

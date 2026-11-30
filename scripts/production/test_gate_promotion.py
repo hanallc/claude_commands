@@ -263,8 +263,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
         integration = self.root / "integration"
         _ = self.git(self.checkout, "worktree", "add", str(integration), "integration")
         doc = self.checkout / "docs/plans/cargo-liner-production-live.md"
-        legacy = (f"- **Showrunner checkout:** `{self.checkout}`\n"
-                  + "- **Merge branch:** `integration`\n- **Log:** `production.log`\n")
+        legacy = "- **Merge branch:** `integration`\n- **Log:** `production.log`\n"
         declared = legacy.replace(str(self.checkout), str(integration)) + f"- **Merge checkout:** `{self.checkout}`\n"
         self.write(doc, declared if enrolled else legacy)
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
