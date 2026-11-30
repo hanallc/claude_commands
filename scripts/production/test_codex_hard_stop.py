@@ -48,6 +48,23 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertCountEqual(report.killed, [41, 42, 43, 52])
         self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48, 50, 51, 53])
 
+    def test_claude_stop_treats_provider_overrides_as_unverified(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude"
+        home.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        for pid, override in (
+            (41, b"CLAUDE_CODE_USE_BEDROCK=1"),
+            (42, b"CLAUDE_CODE_USE_VERTEX=0"),
+            (43, b"ANTHROPIC_BASE_URL="),
+        ):
+            _ = write_process(root, pid, 1, b"/opt/claude", account + b"\0" + override)
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertEqual(attempted, [])
+        self.assertEqual(report.killed, ())
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 42, 43])
+
     def test_live_claude_stop_rechecks_authentication_override_after_pinning(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         shutdown = root / "shutdown.conf"

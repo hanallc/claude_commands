@@ -22,7 +22,10 @@ from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
-CLAUDE_AUTH_OVERRIDE_PREFIXES = (b"ANTHROPIC_AUTH_TOKEN=", b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=")
+CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = (
+    b"ANTHROPIC_AUTH_TOKEN=", b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=",
+    b"CLAUDE_CODE_USE_BEDROCK=", b"CLAUDE_CODE_USE_VERTEX=", b"ANTHROPIC_BASE_URL=",
+)
 
 
 class HardStopUnsupported(OSError):
@@ -31,7 +34,7 @@ class HardStopUnsupported(OSError):
 
 class ProcessNotEligible(Enum):
     NO_LIVE_MATCH = "no live match for the account and agent"
-    CLAUDE_AUTH_OVERRIDE = "the Claude process has an authentication override"
+    CLAUDE_ACCOUNT_OVERRIDE = "the Claude process has an authentication or provider override"
 
 
 class StopWithoutCleanup(Enum):
@@ -176,8 +179,8 @@ def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirec
     if (_process_home(entry / "root", directory) != home
             or process_start.proc_table_start(pid, root) != process_start.Started(process.lifetime.start)):
         return ProcessNotEligible.NO_LIVE_MATCH
-    if agent == "claude" and any(entry.startswith(CLAUDE_AUTH_OVERRIDE_PREFIXES) for entry in environment):
-        return ProcessNotEligible.CLAUDE_AUTH_OVERRIDE
+    if agent == "claude" and any(entry.startswith(CLAUDE_ACCOUNT_OVERRIDE_PREFIXES) for entry in environment):
+        return ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE
     return VerifiedAccountHome.MATCH
 
 
@@ -237,7 +240,7 @@ def _scan_account(account: AccountDirectory, root: Path, agent: AgentKind = "cod
             process = _stop_process(root, pid, account, agent)
             if isinstance(process, AccountStopProcess):
                 processes.append(process)
-            elif process is ProcessNotEligible.CLAUDE_AUTH_OVERRIDE:
+            elif process is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
                 unverified.append(ProcessStopFailure(pid, process.value))
         except FileNotFoundError as error:
             if entry.is_dir():
