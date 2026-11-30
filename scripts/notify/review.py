@@ -38,7 +38,7 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env
+from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
@@ -460,8 +460,9 @@ class ProcessRunner(Protocol):
 
 def run_process(argv: list[str], *, timeout: float,
                 env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pass_fds = env.pass_fds if isinstance(env, session_folder.ClaudeLaunchEnvironment) else ()
     return subprocess.run(argv, capture_output=True, text=True, check=False,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=env, pass_fds=pass_fds)
 
 
 @dataclass(frozen=True)
@@ -531,7 +532,10 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
                "--json-schema", json.dumps(schema), "--output-format", "json",
                "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
     try:
-        result = runner(command, timeout=max(0.001, deadline - time.monotonic()), env=environment)
+        launch = session_folder.claude_launch(command[1:])
+        with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
+            result = runner([command[0], *launch.arguments], timeout=max(0.001, deadline - time.monotonic()),
+                            env=folder)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())
     except (OSError, ValueError) as error:
