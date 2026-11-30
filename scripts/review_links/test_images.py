@@ -391,7 +391,7 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(source.count(page_frame.ZOOM_SCRIPT), 1)
         self.assertEqual(source.count(page_frame.MOTION_SCRIPT), 1)
         self.assertEqual(source.count(page_frame.REFRESH_SCRIPT), 1)
-        self.assertIn('data-refresh-seconds="0"', source)
+        self.assertRegex(source, r'data-refresh-seconds="[1-9][0-9.]*"')
         self.assertIn('data-card-fade-out-ms="365" data-card-fade-in-ms="725"', source)
         self.assertIn("prefers-reduced-motion: reduce", source)
         self.assertLess(source.index(older["id"]), source.index(newer["id"]))
@@ -426,7 +426,7 @@ class ImagesTests(ImagesFixture):
         source = images.render(self.status).decode()
         self.assertIn('</h1><p class="page-status"', source)
         self.assertLess(source.index('data-page-status '), source.index('<div data-image-layout'))
-        assert_status_states(self, source, 0)
+        assert_status_states(self, source, conf.read("review_links").number("page_refresh_seconds"))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_updates_keep_zoom_and_feedback_working_after_an_older_script_reloads(self) -> None:
@@ -1532,6 +1532,22 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
         self.assertEqual((images.records(self.root), self.sent), ([record], []))
 
 
+# The question page records each interval timer, so a probe can control the timer that the page starts at load.
+QUESTION_TIMERS = r"""
+window.pageIntervals = new Map();
+const startPageInterval = window.setInterval.bind(window), stopPageInterval = window.clearInterval.bind(window);
+window.setInterval = (run, delay, ...values) => {
+ const id = startPageInterval(run, delay, ...values);
+ window.pageIntervals.set(id, {run, delay});
+ return id;
+};
+window.clearInterval = id => {
+ window.pageIntervals.delete(id);
+ stopPageInterval(id);
+};
+"""
+
+
 class ImageQuestionTests(ImagesFixture):
     def ask(self, record: image_store.ImageRecord, words: str = 'Which check passed?') -> None:
         self.submit(urlencode({'image': record['id'],
@@ -2227,7 +2243,7 @@ async (find, whenPageShows, check) => {
  document.dispatchEvent(new Event('visibilitychange'));
  await whenPageShows('the answered card', card);
  check(document.querySelectorAll('[data-question]').length === 1, 'The repeated request preserves the question ID.');
- check(document.querySelector('[data-images]').dataset.refreshSeconds === '0', 'An answer stops the refresh timer.');
+ check(Number(document.querySelector('[data-images]').dataset.refreshSeconds) > 0, 'The page keeps its timed read after an answer.');
 }'''
         requests = self.run_question_browser(self.question_probe(probe), fail_result_write=True)
         self.assertEqual([request['feedback'] for request in requests], [['Is this ready?'], ['Is this ready?']])
@@ -2308,7 +2324,7 @@ async (find, whenPageShows, check) => {
  });
  const controlRefresh = () => {
   // Capture only the image refresh timer. Leave the page status clock active.
-  const period = Number(document.querySelector('[data-images]').dataset.answerRefreshSeconds) * 1000;
+  const period = Number(document.querySelector('[data-images]').dataset.refreshSeconds) * 1000;
   const startInterval = window.setInterval.bind(window);
   const stopInterval = window.clearInterval.bind(window);
   let nextId = 0, elapsed = 0, timer = null;
@@ -2322,6 +2338,12 @@ async (find, whenPageShows, check) => {
    if (timer?.id === id) timer = null;
    else stopInterval(id);
   };
+  // The page starts its timer at load, before this control exists.
+  for (const [id, interval] of window.pageIntervals) {
+   if (interval.delay !== period) continue;
+   stopInterval(id);
+   timer = {id, run: interval.run};
+  }
   function startRefresh() {
    if (!timer) throw new Error('The page did not schedule a refresh.');
    const fetchFromPage = window.fetch;
@@ -2404,6 +2426,7 @@ async (find, whenPageShows, check) => {
                     _ = self.wfile.write(PNG)
                 elif self.path == images.PAGE_PATH:
                     page = images.render(delivery_status).decode()
+                    page = page.replace('<head>', f'<head><script>{QUESTION_TIMERS}</script>', 1)
                     _ = self.wfile.write(page.replace('</body>', f'<script>{probe}</script></body>').encode())
                 else:
                     _ = self.wfile.write(('<iframe src="'+place+'" width="1100" height="800"></iframe>'
