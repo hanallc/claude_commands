@@ -19,12 +19,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from unittest import mock
 from pathlib import Path, PurePosixPath
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
 
 from scripts.production import merge_checkpoint
+from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
@@ -977,24 +979,101 @@ raise SystemExit(1)
         self.assertIn("send alpha: push your branch to origin and resend the checkpoint",
                       never_pushed.process.stdout)
         self.assertEqual(never_pushed.process.stdout, unpushed.process.stdout)
+    def test_promotion_keeps_the_unit_branch(self) -> None:
+        _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
+        sha = self.checkpoint()
+        self.record_cleanup_branch("alpha-branch", tree=self.unit)
+        result = self.run_checkpoint(sha).process
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("merge-base", "--is-ancestor", sha, "main", cwd=self.origin), "")
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch"), sha)
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), sha)
+        kept = [line for line in result.stdout.splitlines() if line.startswith("branch: kept")]
+        self.assertEqual(kept, ["branch: kept — alpha-branch: alpha uses this unit branch"])
+
+    def record_cleanup_branch(self, branch: str, *, tree: Path | None = None) -> None:
+        workspace = self.root / "workspace"
+        _ = write_config_fixture(self.root / "build_folders.conf", f"roots.workspace={workspace}\n")
+        self.env["WORKTREES_STATE_DIR"] = str(self.root / "worktree-records")
+        tree = tree if tree is not None else workspace / "origin" / "alpha" / "p2"
+        base = self.git("rev-parse", "refs/heads/production")
+        with mock.patch.dict(os.environ, self.env):
+            worktrees.write_record(worktrees.new_record(tree, branch, self.checkout, base, "alpha", ""))
+
     def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
-        for outcome in ("live-owner", "ancestor", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved", "unlanded",
-                        "delete-failed", "unresolved production", "no-promotion"):
+        suffix_ref = "refs/heads/archive/refs/heads/alpha-phase"
+        for outcome in ("live-owner", "recorded-unit", "staff-owner", "separate-rebase", "linked-rebase",
+                        "linked-worktree", "ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
+                        "local-only", "suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
+                        "local-moved", "unlanded", "local-unlanded", "delete-failed", "unresolved production", "no-promotion"):
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
                 self.bind_fixture(self.root)
                 target = self.checkout
                 promote = self.promote
+                direct_main = outcome in ("direct-main", "direct-extra")
+                if direct_main:
+                    _ = self.git("switch", "--detach", "main", cwd=promote)
+                    _ = self.git("switch", "main")
+                    _ = self.doc.write_text(self.doc.read_text().replace(
+                        "- **Merge branch:** `production`", "- **Merge branch:** `main`") + "\n- **Promote:** none\n")
                 _ = self.git("checkout", "-b", "alpha-phase", cwd=self.unit)
                 sha = self.checkpoint(push=False)
                 # The request can name a commit before the branch tip.
                 later = self.checkpoint("outside.txt", "later work\n", push=False)
                 _ = self.git("push", "origin", "alpha-phase", cwd=self.unit)
-                if outcome not in ("equal-patch", "unlanded"):
+                self.record_cleanup_branch("alpha-phase")
+                if outcome not in ("equal-patch", "unlanded", "direct-extra"):
                     _ = self.git("update-ref", "refs/heads/alpha-phase", sha, cwd=self.origin)
                 if outcome != "live-owner":
                     _ = self.git("checkout", "alpha-branch", cwd=self.unit)
+                    if outcome != "local-unlanded":
+                        local_tip = later if outcome == "direct-extra" else sha
+                        _ = self.git("update-ref", "refs/heads/alpha-phase", local_tip)
+                if outcome == "recorded-unit":
+                    self.record_cleanup_branch("alpha-phase", tree=self.unit)
+                    self.assertEqual(self.git("branch", "--show-current", cwd=self.unit), "alpha-branch")
+                if outcome == "explicit-phase":
+                    explicit = self.root / "checkout-selected-by-the-phase"
+                    _ = self.git("worktree", "add", "--detach", str(explicit), sha)
+                    self.record_cleanup_branch("alpha-phase", tree=explicit)
+                    self.record_cleanup_branch("archive")
+                    for folder in (self.checkout, self.origin):
+                        _ = self.git("update-ref", "refs/heads/archive", sha, cwd=folder)
+                    phase_run = self.root / "unit-runs" / "alpha-run"
+                    phase = phase_reservation.phase_directory(phase_run, "2")
+                    phase.mkdir(parents=True)
+                    self.write(phase, phase_reservation.WORKTREE_FILE, str(explicit) + "\n")
+                    _ = staff.set_run(unit_membership("example", "alpha").id, staff.OpenRun(phase_run))
+                if outcome == "staff-owner":
+                    _ = self.git("switch", "alpha-phase", cwd=self.other)
+                if outcome == "separate-rebase":
+                    separate = self.root / "separate"
+                    _ = self.git("clone", "-b", "beta-branch", str(self.origin), str(separate))
+                    with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+                        owner = unit_membership("example", "beta")
+                        _ = staff.set_worktree(owner.id, staff.PresentWorktree(local_machine(), separate),
+                                               expected=owner.worktree)
+                    (separate / ".git/rebase-merge").mkdir()
+                    self.write(separate, ".git/rebase-merge/head-name", "refs/heads/alpha-phase\n")
+                    _ = self.git("update-ref", "refs/heads/alpha-phase", sha, cwd=separate)
+                if outcome == "linked-rebase":
+                    linked = self.root / "rebasing"
+                    _ = self.git("worktree", "add", "--detach", str(linked), sha)
+                    git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=linked))
+                    (git_dir / "rebase-merge").mkdir()
+                    self.write(git_dir, "rebase-merge/head-name", "refs/heads/alpha-phase\n")
+                if outcome == "linked-worktree":
+                    _ = self.git("worktree", "add", str(self.root / "unregistered"), "alpha-phase")
+                if outcome in ("local-only", "suffix-only"):
+                    suffix = f"git update-ref {suffix_ref} {sha}\n" if outcome == "suffix-only" else ""
+                    self.executable(self.origin / "hooks/post-receive", "#!/bin/sh\n"
+                        + 'while read old new ref; do\n'
+                        + 'if [ "$ref" = refs/heads/main ]; then\n'
+                        + 'git update-ref -d refs/heads/alpha-phase\n'
+                        + suffix
+                        + 'fi\ndone\n')
                 if outcome == "equal-patch":
                     _ = self.git("cherry-pick", later, cwd=self.promote)
                     _ = self.git("push", "origin", "main", cwd=self.promote)
@@ -1029,18 +1108,19 @@ raise SystemExit(1)
                     _ = self.doc.write_text(source.read_text())
                     _ = staff.set_doc(showrunners.owner_for("example").id, staff.LiveDoc(local_machine(), self.doc))
                     promote = self.checkout
-                if outcome == "moved":
+                if outcome in ("moved", "local-moved"):
+                    destination = f"--git-dir={shlex.quote(str(self.origin))} " if outcome == "moved" else ""
                     self.executable(self.checkout / ".git/hooks/pre-push", "#!/bin/sh\n"
                         + 'read local_ref local_sha remote_ref remote_sha\n'
                         + 'if [ "$local_sha" = 0000000000000000000000000000000000000000 ] '
                         + '&& [ "$remote_ref" = refs/heads/alpha-phase ]; then\n'
-                        + f"git --git-dir={shlex.quote(str(self.origin))} update-ref refs/heads/alpha-phase {later} {sha}\n"
+                        + f"git {destination}update-ref refs/heads/alpha-phase {later} {sha}\n"
                         + "fi\nexit 0\n")
                 if outcome == "delete-failed":
                     self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\n"
                         + 'read old new ref\n'
                         + '[ "$new" != 0000000000000000000000000000000000000000 ]\n')
-                if outcome != "no-promotion":
+                if outcome != "no-promotion" and not direct_main:
                     _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {promote}\n")
                 _ = self.git("config", "remote.origin.fetch",
                              "+refs/heads/alpha-branch:refs/remotes/origin/alpha-branch")
@@ -1048,8 +1128,12 @@ raise SystemExit(1)
                     for branch in ("production", "main"):
                         _ = self.git("config", "--add", "remote.origin.fetch",
                                      f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-                result = self.run_checkpoint(sha)
+                with mock.patch("scripts.production.behavior_check.require_review") if direct_main else nullcontext():
+                    result = self.run_checkpoint(sha)
                 self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+                if direct_main:
+                    self.assertIn("no promotion configured", result.process.stdout)
+                    self.assertEqual(self.git("merge-base", "--is-ancestor", sha, "main", cwd=self.origin), "")
                 self.assertIn("ancestry: ok — checkpoint exists and is on origin/alpha-phase\n",
                               result.process.stdout)
                 if outcome == "equal-patch":
@@ -1059,25 +1143,102 @@ raise SystemExit(1)
                     self.assertEqual(self.git("rev-parse", "HEAD^2", cwd=target), sha)
                     self.assertNotEqual(self.git("rev-parse", "HEAD^2", cwd=target), later)
                 self.assertEqual((target / "outside.txt").exists(), outcome == "equal-patch")
-                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin),
+                published_branch = "main" if direct_main else "production"
+                self.assertEqual(self.git("rev-parse", published_branch, cwd=self.origin),
                                  self.git("rev-parse", "HEAD", cwd=target))
                 remote = self.git("ls-remote", "--heads", "origin", "refs/heads/alpha-phase")
-                if outcome in ("ancestor", "equal-patch"):
+                local = self.git("for-each-ref", "--format=%(objectname)", "refs/heads/alpha-phase")
+                if outcome == "suffix-only":
+                    self.assertEqual(remote, f"{sha}\t{suffix_ref}")
+                    self.assertEqual(local, sha)
+                    kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch:")]
+                    self.assertEqual(kept, ["branch: kept — alpha-phase: cannot read origin tip: "
+                                            + "couldn't find remote ref refs/heads/alpha-phase"])
+                elif outcome in ("ancestor", "direct-main", "explicit-phase", "local-only", "reused-name", "separate-rebase"):
                     self.assertEqual(remote, "")
-                    self.assertIn("branch: deleted — origin/alpha-phase", result.process.stdout)
+                    self.assertEqual(local, "")
+                    self.assertIn("branch: deleted — local alpha-phase", result.process.stdout)
+                    if outcome != "local-only":
+                        self.assertIn("branch: deleted — origin/alpha-phase", result.process.stdout)
+                    if outcome == "separate-rebase":
+                        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase", cwd=self.root / "separate"), sha)
+                    if outcome in ("ancestor", "reused-name"):
+                        _ = self.git("update-ref", "refs/heads/archive", sha, cwd=self.origin)
+                        _ = self.git("update-ref", "refs/heads/archive", sha)
+                    if outcome in ("ancestor", "local-only"):
+                        rerun = self.run_checkpoint(sha).process
+                        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                        if outcome == "ancestor":
+                            self.assertIn("is on origin/archive", rerun.stdout)
+                            self.assertNotIn("branch: deleted", rerun.stdout)
+                    if outcome == "reused-name":
+                        replacement = self.git("rev-parse", f"{sha}^")
+                        for source in ("local", "origin"):
+                            with self.subTest(replacement=source):
+                                local_tip = replacement if source == "local" else sha
+                                origin_tip = replacement if source == "origin" else sha
+                                _ = self.git("update-ref", "refs/heads/alpha-phase", local_tip)
+                                _ = self.git("update-ref", "refs/heads/alpha-phase", origin_tip, cwd=self.origin)
+                                rerun = self.run_checkpoint(sha).process
+                                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                                kept = [line for line in rerun.stdout.splitlines() if line.startswith("branch:")]
+                                self.assertEqual(kept, ["branch: kept — alpha-phase: "
+                                                        + f"the submitted checkpoint is absent from the branch ({source})"])
+                                self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase"), local_tip)
+                                self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase", cwd=self.origin),
+                                                 origin_tip)
+                    if outcome in ("ancestor", "explicit-phase", "reused-name"):
+                        for folder in (self.checkout, self.origin):
+                            self.assertEqual(self.git("rev-parse", "refs/heads/archive", cwd=folder), sha)
+                elif outcome == "local-moved":
+                    self.assertEqual(remote, "")
+                    self.assertEqual(local, later)
+                    kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch: kept")]
+                    self.assertEqual(len(kept), 1)
+                    self.assertIn("but expected", kept[0])
+                else:
+                    expected = later if outcome in ("direct-extra", "equal-patch", "moved", "unlanded") else sha
+                    self.assertEqual(remote.split()[0], expected)
+                    self.assertEqual(local, later if outcome in ("direct-extra", "live-owner", "local-unlanded") else sha)
                     if outcome == "equal-patch":
                         self.assertEqual(self.git("cherry", "origin/main", later).split()[0], "-")
-                    rerun = self.run_checkpoint(sha)
-                    self.assertEqual(rerun.process.returncode, 0, rerun.process.stdout + rerun.process.stderr)
-                else:
-                    expected = later if outcome in ("moved", "unlanded") else sha
-                    self.assertEqual(remote.split()[0], expected)
-                    reasons = {"live-owner": "present worktree", "merge-branch": "production merge branch",
+                        self.record_cleanup_branch("archive")
+                        rerun = self.run_checkpoint(sha)
+                        self.assertEqual(rerun.process.returncode, 0, rerun.process.stdout + rerun.process.stderr)
+                        self.assertIn("work has not reached main (origin)", rerun.process.stdout)
+                        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase", cwd=self.origin), later)
+                        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase"), sha)
+                    reasons = {"live-owner": "uses this unit branch", "recorded-unit": "alpha uses this unit branch",
+                               "staff-owner": "beta has a present worktree on this branch",
+                               "linked-rebase": "is rebasing this branch",
+                               "linked-worktree": "uses this branch",
+                               "merge-branch": "production merge branch",
                                "enrolled-merge-branch": "other uses this production merge branch",
-                               "moved": "delete failed or branch moved", "unlanded": "work has not reached main",
+                               "moved": "delete failed or branch moved", "unlanded": "work has not reached main (origin)",
+                               "equal-patch": "work has not reached main (origin)",
+                               "direct-extra": "work has not reached main (local, origin)",
+                               "local-unlanded": "work has not reached main (local)",
                                "delete-failed": "delete failed", "no-promotion": "no promotion configured",
                                "unresolved production": "no Merge branch and no checkout with an attached HEAD"}
                     self.assertIn(reasons[outcome], result.process.stdout)
+                    kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch: kept")]
+                    self.assertEqual(len(kept), int(outcome != "no-promotion"))
+
+    def test_promotion_keeps_branches_without_a_proved_source(self) -> None:
+        _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
+        sha = self.checkpoint(push=False)
+        _ = self.git("branch", "archive", sha)
+        _ = self.git("push", "origin", "archive")
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                if retry:
+                    self.record_cleanup_branch("archive")
+                result = self.run_checkpoint(sha).process
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("branch:")],
+                                 ["branch: kept — the submitted work branch is unknown"])
+                for folder in (self.checkout, self.origin):
+                    self.assertEqual(self.git("rev-parse", "refs/heads/archive", cwd=folder), sha)
 
     def test_checkpoint_on_no_origin_branch_checks_all_heads_and_still_holds(self) -> None:
         sha = self.checkpoint(push=False)
