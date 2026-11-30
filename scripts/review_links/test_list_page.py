@@ -1132,8 +1132,8 @@ if(example.filterOn){
         row = '<div class="record-filter-row" role="group" aria-label="Producer" data-filter-row="producer">'
         self.assertEqual(studio.count(row), 1)
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
-        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="studio-search">',
-                    '<div class="record-filter-words">', '<div data-record-filters>', 'data-filter-row="owner"', 'data-filter-row="show"',
+        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="studio-side">',
+                    '<div class="record-filter-words">', '<div data-list-count', '<div data-record-filters>', 'data-filter-row="owner"', 'data-filter-row="show"',
                     '<div class="list-top-bands">')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
@@ -1145,7 +1145,7 @@ if(example.filterOn){
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the frozen Studio filters.")
-    def test_browser_studio_freezes_only_the_picture_tabs(self) -> None:
+    def test_browser_studio_freezes_the_picture_tabs_the_filter_box_and_the_count(self) -> None:
         for number in range(1, 25):
             _ = self.add(f"Check Studio item {number}", number=number)
         markup = list_page.render(self.root / "reviews", include_counts=False)
@@ -1166,28 +1166,29 @@ if(example.filterOn){
   const heading=find('.list-table thead'), row=find('[data-number="20"] .list-row');
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
-  const search=find('#list-search');
-  const scrolling=['#filter-owner-all','#list-search','#filter-show-all'].map(find);
-  check(tabs.length>0 && filters.nextElementSibling===band &&
+  const search=find('#list-search'),count=find('[data-list-count]');
+  const scrolling=['#filter-owner-all','#filter-show-all'].map(find);
+  check(tabs.length>0 && filters.nextElementSibling===band && top.contains(search) && top.contains(count) &&
    scrolling.every(control=>!top.contains(control)),
-   'The picture tabs are the only filters in the frozen top.');
+   'The frozen top holds the picture tabs, the filter box and the count. The other filters scroll.');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';
    scrollTo({top:0,behavior:'instant'});
    await paint();
    check(hit(search),width+' px: Search accepts pointer input.');
    const first=box(row).top,headerStart=box(heading).top;
-   const searchStart=box(search).top;
+   const searchStart=box(search).top,searchBesideTabs=searchStart-box(tabs[0]).top;
    for(const scroll of [700,980]){
     scrollTo({top:scroll,behavior:'instant'});
     await paint();
     check(innerWidth===width && scrollY===scroll && Math.abs(box(row).top-first+scroll)<1,
      width+' px: the table rows scroll under the frame.');
-    check(Math.abs(box(heading).top-headerStart+scroll)<1 && Math.abs(box(search).top-searchStart+scroll)<1 &&
-     scrolling.every(control=>box(control).bottom<0),
+    check(Math.abs(box(heading).top-headerStart+scroll)<1 && scrolling.every(control=>box(control).bottom<0),
      width+' px: the other filters and the table header scroll with the rows.');
-    check(width===1440 ? tabs.every(hit) : tabs.every(tab=>box(tab).bottom<0) && hit(title),
-     width+' px: the desktop keeps the picture tabs in view. The phone keeps only the title.');
+    check(width===1440 ? tabs.every(hit) && hit(search) && Math.abs(box(search).top-box(tabs[0]).top-searchBesideTabs)<1 &&
+     box(count).top>=box(search).bottom && box(count).bottom<=box(top).bottom :
+     tabs.every(tab=>box(tab).bottom<0) && Math.abs(box(search).top-searchStart+scroll)<1 && hit(title),
+     width+' px: the desktop keeps the picture tabs, the filter box and the count in view. The phone keeps only the title.');
    }
    row.scrollIntoView({block:'start',behavior:'instant'});
    await paint();
@@ -1228,8 +1229,8 @@ if(example.filterOn){
   const search=document.querySelector('#list-search');
   const first=document.querySelector('.list-table .list-row');
   const last=document.querySelector('[data-number="8"] .list-row');
-  check(innerWidth===800 && innerHeight===320 && tabs.length===5 && !filters.contains(search),
-   'The five Producer tabs stay in the frozen top. Search stays in the page.');
+  check(innerWidth===800 && innerHeight===320 && tabs.length===5 && filters.contains(search),
+   'The five Producer tabs and Search stay in the frozen top.');
   check(filters.scrollHeight>filters.clientHeight,'The picture tabs have their own scroll area.');
   first.scrollIntoView({block:'start',behavior:'instant'});await paint();
   check(box(first).top>=box(filters.closest('.page-top')).bottom-1 && hit(first.querySelector('.list-toggle')),
@@ -1237,8 +1238,8 @@ if(example.filterOn){
   last.scrollIntoView({block:'start',behavior:'instant'});await paint();
   const pageScroll=scrollY;
   search.focus();await paint();
-  check(document.activeElement===search && hit(search) && scrollY<pageScroll,
-   'Focus scrolls the page to Search.');
+  check(document.activeElement===search && hit(search) && scrollY===pageScroll,
+   'Search takes focus in the frozen top and the rows keep their place.');
   for(const selector of ['#filter-owner-all','#filter-show-all']){
    const control=document.querySelector(selector);
    control.scrollIntoView({block:'start',behavior:'instant'});
@@ -4667,7 +4668,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const total=document.querySelector('[data-list-count]');
  check(count('questions')==='1' && count('answers')==='1','Show one question and one answer.');
  check(count('needs-me')==='0','Show zero on the Needs me chip.');
- check(total.textContent.includes(' · 0 need you · '),'Use only the Needs me count in the total.');
+ check(total.textContent.endsWith(' · 0 need you'),'Use only the Needs me count in the total.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -7996,7 +7997,7 @@ const chip=value=>document.querySelector('[data-filter-row="show"] [data-filter-
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')];
 check(chip('all').querySelector('b').textContent==='1','All counts only the open item.');
 check(visible().map(row=>row.dataset.number).join() === '1','the page shows only the open item');
-check(document.querySelector('[data-list-count]').textContent.endsWith(' · 1 unread'),'the page total counts one unread item');
+check(document.querySelector('[data-list-count]').textContent.endsWith(' need you'),'the page total has no unread count');
 check(!chip('closed') && !document.querySelector('[data-number="2"]'),'Closed has no chip or row.');
 const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
 document.body.append(result);
@@ -8091,8 +8092,7 @@ const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])'
  .map(row=>Number(row.dataset.number)).sort((a,b)=>a-b);
 check(count(chips[0])===1+chips.slice(1).reduce((sum,button)=>sum+count(button),0),
  'The status counts and the unparked Done item sum to All.');
-check(total.textContent.includes(' · '+count(chips[1])+' need you · '),'The total equals the Needs me count.');
-check(total.textContent.endsWith(' · '+entries[0][2].length+' unread'),'The total counts the unread items.');
+check(total.textContent.endsWith(' · '+count(chips[1])+' need you'),'The total ends with the Needs me count and has no unread count.');
 entries.forEach(([name,all],index)=>{
  const button=chips[index];
  button.click();
@@ -12742,7 +12742,7 @@ document.body.append(result);
   note.firstElementChild?.style.color==='rgb(144, 254, 66)' &&
   row.querySelector('.list-state').textContent==='Waiting for nate','The note appears below the saved state.');
  check(changes.join()==='POST','The chip changes without a refresh.');
- check(count.textContent==='2 of 2 items shown · 0 need you · 1 unread','All counts the saved row.');
+ check(count.textContent==='2 of 2 items shown · 0 need you','All counts the saved row.');
  const needsMe=document.getElementById('filter-show-needs-me');
  const staffChip=(name,id)=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value="staff:'+id+'"]');
  check(needsMe.dataset.filterCount==='0' && staffChip('owner',row.dataset.owner).dataset.filterCount==='1',
@@ -13133,7 +13133,7 @@ document.body.append(result);
  };
  check(!chip('closed'),'Show has no Closed chip.');
  check(chip('producer-answering').dataset.filterCount==='0','The closed question does not count.');
- check(count()==='1 of 1 items shown · 0 need you · 1 unread','The totals count the open item.');
+ check(count()==='1 of 1 items shown · 0 need you','The totals count the open item.');
  for(const params of [{show:'closed'},{state:'Closed'}]){
   await navigate(params);
   check(selected().dataset.filterValue==='all' && count().startsWith('1 of 1'),'A legacy address selects All.');
@@ -15554,7 +15554,7 @@ const change=async path=>{
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
     currentDoc.getElementById('filter-show-answers').dataset.filterCount==='1' &&
-    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you · 2 unread',message);
+    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you',message);
   };
   original.querySelector('.list-toggle').click();
   const answer=panelQuestion.querySelector('p:last-child');
@@ -15577,7 +15577,7 @@ const change=async path=>{
   check(await act('read')==='','Mark read saves without action status.');
   check(row().hidden && !hasDot() &&
    frame.contentDocument.getElementById('filter-show-answers').dataset.filterCount==='0' &&
-   frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you · 1 unread',
+   frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you',
    'Mark read removes the item from Answers and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
@@ -17858,9 +17858,11 @@ const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
 check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
 if(innerWidth>640){
- check(words.left>=producerBox.right &&
-  Math.abs(words.top+words.bottom-producerBox.top-producerBox.bottom)<=2,
-  'Search is centered at the right of the picture tabs.');
+ const side=document.querySelector('.studio-side').getBoundingClientRect();
+ const count=document.querySelector('[data-list-count]').getBoundingClientRect();
+ check(words.left>=producerBox.right && count.top>=words.bottom &&
+  Math.abs(side.top+side.bottom-producerBox.top-producerBox.bottom)<=2,
+  'Search and the count under it are centered at the right of the picture tabs.');
 }else{
  check(words.top>=producerBox.bottom && Math.abs(words.left-producerBox.left)<=1,
   'Search takes the full width below the picture tabs on a phone.');
@@ -18057,13 +18059,13 @@ try{
  searchField().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',cancelable:true,bubbles:true}));
  check(!searchField().value && !query() && visible().length===5 && border()===emptyBorder &&
   !clearFilter().getClientRects().length,'Escape removes the words and returns all five rows.');
- const countLine=document.querySelector('[data-list-count]'),table=countLine.nextElementSibling;
+ const countLine=document.querySelector('[data-list-count]'),filterBox=searchField().closest('.record-filter-words');
  const bounds=element=>element.getBoundingClientRect();
  const near=(a,b)=>Math.abs(a-b)<1;
  const shown=bounds(countLine);
- check(table.matches('.list-table') && shown.bottom<=bounds(table).top &&
-       near(shown.right,bounds(table).right) && getComputedStyle(countLine).textAlign==='right',
-       'The count is right aligned above the table.');
+ check(countLine.closest('.page-top') && shown.top>=bounds(filterBox).bottom &&
+       near(shown.right,bounds(filterBox).right) && getComputedStyle(countLine).textAlign==='right',
+       'The count is right aligned under the filter box in the frozen top.');
  check(!document.querySelector('[data-list-expansion], [aria-label="Expand all"], [aria-label="Collapse all"]'),
        'The List has no bulk expansion controls.');
  check(countLine.textContent.startsWith('5 of 5 items shown') && countLine.getAttribute('role')==='status',
