@@ -1816,8 +1816,6 @@ def once_accepted(key: str) -> bool:
 
 
 def recover_once(key: str) -> bool:
-    if pause_files_for_key(key) is not None and any(legacy_pause_queues(key, STATE)):
-        return False
     if once_accepted(key):
         return True
     if review_hold.kept_once(key):
@@ -1857,49 +1855,14 @@ def pause_files_for_key(key: str) -> review_hold.PauseFiles | None:
     return None
 
 
-def legacy_pause_queue(entry: QueuedMessage) -> bool:
-    key = entry["key"]
-    return (key is not None and entry["from"] == "shutdown"
-            and entry["summary"] in ("agents lifecycle", "Held messages") and pause_files_for_key(key) is not None)
-
-
-def legacy_pause_queues(key: str, directory: Path) -> Generator[tuple[Path, list[QueueRow]]]:
-    for path in (directory / "queue").glob("*.jsonl"):
-        rows = _read_queue_rows(path)
-        kept = [row for row in rows if isinstance(row, QueueRowNeedsInspection)
-                or row.message["key"] != key or not legacy_pause_queue(row.message)]
-        if len(kept) != len(rows):
-            yield path, kept
-
-
-def remove_legacy_pause_queue(key: str) -> None:
-    """Clear queue receipts before replacing the old rows with a keyed send."""
-    with locked():
-        queues = list(legacy_pause_queues(key, STATE))
-        if not queues:
-            return
-        states = read_key_states()
-        state = states.get(key)
-        if state is not None:
-            _ = state.pop("once_accepted", None)
-            _ = state.pop("once_confirmed", None)
-            _ = state.pop("pending", None)
-            _ = state.pop("once_delivery_interrupted", None)
-            write_key_states(states)
-        for path, kept in queues:
-            _rewrite_queue(path, kept)
-
-
-def pause_followup_pending(files: review_hold.PauseFiles, directory: Path) -> bool:
-    key = files.followup_key
-    return bool(files.late_messages()) and (not review_hold.continuation_accepted(key, directory)
-                                          or any(legacy_pause_queues(key, directory)))
-
-
-def pause_delivery_complete(key: str, directory: Path) -> bool:
-    files = pause_files_for_key(key)
-    return (files is not None and review_hold.continuation_accepted(key, directory)
-            and not any(legacy_pause_queues(key, directory)) and not pause_followup_pending(files, directory))
+def current_pause_followup_pending(files: review_hold.PauseFiles) -> bool:
+    if not files.sealed_path.exists() or not files.path.exists():
+        return False
+    with review_hold.pause_lock(files.identity):
+        current = staff.authority_snapshot().by_id(files.identity)
+        pending = current.resume_pending if current is not None else staff.NoPendingResume()
+        return (isinstance(pending, staff.ResumePending) and pending.key == files.continuation_key
+                and files.followup_pending(STATE))
 
 
 def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.PauseHeldMessage:
@@ -2937,8 +2900,6 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 code = EXIT["failed"]
                 continue
             entry = row.message
-            if legacy_pause_queue(entry):
-                continue
             if not _saved_mailbox_key(entry):
                 lines.append(f"unresolved socket queue {path}: recipient identity is missing; left in place")
                 code = EXIT["failed"]
@@ -3173,10 +3134,6 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     identified.append(row)
                     continue
                 entry = row.message
-                if legacy_pause_queue(entry):
-                    kept.append(row)
-                    identified.append(row)
-                    continue
                 owner = _saved_mailbox_key(entry)
                 if explicit_staff:
                     matches = bool(own) and owner == to
@@ -5764,7 +5721,7 @@ def send(options: Options) -> Result:
 
 def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, result: Result) -> Result:
     try:
-        if not pause_followup_pending(files, STATE):
+        if not current_pause_followup_pending(files):
             return result
         notice = send(options._replace(key=files.followup_key, text=review_hold.PAUSE_FOLLOWUP_NOTICE.rstrip(),
                                        scope=LocalOnly()))
@@ -5801,8 +5758,7 @@ def send_once(options: Options, key: str) -> Result:
     prior = once_relay_status(key)
     if isinstance(prior, RepeatAccepted):
         return Result("skipped", ONCE_ACCEPTED)
-    if isinstance(prior, RepeatPending) and not (
-            pause_files_for_key(key) is not None and any(legacy_pause_queues(key, STATE))):
+    if isinstance(prior, RepeatPending):
         return Result("pending", prior.reason)
     try:
         result = send_with_membership(options)
@@ -6379,7 +6335,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 expected = files.continuation_key if pause_delivery is PauseDelivery.CONTINUATION else files.followup_key
                 if key != expected:
                     return Result("refused", "the key does not match a pending resume continuation")
-                remove_legacy_pause_queue(key)
                 if pause_delivery is PauseDelivery.FOLLOWUP:
                     if not once_accepted(files.continuation_key):
                         return Result("pending", "the resume continuation has no receipt")
@@ -6907,7 +6862,7 @@ def main(argv: list[str]) -> int:
         case ["once-receipt", key]:
             files = pause_files_for_key(key)
             followup_pending = (files is not None and key == files.continuation_key
-                                and pause_followup_pending(files, STATE))
+                                and current_pause_followup_pending(files))
             if not followup_pending and (recover_once(key) or isinstance(once_relay_status(key), RepeatAccepted)):
                 print(f"SKIPPED: {ONCE_ACCEPTED}")
                 return EXIT["skipped"]

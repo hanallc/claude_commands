@@ -1480,30 +1480,6 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Report after the first send attempt.", self.followup_file().read_text())
         self.assertEqual(list((send.STATE / "queue").glob("*.jsonl")), [])
 
-    def test_legacy_queued_continuation_waits_for_the_second_resume(self) -> None:
-        row = self.pause_recipient()
-        _ = self.paused_message("impl", "Report for the first pause.")
-        resume = self.resume_recipient(row)
-        assert resume.key is not None
-        pending = self.staff_rows["recipient"]
-        hold = review_hold.director_pause(pending, directory=send.STATE)
-        assert isinstance(hold, review_hold.DirectorPauseHold)
-        _ = hold.continuation_notice()
-        send.enqueue(send.Message("session:recipient", "shutdown", "agents lifecycle",
-                                  review_hold.PAUSE_CONTINUATION, resume.key, once_per_key=True),
-                     "fixture row from the old sender", send.now())
-        assert isinstance(row.paused, staff.Paused)
-        second = replace(row.paused, since="2026-11-29T23:01:00-05:00")
-        self.staff_rows["recipient"] = replace(pending, paused=second)
-        self.assertEqual(send.pending("session:recipient"), "")
-        self.assertEqual(send.send(resume).outcome, "pending")
-        self.assertEqual(self.relayed, [])
-        self.assertEqual(send.read_queue(send.queue_for("session:recipient"))[0]["key"], resume.key)
-        self.staff_rows["recipient"] = replace(pending, resume_pending=staff.ResumePending(resume.key, second))
-        self.assertEqual(send.send(resume).outcome, "sent")
-        self.assertEqual([message.key for message in self.relayed], [resume.key])
-        self.assertEqual(send.pending("session:recipient"), "")
-
     def test_retry_after_the_followup_receipt_sends_no_repeat_notice(self) -> None:
         row = self.pause_recipient()
         _ = self.paused_message("impl", "Report before the seal.")

@@ -13,8 +13,9 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import tempfile
 import unittest
-from typing import cast
+from typing import cast, override
 from unittest.mock import Mock, patch
 
 
@@ -36,6 +37,27 @@ from scripts.hooks.conversation_pause_test_support import (
 
 
 class ConversationPauseRegistrationTests(unittest.TestCase):
+    def test_pause_cases_keep_state_in_their_own_fixture_home(self) -> None:
+        cases = (
+            "test_second_pause_preserves_messages_from_an_unconfirmed_continuation",
+            "test_second_pause_reuses_the_key_for_a_sealed_batch_with_a_lost_receipt",
+            "test_manual_clear_preserves_the_continuation_for_held_messages",
+            "test_review_release_reads_one_active_director_state",
+            "test_claude_prompt_adds_the_hold_only_for_the_paused_director",
+            "test_prompt_reuses_one_staff_read_for_activity_hold_and_timer_pause",
+        )
+        suite = unittest.TestSuite(ConversationPauseTests(case) for case in cases)
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory)
+            state = caller / "xdg"
+            with (patch.dict(os.environ, {"HOME": str(caller), "XDG_STATE_HOME": str(state)}),
+                  patch.object(send, "STATE", state / "message")):
+                result = unittest.TextTestRunner(stream=output).run(suite)
+            outside = (caller / ".local/state/adhoc_review", caller / ".local/state/message", state / "message")
+            self.assertEqual([path for path in outside if path.exists()], [], output.getvalue())
+        self.assertTrue(result.wasSuccessful(), output.getvalue())
+
     def test_settings_registers_hooks_and_permission_once(self) -> None:
         settings = cast(dict[str, object], json.loads(SETTINGS.read_text()))
         hooks = cast(dict[str, list[dict[str, object]]], settings["hooks"])
@@ -76,14 +98,15 @@ class ConversationPauseRegistrationTests(unittest.TestCase):
 
 
 class ConversationPauseTests(ConversationPauseFixture):
-    def isolate_pause_files(self) -> None:
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "HOME": str(self.root),
-            "XDG_STATE_HOME": str(self.root / "state"),
-        })))
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment["XDG_STATE_HOME"] = str(self.root / "state")
+        paths = {name: self.environment[name] for name in ("HOME", "XDG_STATE_HOME")}
+        _ = cast(object, self.enterContext(patch.dict(os.environ, paths)))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
 
     def test_second_pause_preserves_messages_from_an_unconfirmed_continuation(self) -> None:
-        self.isolate_pause_files()
         director = fixture_member("showrunner", name="director")
         first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
         second = replace(first, since="2026-11-24T09:31:00-08:00")
@@ -108,7 +131,6 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertNotIn("Report for the second pause.", first_batch)
 
     def test_second_pause_reuses_the_key_for_a_sealed_batch_with_a_lost_receipt(self) -> None:
-        self.isolate_pause_files()
         director = fixture_member("showrunner", name="director")
         first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
         second = replace(first, since="2026-11-24T09:31:00-08:00")
@@ -141,8 +163,7 @@ class ConversationPauseTests(ConversationPauseFixture):
             self.assertNotIn("The director read this batch.", late)
             return send.Result("sent", "fixture accepted the follow-up")
 
-        with (patch.object(send, "STATE", directory),
-              patch.object(send, "send_with_membership", side_effect=deliver_followup) as delivery):
+        with patch.object(send, "send_with_membership", side_effect=deliver_followup) as delivery:
             send.record_once(key)
             options = send.parse(["--here", "--to", f"session:{director.current_session}", "--from", "shutdown",
                                   "--summary", "agents lifecycle",
@@ -154,8 +175,38 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(hold.sealed_path.read_text(), sealed)
         delivery.assert_called_once()
 
+    def test_report_in_a_new_pause_does_not_delay_the_completed_resume(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
+        second = replace(first, since="2026-11-24T09:31:00-08:00")
+        directory = review_hold.message_state_directory()
+        _ = staff.set_hold(director.id, first)
+        pending = staff.begin_resume(director.id, first)
+        hold = review_hold.director_pause(pending, directory=directory)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before the continuation."),), 100)
+        _ = hold.continuation_notice()
+
+        def deliver(options: send.Options) -> send.Result:
+            self.assertEqual(options.key, hold.continuation_key)
+            send.record_once(hold.continuation_key)
+            paused = staff.set_hold(director.id, second)
+            self.assertEqual(paused.resume_pending, staff.NoPendingResume())
+            newer_hold = review_hold.director_pause(paused, directory=directory)
+            assert isinstance(newer_hold, review_hold.DirectorPauseHold)
+            newer_hold.keep_review((review_hold.ReviewMessage("impl", 200, "Report for the new pause."),), 200)
+            return send.Result("sent", "fixture accepted the continuation")
+
+        options = send.parse(["--here", "--to", f"session:{director.current_session}", "--from", "shutdown",
+                              "--summary", "agents lifecycle", "--key", hold.continuation_key,
+                              "--once-per-key", "--text", "Continue where you stopped."])
+        with patch.object(send, "send_with_membership", side_effect=deliver) as transport:
+            self.assertEqual(send.send(options).outcome, "sent")
+        transport.assert_called_once()
+        self.assertIn("Report for the new pause.", hold.path.read_text())
+        self.assertNotIn("Report for the new pause.", hold.sealed_path.read_text())
+
     def test_manual_clear_preserves_the_continuation_for_held_messages(self) -> None:
-        self.isolate_pause_files()
         director = fixture_member("showrunner", name="director")
         paused = staff.pause(director.id, "maintenance")
         hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
@@ -179,8 +230,8 @@ class ConversationPauseTests(ConversationPauseFixture):
         session = str(director.current_session)
         key = row.resume_pending.key
         self.write_review_config("on")
-        with (patch.dict(os.environ, self.environment),
-              patch.object(send, "STATE", self.root / "message-state")):
+        with patch.dict(os.environ, self.environment):
+            send.record_once(key)
             review_hold.set_count(session, 2, 100, self.fail, record_keys=review_hold_delivery.record_keys)
             message = review_hold.ReviewMessage("shutdown", 101, "Continue where you stopped.",
                                                 key=key, once_per_key=True)

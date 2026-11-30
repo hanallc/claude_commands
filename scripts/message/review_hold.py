@@ -468,6 +468,12 @@ class PauseFiles:
             raise ValueError(f"{self.path}: the open file differs from the sealed batch")
         return contents[len(sealed):].lstrip("\n")
 
+    def followup_pending(self, directory: Path) -> bool:
+        return not continuation_accepted(self.followup_key, directory) and bool(self.late_messages())
+
+    def delivery_complete(self, directory: Path) -> bool:
+        return continuation_accepted(self.continuation_key, directory) and not self.followup_pending(directory)
+
     def followup(self) -> PauseFollowup | NoPauseFollowup:
         late = self.late_messages()
         if not late:

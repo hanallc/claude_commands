@@ -92,7 +92,6 @@ Resume omits socket replies with a delivery receipt and leaves unconfirmed repli
 The sender reports the file path with `KEPT`.
 The pause notice can reach a paused director.
 The keyed continuation and follow-up require an active director. The sender delivers both directly.
-Queue drains leave old keyed pause rows for the sender to replace on resume.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
 The sender moves queued reports and ready review releases into the hold under the pause lock.
 It seals the batch before delivery and names the sealed file in the continuation.
@@ -104,8 +103,7 @@ When the required messages have acceptance receipts, resume clears its pending r
 A remote send saves its destination before delivery.
 A retry checks the remote receipt before it looks for a live director.
 A lost reply keeps the resume pending until the sender can confirm acceptance.
-A retry can reclaim a relay if its owner died before the socket write.
-An unconfirmed socket write keeps the resume pending.
+A retry can reclaim a relay if its owner exits before the relay records `relay-unconfirmed`.
 Resume skips worker restoration for a director paused with `--keep-workers`.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
@@ -128,7 +126,7 @@ The prompt hook records review activity even when the pause lock is busy.
 
 If Claude Code cannot confirm a keyed input write, the sender keeps the continuation or follow-up pending.
 
-1. The resume stays pending if the sender stops after it saves `relay-unconfirmed` and before it saves acceptance.
+1. A retry after `relay-unconfirmed` keeps the notice pending. This also applies if the socket received zero bytes.
 2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.

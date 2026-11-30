@@ -2636,6 +2636,7 @@ class _PauseFiles(Protocol):
     def restore_legacy(self) -> None: ...
     def reopen(self) -> None: ...
     def discard_accepted(self) -> None: ...
+    def delivery_complete(self, directory: Path) -> bool: ...
 
 
 class _PauseStorage(Protocol):
@@ -2646,11 +2647,6 @@ class _PauseStorage(Protocol):
 
 def _pause_storage() -> _PauseStorage:
     return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
-
-
-def _pause_delivery_complete(key: str, directory: Path) -> bool:
-    complete = cast(Callable[[str, Path], bool], import_module("scripts.message.send").pause_delivery_complete)
-    return complete(key, directory)
 
 
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
@@ -2707,7 +2703,7 @@ def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
                 storage = _pause_storage()
                 key = row.resume_pending.key
                 saved = storage.PauseFiles(row.id, key)
-                if _pause_delivery_complete(key, storage.message_state_directory()):
+                if saved.delivery_complete(storage.message_state_directory()):
                     saved.discard_accepted()
                 elif saved.sealed_path.exists():
                     mode = HoldWrite.PRESERVE_MESSAGES
