@@ -15614,6 +15614,8 @@ window.fetch=async(_url,options)=>{
             try:
                 self.open_studio_review_fixture(origin, "?show=needs-me")
                 self.studio_click(f"document.querySelector({selector}).querySelector('.list-toggle')")
+                # An opened row reads its details from the server, so the test waits for the loaded form.
+                self.studio_wait(f"recordDetails(document.querySelector({selector})).querySelector('[data-feedback-form]')")
                 steps = self.studio_evaluate(f"""(async()=>{{
  const row=()=>document.querySelector({selector});
  const form=recordDetails(row()).querySelector('[data-feedback-form]');
@@ -15664,6 +15666,8 @@ window.fetch=async(_url,options)=>{
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "?show=all")
             self.studio_click(f'{row}.querySelector(".list-toggle")')
+            # An opened row reads its details from the server, so the test waits for the loaded form.
+            self.studio_wait(f'recordDetails({row}).querySelector(\'[value="not works"]\')')
             result = self.studio_evaluate(f'''(async()=>{{
  const item=()=>{row};
  const button=recordDetails(item()).querySelector('[value="not works"]');
@@ -15711,6 +15715,10 @@ window.fetch=async(_url,options)=>{
  window.repairButton=()=>repairForm().querySelector('[value="not works"]');
  window.repairStatus=()=>repairForm().querySelector('[data-send-status]').textContent;
  repairRow().querySelector('.list-toggle').click();
+""")
+        # An opened row reads its details from the server, so the test waits for the loaded form.
+        self.studio_wait("repairForm()")
+        _ = self.studio_evaluate("""
  repairForm().elements.words.value='The last choice is still missing.';
  repairForm().elements.words.dispatchEvent(new Event('input'));
 """)

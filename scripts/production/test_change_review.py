@@ -3624,7 +3624,7 @@ class ActionTest(unittest.TestCase):
         code, _, error = run("verdict", "--production", DOC, "--list", str(target), "--row", "C1", "--verdict", verdict)
 
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(the_list.load(KEEPER_ID, stale_id), _moved_log_keys(closed, "linus/C1", "linus/C76"))
+        self.assertEqual(the_list.load(KEEPER_ID, stale_id), closed)
         self.assertEqual(the_list.load(KEEPER_ID, current.id).reviews, ())
         reviewed = change_review.review_snapshot(target).reviewed[0]
         self.assertEqual((reviewed["#"], reviewed.get(change_review.ITEM, ""), reviewed["Verdict"]), ("C1", "", verdict))
