@@ -18,6 +18,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -10085,6 +10086,24 @@ def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSpli
         + "structure=excluded.structure,other=excluded.other",
         (unit, split.measured_at, split.ready, split.changed, split.structure, split.other),
     )
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Replace the file with the data in one rename, so a reader sees the old or the new bytes only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
+        staged = Path(temporary.name)
+        try:
+            _ = temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def publication_path(repo: Path, name: str) -> Path:
