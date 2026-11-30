@@ -34,6 +34,7 @@ from scripts.production.staff_test_support import (isolated_staff_file, isolated
                                                     source_environment, recorded_unit, fixture_member,
                                                     fixture_runtime_id)
 from scripts.lib import conf
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.notify import review
 from scripts.production.unit_lookup import LiveClaude
@@ -75,6 +76,7 @@ class NightlyReviewTests(unittest.TestCase):
         self.root = Path(directory.name)
         configuration = self.root / "config"
         configuration.mkdir()
+        write_session_retries_fixture(configuration)
         for stem in ("nightly_review", "accounts", "nix_env"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "nightly_review.conf",

@@ -88,7 +88,7 @@ def stub_build_tool_path(directory: Path) -> str:
         "bash", "sh", "python3", "git", "awk", "sed", "grep", "tee", "date",
         "sleep", "mktemp", "dirname", "basename", "cat", "head", "uname", "tr",
         "cut", "find", "xargs", "ps", "kill", "readlink", "stat", "mkdir", "rm",
-        "mv", "cp", "sort", "wc", "touch", "env", "chmod", "id", "hostname",
+        "mv", "cp", "tar", "sort", "wc", "touch", "env", "chmod", "id", "hostname",
         "flock", "timeout", "seq", "tail", "realpath", "perl", "nproc", "getconf",
         "lscpu", "du", "df", "journalctl", "which", "setsid", "ln", "printf",
         "cmp", "rmdir", "true", "false", "install", "readelf", "file", "sha256sum", "shasum",
@@ -122,16 +122,25 @@ def restore_sigint() -> None:
 
 def processes_carrying(marker: str) -> set[int]:
     """Live processes, other than this one, whose environment holds `marker`; a zombie's reads empty."""
+    # Each fixture test scans every process at least once. Plain paths and a substring
+    # check before the split make a scan of 1,300 processes cost 17 ms, not 54 ms.
     needle = marker.encode()
     found: set[int] = set()
-    for entry in Path("/proc").iterdir() if Path("/proc").is_dir() else ():
-        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return found
+    own = os.getpid()
+    for name in names:
+        if not name.isdigit() or int(name) == own:
             continue
         try:
-            if needle in (entry / "environ").read_bytes().split(b"\0"):
-                found.add(int(entry.name))
+            with open(f"/proc/{name}/environ", "rb") as stream:
+                environment = stream.read()
         except OSError:
             continue
+        if needle in environment and needle in environment.split(b"\0"):
+            found.add(int(name))
     return found
 
 
@@ -141,7 +150,7 @@ def wait_for_marker_exit(marker: str, timeout: float) -> set[int]:
     while children := processes_carrying(marker):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            break
+            return processes_carrying(marker)
         descriptors: list[int] = []
         poll_exits = False
         try:
@@ -163,7 +172,8 @@ def wait_for_marker_exit(marker: str, timeout: float) -> set[int]:
         finally:
             for descriptor in descriptors:
                 os.close(descriptor)
-    return processes_carrying(marker)
+    # The last scan found no process, so a second scan adds only its cost.
+    return set()
 
 
 def reap(marker: str) -> dict[int, str]:
@@ -1047,6 +1057,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.fixture_paths()
             self.environment = self.fixture_environment.copy()
             self.environment["TEST_ROOT_COMMIT"] = token_hex(20)
+            # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+            self.environment["PYTHONPYCACHEPREFIX"] = str(self.root.parent / "bytecode")
+            _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         else:
             # Standalone consumers own their fixture through doCleanups().
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1069,7 +1082,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                 lineage = (build_targets.read_caller_lineage(admission.proc.path, owner.pid, owner.start_time)
                            if isinstance(owner, placement.SubmittingOwner)
                            else build_targets.UnavailableCallerLineage("the local caller identity is unavailable"))
-                blocking = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
+                blocking = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
                 if not isinstance(blocking, build_targets.NoBlockingHold):
                     eligibility = placement.TemporaryExclusion("blocked")
             else:
@@ -1092,7 +1105,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     directory = Path(self.environment["BUILD_HOLD_DIR"])
                     request = admission.server.host_requests[key]
                     lineage = build_targets.read_caller_lineage(admission.proc.path, request.owner.pid, request.owner.start_time)
-                    holding = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
+                    holding = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
                     allow_runner_refusal = ((self.runner_state / gate).exists()
                         and not isinstance(holding, build_targets.NoBlockingHold)
                         and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")
@@ -1303,7 +1316,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "BUILD_TARGETS_NOW": "",
             "BUILD_TARGETS_POLL_S": "0.25",
             "LINT_CONFIG_READER": str(reader),
-            "LINT_CONFIG_FILE": str(reader), "CONF_DIR": str(Path(reader).parent),
+            "CONF_DIR": str(reader.parent),
             "UNIT_RUN_DIR": str(self.board),
             "UNIT_TEAM_ROLE": "test",
             "VERIFY_MAC_RUNNER": str(self.runner),
@@ -1324,6 +1337,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         private = copies_environment(self.root)
         configuration = Path(self.environment["CONF_DIR"])
         settings_source = Path(private["CONF_DIR"]) / "build_folders.conf"
+        _ = shutil.copy2(settings_source.with_name("copies.conf"), configuration / "copies.conf")
         settings_lines = [
             line for line in settings_source.read_text(encoding="utf-8").splitlines()
             if (key := line.partition("=")[0].strip()) != "patterns.tool" and not key.startswith("patterns.tool.")
@@ -1375,7 +1389,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         if not library.is_symlink():
             library.symlink_to(VERIFY.parent.parent / "lib", target_is_directory=True)
         functions = shell_functions(VERIFY,
-            "collect_child", "remove_tool_folder", "verify_helper",
+            "collect_child", "remove_tool_folder", "verify_helper", "exec_verify_live_python",
             "try_mac_test", "find_mac_runner_pid", "forward_mac_runner_signal", "target_for_settings", "target_platform",
             "release_token", "stop_token_renewer",
             "step_state", "publish_step_state", "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change",
@@ -1383,7 +1397,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "record_mac_pass", "cache_record", "user_clock", "finish_mac_pass", "note_event",
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
-            "placement_once", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
+            "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
             "route_compiling_step", "sync_token_state",
             "pinned_target_refuse", "record_token_wait", "renew_token", "start_token_renewer",
             "try_reserved_target", "mac_only_refuse",
@@ -1395,6 +1409,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         script = direct / "verify.sh"
         setup = r'''
 set -euo pipefail
+VERIFY_START_DIR=$TEST_REAL_DIRECT
 PY=$TEST_REAL_DIRECT/../lib/py
 VERIFY_START_DIR=$TEST_REAL_DIRECT
 CMD=test PKG=sample ARGS=(sample) NEXTEST_ARGS=(-p sample --no-tests=warn)

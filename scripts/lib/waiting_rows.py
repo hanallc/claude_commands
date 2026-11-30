@@ -9,6 +9,7 @@ except FileNotFoundError:
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 import fcntl
 import json
 import os
@@ -23,7 +24,6 @@ from typing import Literal, NotRequired, TypedDict, cast
 from scripts.lib import build_folders, conf, conf_reads, git_index, registry_rows
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.transcripts import config_dirs
-from scripts.production.production_doc import require_no_live_file_conflicts
 
 WAITING_PATHS = ":(glob)config/*.conf"
 REGISTRY_PATH = "config/models.conf"
@@ -32,6 +32,17 @@ LEGACY_GATE_STEM = "merge_gate"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
+CLI_TIER_LIMIT = "# one of: fast, flex, default, pace"
+CLI_TIER_COMMENT = "# Codex service tier for this CLI task."
+
+
+class SaveAction(StrEnum):
+    SET = "set"
+    INHERIT = "inherit"
+
+
+def cli_tier_key(stem: str, key: str) -> bool:
+    return stem == "cli" and re.fullmatch(r"[a-z][a-z0-9_]*\.codex\.service_tier", key) is not None
 
 
 def model_color_host(key: str) -> str:
@@ -48,11 +59,10 @@ def model_color_key(stem: str, key: str) -> bool:
         return False
     model = key.removeprefix("model.")
     if model.startswith("gpt-"):
-        override = os.environ.get("MODELS_CONFIG_FILE")
-        source = Path(override) if override else conf.path("models")
+        source = registry_rows.registry_path()
         try:
-            if not override and not source.exists():
-                source = Path(__file__).resolve().parents[2] / REGISTRY_PATH
+            if not os.environ.get("MODELS_CONFIG_FILE") and not source.exists():
+                source = conf.repository_root() / REGISTRY_PATH
             registry = registry_rows.parse_registry(conf_reads.read_text(source))
         except (OSError, UnicodeError):
             return False
@@ -89,6 +99,27 @@ def append_setting(source: str, key: str, value: str) -> str:
     return _append_line(source, f"{key}={value}")
 
 
+def cli_tier_text(source: str, key: str, value: str, action: SaveAction) -> str:
+    setting = conf.settings(source).get(key)
+    if action == SaveAction.SET:
+        if setting is not None:
+            return replace_value(source, setting.line, value)
+        separator = "" if not source or source.endswith("\n\n") else "\n"
+        return _append_line(source, f"{separator}{CLI_TIER_COMMENT}\n{CLI_TIER_LIMIT}\n{key}={value}")
+    if setting is None:
+        return source
+    lines = source.splitlines(keepends=True)
+    first = setting.line
+    if first and lines[first - 1].strip() == CLI_TIER_LIMIT:
+        first -= 1
+    if first and lines[first - 1].strip() == CLI_TIER_COMMENT:
+        first -= 1
+    if first and not lines[first - 1].strip():
+        first -= 1
+    del lines[first:setting.line + 1]
+    return "".join(lines)
+
+
 def named_row(source: str, key: str, value: str, comment: str) -> str:
     """Write a named row with its current name comment at the end of the line."""
     row = f"{key} = {value}  {comment}"
@@ -111,6 +142,7 @@ class WaitingChange:
     message: str
     publish_on_main: bool = True
     save_order: int = 0
+    action: SaveAction = SaveAction.SET
 
 
 class WaitingChangeRecord(TypedDict):
@@ -120,6 +152,7 @@ class WaitingChangeRecord(TypedDict):
     message: str
     publish_on_main: NotRequired[bool]
     save_order: NotRequired[int]
+    action: NotRequired[SaveAction]
 
 
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
@@ -143,6 +176,7 @@ class AcceptedSave(AcceptedOrder):
 
     value: str
     legacy_base: str | None = None
+    action: SaveAction = SaveAction.SET
 
 
 type SaveOrders = dict[str, dict[str, int]]
@@ -152,6 +186,7 @@ class AcceptedSaveRecord(TypedDict):
     order: int
     value: NotRequired[str | None]
     legacy_base: NotRequired[str | None]
+    action: NotRequired[SaveAction]
 
 
 class SettingsJournalRecord(TypedDict):
@@ -211,8 +246,12 @@ class LockedJournal:
                     self.last_order = max(self.last_order, current.order)
                 else:
                     text = files[path] if path in files else live_text(conf.path(stem)) or ""
-                    setting = conf.settings(text).get(key)
-                    files[path] = replace_value(text, setting.line, save.value) if setting else append_setting(text, key, save.value)
+                    if cli_tier_key(stem, key):
+                        files[path] = cli_tier_text(text, key, save.value, save.action)
+                    else:
+                        setting = conf.settings(text).get(key)
+                        files[path] = (replace_value(text, setting.line, save.value) if setting
+                                       else append_setting(text, key, save.value))
         _restore_legacy_rows(checkout, head, legacy_keys, files)
         if changed or self.migrating:
             self.save()
@@ -233,7 +272,8 @@ class LockedJournal:
             if not row.save_order:
                 row = replace(row, save_order=self.last_order + 1)
             if row.save_order > self.order(row.stem, row.key):
-                accepted_order |= self.accept(row.stem, row.key, AcceptedSave(row.save_order, row.value))
+                accepted_order |= self.accept(
+                    row.stem, row.key, AcceptedSave(row.save_order, row.value, action=row.action))
             self.changes.append(row)
         return accepted_order or old != self.changes
 
@@ -283,7 +323,7 @@ def _read_journal(path: Path) -> LockedJournal:
                                                       if (*migrated_setting_name(stem, key), row["order"]) in waiting else None)
                                for key, row in keys.items()} for stem, keys in record.get("accepted", {}).items()}
         accepted: dict[str, dict[str, AcceptedOrder]] = {
-            stem: {key: AcceptedSave(row["order"], value, row.get("legacy_base"))
+            stem: {key: AcceptedSave(row["order"], value, row.get("legacy_base"), row.get("action", SaveAction.SET))
                    if (value := row.get("value")) is not None else AcceptedOrder(row["order"])
                    for key, row in keys.items()} for stem, keys in register.items()
         }
@@ -343,6 +383,8 @@ def _replay_inline_comment(lines: list[str], setting: conf.Setting | None, local
 
 def publish_setting_text(head: str, local: str, change: WaitingChange) -> str:
     """Apply one Save to HEAD with the inline comment that replay keeps."""
+    if cli_tier_key(change.stem, change.key):
+        return cli_tier_text(head, change.key, change.value, change.action)
     setting = conf.settings(head).get(change.key)
     text = (replace_value(head, setting.line, change.value) if setting
             else append_setting(head, change.key, change.value))
@@ -565,6 +607,11 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
 
 def replay_settings(path: str, head: str, local: str, target: str | None,
                     saves: dict[str, AcceptedOrder], settled: dict[str, int]) -> str | None:
+    for key, save in saves.items():
+        if (cli_tier_key(Path(path).stem, key) and isinstance(save, AcceptedSave)
+                and (save.action == SaveAction.INHERIT or key not in conf.settings(head))):
+            head = cli_tier_text(head, key, "", SaveAction.INHERIT)
+            local = cli_tier_text(local, key, "", SaveAction.INHERIT)
     before, incoming = conf.settings(head), conf.settings(target or "")
     lines = local.splitlines(keepends=True)
     head_lines = head.splitlines(keepends=True)
@@ -717,6 +764,8 @@ def recover_move(checkout: Path, head: str) -> None:
         return
     if head not in (plan["source"], plan["target"]):
         raise OSError("HEAD is outside the pending settings move")
+    # production_doc costs about 40 percent of this file's start, so only a move loads it.
+    from scripts.production.production_doc import require_no_live_file_conflicts
     require_no_live_file_conflicts(checkout, plan["source"])
     if plan["target"] != plan["source"]:
         require_no_live_file_conflicts(checkout, plan["target"])
@@ -838,6 +887,7 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
                replace_registry: bool = False, registry_move: bool = False,
                replay_registry: RegistryReplay = registry_rows.replay_pending) -> WaitingRows:
     """Check the move on a private index before Git changes the checkout."""
+    from scripts.production.production_doc import require_no_live_file_conflicts
     require_no_live_file_conflicts(checkout, move.tip)
     index = index_path(checkout)
     folder = (build_folders.tool_folder("models-ff-index") if registry_move

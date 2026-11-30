@@ -27,7 +27,7 @@ from scripts.aws_target.ledger_test_support import install_hana_spending_setting
 from scripts.build_hold import override_guard
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, placement
-from scripts.build_queue import test_placement as queue_fixtures
+from scripts.build_queue import placement_test_support as queue_fixtures
 from scripts.build_targets import target_config
 from scripts.buildlog import record, store, treekey
 from scripts.copies import copies
@@ -798,7 +798,7 @@ route_test
         assert isinstance(result, runner_result.UsableRunnerResult)
         self.assertEqual((result.word, result.reason),
                          ('hana_command_admission_refused', 'SourceChanged: inputs changed during source capture'))
-        self.assertEqual(self.controller.attempt_evidence.cleanup, 'confirmed')
+        self.assertEqual(self.controller.attempt_evidence.cleanup, 'unconfirmed')
         self.assertEqual(self.fixture.objects.envelopes, [])
 
     def test_killed_capture_git_ends_the_attempt_with_a_runner_fault(self) -> None:
@@ -819,7 +819,7 @@ route_test
         self.assertIn('outcome=hana_command_admission_refused\n', report.read_text())
         self.assertIn('The Hana source capture failed', output.getvalue())
         self.assertIn('SIGKILL', output.getvalue())
-        self.assertEqual(self.controller.attempt_evidence.cleanup, 'confirmed')
+        self.assertEqual(self.controller.attempt_evidence.cleanup, 'unconfirmed')
         self.assertEqual(self.fixture.objects.envelopes, [])
 
     def assert_result_transfer_loss(self, outcome: offload.MacOffloadResult, reason: str) -> None:
@@ -849,7 +849,9 @@ route_test
     def test_result_download_reserves_time_for_fence_settlement(self) -> None:
         reason = ('HanaResultDownloadWindowExpired: The control window cannot fit a result download of 83 s '
                   + 'and 113 s for settlement')
-        monotonic = time.monotonic()
+        # The fake clock starts at a whole second, so whole-second steps stay exact.
+        # A fractional start can round when the clock passes a power of two.
+        monotonic = float(int(time.monotonic()))
         boot_deadline = int(time.time()) + 250
         observation = replace(self.fixture.objects.observe_execution(self.fixture.key), accepted=True,
             evidence=execution_identity.ExecutionEvidenceUnavailable('The command result is pending', 1000))
@@ -1068,7 +1070,9 @@ route_test
 
     def test_failed_fence_keeps_a_command_without_an_accepted_result_pending(self) -> None:
         self.fixture.objects.fail_fence = True
-        monotonic = time.monotonic()
+        # The fake clock starts at a whole second, so whole-second steps stay exact.
+        # A fractional start can round when the clock passes a power of two.
+        monotonic = float(int(time.monotonic()))
 
         def advance(seconds: float) -> None:
             nonlocal monotonic
@@ -1153,7 +1157,9 @@ route_test
         objects.fail_fence = not refusal_in_fence_ack
         observation = hana_protocol.ConfirmedCommandAdmissionRefusal(
             self.fixture.key, self.fixture.request.slot, False, 1000, reason, code)
-        monotonic = time.monotonic()
+        # The fake clock starts at a whole second, so whole-second steps stay exact.
+        # A fractional start can round when the clock passes a power of two.
+        monotonic = float(int(time.monotonic()))
         boot_deadline = int(time.time()) + 200
         publish = objects.publish_execution
 

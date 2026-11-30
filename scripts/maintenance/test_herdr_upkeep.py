@@ -17,7 +17,9 @@ from scripts.agents import pane_record, remote, restart, shutdown, shutdown_reco
 from scripts.maintenance import herdr_upkeep as job
 from scripts.herdr import herdr, detection_rules, herdr_types
 from scripts.lib import operation_deadline
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -51,8 +53,13 @@ class UpkeepTests(unittest.TestCase):
             "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner"),
             "GATE_STATE_DIR": str(self.root / "merge-gate"),
             "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
-            "HERDR_UPKEEP_CONFIG": str(self.root / "config.toml")}))
-        _ = (self.root / "config.toml").write_text("[job]\ninterval_seconds=120\ntimeout_seconds=0.2\n")
+            "CONF_DIR": str(self.root)}))
+        _ = write_config_fixture(self.root / "shutdown.conf")
+        self.write_cadence(120, TEST_HANG_GUARD_SECS)
+
+    def write_cadence(self, interval: float, timeout: float) -> None:
+        config = Path(os.environ["CONF_DIR"]) / "herdr_upkeep.conf"
+        _ = write_config_fixture(config, f"job.interval_seconds={interval}\njob.timeout_seconds={timeout}\n")
 
     def test_runtime_interval_skips_completed_work_without_changing_state(self) -> None:
         script = self.root / "worker.py"
@@ -66,13 +73,14 @@ class UpkeepTests(unittest.TestCase):
             self.assertEqual(job.run_job(), 0)
         self.assertFalse(script.with_suffix(".ran").exists())
         self.assertEqual((completed.read_bytes(), completed.stat().st_mtime_ns), before)
-        _ = (self.root / "config.toml").write_text("[job]\ninterval_seconds=0.001\ntimeout_seconds=0.2\n")
+        self.write_cadence(0.001, TEST_HANG_GUARD_SECS)
         time.sleep(0.002)
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
         self.assertTrue(script.with_suffix(".ran").exists())
 
     def test_hung_worker_is_killed_and_remains_due_for_retry(self) -> None:
+        self.write_cadence(120, 0.2)
         script = self.root / "worker.py"
         _ = script.write_text("import signal\nsignal.pause()\n")
         started = time.monotonic()
@@ -80,6 +88,7 @@ class UpkeepTests(unittest.TestCase):
             self.assertEqual(job.run_job(), 124)
         self.assertLess(time.monotonic() - started, 2)
         self.assertFalse((self.root / "herdr-upkeep/completed").exists())
+        self.write_cadence(120, TEST_HANG_GUARD_SECS)
         _ = script.write_text("pass\n")
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
@@ -109,7 +118,7 @@ class UpkeepTests(unittest.TestCase):
         case = test_stop_resume.StopResumeTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        _ = (self.root / "config.toml").write_text("[job]\ninterval_seconds=120\ntimeout_seconds=60\n")
+        self.write_cadence(120, 60)
         row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree("natedev", case.root))
         case.client.rows.clear()
         pane_record.save("agents", {})
@@ -151,7 +160,7 @@ class UpkeepTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         _ = case.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         _ = case.enterContext(patch.object(remote, "other_machine", return_value="mac"))
-        _ = (self.root / "config.toml").write_text("[job]\ninterval_seconds=120\ntimeout_seconds=60\n")
+        self.write_cadence(120, 60)
         pane_record.save("agents", {})
         case.client.rows.clear()
         machine = remote.local_machine()
@@ -320,8 +329,7 @@ class UpkeepTests(unittest.TestCase):
             for budget, expected, outside_clock_reads in ((60, 3, 0), (15, 1, 0), (20, 1, 0), (60, 3, 1000)):
                 with self.subTest(budget=budget, outside_clock_reads=outside_clock_reads):
                     clock.interval_time = 0
-                    _ = (self.root / "config.toml").write_text(
-                        f"[job]\ninterval_seconds=120\ntimeout_seconds={budget}\n")
+                    self.write_cadence(120, budget)
                     launches.clear()
                     attempts.clear()
                     case.client.rows.clear()
@@ -345,7 +353,7 @@ class UpkeepTests(unittest.TestCase):
                         self.assertEqual(served, {"alpha", "failed", "own-codex"})
 
             with self.subTest(case="parent deadline after worker startup"):
-                _ = (self.root / "config.toml").write_text("[job]\ninterval_seconds=120\ntimeout_seconds=60\n")
+                self.write_cadence(120, 60)
                 worker = case.root / "deadline_worker.py"
                 _ = worker.write_text("import os\nfrom pathlib import Path\n"
                     + "_ = Path(__file__).with_suffix('.deadline').write_text(os.environ.get('HERDR_UPKEEP_DEADLINE', ''))\n")
