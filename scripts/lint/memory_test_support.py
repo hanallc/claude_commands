@@ -48,9 +48,18 @@ def _template(name: str) -> Path:
     return _CONFIG_ROOT / name
 
 
-# Every SSH route reads this build target registry key. 45 seconds gives an SSH keepalive count of 3.
+# Every SSH route reads these build target registry keys: the unreachable wait, and for an rsync copy
+# the stall limit. 45 seconds gives an SSH keepalive count of 3.
 UNREACHABLE_WAIT_FIXTURE_SECONDS = 45
-UNREACHABLE_WAIT_FIXTURE = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+UNREACHABLE_WAIT_LINES = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+
+
+def stall_timeout_lines(seconds: int = 120) -> str:
+    """The copy stall key of a fixture build_targets.conf, with its limit line."""
+    return f"# whole: 1..2147483647\nstall_timeout_seconds={seconds}\n"
+
+
+UNREACHABLE_WAIT_FIXTURE = UNREACHABLE_WAIT_LINES + stall_timeout_lines()
 
 
 def fixture_config_lines(source: Path, existing: str, overrides: str) -> list[str]:
