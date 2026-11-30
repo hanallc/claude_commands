@@ -292,8 +292,11 @@ elif "--no-run" not in sys.argv:
             for ending in ("completed", "failed", "cancelled", "released"):
                 with self.subTest(target=target, ending=ending), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
-                    environment = {**os.environ, **config_environment(root), "HOME": str(root),
-                                   "MAC_TEST_STATE_DIR": str(root / ".local/state/mac-test")}
+                    environment = {
+                        **os.environ, **config_environment(root), "HOME": str(root),
+                        "MAC_TEST_STATE_DIR": str(root / ".local/state/mac-test"),
+                        "BUILD_TARGETS_STATE_DIR": str(root / ".local/state/build-targets"),
+                    }
                     _ = (root / "build_targets.conf").write_text(
                         "targets=mac,linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                         + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux_target.conf\n" + UNREACHABLE_WAIT_FIXTURE)

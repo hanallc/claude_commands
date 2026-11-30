@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import unittest
+from contextlib import suppress
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypedDict, cast, override
 from unittest.mock import patch
 
 from scripts.agents import detached_runs
@@ -18,7 +20,8 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.direct.verify_tree_cancel_test_support import VerifyTreeCancelFixture
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.process_group import send_process_group
+from scripts.lib import process_start
+from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.production import staff
 
 
@@ -29,12 +32,80 @@ class CompletedLintRun(TypedDict):
 
 class StartedLintRun(TypedDict):
     command_group: int
+    command_pid: int
+    command_started: str
 
 
 class VerifyTreeCancelTests(VerifyTreeCancelFixture):
-    def command_group(self) -> int:
-        """Read the command group that the real supervisor saved in the run record."""
-        return cast(StartedLintRun, json.loads((self.control / "lint-run.json").read_text()))["command_group"]
+    group_members: dict[int, dict[int, int]]  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.group_members = {}
+
+    def remember_group(self, group: int) -> None:
+        """Keep handles for members while they belong to this fixture."""
+        self.started_groups.add(group)
+        if sys.platform != "linux":
+            return
+        members = self.group_members.setdefault(group, {})
+        for pid in self.live_group_processes(group):
+            if pid in members:
+                continue
+            with suppress(ProcessLookupError):
+                descriptor = open_descendant_pidfd(pid)
+                self.addCleanup(os.close, descriptor)
+                if group in (os.getpgid(pid), os.getsid(pid)):
+                    members[pid] = descriptor
+        self.addCleanup(self.end_group, group)
+
+    @override
+    def end_group(self, group: int) -> None:
+        """Stop only the members that the fixture recorded."""
+        descriptors = tuple(self.group_members.pop(group, {}).values())
+        for descriptor in descriptors:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        if descriptors:
+            for descriptor in descriptors:
+                self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0],
+                                f"A recorded member of group {group} did not stop")
+
+    @override
+    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> subprocess.Popen[str]:
+        process = super()._start_verify(command, supervised, extra)
+        self.remember_group(process.pid)
+        return process
+
+    @override
+    def finish_process(self, process: subprocess.Popen[str]) -> None:
+        if process.poll() is None:
+            process.kill()
+        _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    @override
+    def assert_resources_held(self) -> None:
+        known = self.started_groups.copy()
+        super().assert_resources_held()
+        for group in self.started_groups - known:
+            self.remember_group(group)
+
+    def terminate_command_group(self) -> int:
+        """Verify the saved command leader before sending TERM to its group."""
+        command = cast(StartedLintRun, json.loads((self.control / "lint-run.json").read_text()))
+        group = command["command_group"]
+        self.assertGreater(group, 1)
+        self.assertEqual(group, command["command_pid"])
+        self.remember_group(group)
+        self.assertEqual(os.getpgid(group), group)
+        self.assertEqual(os.getsid(group), group)
+        self.assertEqual(process_start.process_start(group), process_start.Started(command["command_started"]))
+        if sys.platform == "linux":
+            descriptor = self.group_members[group][group]
+            self.assertFalse(select.select([descriptor], [], [], 0)[0])
+        send_process_group(group, signal.SIGTERM)
+        return group
 
     def test_command_group_term_removes_lint_memory_wait_and_all_verify_processes(self) -> None:
         occupied = self.admission.occupy_host()
@@ -48,13 +119,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             owners = [waiter.request.owner.pid for waiter in self.admission.server.waiters.values()]
         self.assertTrue(owners, "lint did not enter the admission queue")
         for pid in owners:
-            group = os.getpgid(pid)
-            self.started_groups.add(group)
-            self.addCleanup(self.end_group, group)
-        command = self.command_group()
-        self.started_groups.add(command)
-        self.addCleanup(self.end_group, command)
-        send_process_group(command, signal.SIGTERM)
+            self.remember_group(os.getpgid(pid))
+        command = self.terminate_command_group()
         try:
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         except subprocess.TimeoutExpired:
@@ -117,10 +183,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.wait_for_running(self.control / "running", process)
         self.assert_resources_held()
         _ = (self.control / "cleanup-armed").touch()
-        command = self.command_group()
-        self.started_groups.add(command)
-        self.addCleanup(self.end_group, command)
-        send_process_group(command, signal.SIGTERM)
+        command = self.terminate_command_group()
         self.wait_for_cleanup()
         # The supervisor dies while verify cleans up, so the reaper must wait for the command group.
         send_process_group(process.pid, signal.SIGTERM)

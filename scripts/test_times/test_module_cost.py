@@ -1,6 +1,7 @@
 """Test process counts and module costs with private test modules."""
 from __future__ import annotations
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.checkout_test_support import copy_test_runner
 
 from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout, suppress
@@ -26,6 +27,7 @@ from unittest import mock
 
 from scripts.lib import build_folders
 from scripts.lib.descendants import adopt_descendants
+from scripts.lib.testing_folders import PreparedTestRunsParent
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.test_times import module_cost, task_cpu
@@ -53,9 +55,11 @@ class ModuleCostTests(unittest.TestCase):
         _ = write_config_fixture(self.config, "# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n")
         _ = config_environment(folder)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
-        # A test's TMPDIR stands in for the gate root, so each module folder stays in that TMPDIR.
-        _ = self.enterContext(mock.patch.object(build_folders, "configured_gate_root",
-                                                side_effect=build_folders.inherited_temporary_parent))
+        # A test's TMPDIR stands in for the gate's test-runs parent, so each module folder stays in that TMPDIR.
+        def test_runs_parent(_tree: Path, _location: object) -> PreparedTestRunsParent:
+            return PreparedTestRunsParent(build_folders.inherited_temporary_parent())
+
+        _ = self.enterContext(mock.patch.object(module_cost, "gate_suite_parent", side_effect=test_runs_parent))
 
     def test_a_module_folder_under_a_session_caller_is_a_test_runs_parent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -76,7 +80,7 @@ class ModuleCostTests(unittest.TestCase):
                 + f"parent = build_folders.test_runs_parent(Path({str(tree)!r}))\n"
                 + f"_ = Path({str(result)!r}).write_text(str(parent))\n", encoding="utf-8")
             with (mock.patch.dict(os.environ, {"TMPDIR": str(caller)}),
-                  mock.patch.object(build_folders, "configured_gate_root", return_value=gate),
+                  mock.patch.object(module_cost, "gate_suite_parent", return_value=PreparedTestRunsParent(gate)),
                   mock.patch.object(module_cost, "runner_command", return_value=[sys.executable, str(script)]),
                   redirect_stderr(io.StringIO()) as stderr,
                   redirect_stdout(io.StringIO()) as stdout):
@@ -819,11 +823,9 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             process = subprocess.Popen([str(Path(task_cpu.__file__).resolve().parents[1] / "lib/py"), str(tracer)], pass_fds=(writer.fileno(),),
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             writer.close()
-            child = 0
             try:
                 reader.settimeout(TEST_HANG_GUARD_SECS)
-                child = int(reader.recv(32))
-                descriptor = os.pidfd_open(child)
+                descriptor = open_descendant_pidfd(int(reader.recv(32)))
                 try:
                     process.terminate()
                     stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -832,13 +834,13 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                     ended.register(descriptor, select.POLLIN)
                     self.assertTrue(ended.poll(int(TEST_HANG_GUARD_SECS * 1000)), "The traced task did not end")
                 finally:
-                    os.close(descriptor)
-            finally:
-                if child:
                     try:
-                        os.kill(child, signal.SIGKILL)
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    finally:
+                        os.close(descriptor)
+            finally:
                 if process.poll() is None:
                     process.kill()
                 _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -1020,15 +1022,21 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             folder = tree / "scripts" / "fixture"
             folder.mkdir(parents=True)
             pids = tree / "pids"
+            lifeline = tree / "lifeline"
+            os.mkfifo(lifeline)
             _ = (folder / "test_orphan.py").write_text(
                 "import pathlib, subprocess, sys, unittest\n"
                 + "class Orphan(unittest.TestCase):\n"
                 + "    def test_orphan(self):\n"
-                + "        child=subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], "
-                + "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                + "        child=subprocess.Popen([sys.executable, '-c', "
+                + "'import sys; open(sys.argv[1], \"rb\").read()', "
+                + f"{str(lifeline)!r}], start_new_session=True, stdin=subprocess.DEVNULL, "
+                + "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                 + f"        with pathlib.Path({str(pids)!r}).open('a') as output: output.write(str(child.pid)+'\\n')\n"
                 + "        self.assertIsNone(child.poll())\n", encoding="utf-8")
-            try:
+            with ExitStack() as cleanup:
+                _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+                _ = cleanup.callback(lifeline.unlink)
                 output = io.StringIO()
                 with redirect_stdout(output):
                     status = module_cost.main(["--tree", str(tree), "fixture/test_orphan.py"])
@@ -1038,13 +1046,6 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                 for pid in children:
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
-            finally:
-                if pids.is_file():
-                    for line in pids.read_text().splitlines():
-                        try:
-                            os.kill(int(line), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_ranks_commands_by_their_cpu_and_reports_unassigned_cpu(self) -> None:

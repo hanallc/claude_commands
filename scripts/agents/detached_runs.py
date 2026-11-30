@@ -46,6 +46,7 @@ from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import spec_from_file_location
+from itertools import islice
 from pathlib import Path
 from threading import Thread
 from types import CodeType, ModuleType
@@ -122,7 +123,15 @@ class DetachedRunKind(StrEnum):
     OTHER = "other"
 
 
+class PaneResultAttempt(TypedDict):
+    session: str
+    submitted_at: float
+    transcript_path: str
+    transcript_identity: str
+
+
 class RunRecord(CommandRunRecord, TypedDict, total=False):
+    worker_result_attempt: PaneResultAttempt
     pane_submit_failure_counted: Literal[True]
     push_alert_delivery: str
     push_alert_missing_director_reported: Literal[True]
@@ -130,6 +139,9 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
 
 
 def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
+    attempt = fields.get("worker_result_attempt")
+    if attempt is not None and not isinstance(attempt, dict):
+        return False
     causes = fields.get("push_alert_reported_causes", [])
     return (isinstance(causes, list)
             and all(isinstance(cause, str) for cause in cast(list[object], causes))
@@ -251,6 +263,10 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
         fields["push_alert_delivery"] = alert
     else:
         _ = fields.pop("push_alert_delivery", None)
+    if attempt := current.get("worker_result_attempt"):
+        fields["worker_result_attempt"] = attempt
+    else:
+        _ = fields.pop("worker_result_attempt", None)
     if _has_saved_cgroup(current):
         saved_fields += ("scope_error", "slice_leftovers", "slice_cleanup_pending", "stop_notice_id",
                          "pending_hold_stop_requests")
@@ -290,9 +306,68 @@ def _release_run_slice(record: RunRecord) -> None:
     if not process_stop.is_slice_identity(run_slice):
         return
     try:
-        process_stop.release_slice(run_slice)
+        _ = process_stop.release_slice(run_slice)
     except OSError as error:
         print(f"detached_runs: {record['run_id']}: the run slice unit did not stop: {error}", file=sys.stderr)
+        path = _failed_slice_stop_index()
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with record_lock(path):
+                pending = _read_failed_slice_stops(path)
+                if run_slice not in pending:
+                    _write_failed_slice_stops(path, [*pending, run_slice])
+        except (OSError, ValueError) as index_error:
+            print(f"detached_runs: cannot save the failed slice stop in {path}: {index_error}", file=sys.stderr)
+
+
+def _failed_slice_stop_index() -> Path:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state / "detached-runs" / "failed-slice-stops.json"
+
+
+def _read_failed_slice_stops(path: Path) -> list[process_stop.RunSliceIdentity]:
+    try:
+        saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if isinstance(saved, list):
+            entries = cast(list[object], saved)
+            if all(process_stop.is_slice_identity(entry) and len(entry) == 4 for entry in entries):
+                return cast(list[process_stop.RunSliceIdentity], entries)
+        raise ValueError("expected a list of run slice identities")
+    except FileNotFoundError:
+        return []
+    except (ValueError, RecursionError) as error:
+        print(f"detached_runs: invalid failed slice stop index {path}: {error}", file=sys.stderr)
+        return []
+
+
+def _write_failed_slice_stops(path: Path, pending: list[process_stop.RunSliceIdentity]) -> None:
+    atomic_file.write_locked_atomic(path, json.dumps(pending) + "\n", mode=0o600)
+
+
+def _retry_failed_slice_stops() -> None:
+    if sys.platform != "linux":
+        return
+    path = _failed_slice_stop_index()
+    try:
+        with record_lock(path):
+            saved = _read_failed_slice_stops(path)
+        ended: list[process_stop.RunSliceIdentity] = []
+        for run_slice in saved:
+            try:
+                if process_stop.release_slice(run_slice) is process_stop.SliceRelease.COMPLETE:
+                    ended.append(run_slice)
+            except OSError as error:
+                print(f"detached_runs: {run_slice['unit']}: the run slice unit did not stop: {error}", file=sys.stderr)
+        if ended:
+            with record_lock(path):
+                current = _read_failed_slice_stops(path)
+                pending = [entry for entry in current if entry not in ended]
+                if pending != current:
+                    _write_failed_slice_stops(path, pending)
+    except FileNotFoundError:
+        pass  # The state folder does not exist before the first failed stop.
+    except (OSError, ValueError) as error:
+        print(f"detached_runs: cannot retry slice stops from {path}: {error}", file=sys.stderr)
 
 
 def _recover_staged_pane_stop(path: Path, record: RunRecord) -> RunRecord:
@@ -1001,7 +1076,7 @@ class OrphanReapResult:
                     current = _read_record(path)
                     completion_wait = CompletionPaneWait.ALLOW
                     if (_needs_pane_input_retry(current) and not _cancels_pass(current)
-                            and not current.get("self_stop")):
+                            and not current.get("self_stop") and not _stop_canceled_before_receipt(current)):
                         completion_wait = pane_wait
                     if _needs_completion(current):
                         _ = _replay_completion(path, current, pane_wait=completion_wait)
@@ -1128,7 +1203,8 @@ def _finish_record(path: Path, record: RunRecord) -> CompletionReplay:
     with path.with_suffix(".completion.lock").open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
         current = _read_record(path)
-        if current["status"] == "finished" and current.get("completion_pending") is True:
+        if current["status"] == "finished" and (
+                current.get("completion_pending") is True or _stop_canceled_before_receipt(current)):
             return _replay_completion(path, current)
         if (current["status"] != "finished"
                 or not (current.get("completion_pending") is False or current.get("delivery"))):
@@ -1153,13 +1229,15 @@ def _replay_completion(path: Path, record: RunRecord, *,
             _ = _save_delivery(path, ORPHAN_RESULT_PENDING, if_current=delivery)
             record = _read_record(path)
             delivery = record.get("delivery", "")
-        if _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
+        release_undelivered = _stop_canceled_before_receipt(record)
+        if (_result_push_failed(delivery) and not _pane_submission_not_started(delivery)
+                and not release_undelivered):
             if _result_pass_changed(record):
                 return CompletionReplay.HANDLED
             if not _unconfirmed_pass_result(record):
                 return CompletionReplay.RETRY
-        if _cancels_pass(record) and delivery in ("", ORPHAN_RESULT_PENDING):
-            delivery = _complete_stopped_run(path, record)
+        if (_cancels_pass(record) and delivery in ("", ORPHAN_RESULT_PENDING)) or release_undelivered:
+            delivery = _complete_stopped_run(path, record, release_undelivered=release_undelivered)
             if delivery is CompletionReplay.RETRY or _worker_result_pending(delivery):
                 return CompletionReplay.RETRY
             if (_stop_fallback_delivered(record, delivery)
@@ -1214,7 +1292,8 @@ def _settle_completion_diagnostics(path: Path, record: RunRecord) -> CompletionR
     return CompletionReplay.HANDLED
 
 
-def _complete_stopped_run(path: Path, record: RunRecord) -> str | Literal[CompletionReplay.RETRY]:
+def _complete_stopped_run(path: Path, record: RunRecord, *,
+                          release_undelivered: bool = False) -> str | Literal[CompletionReplay.RETRY]:
     """End the proved pane pass or deliver the ordinary stopped result."""
     from scripts.herdr import worker_panes
 
@@ -1226,7 +1305,11 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> str | Literal[Comple
         # The caller holds the worker lock before it takes admission and the recorder lock.
         with (runs / ".start.lock").open("a") as admission:
             fcntl.flock(admission, fcntl.LOCK_EX)
-            if not _stopped_group_has_ended(record):
+            current = _read_record(path)
+            if release_undelivered and not _stop_canceled_before_receipt(current):
+                yield worker_panes.Kept("the result delivery still needs a worker reply")
+                return
+            if not _stopped_group_has_ended(current):
                 yield worker_panes.Kept("the command group has no confirmed end")
                 return
             now = time.time()
@@ -1250,14 +1333,46 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> str | Literal[Comple
         import_module("scripts.herdr.turn_end").stop_pass)
     result = stop_pass(run, record, guard_ended)
     if isinstance(result, worker_panes.StoppedRunPassCompletion):
+        _stage_results_released_by_stop(run, record)
         if result.send_notice() is worker_panes.StoppedPassCleanup.RETRY:
             return CompletionReplay.RETRY
         return _save_delivery(path, f"finished: the pane pass {result.outcome}")
     if isinstance(result, worker_panes.Kept):
         print(f"detached_runs: {record['run_id']}: kept the pane pass: {result.blocker}", file=sys.stderr)
+    if release_undelivered:
+        return CompletionReplay.RETRY
     if record.get("orphan_result_superseded") and "exit_code" not in record:
         return _save_delivery(path, SUPERSEDED_ORPHAN_DELIVERY)
     return deliver(record, command_result(record))
+
+
+def _stage_results_released_by_stop(run: Path, stopped: RunRecord) -> None:
+    """Stage one result notice for each undelivered result released by this stop."""
+    instance = stopped.get("pane_dispatch_id")
+    if not isinstance(instance, str) or not instance:
+        return
+    directory = run / DETACHED_RUNS_DIR
+    for record in _registered_runs(directory, staff.StaffId(stopped["staff_id"])):
+        if (record["staff_id"] != stopped["staff_id"] or record.get("pane_dispatch_id") != instance
+                or Path(record["session_dir"]).resolve() != run.resolve()
+                or not _stop_canceled_before_receipt(record)):
+            continue
+        _stage_stop_result_notice(run, instance, record)
+        run_id = record["run_id"]
+        if run_id != stopped["run_id"]:
+            _ = _save_delivery(directory / f"{run_id}.json", ENDED_PASS_RESULT_QUEUED, if_current=record.get("delivery", ""))
+
+
+def _stage_stop_result_notice(run: Path, instance: str, record: RunRecord) -> None:
+    from scripts.herdr import pass_notices
+
+    notices = pass_notices.read(run, instance)
+    notice = (next((item for item in notices.notices.values() if item.kind == pass_notices.NoticeKind.RESULT), None)
+              if notices is not None else None)
+    if notices is None or notice is None:
+        raise ValueError("the pass result notice is unavailable")
+    message = _worker_result_message(record, command_result(record))
+    _ = pass_notices.stage_ended_run_result(run, notices.route, notice.sender_native_id, record["run_id"], message)
 
 
 def _clear_completion_pending(path: Path) -> None:
@@ -1272,6 +1387,20 @@ def _clear_completion_pending(path: Path) -> None:
                 and record.get("completion_pending") is True):
             record["completion_pending"] = False
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+
+
+def stage_worker_stop_results(run: Path, row: staff.StaffRow, instance: str) -> None:
+    """Save undelivered stop results before the worker completion is final."""
+    runs = run / DETACHED_RUNS_DIR
+    for record in _registered_runs(runs, row.id):
+        delivery = record.get("delivery", "")
+        if (record["staff_id"] == row.id and record.get("pane_dispatch_id") == instance
+                and Path(record["session_dir"]).resolve() == run.resolve()
+                and _stop_canceled_before_receipt(record, row)):
+            _stage_stop_result_notice(run, instance, record)
+            path = runs / f"{record['run_id']}.json"
+            if _save_delivery(path, ENDED_PASS_RESULT_QUEUED, if_current=delivery) == ENDED_PASS_RESULT_QUEUED:
+                _clear_completion_pending(path)
 
 
 def acknowledge_worker_completion(run: Path, row: staff.StaffRow, passed: dict[str, object]) -> CompletionReplay:
@@ -1380,12 +1509,84 @@ def _keeps_finished_result(record: Mapping[str, object], *, owner_gone: bool) ->
             or _confirmed_orphan_was_superseded(record))
 
 
+def _register_pane_receipt(record: Mapping[str, object], receipt: WorkerResultReceipt,
+                           transcripts: dict[Path, list[WorkerResultReceipt]]) -> None:
+    from scripts.agents import catch_up
+    from scripts.lib.transcripts import transcript_source
+
+    directory = record.get("session_dir")
+    if (receipt.run_id != record.get("run_id") or receipt.worker != record.get("staff_id")
+            or not isinstance(directory, str)):
+        return
+    session, _, saved_file = receipt.cursor.stream.partition(":")
+    saved = Path(saved_file)
+    if (session != receipt.session or not saved.is_absolute()
+            or not (saved.name == f"{session}.jsonl" or saved.name.endswith(f"-{session}.jsonl"))):
+        return
+    try:
+        if receipt.session_dir != Path(directory).resolve():
+            return
+        source = transcript_source(saved)
+        if not source.is_file():
+            source = catch_up.find_transcript(receipt.session)
+        transcripts.setdefault(source.resolve(), []).append(receipt)
+    except (catch_up.NoSavedTranscript, OSError, ValueError, RuntimeError):
+        return
+
+
+def _prune_transcript_records(source: Path) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
+    """Read complete records with the same positions as the delivery cursor."""
+    from scripts.lib.transcripts import open_transcript
+
+    with open_transcript(source) as transcript:
+        for line in transcript:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                fields = cast(object, json.loads(line))
+            except (ValueError, RecursionError):
+                yield worker_admission.TornTranscriptRecord()
+                continue
+            if isinstance(fields, dict):
+                yield cast(dict[str, object], fields)
+
+
+def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRecord) -> bool:
+    return (isinstance(entry, dict) and entry.get("isSidechain") is not True
+            and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
+
+
+def _read_pane_results(source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
+    """Check the saved prefixes and later replies in one transcript read."""
+    from scripts.herdr import worker_panes
+
+    at_position: dict[int, list[WorkerResultReceipt]] = {}
+    for receipt in receipts:
+        at_position.setdefault(receipt.cursor.position, []).append(receipt)
+    verified: dict[str, int] = {}
+    last_reply = 0
+    try:
+        with contextlib.closing(_prune_transcript_records(source)) as records:
+            prefix_records = islice(records, max(at_position))
+            for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
+                if verified and _is_final_reply(entry):
+                    last_reply = cursor.position
+                for receipt in at_position.get(cursor.position, ()):
+                    if cursor.prefix == receipt.cursor.prefix:
+                        verified[receipt.run_id] = cursor.position
+            if verified and any(_is_final_reply(entry) for entry in records):
+                return set(verified)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return set()
+    return {run_id for run_id, position in verified.items() if last_reply > position}
+
+
 def _prune_finished_locked(runs: Path) -> list[str]:
     """Delete settled finished runs while the caller holds the admission lock.
 
     Keep a worker result until the saved stage and reply prove completion.
     An accepted alert settles the result for a retired worker.
-    Keep another owner's result until that owner starts again.
+    Keep a pane result until its saved transcript prefix matches and a later reply exists.
     Keep stop notice evidence until the caller acknowledges the notice ID.
     """
     from scripts.build_hold.override_guard import SharedStateWriteRefused
@@ -1404,7 +1605,9 @@ def _prune_finished_locked(runs: Path) -> list[str]:
         newest[owner] = max(newest.get(owner, 0.0), _number(raw.get("started_at"), 0.0))
     passes: dict[staff.StaffId, dict[str, object]] = {}
     settled: dict[staff.StaffId, bool] = {}
-    removed: list[str] = []
+    transcripts: dict[Path, list[WorkerResultReceipt]] = {}
+    unread_pane_runs: set[str] = set()
+    candidates: list[tuple[Path, Mapping[str, object], str, bool]] = []
     for path, raw in records:
         run_id = raw.get("run_id")
         if raw.get("status") != "finished" or not isinstance(run_id, str) or path.name != f"{run_id}.json":
@@ -1424,20 +1627,45 @@ def _prune_finished_locked(runs: Path) -> list[str]:
             if passed and started >= _number(passed.get("started_at"), 0.0):
                 if member.id not in settled:
                     completion = progress_history.hook_completion(passed)
-                    settled[member.id] = (
-                        passed.get("status") == "completed"
-                        and (not isinstance(completion, progress_history.HookCompletion) or completion.pane_closed)
-                        and isinstance(worker_panes.recorded_completion_close(member, runs.parent, passed),
-                                       worker_panes.CloseAllowed))
+                    settled[member.id] = False
+                    if (passed.get("status") == "completed"
+                            and (not isinstance(completion, progress_history.HookCompletion) or completion.pane_closed)):
+                        with contextlib.suppress(OSError, ValueError, RecursionError, subprocess.SubprocessError):
+                            settled[member.id] = isinstance(
+                                worker_panes.recorded_completion_close(member, runs.parent, passed),
+                                worker_panes.CloseAllowed)
                 if not settled[member.id]:
                     continue
         elif (member is not None or not staff_id) and started >= newest[str(raw.get("worker", ""))]:
+            continue
+        if not owner_gone and "worker_result_receipt" in raw:
+            receipt = read_worker_result_receipt(raw)
+            if isinstance(receipt, WorkerResultReceipt):
+                unread_pane_runs.add(run_id)
+                _register_pane_receipt(raw, receipt, transcripts)
+            elif isinstance(saved_receipt := raw["worker_result_receipt"], dict) and isinstance(
+                    worker_panes.TranscriptCursor.from_json(cast(dict[str, object], saved_receipt).get("cursor")),
+                    worker_panes.TranscriptCursor):
+                # Keep a pane result if the receipt cannot identify its transcript.
+                continue
+        candidates.append((path, raw, staff_id, owner_gone))
+    for source, receipts in transcripts.items():
+        unread_pane_runs.difference_update(_read_pane_results(source, receipts))
+    removed: list[str] = []
+    for path, raw, staff_id, owner_gone in candidates:
+        run_id = path.stem
+        if run_id in unread_pane_runs:
             continue
         with record_lock(path):
             current = worker_lifecycle.read_json_object(path)
             if (current.get("run_id") != run_id or current.get("status") != "finished"
                     or current.get("staff_id", "") != staff_id or current.get("stop_notice_id")
                     or _keeps_finished_result(current, owner_gone=owner_gone)):
+                continue
+            # A new receipt needs its own transcript check.
+            if (not owner_gone
+                    and current.get("worker_result_receipt", MissingWorkerResultReceipt.ABSENT)
+                    != raw.get("worker_result_receipt", MissingWorkerResultReceipt.ABSENT)):
                 continue
             if _has_saved_cgroup(current) and not _command_has_ended(current, _integer(current.get("pid"))):
                 continue
@@ -1577,6 +1805,7 @@ class WorkerResultDeferred(Enum):
 
 class WorkerResultDeliverySuppressed(Enum):
     SUCCESS_ONLY = "the worker requested pane delivery only on success"
+    STOP_CANCELED = "a stop canceled the run before the worker received its result"
 
 
 class RunFinishTimeUnknown(Enum):
@@ -1649,6 +1878,47 @@ FAILED_RESULT_PUSH = "result push failed: "
 UNCONFIRMED_RESULT_PUSH = UNCONFIRMED_WORKER_RESULT + "result push: "
 
 
+def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | None = None) -> bool:
+    linked = record.get("pane_dispatch_id")
+    if (record["status"] != "finished" or record.get("self_stop") or record.get("scope_error")
+            or "worker_result_receipt" in record or "delivered_at" in record
+            or not record.get("stop_reason") or not isinstance(linked, str) or not linked):
+        return False
+    delivery = record.get("delivery", "")
+    if delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION)) and delivery != ORPHAN_RESULT_PENDING:
+        return True
+    if not delivery.startswith(UNCONFIRMED_WORKER_RESULT) or delivery.startswith(UNCONFIRMED_RESULT_PUSH):
+        return False
+    attempt: object = record.get("worker_result_attempt")
+    match attempt:
+        case {"session": str(session), "submitted_at": int() | float() as submitted_at, "transcript_path": str(source),
+              "transcript_identity": str(identity)}:
+            if isinstance(submitted_at, bool) or not 0 < submitted_at < math.inf:
+                return False
+        case _:
+            return False
+    from scripts.herdr import worker_panes
+
+    if worker is None:
+        try:
+            worker = staff.local_snapshot().by_id(staff.StaffId(record["staff_id"]))
+        except staff.StaffUnreadable:
+            return False
+    return (worker is not None and worker.current_session == session
+            and worker_panes.transcript_shows_turn_end_without_result(Path(source), identity, record["run_id"], submitted_at))
+
+
+def recover_stop_canceled_worker_pass(run: Path, worker: staff.StaffRow, instance: str) -> None:
+    """Retry the saved stop before admitting another assignment to the worker."""
+    runs = run / DETACHED_RUNS_DIR
+    for record in _registered_runs(runs, worker.id):
+        if (record["staff_id"] == worker.id and record.get("pane_dispatch_id") == instance
+                and Path(record["session_dir"]).resolve() == run.resolve()
+                and _stop_canceled_before_receipt(record, worker)):
+            _ = _finish_record(runs / f"{record['run_id']}.json", record)
+            return
+
+
 def _worker_result_pending(delivery: str) -> bool:
     return delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION, UNCONFIRMED_WORKER_RESULT,
                                 FAILED_RESULT_PUSH))
@@ -1718,7 +1988,7 @@ def _unconfirmed_pass_result(record: RunRecord) -> bool:
 
 
 def _needs_completion(record: RunRecord) -> bool:
-    if _confirmed_orphan_was_superseded(record):
+    if _confirmed_orphan_was_superseded(record) or _stop_canceled_before_receipt(record):
         return True
     return ((not _result_push_failed(record.get("delivery", "")) or _needs_pane_input_retry(record)
              or _unconfirmed_pass_result(record))
@@ -1999,6 +2269,8 @@ def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dis
         stop_fallback = _stop_fallback_delivered(record, delivery)
         if delivery == COVERED_BY_DONE:
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultCovered.BY_DONE)
+        elif _stop_canceled_before_receipt(record, worker):
+            results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.STOP_CANCELED)
         elif not delivery or _worker_result_pending(delivery):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeferred.PENDING)
         elif record["done_message_file"] and delivery == _success_only_delivery(command_result(record)):
@@ -2413,6 +2685,7 @@ def command_start(args: argparse.Namespace) -> int:
     if _uses_unsupported_systemd_run(command):
         print(SCOPE_REFUSAL, file=sys.stderr)
         return 2
+    _retry_failed_slice_stops()
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
@@ -2600,7 +2873,7 @@ class SupervisorLost:
 CommandResult = CompletedCommand | SupervisorLost
 
 
-def command_result(record: RunRecord) -> CommandResult:
+def command_result(record: CommandRunRecord) -> CommandResult:
     code = record.get("exit_code")
     return CompletedCommand(code) if isinstance(code, int) else SupervisorLost()
 
@@ -2613,7 +2886,7 @@ def _success_only_delivery(result: CommandResult) -> str:
     return f"nothing delivered: {_exit_words(result)} with a done message"
 
 
-def result_text(record: RunRecord, result: CommandResult) -> str:
+def result_text(record: CommandRunRecord, result: CommandResult) -> str:
     exit_code = result.code if isinstance(result, CompletedCommand) else result
     stop_reason = record.get("stop_reason", "")
     if record.get("scope_error"):
@@ -2792,7 +3065,7 @@ def guard_worker_park(run: Path, run_ids: tuple[str, ...]) -> Generator[bool]:
         yield True
 
 
-def result_message(record: RunRecord, result: CommandResult) -> str:
+def result_message(record: CommandRunRecord, result: CommandResult) -> str:
     done_file = record["done_message_file"]
     if done_file and result == CompletedCommand(0) and not record.get("stop_reason"):
         try:
@@ -3055,8 +3328,22 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             expected_delivery = current
             pane_checkpoint_saved = True
 
+        def at_boundary(submitted_at: float,
+                        transcript: send.WorkerResultTranscript | send.UnverifiedWorkerResultTranscript) -> None:
+            if isinstance(transcript, send.UnverifiedWorkerResultTranscript):
+                return
+            with record_lock(path):
+                current_record = _read_record(path)
+                if current_record.get("delivery") != WORKER_INPUT_CHECKPOINT:
+                    return
+                current_record["worker_result_attempt"] = {
+                    "session": worker.current_session, "submitted_at": submitted_at,
+                    "transcript_path": str(transcript.path), "transcript_identity": transcript.identity,
+                }
+                write_text_atomic(path, json.dumps(current_record, indent=2, sort_keys=True))
+
         request = send.WorkerResultSubmission(worker_only=self_stop or pane_wait == CompletionPaneWait.READY_NOW,
-                                              before_input=before_input)
+                                              before_input=before_input, at_boundary=at_boundary)
         try:
             ownership, passed = read_pass(worker, membership)
             require_owned_pass(ownership)
@@ -3217,6 +3504,7 @@ def _save_delivery(path: Path, delivery: str, *, if_current: str | None = None, 
         if if_current is not None and if_current != current:
             return current
         if delivery == WORKER_INPUT_CHECKPOINT:
+            _ = record.pop("worker_result_attempt", None)
             _ = record.pop("pane_submit_failure_counted", None)
         if _result_delivery_accepted(delivery):
             _ = record.pop("push_alert_delivery", None)
