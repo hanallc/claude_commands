@@ -6238,6 +6238,7 @@ document.body.append(result);
             row.to_json() for row in (MORTY, DWIGHT, OWNER, OTHER)]}))
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
+        _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
         _ = change_page.console_folder(self.root / "reviews")
 
@@ -11099,15 +11100,43 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(saved.attempt_id, sending.attempt_id)
 
+    def test_list_render_reuses_producer_availability_until_expiry_or_session_change(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check a producer's work")
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        _ = write_config_fixture(conf.path("review_links"), "list.producer_availability_seconds=9\n")
+        moved = replace(DWIGHT, current_session=staff.StaffId(str(uuid4())))
+        with (patch.object(the_list, "monotonic", return_value=100.0) as clock,
+              patch.object(session_pane, "session_place", return_value=HerdrPlace("native", "w1:p1")) as place):
+            self.assertIn(b'aria-label="Ask question, dwight"', list_page.render(root, include_counts=False))
+            clock.return_value = 108.0
+            place.side_effect = OSError("Producer offline")
+            self.assertIn(b'aria-label="Ask question, dwight"', list_page.render(root, include_counts=False))
+            place.assert_called_once_with(DWIGHT.current_session)
+
+            clock.return_value = 109.0
+            for _ in range(2):
+                self.assertIn(b'aria-label="Ask question, morty"', list_page.render(root, include_counts=False))
+            self.assertEqual(place.call_count, 2)
+
+            members = staff.snapshot()
+            changed = replace(members, rows=tuple(moved if row.id == DWIGHT.id else row for row in members.rows))
+            place.side_effect = None
+            with staff.supplied_snapshot(changed):
+                self.assertIn(b'aria-label="Ask question, dwight"', list_page.render(root, include_counts=False))
+            self.assertEqual(place.call_count, 3)
+            place.assert_called_with(moved.current_session)
+
     def test_ask_sends_to_the_keeper_when_the_producer_is_unavailable(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Check a producer's work")
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         words = "Which check passed?"
-        def form(identity: str) -> tuple[dict[str, str], str]:
+        def form(identity: str, *, full_page: bool = False) -> tuple[dict[str, str], str]:
             current = the_list.load(MORTY.id, identity)
-            markup = list_page.action_state(MORTY.id, current, status=status, include_detail=True).get("detail_html", "")
+            markup = (list_page.render(root, include_counts=False, status=status).decode() if full_page else
+                      list_page.action_state(MORTY.id, current, status=status, include_detail=True).get("detail_html", ""))
             feedback = markup.split('<form method="post" data-feedback-form>', 1)[1].split('</form>', 1)[0]
             fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', feedback))
             button = re.search(r'<button[^>]+value="question"[^>]+>', feedback)
@@ -11116,12 +11145,18 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             assert receiver is not None
             return {**fields, "action": "question", "words": words, "until": ""}, receiver[1]
 
-        with patch.object(session_pane, "session_place"):
-            old_form, previous = form(item.id)
-        self.assertEqual(previous, DWIGHT.name)
-        with patch.object(session_pane, "session_place", side_effect=OSError("Producer offline")):
+        with (patch.object(the_list, "monotonic", return_value=100.0),
+              patch.object(session_pane, "session_place", return_value=HerdrPlace("native", "w1:p1")) as place):
+            old_form, previous = form(item.id, full_page=True)
+            self.assertEqual(previous, DWIGHT.name)
+            place.side_effect = OSError("Producer offline")
+            _, cached_receiver = form(item.id, full_page=True)
+            self.assertEqual(cached_receiver, DWIGHT.name)
+            place.assert_called_once_with(DWIGHT.current_session)
             with self.assertRaisesRegex(question_record.AnswerRefused, "The question recipient changed"):
                 _ = list_page.submit(root, urlencode(old_form), status)
+            self.assertEqual(place.call_count, 2)
+            place.assert_called_with(DWIGHT.current_session)
             self.assertEqual(the_list.load(MORTY.id, item.id), item)
             new_form, receiver = form(item.id)
             submission = list_page.submit(root, urlencode(new_form), status)
