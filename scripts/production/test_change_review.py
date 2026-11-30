@@ -3206,6 +3206,32 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(change_review.review_snapshot(self.fresh).reviewed[0][change_review.ITEM], item.id)
         self.assertEqual(the_list.load(KEEPER_ID, item.id), linked)
 
+    def test_cli_failed_verdict_saves_its_words_on_the_item_in_the_row(self) -> None:
+        code, output, error = run_with_image(
+            "add", "--production", DOC, "--list", str(self.path),
+            "--change", "Manual change", "--check", "Read", "--see", "The result.")
+        self.assertEqual((code, output, error), (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        item = the_list.close(KEEPER_ID, row[change_review.ITEM], "Finished", source="test")
+        words = "The shield is missing."
+        arguments = ("verdict", "--production", DOC, "--list", str(self.path), "--row", "C81")
+        with mock.patch.object(the_list, "file_change_verdict_report", side_effect=OSError("The List write failed.")):
+            self.assertEqual(run(*arguments, "--verdict", f"not works: {words}"), (1, "", "The List write failed.\n"))
+        self.assertIn(row, change_review.pending(self.path))
+        code, _, error = run(*arguments, "--verdict", f"not works: {words}")
+        self.assertEqual((code, error), (0, ""))
+        saved, = the_list.records(KEEPER_ID, include_closed=True)
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "change-review/C81", words)
+        self.assertEqual((saved.id, saved.state, saved.closed, saved.report),
+                         (item.id, item.state, item.closed, report))
+        self.assertEqual(saved.log[-1].what, the_list.ChangeVerdict(report.evidence_key, words))
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (item.id, f"not works: {words}"))
+        code, output, error = run(*arguments, "--verdict", f"not works: {words}")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("already has this verdict", output)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id), saved)
+
     def test_add_never_reads_a_list_number_from_the_row_title(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         title = f"List {item.number} rows in the report"
@@ -3330,8 +3356,7 @@ class ActionTest(unittest.TestCase):
         item = the_list.add(KEEPER_ID, "Report", owner=staff.StaffId(DEMO_ID), source="test",
                             changes={"evidence": evidence})
         words = "Read the first line.\nRead the second line."
-        report = the_list.ListReport(the_list.ReportKind.CHANGE, "natedev/C76", words)
-        _ = the_list.file_change_verdict_report(item.id, report, words)
+        _ = the_list.file_change_verdict_report(item.id, "natedev/C76", words, title=item.title)
         self.assertEqual(the_list.load(KEEPER_ID, item.id).evidence, evidence)
         with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
             _ = change_review.join_lists("natedev", "linus")
@@ -4212,7 +4237,9 @@ class ActionTest(unittest.TestCase):
     def test_verdict_start_sets_the_printed_outcome_and_keeps_the_users_words(self) -> None:
         for verdict, outcome in (("okay c17 works", "change-review/C76 landed"),
                                  ("works: checked, no empty cwd", "change-review/C76 landed"),
-                                 ("not works", "change-review/C76 returns to its unit (merged 2026-10-14)")):
+                                 ("not works", "change-review/C76 returns to its unit (merged 2026-10-14)"),
+                                 ("not works: The shield is missing.",
+                                  "change-review/C76 returns to its unit (merged 2026-10-14)")):
             with self.subTest(verdict=verdict):
                 _ = self.path.write_text(LIST, encoding="utf-8")
                 self.assertEqual(run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76",
@@ -4221,6 +4248,7 @@ class ActionTest(unittest.TestCase):
                 self.assertNotIn("| C76 |", text.split("## Reviewed")[0])
                 self.assertIn(f"| C76 | Panels keep shields | {verdict} | {change_review.today().isoformat()} "
                               + "| 2026-10-14 |\n| C70 |", text)
+                self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
     def test_a_verdict_keeps_the_rows_scratch_folders_either_way(self) -> None:
         demo = scratch.new("row:natedev-C1", "demo")

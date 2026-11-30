@@ -2179,6 +2179,8 @@ class _ListItemsAPI(Protocol):
 
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
 
+    def file_change_verdict_report(self, identity: str, key: str, words: str, *, title: str) -> object: ...
+
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                primary: Mapping[str, set[str]], locks: ExitStack | None) -> dict[Path, bytes]: ...
 
@@ -2592,7 +2594,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
 
 
 def _verdict_write(
-    path: Path, row: str, verdict: str, day: date, *, superseded: str = '',
+    path: Path, row: str, verdict: str, day: date, *, superseded: str = '', file_linked_report: bool = False,
 ) -> RowWrite[VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict]:
     """Record a verdict once. Retain its merge and the result of an earlier write."""
     removed_image = ""
@@ -2618,6 +2620,11 @@ def _verdict_write(
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
         _move_to_reviewed(path, lines, cells, verdict, day)
+        if file_linked_report and (identity := _plain(cells.get(ITEM, ""))):
+            outcome, _, words = verdict.partition(":")
+            if outcome.strip().casefold() == "not works":
+                title = " ".join(_plain(cells.get("Change", "")).split())
+                _ = _list_items_api().file_change_verdict_report(identity, f"{_owner(path)}/{row}", words.strip(), title=title)
         return VerdictRecorded(row_merge(cells))
 
     def after() -> None:
@@ -2631,10 +2638,10 @@ def record_verdict(
     path: Path, row: str, verdict: str, day: date, production: Path, *,
     report_warning: Callable[[str], None] = _print_warning,
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
-    commit_warning: Callable[[str], None] | None = None,
+    commit_warning: Callable[[str], None] | None = None, file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once and remove its image when no row uses it."""
-    change = _verdict_write(path, row, verdict, day, superseded=superseded)
+    change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
                    report_warning=commit_warning or report_warning, publish=publish)
     try:
@@ -3135,7 +3142,7 @@ def _validation_fault_output(shown: str) -> list[str]:
 
 def save_verdict(path: Path, row: str, verdict: str, production: Path, *, validation_id: str = '',
                  cleanup: PendingVerdictCleanup | NoVerdictCleanup = NO_VERDICT_CLEANUP,
-                 superseded: str = '') -> VerdictSaved | VerdictRefused:
+                 superseded: str = '', file_linked_report: bool = False) -> VerdictSaved | VerdictRefused:
     """Check the exchange and save the verdict under the same delivery lock."""
     verdict = _words("verdict", verdict)
     local_row = _row_id("row", row.rpartition("/")[2])
@@ -3171,10 +3178,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                     cleanup.sync()
 
         if isinstance(cleanup, NoVerdictCleanup):
-            result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append)
+            result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
+                                    file_linked_report=file_linked_report)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    publish=publish, superseded=superseded,
+                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report,
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
@@ -3968,7 +3976,7 @@ def _run(options: CommandLine) -> int:
         case "verdict":
             target = _row_option(options)
             result = save_verdict(target.path, target.row, options.verdict, production_doc(options.production),
-                                  validation_id=options.validation)
+                                  validation_id=options.validation, file_linked_report=True)
             for warning in result.warnings:
                 print(warning, file=sys.stderr)
             if isinstance(result, VerdictRefused):

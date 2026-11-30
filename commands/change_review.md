@@ -436,6 +436,7 @@ Then:
 Pass the displayed ID, such as `sdlc/C9`, or its existing list-based ID.
 For a showrunner check, include `--validation <id>` from the validation message.
 An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
+For `not works: <words>`, the command saves the words on the List item in the `Item` cell before it moves the row.
 It prints `<showrunner>/C<n> landed` or `<showrunner>/C<n> returns to its unit (merged …)`.
 It ends the row's scratch task: each scratch folder of the row stays for a manual removal list.
 It sends the row's try folder to removal (see "A folder for the user to try").

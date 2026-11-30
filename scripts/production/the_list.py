@@ -4024,8 +4024,9 @@ def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
                    updated=moment)
 
 
-def file_change_verdict_report(identity: str, report: ListReport, words: str) -> investigation.ListDestination:
+def file_change_verdict_report(identity: str, key: str, words: str, *, title: str) -> investigation.ListDestination:
     """File a failed verdict on the item selected by the change review row."""
+    report = ListReport(ReportKind.CHANGE, key, words if words.strip() else title)
     with record_store.list_destination_lock():
         rows = scan_list_records()
         matches = [row for row in rows if row.item.id == identity]

@@ -3091,7 +3091,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         for words in ("Check the margin.", "Check the left margin."):
             with self.subTest(words=words):
                 report = the_list.ListReport(the_list.ReportKind.CHANGE, key, words)
-                destination = the_list.file_change_verdict_report(item.id, report, words)
+                destination = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
                 self.assertEqual(destination.number, item.number)
                 filed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(filed.report, report)

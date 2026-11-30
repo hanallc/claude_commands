@@ -253,12 +253,12 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
     identity = row.get(change_review.ITEM, '')
     kind = the_list.ReportKind.VALIDATION if outcome == 'validate' else the_list.ReportKind.CHANGE
     title = ' '.join(row['Change'].split())
-    validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
-                      if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
-    report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
     try:
         if outcome == 'not works' and identity:
-            return the_list.file_change_verdict_report(identity, report, words)
+            return the_list.file_change_verdict_report(identity, key, words, title=title)
+        validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
+                          if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
+        report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
         members = staff.snapshot()
         routed = assignment.owner
         if kind is the_list.ReportKind.VALIDATION:
