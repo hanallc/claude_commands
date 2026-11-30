@@ -54,14 +54,13 @@ __PAGE_FRAME_STYLE__
 .answer .big { font-size: 2.6rem; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
 .answer .big small { font-size: 1.1rem; font-weight: 600; color: var(--ink-2); }
 .answer .sub { color: var(--ink-2); }
-.answer .cap-value { color: var(--cap); font-weight: 600; font-variant-numeric: tabular-nums; cursor: help; }
 .answer .room-why { flex-basis: 100%; font-weight: 600; }
 .answer .last-reading { flex-basis: 100%; color: var(--ink-2); font-weight: 600; }
 .ram-disagree, .ram-missing { margin: 10px 0 0; font-weight: 600; }
 .swap-reserve { margin: 10px 0 0; font-weight: 600; cursor: help; }
 .hatch { background: repeating-linear-gradient(135deg, var(--res-a) 0 3px, var(--res-b) 3px 6px); }
 :root { --amt: 7rem; --gap: 10px; --details: 0px; --bar-details: 0px; }
-.bar-wrap { position: relative; padding: 52px 0 26px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
+.bar-wrap { position: relative; padding: 52px 0 54px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
 .bar { display: flex; gap: 0; height: 44px; }
 .bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis 0.6s ease; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .lbl { flex: none; font-size: 0.85rem; font-weight: 700; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--card) 82%, transparent); color: var(--ink); white-space: nowrap; pointer-events: none; transition: opacity 0.2s ease; }
@@ -133,6 +132,15 @@ __PAGE_FRAME_STYLE__
 .brace.l1 { top: 0; height: 50px; }
 .brace.l2 { top: 26px; height: 24px; }
 .brace.cap { top: auto; bottom: 0; height: 24px; border: 2px solid var(--cap); border-top: none; border-radius: 0 0 6px 6px; color: var(--cap); line-height: 18px; }
+/* The user, 11-30 (List 891): the taken part of the queue cap shows under the bar. Taken past the cap runs over the dashed cap line, and the part over the cap has its own callout. */
+.taken { position: absolute; left: 0; bottom: 28px; height: 22px; display: flex; font-size: 0.8rem; line-height: 20px; cursor: help; }
+.taken > div { position: relative; box-sizing: border-box; height: 100%; text-align: center; white-space: nowrap; color: var(--ink); }
+.taken-in { background: color-mix(in srgb, var(--cap) 30%, transparent); border: 1px solid var(--cap); border-radius: 0 0 0 6px; }
+.taken-over { flex: 1; border: 2px solid var(--cap); border-left: none; border-radius: 0 0 6px 0; font-weight: 700;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--cap) 75%, transparent) 0 5px, color-mix(in srgb, var(--cap) 25%, transparent) 5px 10px); }
+.taken-over .taken-label { padding: 0 6px; border-radius: 4px; background: var(--card); }
+.taken-label.outside { position: absolute; left: calc(100% + 6px); top: 0; }
+.cap-line { position: absolute; top: 52px; bottom: 0; width: 0; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
 .brace.free { border-color: var(--room); color: var(--room); }
 /* A reserve that free RAM does not fill. A reserve that holds 0 still shows as a thin block. */
 .bar > .short-reserve { box-shadow: inset 0 0 0 2px var(--error); min-width: 8px; }
@@ -330,8 +338,7 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
 .walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
-.walk-sum { margin-left: auto; color: var(--ink-2); font-size: 0.86rem; }
-.walk-tokens { display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
+.walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
 .walk-tokens dt { text-align: left; }
 .walk-tokens dd { margin: 0; text-align: right; }
@@ -517,7 +524,6 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track .b.waitb { background: transparent; border: 2px dashed var(--ink-3); }
 .walk.has-cap .track .b.waitb { border-right: 0; border-radius: 3px 0 0 3px; }
 .track .b.over-cap { border-radius: 3px 0 0 3px; box-shadow: inset -3px 0 0 var(--cap); }
-.walk-sum.over-cap { color: var(--cap); font-weight: 600; }
 .track:hover .b { filter: brightness(1.12); }
 .walk-axis { font-size: 0.75rem; color: var(--ink-2); margin-top: 4px; }
 /* The labels are absolute; the line height keeps them inside the 16px row. */
@@ -526,7 +532,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .card { padding: 14px 12px; }
   .walk-head { flex-wrap: wrap; gap: 4px; }
-  .walk-sum { margin-left: 0; }
+  .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
   .gauge .gt { grid-column: 1 / -1; grid-row: 2; }
   .swaprows .row { flex-wrap: wrap; }
@@ -537,7 +543,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .answer .big { font-size: 2.2rem; }
 }
-.brace[hidden], .cap-value[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
+.brace[hidden], .taken[hidden], .taken-over[hidden], .cap-line[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
 .reserved-amount { color: var(--ink-2); }
 .room-value { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pressure-reason { color: var(--ink-2); overflow-wrap: anywhere; }
@@ -709,7 +715,6 @@ small .aws-point { cursor: help; }
     <div class="answer">
       <div class="big num" data-tip="room"><span id="room">–</span> <small id="room-unit"></small></div>
       <div class="sub" id="answer" data-tip="room">Free for the next step</div>
-      <span class="cap-value" id="cap-value" data-tip="cap"></span>
       <div class="room-why" id="room-why" hidden></div>
       <div class="last-reading" id="last-reading" hidden></div>
     </div>
@@ -737,7 +742,12 @@ small .aws-point { cursor: help; }
         <div class="seg-cache" id="s-cache" data-tip="cache"><span class="lbl" id="l-cache"></span></div>
         <div class="seg-unattributed" id="s-unattributed" data-tip="unattributed"><span class="lbl" id="l-unattributed"></span></div>
       </div>
-      <div class="brace cap" id="b-cap" data-tip="cap"><span class="brace-label"><span class="bn">queue cap </span><b id="bv-cap"></b></span></div>
+      <div class="taken" id="taken" data-tip="taken" hidden>
+        <div class="taken-in" id="taken-in"><span class="taken-label"><b id="tv-taken"></b> taken</span></div>
+        <div class="taken-over" id="taken-over" hidden><span class="taken-label"><b id="tv-over"></b> over cap</span></div>
+      </div>
+      <div class="brace cap" id="b-cap" data-tip="cap"><span class="brace-label"><span class="bn">queue cap </span><b id="bv-cap"></b><span class="bn"> GiB</span></span></div>
+      <div class="cap-line" id="cap-line" hidden></div>
     </div>
     <div class="scale num" id="scale"><div class="ticks" id="ticks-top" data-tip="budget"></div></div>
 
@@ -781,7 +791,7 @@ small .aws-point { cursor: help; }
 
   <section class="card">
     <div id="kill-results" role="status" aria-live="polite"></div>
-    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><span class="walk-sum num" id="walk-sum" data-tip="walksum"></span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
+    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
     <div class="walk-scroll"><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
@@ -1829,7 +1839,7 @@ const TIPS = {
   queuehead: d => [field('Queued', d.waiters.length, 'title'),
     ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
-  walksum: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
+  taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
     ...breakdownRows(d.memory.taken),
     ...(d.overCapBytes > 0 ? [field('Queue cap', d.memory.cap.text), field('Over cap', d.memory.overCap.text)] : [])],
     hasCap(d) ? d.memory.taken.text : 'unavailable'),
@@ -2705,7 +2715,6 @@ function render(d) {
   const kernelNote = compressedSwapNote(memory.kernel);
   $("kernel-note").textContent = kernelNote;
   $("kernel-note").hidden = !kernelNote;
-  $("cap-value").textContent = !hasCap(d) ? "Queue cap unavailable" : `Queue cap ${shown.memory.cap.text}`;
   const freeShown = groupBytes(r, "free");
   const capBytes = hasCap(d) ? d.cap * GIB : 0;
   const roomAt = builds + build.raw.covered;
@@ -3910,10 +3919,24 @@ function renderWalk(d) {
   $("ticks").innerHTML = lowerTicks.join("");
   $("ticks-top").innerHTML = ticks.join("");
   const shown = shownReading(d);
-  $("walk-sum").textContent = !hasCap(d) ? `${shown.memory.taken.text} taken · cap unavailable`
-    : `${shown.memory.taken.text.split(" ")[0]} of ${shown.memory.cap.text} taken${shown.overCapBytes > 0 ? ` · ${shown.memory.overCap.text} over cap` : ""}`;
-  $("walk-sum").classList.toggle("over-cap", shown.overCapBytes > 0);
+  renderTaken(shown);
   $("walk-tokens").innerHTML = tokenPoolRows(d.tokens).map(row => `<dt>${esc(row.label)}</dt><dd>${esc(row.value)}</dd>`).join('');
+}
+// The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
+function renderTaken(shown) {
+  const total = recorded(shown.ram.total_bytes) ? shown.ram.total_bytes : 0;
+  const {taken, overCap} = shown.memory;
+  const capBytes = hasCap(shown) ? shown.cap * GIB : 0;
+  const over = shown.overCapBytes > 0;
+  $("taken").hidden = !total || !(taken.bytes > 0);
+  $("taken").style.width = `${pctOf(taken.bytes, total)}%`;
+  $("taken").classList.toggle("over-cap", over);
+  $("taken-in").style.width = `${over ? capBytes / taken.bytes * 100 : 100}%`;
+  $("tv-taken").textContent = taken.text.split(" ")[0];
+  $("taken-over").hidden = !over;
+  $("tv-over").textContent = over ? overCap.text.split(" ")[0] : "";
+  $("cap-line").hidden = !total || !capBytes;
+  $("cap-line").style.left = `${pctOf(capBytes, total)}%`;
 }
 
 function queueWithOrder(reading, line) {
@@ -4394,6 +4417,12 @@ function fitLabels() {
     lbl.classList.remove("tight");
     if (lbl.offsetWidth + 6 > seg.clientWidth) lbl.classList.add("tight");
     lbl.classList.toggle("hide", lbl.offsetWidth + 2 > seg.clientWidth);
+  }
+  // A taken label that does not fit its part shows to the right of it.
+  for (const part of document.querySelectorAll("#taken > div")) {
+    const label = part.querySelector(".taken-label");
+    label.classList.remove("outside");
+    if (label.offsetWidth + 8 > part.clientWidth) label.classList.add("outside");
   }
   placeOutsideKillDialog();
 }
