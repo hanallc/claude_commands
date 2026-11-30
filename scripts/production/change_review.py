@@ -295,13 +295,13 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
     refs: dict[Path, str] = {}
     for doc in docs:
         try:
-            lines = doc.read_text(encoding="utf-8").splitlines()
             if list_path(doc, record=record) is None:
                 continue
-            where = Path(production_field(lines, "Repository")).expanduser()
-            if common_git_directory(where) != common:
+            lines = doc.read_text(encoding="utf-8").splitlines()
+            location = session_staff.production_merge_git(doc, lines)
+            if common_git_directory(location.repository) != common:
                 continue
-            branch = production_field(lines, "Merge branch")
+            branch = location.branch
             if f"refs/remotes/origin/{branch}" in available:
                 refs[doc] = f"origin/{branch}"
         except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
@@ -1911,23 +1911,19 @@ class Tree:
             if isinstance(paths, EnrolledReviewCheckouts):
                 repositories = paths.repositories
             else:
-                legacy: list[Path] = []
                 try:
-                    legacy.append(Path(production_field(lines, "Repository")).expanduser())
+                    location = session_staff.showrunner_git(doc)
                 except Refusal:
-                    pass
-                try:
-                    legacy.append(session_staff.showrunner_folder(doc))
-                except Refusal:
-                    pass
-                repositories = tuple(legacy)
+                    continue
+                repositories = tuple(dict.fromkeys((location.repository, location.folder)))
+            try:
+                branch = session_staff.production_merge_git(doc, lines).branch
+            except Refusal:
+                continue
             for repo in repositories:
                 if repo not in self.repos:
                     self.repos.append(repo)
-                try:
-                    _ = self.targets.setdefault((repo, production_field(lines, "Merge branch")), doc)
-                except Refusal:
-                    pass
+                _ = self.targets.setdefault((repo, branch), doc)
 
     def landed_on(self, repo: Path, sha: str) -> Path | None:
         """The production whose merge branch has the commit on its first-parent line: where it merged.
@@ -3690,7 +3686,8 @@ def _run(options: CommandLine) -> int:
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
                          if options.action == "live" else ReadinessScan())
             production = production_doc(options.production)
-            branch = options.merge_branch or production_field(production.read_text(encoding="utf-8").splitlines(), "Merge branch")
+            branch = options.merge_branch or session_staff.production_merge_git(
+                production, production.read_text(encoding="utf-8").splitlines()).branch
             rows = list_ready(Path(options.repo), production, branch,
                               review_list=Path(options.list).expanduser() if options.list else None,
                               selection=selection)

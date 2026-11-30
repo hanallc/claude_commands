@@ -603,7 +603,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
         _ = self.git(self.repository, "switch", "main")
         doc = self.repository / "docs/fixture-production-live.md"
-        enrolled_document(doc, self.repository, self.merge_tree, "integration")
+        enrolled_document(doc, self.merge_tree)
         staff_file = Path(self.environment["STAFF_FILE"])
         fields = cast(dict[str, object], json.loads(staff_file.read_text()))
         runner = cast(list[dict[str, object]], fields["rows"])[0]
@@ -641,7 +641,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         runner = cast(list[dict[str, object]], fields["rows"])[0]
         runner["name"] = CARGO_LINER_PRODUCTION
         document = Path(cast(str, cast(dict[str, object], runner["doc"])["path"]))
-        _ = document.write_text(f"- **Repository:** {self.repository}\n")
+        _ = document.write_text("# Production\n")
         _ = staff_file.write_text(json.dumps(fields))
         target_branch = f"{CARGO_LINER_PRODUCTION}-merges-integration"
         for name, repository, target in (("cargo", self.repository, "main"),
@@ -823,14 +823,19 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def test_migration_and_next_flat_report_the_same_showrunner_move(self) -> None:
         self.next_flat_fixture()
         main = self.migration_main()
-        checkout = self.add_linked_tree(main, self.home / "rust/hana_catalyst", "integration-copy")
+        checkout = self.add_linked_tree(main, self.home / "rust/current-production", "integration-copy")
         archived = self.add_linked_tree(main, self.trees / "wrapped production", "archive-copy")
-        archive_doc = self.home / "rust/hanadocs/archive/wrapped-production.md"
-        archive_doc.parent.mkdir(parents=True)
-        _ = archive_doc.write_text(f"- **Showrunner checkout:** `{archived}`\n")
+        archive_doc = archived / "docs/wrapped-production.md"
+        _ = archive_doc.write_text("# Wrapped production\n")
         doc = checkout / "docs/production.md"
         _ = doc.write_text("# Fixture production\n")
         showrunner = self.bind_showrunner_document(doc)
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        identity = staff.StaffId(str(uuid4()))
+        wrapped = staff.StaffRow(identity, "showrunner", "wrapped", staff.StaffRoot(), current_session=identity,
+                                 doc=staff.WrappedDoc(host_name(), archive_doc))
+        _ = staff_file.write_text(replace(snapshot, rows=(*snapshot.rows, wrapped)).encode())
         python = str(self.home / ".claude/scripts/lib/py")
         destination = self.trees / "origin/fixture-production/worktree"
         move_runner = shlex.join([python, str(self.home / ".claude/scripts/production/unit_move.py"),
@@ -2613,7 +2618,15 @@ class WorktreeLifecycleTests(unittest.TestCase):
         made_before = self.record_path(by_record).read_bytes()
         missing = self.add_linked_tree(main, self.trees / "vanished", "branch-missing")
         shutil.rmtree(missing)
-        catalyst = self.add_linked_tree(main, self.home / "rust/hana_catalyst", "protected-catalyst")
+        catalyst = self.add_linked_tree(main, self.home / "rust/hana-production", "protected-catalyst")
+        hana_doc = catalyst / "docs/hana-production.md"
+        _ = hana_doc.write_text("# Hana production\n")
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        hana_id = staff.StaffId(str(uuid4()))
+        hana = staff.StaffRow(hana_id, "showrunner", "hana", staff.StaffRoot(), current_session=hana_id,
+                               doc=staff.LiveDoc(host_name(), hana_doc))
+        _ = staff_file.write_text(replace(snapshot, rows=(*snapshot.rows, hana)).encode())
         user_tree = self.add_linked_tree(main, self.home / "worktrees/nate_style-message-clarity", "user-branch")
         maker = self.add_linked_tree(main, self.root / "b44doc-123", "maker-branch")
         session_tree = self.add_linked_tree(main, self.root / "session-root/fixture-unit-probe", "session-probe")
@@ -2646,7 +2659,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for shared in (repeated, duplicate):
             self.assertIn(f"keep {shared}: short name shared by multiple worktrees", dry.stdout)
             self.assertNotIn(f"move {shared} ->", dry.stdout)
-        self.assertIn(f"keep {catalyst}: the Hana merge checkout has no local showrunner row", dry.stdout)
+        self.assertIn(f"keep {catalyst}: Nate's go required", dry.stdout)
         self.assertIn(f"keep {user_tree}: the user's worktree", dry.stdout)
         for protected in (maker, session_tree, scratch_tree):
             self.assertIn(f"keep {protected}: the maker owns this worktree", dry.stdout)

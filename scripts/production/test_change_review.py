@@ -4689,9 +4689,12 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         _ = self.git("push", "-q", "origin", "other-merge")
         _ = self.git("checkout", "-q", "unit")
         _ = self.git("merge", "-q", "--no-ff", "-m", "merge other production", "origin/other-merge")
-        self.own_doc, self.other_doc = root / "own-production.md", root / "other-production.md"
+        own_checkout, other_checkout = root / "own", root / "other"
+        _ = self.git("worktree", "add", "-q", str(own_checkout), "own-merge")
+        _ = self.git("worktree", "add", "-q", str(other_checkout), "other-merge")
+        self.own_doc, self.other_doc = own_checkout / "own-production.md", other_checkout / "other-production.md"
         for doc, branch in ((self.own_doc, "own-merge"), (self.other_doc, "other-merge")):
-            _ = doc.write_text(f"- **Repository:** `{self.repo}`\n- **Merge branch:** `{branch}`\n"
+            _ = doc.write_text(f"- **Merge branch:** `{branch}`\n"
                                + f"- **Change review:** `{root / 'review.md'}`\n", encoding="utf-8")
         _ = self.enterContext(mock.patch.object(change_review, "showrunner_of",
                                                side_effect=change_review.ChangeReviewError("not running")))
@@ -4714,7 +4717,7 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         self.assertEqual(change_review.missing(commits), [])
 
     def test_production_without_review_rows_keeps_its_commits_checked(self) -> None:
-        _ = self.other_doc.write_text(f"- **Repository:** `{self.repo}`\n- **Merge branch:** `other-merge`\n")
+        _ = self.other_doc.write_text("- **Merge branch:** `other-merge`\n")
         _ = self.commit("unit.py", f"checkpoint(unit): own work\n\n{SEE_WITH_IMAGE}")
         self.assertEqual([item.split()[0] for item in change_review.missing(self.commits())], [self.foreign[:8]])
 
@@ -4722,7 +4725,9 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         other = self.repo.parent / "unrelated"
         other.mkdir()
         _ = self.git("init", "-q", cwd=other)
-        _ = self.other_doc.write_text(self.other_doc.read_text().replace(str(self.repo), str(other)))
+        new_doc = other / self.other_doc.name
+        _ = new_doc.write_text(self.other_doc.read_text())
+        self.other_doc = new_doc
         _ = self.commit("unit.py", f"checkpoint(unit): own work\n\n{SEE_WITH_IMAGE}")
         self.assertEqual([item.split()[0] for item in change_review.missing(self.commits())], [self.foreign[:8]])
 
@@ -4745,15 +4750,15 @@ class ProductionMergeCommitsTest(unittest.TestCase):
 
     def test_invalid_production_repository_keeps_valid_production_exclusions(self) -> None:
         own = self.commit("unit.py", f"checkpoint(unit): own work\n\n{SEE_WITH_IMAGE}")
-        invalid_doc = self.repo.parent / "invalid-production.md"
         not_git = self.repo.parent / "not-git"
         not_git.mkdir()
         for repository in (self.repo.parent / "missing-repository", not_git):
             with self.subTest(repository=repository):
-                _ = invalid_doc.write_text(f"- **Repository:** `{repository}`\n"
-                                          + "- **Merge branch:** `invalid-merge`\n"
-                                          + f"- **Change review:** `{self.repo.parent / 'review.md'}`\n",
-                                          encoding="utf-8")
+                invalid_doc = repository / "invalid-production.md"
+                if repository.is_dir():
+                    _ = invalid_doc.write_text("- **Merge branch:** `invalid-merge`\n"
+                                               + f"- **Change review:** `{self.repo.parent / 'review.md'}`\n",
+                                               encoding="utf-8")
                 commits = change_review.unit_commits(
                     self.repo, "HEAD", self.previous, "own-merge",
                     productions=lambda: (self.own_doc, invalid_doc, self.other_doc))

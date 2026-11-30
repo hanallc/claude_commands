@@ -179,6 +179,8 @@ class LifecycleTests(LifecycleFixture):
         _ = staff.set_doc(target.id, staff.LiveDoc(remote.local_machine(), live_doc))
         live = read_production(target.id)
         self.assertEqual((live.checkout, live.log), (integration, self.log))
+        self.assertNotIn("- **Merge branch:**", live_doc.read_text())
+        self.assertNotIn("- **Repository:**", live_doc.read_text())
         with mock.patch.dict(os.environ, self.env):
             production_admission.require_admission(live)
         with live.log.open("ab") as output:
@@ -221,8 +223,7 @@ class LifecycleTests(LifecycleFixture):
         _ = self.git("worktree", "add", "-B", "production", str(integration), "production"
                      if self.git("branch", "--list", "production") else "main")
         live = self.doc.with_name(self.doc.stem + LIVE_DOCUMENT_SUFFIX)
-        self.write(live, legacy + f"- **Repository:** `{self.checkout}`\n"
-                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
+        self.write(live, legacy + f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
             _ = output.write(f"\n/{live.relative_to(self.checkout).as_posix()}\n/{self.log.name}\n")
         with mock.patch.dict(os.environ, self.env):
@@ -540,19 +541,20 @@ class LifecycleTests(LifecycleFixture):
                 self.assertEqual((direct.returncode, direct.stdout, direct.stderr),
                                  (process.returncode, process.stdout, process.stderr))
 
-    def test_load_holds_checkout_on_other_branch(self) -> None:
+    def test_load_reads_the_current_branch_after_a_branch_change(self) -> None:
         self.running()
-        _ = self.git("switch", "main")
+        _ = self.git("branch", "-m", "renamed-production")
         result = self.run_lifecycle("load", "--no-ci", "--resume")
-        self.assert_step(result, "held")
-        self.assertIn("Run /showrunner:produce in a checkout on production.", result.stdout)
+        self.assert_step(result, "ok")
+        self.assertIn("production doc read", result.stdout)
 
-    def test_load_fails_when_production_doc_lacks_merge_branch(self) -> None:
+    def test_load_refuses_a_detached_showrunner_checkout(self) -> None:
         self.running()
         self.write(self.doc, self.doc.read_text().replace("- **Merge branch:** `production`\n", ""))
+        _ = self.git("switch", "--detach")
         result = self.run_lifecycle("load", "--no-ci", "--resume")
         self.assert_step(result, "failed")
-        self.assertIn("Merge branch", result.stdout)
+        self.assertIn(f"{self.checkout}: the Git checkout has a detached HEAD", result.stdout)
 
     def test_load_resume_reads_state_for_planned_production(self) -> None:
         common_dir = Path(self.git("rev-parse", "--git-common-dir"))
@@ -1456,8 +1458,10 @@ esac
                     _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed == "protected local branch":
                         _ = self.git("push", "origin", "production")
-                        document = self.checkout / "peer-production.md"
-                        self.write(document, "- **Merge branch:** `alpha-branch`\n")
+                        peer = self.root / "peer"
+                        _ = self.git("worktree", "add", "--force", str(peer), "alpha-branch")
+                        document = peer / "peer-production.md"
+                        self.write(document, "# Peer production\n")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
                         paths = (self.doc, self.log, self.staff.staff_file,
                                  self.alpha / ".unit.toml", self.beta / ".unit.toml")
@@ -1476,7 +1480,7 @@ esac
                         peer = self.root / "peer"
                         _ = self.git("clone", "-qb", "alpha-branch", str(self.origin), str(peer), cwd=self.root)
                         document = peer / "peer-production.md"
-                        self.write(document, "- **Merge branch:** `alpha-branch`\n")
+                        self.write(document, "# Peer production\n")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
                     if landed == "legacy branch from HEAD":
                         _ = self.doc.write_text(self.doc.read_text().replace("- **Merge branch:** `production`\n", ""))
@@ -1612,8 +1616,7 @@ esac
                     else:
                         self.assertEqual(refs, "")
                     if landed == "legacy branch from HEAD":
-                        self.assertIn("- **Merge branch:** `production`", self.doc.read_text())
-                        self.assertIn("recorded Merge branch production", result.stdout)
+                        self.assertNotIn("- **Merge branch:**", self.doc.read_text())
                     self.assertIn("wrapped", self.doc.read_text())
                     if landed == "equal-patch":
                         self.assertEqual(self.git("cherry", "origin/main", alpha).split()[0], "-")

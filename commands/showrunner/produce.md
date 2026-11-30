@@ -649,11 +649,9 @@ notice to the unit director before any merge command runs:
    the base red and then runs the held checkpoints again.
 
 <ChangeReviewFeatureLog>
-Run only for a project that closes out by change review, after
-`merge_checkpoint.py` accepts the merge: Hana (`~/rust/hana` or
-`~/rust/hana_catalyst`, project `hana`) and ~/.claude (project `claude`).
-Every other project closes out through `/validate_and_push`, so its merges
-add rows and no proposals.
+Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
+Find the production folder through the showrunner's staff document.
+Other projects close work through `/validate_and_push`. Their merges add change review rows.
 
 For each distinct user-visible result:
 

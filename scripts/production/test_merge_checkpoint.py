@@ -157,15 +157,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 live_doc = self.checkout / "docs/plans/example-production-live.md"
                 self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text().replace(
                     "- **Log:** `production.log`", "- **Log:** `live/ledger`")
-                    + f"- **Merge checkout:** `{self.checkout}`\n")
+                    + f"- **Merge checkout:** `{integration}`\n")
                 self.write(self.checkout, "live/ledger", "live bytes\n")
                 with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
                     _ = exclude.write("\n/live/ledger\n")
                 with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
                     if merge_on_main:
                         _ = recorded_showrunner("other", live_doc)
-                        _ = self.doc.write_text(self.doc.read_text().replace(
-                            "- **Merge branch:** `production`", "- **Merge branch:** `main`"))
                     else:
                         owner = showrunners.owner_for("example")
                         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), live_doc))
@@ -1004,8 +1002,10 @@ raise SystemExit(1)
                     _ = staff.ensure("producer", name="dwight", runtime_id=fixture_runtime_id("dwight"),
                                      worktree=staff.PresentWorktree(local_machine(), self.root / "producer-folder"))
                 if outcome == "merge-branch":
-                    doc = self.checkout / "other-production.md"
-                    _ = doc.write_text("- **Merge branch:** alpha-phase\n")
+                    other = self.root / "other-integration"
+                    _ = self.git("worktree", "add", str(other), "alpha-phase")
+                    doc = other / "other-production.md"
+                    _ = doc.write_text("# Other production\n")
                     _ = recorded_showrunner("other", doc)
                 if outcome == "unresolved production":
                     doc = self.root / "unresolved-production.md"
@@ -1018,8 +1018,7 @@ raise SystemExit(1)
                     _ = self.git("worktree", "add", str(other), "alpha-phase")
                     live = self.checkout / "docs/plans/other-production-live.md"
                     self.write(self.checkout, str(live.relative_to(self.checkout)),
-                               f"- **Repository:** `{self.checkout}`\n- **Merge branch:** `alpha-phase`\n"
-                               + f"- **Merge checkout:** `{self.checkout}`\n"
+                               f"- **Merge checkout:** `{other}`\n"
                                + "- **Log:** `other.log`\n")
                     _ = recorded_showrunner("other", live)
                     target = self.root / "integration"
@@ -1076,7 +1075,7 @@ raise SystemExit(1)
                                "enrolled-merge-branch": "other uses this production merge branch",
                                "moved": "delete failed or branch moved", "unlanded": "work has not reached main",
                                "delete-failed": "delete failed", "no-promotion": "no promotion configured",
-                               "unresolved production": "no Merge branch and no checkout with an attached HEAD"}
+                               "unresolved production": "no checkout with an attached HEAD"}
                     self.assertIn(reasons[outcome], result.process.stdout)
 
     def test_checkpoint_on_no_origin_branch_checks_all_heads_and_still_holds(self) -> None:
