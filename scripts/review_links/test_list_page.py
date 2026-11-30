@@ -13962,8 +13962,8 @@ window.fetch=async(_url,options)=>{
             self.assertEqual(pending, "Saved. Delivery is pending.")
             self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent.startsWith("sent to ")')
 
-    def open_not_fixed_probe(self, origin: str, item: the_list.ListItem) -> None:
-        self.open_studio_review_fixture(origin, "?show=all")
+    def open_not_fixed_probe(self, origin: str, item: the_list.ListItem, *, show: str = "all") -> None:
+        self.open_studio_review_fixture(origin, f"?show={show}")
         selector = json.dumps(f'[data-number="{item.number}"]')
         _ = self.studio_evaluate(f"""
  window.repairRow=()=>document.querySelector({selector});
@@ -14115,6 +14115,39 @@ window.fetch=async(_url,options)=>{
                 release.set()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\ndelivery_tries=1\n")
+        reason = "The owner cannot receive messages."
+        outcomes = (
+            (change_page.UnconfirmedSend("Sender timed out."), "Saved. The sender has not confirmed delivery."),
+            (RuntimeError(reason), f"Delivery failed: {reason}"),
+        )
+        status = 'document.querySelector("[data-hidden-action-status]")'
+        for error, message in outcomes:
+            with self.subTest(message=message):
+                item = self.file_repaired_report("Fix the menu")
+                release = threading.Event()
+
+                def send(*_args: object, **_options: object) -> None:
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    raise error
+
+                with (patch.object(change_page, "send_to_staff", side_effect=send),
+                      patch.object(change_page, "alert_delivery_failures", return_value=False),
+                      self.studio_review_server() as origin):
+                    try:
+                        self.open_not_fixed_probe(origin, item, show="needs-me")
+                        self.studio_click("repairButton()")
+                        self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
+                        self.assertEqual(self.studio_evaluate(f'[{status}.hidden,{status}.textContent]'),
+                                         [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                        release.set()
+                        final = f"Item #{item.number}: {message}"
+                        self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
+                    finally:
+                        release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
         item = self.file_repaired_report("Fix the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
@@ -14125,8 +14158,7 @@ window.fetch=async(_url,options)=>{
             self.studio_wait("repairStatus().includes('has not confirmed delivery')")
             self.assertEqual(self.studio_evaluate("repairStatus()"), "Saved. The sender has not confirmed delivery.")
             self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairButton().disabled"), True)
-            _ = self.studio_evaluate('document.querySelector("#filter-show-needs-me").click()')
-            self.assertEqual(self.studio_evaluate('document.querySelector("[data-hidden-action-status]").textContent'), "")
+            self.assertIs(self.studio_evaluate('document.querySelector("[data-hidden-action-status]").hidden'), True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_the_sender_refusal_reason(self) -> None:

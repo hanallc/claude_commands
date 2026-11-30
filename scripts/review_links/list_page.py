@@ -5538,8 +5538,9 @@ function bindFeedbackForm(form,view=tableView){
      result.delivery_pending ? 'Saved. Delivery is pending.' :
      !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
      result.send_failure || 'Saved. The sender has not confirmed delivery.';
-    const kind=result.send_failure ? 'failure' : 'success';
-    resultView.showActionResult(row,submission,'Item #'+row.dataset.number,{kind,message});
+    const label='Item #'+row.dataset.number;
+    const hiddenMessage=delivered ? undefined : label+': '+message;
+    resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
    };
    const followRepairDelivery=async pending=>{
     function currentCard(){

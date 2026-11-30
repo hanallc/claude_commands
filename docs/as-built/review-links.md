@@ -167,6 +167,7 @@ A retry reads the original hold if the browser has not received its result.
 A code restart waits for the replay to finish.
 A sender timeout shows that the item was saved and delivery is unconfirmed.
 A definite delivery failure shows the sender's reason.
+When the row leaves the selected chip, Studio shows pending delivery, a timeout, or a refusal below the chips.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.
