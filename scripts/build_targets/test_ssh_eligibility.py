@@ -194,7 +194,7 @@ class SshEligibilityTests(unittest.TestCase):
         arguments = ["build_targets.py", "eligible", "--kind", "test", "--repo-root", str(self.root), "--package", "linux-part"]
         with mock.patch.object(sys, "argv", arguments), redirect_stdout(output):
             self.assertEqual(build_targets.main(), 0)
-        self.assertNotIn("home_only state unreadable", output.getvalue())
+        self.assertNotIn("natedev_only state unreadable", output.getvalue())
         rows = {row[0]: row for row in (line.split("\t") for line in output.getvalue().splitlines()[1:])}
         self.assertEqual(rows["mac-linux"][1], "excluded")
         self.assertIn("linux", rows)

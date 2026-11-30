@@ -3162,7 +3162,8 @@ initialize_step_record() {
     line=${answer%%$'\n'*}
     case "$line" in
         any_target) STEP_RUNS_ON=any_target; table=${answer#*$'\n'} ;;
-        home_only\ *) decision_reason=${line#home_only }; table=${answer#*$'\n'} ;;
+        # build_targets.py answers natedev_only, the word a verify.sh from before List 846 reads.
+        home_only\ *|natedev_only\ *) decision_reason=${line#* }; table=${answer#*$'\n'} ;;
         *)
             printf 'verify.sh: target eligibility check returned no decision; step refused\n' >&2
             exit 2 ;;

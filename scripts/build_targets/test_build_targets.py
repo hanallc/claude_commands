@@ -327,6 +327,14 @@ class IsolatedBuildTargetTest(NotificationGuardedTestCase, IsolatedTargetTest):
 
 
 KEPT_HANA = "kept for cleanup: hana nextest hana since 13:05 PDT"
+# The eligibility parse of a verify.sh from before List 846, which knows only the old first word.
+OLD_VERIFY_READER = r"""line=${1%%$'\n'*}
+case "$line" in
+    any_target) printf 'any_target\n' ;;
+    natedev_only\ *) printf 'home only: %s\n' "${line#natedev_only }" ;;
+    *) exit 2 ;;
+esac
+"""
 
 
 class StatusTests(IsolatedBuildTargetTest):
@@ -1000,7 +1008,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
     def test_local_only_configuration_keeps_build_and_gate_routes(self) -> None:
         _ = self.write_config("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         for kind, reason in (("build", "any_target"),
-                             ("final", "home_only full gate runs on natedev")):
+                             ("final", "natedev_only full gate runs on natedev")):
             with self.subTest(kind=kind):
                 self.assertEqual(self.kind_output(kind), f"{reason}\nnatedev\teligible\t-\t-\t-\n")
 
@@ -1008,7 +1016,24 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         for kind in ("check", "doc", "lint", "test", "example", "build"):
             with self.subTest(kind=kind):
                 self.assertEqual(self.kind_answer(kind, "portable"), "any_target\n")
-        self.assertEqual(self.kind_answer("final"), "home_only full gate runs on natedev\n")
+        self.assertEqual(self.kind_answer("final"), "natedev_only full gate runs on natedev\n")
+
+    def test_verify_from_before_and_after_list_846_read_the_home_only_answer(self) -> None:
+        answer = self.kind_output("final")
+        verify = Path(build_targets.__file__).resolve().parents[1] / "direct/verify.sh"
+        pattern = next(line.strip().split(")", 1)[0] for line in verify.read_text().splitlines()
+                       if line.strip().startswith("home_only\\ *"))
+        new_reader = ("line=${1%%$'\\n'*}\ncase \"$line\" in\n    any_target) printf 'any_target\\n' ;;\n"
+                      + f"    {pattern}) printf 'home only: %s\\n' \"${{line#* }}\" ;;\n    *) exit 2 ;;\nesac\n")
+        for name, reader, text in (("old reader", OLD_VERIFY_READER, answer),
+                                   ("new reader", new_reader, answer),
+                                   ("new reader, new word", new_reader, answer.replace("natedev_only", "home_only", 1))):
+            # The fixture refuses subprocesses for state reads; the reader shell reads no state.
+            with self.subTest(name), mock.patch.object(subprocess, "Popen", REAL_SUBPROCESS_POPEN):
+                result = REAL_SUBPROCESS_RUN(["bash", "-c", reader, "reader", text], capture_output=True, text=True,
+                                             check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                self.assertEqual((result.returncode, result.stdout), (0, "home only: full gate runs on natedev\n"),
+                                 result.stderr)
 
     def test_workspace_linux_only_member_refuses_workspace_verbs_but_not_other_package_tests(self) -> None:
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\n')

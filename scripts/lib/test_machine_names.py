@@ -26,7 +26,7 @@ COMMENT_STARTS = ("#", "//", "<!--")
 OLD_NAME_STILL_READ = "old saved name, still read"
 # A saved field, config key or title that holds a machine name, with the reason it keeps the name.
 ALLOWED_NAMES: Mapping[str, str] = {
-    "natedev_only": OLD_NAME_STILL_READ,
+    "natedev_only": "old step location name; still read, and the eligibility answer keeps it for older verify.sh runs",
     "natedev_won": OLD_NAME_STILL_READ,
     "on_natedev": OLD_NAME_STILL_READ,
     "copy_natedev_s": "buildlog index column; a rename needs a full index rebuild (28 GB raw logs, over 2 GB memory)",

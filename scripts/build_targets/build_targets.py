@@ -40,6 +40,9 @@ from scripts.build_queue.placement import (
 )
 
 CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
+# The first word of a home-only eligibility answer. A verify.sh that started before List 846 reads only
+# this word, and the new verify.sh reads it and home_only, so the answer keeps the old word.
+HOME_ONLY_ANSWER = "natedev_only"
 
 
 if TYPE_CHECKING:
@@ -579,7 +582,7 @@ def command_constraints(args: CliArguments) -> int:
     rule = step_routing_rule(cast(StepKind, args.kind), routing, selection)
     constraints = fixed_placement_constraints(Path(args.repo_root).resolve(), args.package,
         cast(StepKind, args.kind), (), session, execution_identity.SourceKeyUnavailable("source is not submitted yet"), routing, selection)
-    print("any_target" if isinstance(rule, AnyTarget) else f"home_only {rule.reason}")
+    print("any_target" if isinstance(rule, AnyTarget) else f"{HOME_ONLY_ANSWER} {rule.reason}")
     selected_name = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     shown: set[str] = set()
     with conf.report_key_changes():
@@ -1005,7 +1008,7 @@ def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:
     try:
         if args.target == "natedev":
             local = local_target()
-            print("home_only pinned to natedev")
+            print(f"{HOME_ONLY_ANSWER} pinned to natedev")
             print_eligible_target(EligibleTarget(local))
             return 0
         target = target_config.configured_ssh_target(args.target)
@@ -1480,10 +1483,10 @@ def command_kind_eligible(repo_root: Path, package: str, kind: StepKind, routing
             if not mac_only or isinstance(target, SshTarget) and target.platform == "macos"
         )
     except (ConfigError, OSError, UnicodeError, ValueError) as error:
-        print(f"home_only state unreadable: {display_field(str(error))}")
+        print(f"{HOME_ONLY_ANSWER} state unreadable: {display_field(str(error))}")
         return 0
     print("any_target" if isinstance(decision, AnyTarget)
-          else f"home_only {display_field(decision.reason)}")
+          else f"{HOME_ONLY_ANSWER} {display_field(decision.reason)}")
     for result in eligibility:
         print_eligible_target(result)
     return 0
