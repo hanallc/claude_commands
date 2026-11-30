@@ -257,10 +257,14 @@ class QueueTests(unittest.TestCase):
         self.fixture.server.held_places = (kept,)
         with (mock.patch.object(admission_client, "priority_set") as priority,
               mock.patch.object(unit_labels, "unit_labels_for", return_value={})):
+            outputs: list[str] = []
             for selector in ("2", "kept-session", "/fixture/kept-tree", "kept-tree", "3"):
                 with self.subTest(selector=selector):
-                    self.assertEqual(self.bump_output(selector)[0], 0)
+                    status, output, errors = self.bump_output(selector)
+                    self.assertEqual((status, errors), (0, ""))
+                    outputs.append(output)
             priority.assert_not_called()
+        self.assertEqual(outputs, [f"build queue: recorded {each.id}\n" for each in self.bumps()])
         *kept_bumps, bump = self.bumps()
         self.assertEqual([(each.action, each.unit) for each in kept_bumps],
                          [(person_actions.SetBump("kept-id", 2), "queue")] * 4)

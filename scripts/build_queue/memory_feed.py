@@ -1215,12 +1215,13 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
                   else "same repository and job")
     verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
     step = build_row_step(place.failed_step, "", "", "", names)
-    row: HeldPlaceRow = {"kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
-            "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
-            "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
-            "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
-            "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
-            "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
+    row: HeldPlaceRow = {
+        "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
+        "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
+        "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+        "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
+        "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
+        "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
     if move is not None:
         row["move"] = move
     return row
