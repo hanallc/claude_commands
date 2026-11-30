@@ -47,6 +47,8 @@ The item in the `Item` cell records the user's **Does not work** words in its lo
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
+It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+Plain log notes keep their old text.
 Each report keeps its original evidence key in storage.
 Destination rows keep their numbers in a join, so an old destination key never names another change.
 A source row takes a new number when the destination used that number.

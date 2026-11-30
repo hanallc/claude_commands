@@ -1,7 +1,8 @@
 """Restart staff rows without a session journal."""
 from __future__ import annotations
 
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.agents import remote
@@ -33,6 +34,7 @@ from typing import Literal, cast, override
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import cache
 from types import MethodType, SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 from unittest.mock import Mock, call, patch
@@ -49,7 +51,7 @@ from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_record, stop_resume, pane_record, worker_lifecycle
-from scripts.lib import conf, file_lock, models_registry, unit_runs, resume_message
+from scripts.lib import conf, file_lock, models_registry, session_folder, unit_runs, resume_message
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -76,6 +78,28 @@ PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 READ_CONFIG = conf.read
 ENUMERATE_RUNNING_SESSIONS = session_records.enumerate_running_sessions
+
+
+@cache
+def restart_configuration() -> FixtureConfiguration:
+    with tempfile.TemporaryDirectory() as directory:
+        configuration = Path(directory) / "conf"
+        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
+            _ = write_config_fixture(configuration / source.name)
+        return FixtureConfiguration.capture(configuration)
+
+
+@cache
+def restart_command_configuration() -> FixtureConfiguration:
+    with tempfile.TemporaryDirectory() as directory:
+        configuration = Path(directory) / "conf"
+        restart_configuration().copy_to(configuration)
+        _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
+        _ = write_registry(configuration / "models.conf", {"producers": {
+            "unit-0": "claude:opus:max", "probe-codex": "codex:gpt-test:high",
+            "morty": "claude:opus:max", "TEST-agent": "claude:opus:max",
+            "TEST-brain": "codex:gpt-test:high", "owner": "claude:opus:max"}})
+        return FixtureConfiguration.capture(configuration)
 
 
 def short_resume_check_config(file: str | Path) -> conf.ConfigRead:
@@ -633,9 +657,8 @@ class RecordedResumeTests(RestartTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "conf"
+        restart_configuration().copy_to(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     folder: Path = Path("/tmp/recorded-resume")
@@ -792,8 +815,7 @@ class MixedRestartTests(ShutdownTestCase):
             "MODELS_CONFIG_PUBLISH": "0",
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
         _ = cast(object, fixture.enter_context(patch.dict(os.environ, environment)))
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(root / 'conf' / source.name)
+        restart_configuration().copy_to(root / "conf")
         registry = root / "conf/models.conf"
         invalid_role = role_case in ("selected", "owner", "owner-lock")
         if invalid_role:
@@ -904,7 +926,12 @@ class MixedRestartTests(ShutdownTestCase):
             if action == ["agent", "list"]:
                 return {"agents": [{"pane_id": pane, "agent_status": "idle", "agent": "fixture"} for pane in live]}
             if action == ["agent", "get"]:
-                return {"agent": {"agent_status": "idle", "interactive_ready": True}}
+                pane = arguments[2]
+                if pane not in live:
+                    return {"error": {"code": "agent_not_found", "message": "agent is absent"}}
+                kind = (proc / str(live[pane]) / "cmdline").read_text().split("\0", 1)[0]
+                return {"agent": {"agent": kind, "agent_status": "idle", "interactive_ready": True,
+                                  "terminal_id": panes[pane]["terminal_id"]}}
             if action == ["agent", "prompt"]:
                 pane, text = arguments[2:4]
                 identity = cast(dict[str, object], panes[pane]["agent_session"])["value"]
@@ -939,9 +966,20 @@ class MixedRestartTests(ShutdownTestCase):
             elif action == ["pane", "rename"]:
                 panes[arguments[2]]["label"] = arguments[3]
             elif action == ["pane", "run"]:
-                tokens = shlex.split(shlex.split(arguments[3])[1])
-                if "export" in tokens:
-                    shell_env[arguments[2]] = dict(value.split("=", 1) for value in tokens[tokens.index("export") + 1:])
+                pane, line = arguments[2:4]
+                tokens = shlex.split(line)
+                if tokens[2:4] == ["exec-claude", "--prepared"]:
+                    command, _, _ = line.rpartition("; then :; fi; printf ")
+                    launch = shlex.split(command)
+                    program = launch.index("--") + 1
+                    assert launch[program] == "claude"
+                    prepared = session_folder.claude_launch(launch[program + 1:])
+                    launches.append(pane)
+                    start(pane, ["claude", *prepared.arguments])
+                elif tokens[0] == "eval":
+                    _, setup, assignments = tokens[1].rpartition(" && export ")
+                    if setup:
+                        shell_env[pane] = dict(value.split("=", 1) for value in shlex.split(assignments))
             elif action == ["agent", "start"]:
                 pane = arguments[arguments.index("--pane") + 1]
                 kind = arguments[arguments.index("--kind") + 1]
@@ -985,6 +1023,7 @@ class MixedRestartTests(ShutdownTestCase):
             "import json, socket, sys\n" + f"with socket.socket(socket.AF_UNIX) as stream:\n    stream.connect({str(endpoint)!r})\n" +
             "    stream.sendall((json.dumps({'argv': sys.argv[1:]}) + '\\n').encode())\n" +
             "    response = stream.makefile().readline()\n" +
+            "    if error := json.loads(response)['result'].get('error'):\n        print(json.dumps({'error': error}), file=sys.stderr)\n        sys.exit(1)\n" +
             "    if sys.argv[3:5] == ['pane', 'read']:\n        response = json.loads(response)['result']['text']\n" +
             "    print('status: running' if sys.argv[-2:] == ['status', 'server'] else response, end='\\n')\n", new_file_mode=0o700)
         _ = cast(object, fixture.enter_context(patch.dict(os.environ, {"HERDR_BIN": str(cli)})))
@@ -997,6 +1036,8 @@ class MixedRestartTests(ShutdownTestCase):
                 return program(argv, timeout, environment=environment)
             with lock:
                 response = reply({"argv": argv[1:]})
+            if error := response.get("error"):
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": error}))
             if argv[3:5] == ["pane", "read"]:
                 output = str(response["text"])
             else:
@@ -1086,11 +1127,12 @@ class MixedRestartTests(ShutdownTestCase):
                 options = (["--only", ",".join(str(row.id) for row in workers)] if role_case == "selected" else [])
                 self.assertEqual(shutdown.main([command, "--all", *options]), 0, errors.getvalue())
             launched_sessions = {cast(dict[str, object], panes[pane]["agent_session"])["value"] for pane in launches}
+            report = output.getvalue() + errors.getvalue()
             if role_case:
                 expected_restarts = workers[1:] if role_case == "selected" else [show, other, owner, workers[1]]
                 self.assertEqual(live["w1:p4"], 991104)
                 self.assertNotIn(991104, signals)
-                self.assertEqual(launched_sessions, {row.current_session for row in expected_restarts}, errors.getvalue())
+                self.assertEqual(launched_sessions, {row.current_session for row in expected_restarts}, report)
                 self.assertEqual(shutdown_record.read(), [])
                 self.assertEqual(errors.getvalue(), "")
                 (anomaly,) = [line for line in output.getvalue().splitlines() if " / impl:" in line]
@@ -1104,7 +1146,7 @@ class MixedRestartTests(ShutdownTestCase):
                 continue
             self.assertCountEqual([identity for identity, text in messages if "Continue where you stopped." in text],
                                   [show.id, other.id, owner.id] if command == "restart" else [],
-                                  errors.getvalue())
+                                  report)
             if surviving:
                 self.assertNotIn(workers[0].current_session, launched_sessions, errors.getvalue())
                 self.assertTrue((proc / "991104/stat").exists())
@@ -1307,15 +1349,10 @@ class RestartTests(RestartTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
+        _ = self.enterContext(fsync_skipped())
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "conf"
+        restart_command_configuration().copy_to(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
-        _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "unit-0": "claude:opus:max", "probe-codex": "codex:gpt-test:high",
-            "morty": "claude:opus:max", "TEST-agent": "claude:opus:max",
-            "TEST-brain": "codex:gpt-test:high", "owner": "claude:opus:max"}})
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = self.root / ".claude2"
         config.mkdir()
@@ -1696,11 +1733,9 @@ class RestartTests(RestartTestCase):
         row = self.rows[0]
         path = staff.record_path().parent / "rows" / f"{row.id}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Use the fixture deadline so a held row reaches the lock retry path.
         for release in (True, False):
             with self.subTest(release=release):
-                config = Path(os.environ["CONF_DIR"]) / "shutdown.conf"
-                text = config.read_text().replace("upkeep_row_wait_seconds=5", "upkeep_row_wait_seconds=0.04")
-                write_text_atomic(config, text)
                 shutdown_record.save([str(row.id)])
                 with path.open("w+") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4224,7 +4259,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             return herdr.AgentLaunched(pane, outcome)
 
         with (patch.object(herdr, "launch_prepared_agent", side_effect=launched),
-              patch.object(client, "start_command", return_value=subprocess.CompletedProcess([], 0, "", "")),
+              patch.object(client, "_start_claude"),
               patch.object(client, "native_session", return_value=discovered),
               patch.object(herdr, "check_target", return_value=True),
               patch.object(client, "wait_for_prompt_input", return_value=herdr.PromptInputReady()),
@@ -5800,8 +5835,7 @@ class RetainedSplitRestartTests(RestartTestCase):
         fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         root = fixture.root
         config = root / "conf"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(config / source.name)
+        restart_configuration().copy_to(config)
         write_text_atomic(config / "models.conf", registry_text())
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config),
             "MODELS_CONFIG_PUBLISH": "0",

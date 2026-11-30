@@ -468,8 +468,7 @@ class MergeGateFixture(unittest.TestCase):
             self.fixture_root.mkdir()
             self.build_fixture(self.fixture_root)
             snapshot = self.fixture_snapshot / str(len(self.fixture_seeds))
-            _ = shutil.copytree(self.fixture_root, snapshot)
-            seal_runtime(snapshot)
+            self.save_fixture_seed(snapshot)
             self.fixture_seeds[folders] = GateFixtureSeed(snapshot, self.base, self.checkpoint)
         else:
             # Git worktree metadata has absolute paths. Each copy must return
@@ -681,9 +680,16 @@ class MergeGateFixture(unittest.TestCase):
     def install_fixture_runner(self) -> None:
         _ = install_test_runner(self.checkout)
 
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        _ = shutil.copytree(self.fixture_root, snapshot)
+        seal_runtime(snapshot)
+
+    def install_tool_runtime(self) -> None:
+        copy_runtime(self.bin.parent)
+
     def build_fixture(self, root: Path) -> None:
         self.bind_fixture(root)
-        copy_runtime(self.bin.parent)
+        self.install_tool_runtime()
         self.bin.mkdir()
         self.state.mkdir()
         _ = write_config_fixture(self.root / "config/buildlog.conf")

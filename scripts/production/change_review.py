@@ -47,8 +47,7 @@ from zoneinfo import ZoneInfo
 from scripts.console_text import check as console_text
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic  # noqa: E402
-from scripts.lib import build_folders, conf, main_push_lock, scratch, unit_runs  # noqa: E402
-from scripts.direct.progress_history import load_events  # noqa: E402
+from scripts.lib import build_folders, conf, main_push_lock, unit_runs  # noqa: E402
 from scripts.lib import urgency, file_lock  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
@@ -61,7 +60,6 @@ from scripts.production.production_doc import (
 )
 from scripts.review_links import image_store, review_events, review_later
 from scripts.agents import remote
-from scripts.worktree import worktrees
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
@@ -1009,6 +1007,8 @@ def _joined_queue_files(names: change_routing.ListRowRemap, report: list[str]) -
 
 
 def _joined_row_files(names: change_routing.ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
+    from scripts.lib import scratch
+
     updates = _joined_queue_files(names, report)
     later = review_later.path()
     before = review_later.stored_times(later)
@@ -1068,6 +1068,8 @@ def _joined_row_files(names: change_routing.ListRowRemap, report: list[str]) -> 
 
 @contextmanager
 def _join_list_locks(path: Path, root: Path) -> Generator[None]:
+    from scripts.lib import scratch
+
     with ExitStack() as locks:
         if root.is_dir():
             _ = locks.enter_context(review_delivery_lock(root))
@@ -1935,6 +1937,13 @@ def unit_producer(unit: str) -> staff.StaffId | UnknownProducer:
 def _publication_docs(production: Path, record: staff.StaffSnapshot) -> list[Path]:
     """Resolve child production documents with the held staff snapshot."""
     return scope_docs(production, below=True, record=record)
+
+
+def load_events(event_types: Collection[str], *, record: staff.StaffSnapshot) -> tuple[list[dict[str, object]], int]:
+    """Read the recorder events; the recorder module loads only when a publication scan runs."""
+    from scripts.direct import progress_history
+
+    return progress_history.load_events(event_types, record=record)
 
 
 def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.StaffId | UnknownProducer, str]]:
@@ -3113,6 +3122,8 @@ def end_row_scratch(path: Path, row: str) -> list[str]:
     Return the error lines and the kept try folder lines.
     A verdict ends the row either way: a row returned to its unit comes back as a new row.
     """
+    from scripts.lib import scratch
+
     try:
         _ = scratch.end(f"row:{_owner(path)}-{row}")
         lines: list[str] = []
@@ -3126,6 +3137,8 @@ def end_try_folder(path: Path, row: str) -> list[str]:
 
     An empty Producer cell names the list's showrunner, and only a filled cell reads staff.
     """
+    from scripts.worktree import worktrees
+
     local = row.rpartition("/")[2]
     try:
         found = next((item for item in review_rows(path) if item["#"] == local), None)
@@ -3477,6 +3490,8 @@ def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
 
 def hold_for_row(path: Path, row: str, folders: list[str]) -> list[str]:
     """Hold each folder the user checks `row` in until the row's verdict; return one line per folder."""
+    from scripts.lib import scratch
+
     lines: list[str] = []
     for folder in folders:
         try:

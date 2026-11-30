@@ -219,119 +219,18 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 - A `MODELS_CONFIG_FILE=""` line in each test fixture: one rule copied into 214 files.
 - `registry_path` in `conf`: it makes an import cycle.
 
-### Phase 6 — config/cli.conf  · status: todo
-**Depends on:** Phase 2, Phase 5
-
-#### Work Order
-
-**Goal:** Eight CLI tool rows move to `config/cli.conf`, which also holds the hand-made output-tail limit, with the `cli.<tool>.<family>.<field>` names, every reader and `/default_models` use the new file, and `config/models.conf` has no `[cli.*]` section.
-
-**Spec:**
-
-0. **Wait.** nate gave the go for all four moves on 11-24 at 07:50 PST (Questions page); the 35 working names stand. Start only after Phases 1 and 2 (the rules and checks) are on main.
-1. **New file.** Create `config/cli.conf` with the rows below. Preserve the eight moved values byte for byte. Use the output-tail value from item 8. Put one blank line between blocks:
-
-   ```
-   # Settings for CLI tools. The full name of a key is cli.<key>.
-   # A key is <tool>.<family>.<field> or <tool>.<setting>.
-
-   # Model and effort for the merge task (alias: merge) on the codex family, as model or model:effort.
-   # agent: codex
-   merge_branch.codex.model=luna:high
-
-   # Model and effort for an interactive terminal session (alias: code, REPL) on the codex family.
-   # agent: codex
-   interactive.codex.model=sol:high
-
-   # Model and effort for the merge task on the claude family.
-   # agent: claude
-   merge_branch.claude.model=sonnet:high
-
-   # Model and effort for an interactive terminal session on the claude family.
-   # agent: claude
-   interactive.claude.model=opus:max
-
-   # Model and effort of the hand made command check (scripts/production/hand_made.py).
-   # agent: claude
-   hand_made.claude.model=opus:high
-
-   # Role whose account runs the hand made check.
-   # one of: units, showrunners, producers
-   hand_made.claude.role=units
-
-   # Seconds that one hand made check call can take before the run is refused.
-   # range: 5e-324..
-   hand_made.check_time_limit_seconds=90
-
-   # Largest sum of program file bytes that the hand made check reads; more is refused.
-   # whole: 1..
-   hand_made.max_script_bytes=65536
-
-   # Bytes of program output that the hand made check keeps for its offline review.
-   # whole: 1..
-   hand_made.output_tail_bytes=65536
-   ```
-
-   Rename map (full names): `[cli.codex] merge_branch` → `cli.merge_branch.codex.model`; `[cli.codex] interactive` → `cli.interactive.codex.model`; `[cli.claude] merge_branch` → `cli.merge_branch.claude.model`; `[cli.claude] interactive` → `cli.interactive.claude.model`; `[cli.hand_made] claude.model` → `cli.hand_made.claude.model`; `[cli.hand_made] claude.role` → `cli.hand_made.claude.role`; `[cli.hand_made] check_time_limit_seconds` → `cli.hand_made.check_time_limit_seconds`; `[cli.hand_made] max_script_bytes` → `cli.hand_made.max_script_bytes`.
-2. **models.conf.** Remove the `[cli.codex]`, `[cli.claude]` and `[cli.hand_made]` sections and their comments from `config/models.conf` (lines 74-97 after Phase 1). `[assignments] cli=codex` stays in `config/models.conf`: it picks the family, like the other assignments.
-3. **Readers.**
-   - `scripts/lib/models_registry.py` `launch_settings` (line 185): a `cli` key reads `conf.read("cli")` key `<task>.<family>.model`.
-   - `scripts/agents/models_config.sh` (the resolver near line 640) and `scripts/cli_agent/cli_agent.sh`: read `conf_value cli <task>.<family>.model`.
-   - `scripts/production/hand_made.py` `read_settings` (lines 136-162): read `conf.read("cli")` keys `hand_made.claude.model`, `hand_made.claude.role`, `hand_made.check_time_limit_seconds`, `hand_made.max_script_bytes`. Remove the checks that the limit lines now make (model:effort form, role choice, number and more than 0). Keep the `model:effort` check of `hand_made.claude.model`: the `# agent: claude` limit accepts a bare model, and `scripts/notify/review.py` `structured_call` always passes `--effort`. Its refusal names the key: `cli.hand_made.claude.model must be model:effort`. Add no new limit form (showrunner, 11-23 19:37 PST). `/tune` accepts a bare model that this check refuses; that gap exists today and stays. Keep each refusal message clear; a `conf` limit error becomes a `Refused` with the key name. Remove `SECTION`.
-4. **Writer.** `/default_models` runs `scripts/agents/default_models.sh`, which lists and edits rows through `scripts/agents/models_config.sh` and `models_registry_edit`. For the `cli` task these paths read and write `config/cli.conf` rows `<task>.<family>.model`, not the `[cli.<family>]` sections:
-   - listing: `default_models.sh` (line 41, `_models_config_section_values "$fn.$family"`) and `agents_list_function` (line 706);
-   - one row: `agents_set_row` (line 1022);
-   - a model replaced across functions: `agents_set_model` (line 901);
-   - family switch: `/default_models cli claude` still edits only `[assignments] cli` in `config/models.conf`.
-
-   A `cli.conf` row is published through the `/tune` path: `scripts/lib/live_settings.py` `stage_save` with a `WaitingChange`, then the publish that `scripts/lib/tune.py` runs, with the `/default_models` command as the reason. One command that changes rows in both files first checks every new value (`live_settings.check_value_line`, the `# agent:` limit, the registry validator). When one check fails, it writes neither file. Then it writes `config/models.conf` through `models_registry_edit` and `config/cli.conf` through the `/tune` path.
-   `live_settings.stage_save` checks the cli value again under its lock. If that second check fails after the registry save, the command names the saved `models.conf` rows and the refused `cli.conf` row, and exits nonzero. A retry of the same command is idempotent: the registry rows already match, so it writes only the `cli.conf` row. Test this case.
-5. **Docs.** `commands/default_models.md`: the examples and the paragraph at lines 106-111 name `config/cli.conf` keys, not `[cli.claude]`. `commands/build/hand_made.md`: name `config/cli.conf`. `config/README.md`: rule 6 adds "`# agent: claude` or `# agent: codex` checks an `agent[:effort]` value against that family in `config/models.conf`."; rule 11 adds "The `cli` rows live in `config/cli.conf`."; the `## models.conf` section drops the cli rows; add a `## cli.conf` section with the key form `<tool>.<family>.<field>` or `<tool>.<setting>`, and "A new CLI tool copies a block and changes `<tool>`; it adds a `.role` row only when its code reads one."
-6. **Tests.** Fixtures write `cli.conf` in `CONF_DIR`: `scripts/whoami/quota_alert_test_support.py`, `scripts/agents/test_agent_exec.py`, `scripts/agents/test_agent_exec.sh`, `scripts/production/test_hand_made.py` and the other `scripts/production/test_hand_made_*.py` that build a registry, `scripts/lib/test_models_registry.py`, `scripts/lib/test_models_registry_fixture.py`. Add cases through `default_models.sh`: `/default_models cli.merge_branch sonnet` writes `merge_branch.claude.model` in `cli.conf`; the status listing shows the `cli` rows; `/default_models cli claude` changes only `[assignments] cli`; a model replace across functions changes the matching `cli.conf` rows; a value with a line separator is refused and leaves both files unchanged; `hand_made.claude.model=opus` (no effort) is refused by the hand made reader with the key name.
-7. **Proof.** Record `bash scripts/cli_agent/cli_agent.sh --status` before the change. After the change it prints the same agents.
-8. **Output tail.** `scripts/production/hand_made_limit.py` `TAIL_BYTES` (line 44, `64 * 1024`) becomes the `hand_made.output_tail_bytes=65536` row above (bob's working name `cli.hand_made.output_tail_bytes`), read at use. Its `TunableLiteral` row (batch "config/cli.conf") leaves the inventory. No test reads the live value; each test writes its own fixture config. `scripts/production/hand_made_guest.py` makes an `OutputTail` on the controller for the guest's streamed output, so a read in `OutputTail.write()` would repeat for each chunk. Read the key once on the controller before the attempt starts, and pass the bounded value to each `OutputTail`. Change the natedev and guest routes, and test both with the same fixture.
-
-**Settled (natedev 02:16 PST 11-27):** `/default_models` set-service-tier keeps working for the `cli` function. `_agents_set_service_tier` in `scripts/agents/models_config.sh` (line 1126) writes the `cli.conf` row `<task>.codex.service_tier` through the `/tune` path, for every `cli` task when no subtask is named. `inherit` removes the row. Keep the function, subtask and all-functions forms. The new key merges under this working name; natedev names it to nate after the merge. The removal of `[cli.options] codex_service_tier` rides the P807 go. Test each form and `inherit` through `default_models.sh`.
-
-**Service tier rows (architect after Phase 14):** `live_settings.stage_save` changes the value of a row that exists. A first `service_tier` setting must create its row, and `inherit` must remove it. Add a create and a remove operation to the `/tune` path in `scripts/lib/live_settings.py` and `scripts/lib/waiting_rows.py`, with named states for set and inherit (no bare `None`). Test publication and replay for a create, a remove and the all-functions form through `/default_models`.
-
-**Files:**
-- `config/cli.conf` — new
-- `config/models.conf` — `[cli.*]` sections removed
-- `scripts/lib/models_registry.py`, `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/cli_agent/cli_agent.sh`
-- `scripts/production/hand_made.py`, `scripts/production/hand_made_limit.py`, `scripts/production/hand_made_guest.py`
-- `scripts/lib/config_form_exceptions_test_support.py` — the `TAIL_BYTES` row removed
-- `commands/default_models.md`, `commands/build/hand_made.md`, `config/README.md`
-- `scripts/agents/test_models_config.sh`, `scripts/agents/test_models_conf_publish.py` — the writer tests: the CLI rows in `/default_models` and the mixed model replacement
-- `scripts/lib/live_settings.py`, `scripts/lib/waiting_rows.py`, `scripts/lib/test_waiting_rows.py` — row create and remove for the service tier
-- `scripts/whoami/quota_alert_test_support.py`, `scripts/agents/test_agent_exec.py`, `scripts/agents/test_agent_exec.sh`, `scripts/production/test_hand_made.py`, `scripts/production/test_hand_made_guest.py`, `scripts/production/test_hand_made_limit.py`, `scripts/production/test_hand_made_mac.py`, `scripts/lib/test_models_registry.py`, `scripts/lib/test_models_registry_fixture.py`
-
-**Workers:** 2 writers — the launcher side and the hand made side.
-- `impl` — `config/cli.conf`, `config/models.conf`, `scripts/lib/models_registry.py`, `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/cli_agent/cli_agent.sh`, `commands/default_models.md`, `config/README.md`, `scripts/lib/test_models_registry.py`, `scripts/lib/test_models_registry_fixture.py`, `scripts/agents/test_agent_exec.py`, `scripts/agents/test_agent_exec.sh`, `scripts/whoami/quota_alert_test_support.py`, `scripts/agents/test_models_config.sh`, `scripts/agents/test_models_conf_publish.py`, `scripts/lib/live_settings.py`, `scripts/lib/waiting_rows.py`, `scripts/lib/test_waiting_rows.py`; hub: `config/cli.conf` (both sides read it)
-- `test` opens as impl — `scripts/production/hand_made.py`, `scripts/production/hand_made_limit.py`, `scripts/production/hand_made_guest.py`, `scripts/lib/config_form_exceptions_test_support.py`, `commands/build/hand_made.md`, `scripts/production/test_hand_made*.py`
-
-**State:** none
-
-**Constraints from prior phases:**
-- Phase 2 added the `# agent: claude|codex` limit kind to `conf.py` and `/tune` (`conf.check`). It calls `models_registry.check_agent_value(registry, context, family, value)`, which runs the `/default_models` validator `_agents_validate_pair` from `scripts/agents/models_config.sh`. `conf.sh` hands an `# agent:` key to Python, so both readers give one result. A refusal is the validator text `ERROR: [<stem>.<key>] ...`.
-- A codex alias in `[codex.families]` (`luna`, `sol`) also reads the codex provider cache (`CODEX_MODELS_CACHE_FILE`, default `~/.codex/models_cache.json`), which can point it at another model. A test fixture with an `# agent: codex` alias row sets `CODEX_MODELS_CACHE_FILE` to a fixture cache (see `write_agent_limit_codex_cache` in `scripts/lib/test_conf.py`).
-- Git recovery never falls back to a committed agent value that fails the current check.
-- Phase 5 put `registry_path` in `scripts/lib/registry_rows.py`. `models_registry` re-exports it. It checks `MODELS_CONFIG_FILE`, then `CONF_DIR/models.conf`, then `$HOME/.claude/config/models.conf`. Preserve the launch snapshot and worker pin. The unittest and shell test entry points clear inherited pins before tests select their fixtures.
-- `conf._agent_limit` reads `CONF_DIR/models.conf`, but `registry_path` honors the worker pin. A CLI model check must read the same catalog as the launch: resolve it through `registry_rows.registry_path`. Test conflicting catalogs (pin and `CONF_DIR`) through both the Python and the shell CLI paths. If `launch_settings` gains a configuration parameter, use the existing `FreshLaunchConfiguration` state, not `None`.
-- `models_registry.check_agent_value(registry, ...)` (line 224) reads the catalog file again, while `launch_settings()` can take a captured registry. A CLI model check validates against the same snapshot the launch uses. Test it: replace the catalog file after the capture; the check and the launch still agree (architect after Phase 14).
-- Phase 1 rules: a blank line between blocks; the limit line directly above the key.
-- Phase 1: the registry writers apply `registry_rows.space_groups(text)` to the whole text on each write (`registry_rows.replay`, `models_registry._publish`, `save_registry`). A blank line stays between a key row and the next comment or section after the `[cli.*]` removal.
-- Phase 1: `write_live` and `stage_save` call `live_settings.editable_setting`, which first refuses a value that `str.splitlines()` splits (`live_settings.check_value_line`). The `/default_models` cli write gets the same refusal.
-- `config/models.conf` is on the `COMMENT_LIMIT_FILES` allow list in `scripts/lib/config_form_exceptions_test_support.py`. If the `[cli.*]` removal takes away its last comment or limit violation, remove that row; the tree test fails on a stale row.
-
-**Acceptance gate:**
-- `cli_agent.sh --status` prints the same agents before and after.
-- `/tune cli merge_branch.claude.model <value>` refuses an unknown agent (the `agent` limit).
-- The models registry, hand made, agent exec and quota alert tests pass.
-- `test_config_form.py` passes.
-- `scripts/production/fixture_conf_keys.py --repo <worktree> --base <phase start> --tip <candidate commit>` exits 0. It does not check dotted keys, so the director also reads each `CONF_DIR` fixture of each changed reader, shell and subprocess fixtures included.
-- The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
-- basedpyright reports zero errors and zero warnings on each changed Python file; `bash -n` passes on each changed shell file.
+### Phase 6 — config/cli.conf  · status: done
+#### As-built
+- On main as 2010c10e09 (tip 044e5a9112, batch bugG). nate's go for the key moves: 11-24 (P807 step 3).
+- `config/cli.conf` holds nine rows: `merge_branch.codex.model`, `interactive.codex.model`, `merge_branch.claude.model`, `interactive.claude.model`, `hand_made.claude.model`, `hand_made.claude.role`, `hand_made.check_time_limit_seconds`, `hand_made.max_script_bytes` and `hand_made.output_tail_bytes`. The full name of a key is `cli.<key>`.
+- `config/models.conf` lost the `check_time_limit_seconds`, `claude.model`, `claude.role`, `interactive`, `max_script_bytes` and `merge_branch` rows. Values moved byte for byte.
+- `models_config.sh`, `default_models.sh` and `cli_agent.sh` read the new names. `/default_models` publishes `cli.conf` rows through `live_settings`, `waiting_rows` and `models_registry`.
+- `hand_made.py` reads its five settings once per attempt and names the failing key in a refusal. The natedev and Mac guest routes share `hand_made.output_tail_bytes`; the `TAIL_BYTES` inventory row is gone.
+- `scripts/agents/test_models_conf_publish.py` proves the publication. `config/README.md` and `commands/build/hand_made.md` name the new file.
+**Gotchas:**
+- `pane_launch.py` passes the producer publication configuration, with `FRESH_LAUNCH_CONFIGURATION` as the default; a caller that passes None fails.
+- Quota alert fixtures need the `cli.conf` rows: use `write_quota_cli_fixture` in `quota_alert_test_support.py`.
+- `live_settings.editable_setting` takes `accepted=False` for a new save.
 
 ### Phase 7 — TOML tunables to .conf  · status: todo
 **Depends on:** Phase 5
@@ -390,51 +289,15 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 - The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
 - basedpyright reports zero errors and zero warnings on each changed Python file.
 
-### Phase 8 — Remove section lines  · status: todo
-**Depends on:** Phase 5
-
-#### Work Order
-
-**Goal:** No `.conf` file except `config/models.conf` has a `[section]` line, every key keeps its name and value, and every reader gets the same values as before.
-
-**Spec:**
-
-0. **Wait.** nate gave the go for all four moves on 11-24 at 07:50 PST (Questions page); the 35 working names stand. Start only after Phases 1 and 2 (the rules and checks) are on main.
-1. **Files:** `config/build_admission.conf` (`[disk]`, `[memory]`), `config/build_folders.conf` (8 sections), `config/build_steps.conf` (4), `config/gate_rename_deploy.conf` (1), `config/copies.conf` (`[copies]`, `[allow-list]`), `config/design_roles.conf` (`[ownership]`, `[roles]`), `config/lint.conf` (4). Replace each `[section]` line with a plain group comment line, `# <section>`, with a blank line above it.
-2. **Key names stay.** On the plan base no key repeats across sections in any of these files, so every key keeps its name. If a reader needs the section as part of the key, that is a rename: stop that file and report it to the director. No rename merges without nate's go.
-3. **Readers first.** Confirm how each reader reads its file. Candidates from a plan-base scan (confirm each): `scripts/build_queue/admission_service.py`, `scripts/build_queue/memory_feed.py`, `scripts/build_queue/limits_view.py`, `scripts/lint/memory_admit.py`, `scripts/worktree/worktrees.py`, `scripts/astra/design_roles.py`, `scripts/herdr/worker_panes.py`, `scripts/buildlog/rust_release.py`, `scripts/build_targets/build_targets.py`, `scripts/buildlog/report.py`, `scripts/mac_test/eligibility.py`, `scripts/history/rounds.py`, `scripts/style/style_plan.py`. Keep readers that already use `conf` in the before-and-after proof. Convert each remaining section-aware reader. Cover `authority_request`, `_allow_new_roles`, and the `authority` CLI branch in `scripts/astra/design_roles.py`.
-4. **design_roles.** `scripts/astra/design_roles.py` uses `configparser`. It changes to `conf.read("design_roles")` keys `host` and `new_open`. `host` keeps both uses: routing and the local authority check. Read `host` with `HostOverride.IGNORED` at both uses, so a `host.<machine>` row cannot change the authority. Test that both uses give the same authority when the fixture has a host override row. `new_open` gets the limit line `# one of: true, false`; the code reads `true` as open. Today `getboolean(..., fallback=True)` (line 825) also accepts `yes`, `on` and `1` and opens when the key is missing; after the change a missing or other value is a `conf.read` refusal, with Git recovery, like every key (rule 7: no default in code). The live value is `true`, so behavior stays the same. Test a legacy spelling (`new_open=yes`) and a missing key: each takes the `conf.read` refusal path with Git recovery, not the old open fallback. Remove `DESIGN_ROLES_CONFIG`; tests use `CONF_DIR`, and `scripts/astra/design_role_test_support.py` writes the fixture.
-5. **Proof.** Before the change, a script reads every key of each file with `conf.read` and with each section-aware reader, and saves the values. After the change the same script gives the same values.
-6. Remove the seven files from the sections allow list. Replace the `design_roles.py` reader row with a `PERMANENT` row for `designer.md` only: line 710 still reads `config/design_roles/designer.md` as data. Remove `DESIGN_ROLES_CONFIG` from `VARIABLE_EXCEPTIONS`.
-7. **README.** Update the sections of `config/README.md` that show these files with `[section]` lines (for example `## lint.conf`).
-8. **Diagnostics.** `scripts/build_queue/queue_place.py` (line 642) names `build_admission.conf [memory]` in its refusal. Name the key without the section.
-
-**Files:**
-- `config/build_admission.conf`, `config/build_folders.conf`, `config/build_steps.conf`, `config/lint.conf` — group comments; their section-aware readers from Spec item 3 and their tests also change
-- `config/gate_rename_deploy.conf`, `config/copies.conf`, `config/design_roles.conf`
-- `scripts/astra/design_roles.py`, `scripts/astra/test_design_roles.py`, `scripts/astra/test_design_roles_sources.py`, `scripts/astra/design_role_test_support.py`, `scripts/herdr/worker_panes.py`
-- `scripts/build_queue/queue_place.py` — the `[memory]` diagnostic
-- `scripts/lib/config_form_exceptions_test_support.py`, `config/README.md`
-
-**Workers:** 2 writers — split by file group.
-- `impl` — `config/build_admission.conf`, `config/build_folders.conf`, `config/build_steps.conf`, `config/lint.conf` and their readers and tests, with the `scripts/build_queue/queue_place.py` diagnostic
-- `test` opens as impl — `config/gate_rename_deploy.conf`, `config/copies.conf`, `config/design_roles.conf`, `scripts/astra/design_roles.py`, `scripts/astra/design_role_test_support.py`, `scripts/herdr/worker_panes.py` and their tests, `config/README.md`; hub: `scripts/lib/config_form_exceptions_test_support.py` (this slot owns every edit to it; the other slot sends its row removals here)
-
-**State:** none
-
-**Constraints from prior phases:**
-- Phase 3 put the seven files on the sections allow list and `design_roles.py` and `DESIGN_ROLES_CONFIG` on the reader and variable allow lists, under "Remove section lines".
-- Phase 1 rule 5: a plain comment line names a group of keys; rule 12: a blank line above it.
-- A `# <section>` comment gives the next key block a comment. `config/build_folders.conf`, `config/build_steps.conf`, `config/copies.conf`, `config/design_roles.conf` and `config/lint.conf` are on the `COMMENT_LIMIT_FILES` allow list. Remove the row of each file that has no comment or limit violation left; the tree test fails on a stale row.
-- The `KEY_FORM_KEYS` rows match by path and key, not by line. They stay, because the keys keep their names.
-
-**Acceptance gate:**
-- The proof script gives the same values before and after for each file.
-- Each changed reader's tests pass.
-- `test_config_form.py` passes with the rows removed.
-- This phase adds no `.conf` keys. The named fixture tests prove each path, format or runtime state change. The director reads each `CONF_DIR` fixture of each changed reader, shell and subprocess fixtures included.
-- The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
-- basedpyright reports zero errors and zero warnings on each changed Python file.
+### Phase 8 — Remove section lines  · status: done
+#### As-built
+- On main as 944eec1d19 (tip ed4c428fa2).
+- No `.conf` file except `config/models.conf` has a `[section]` line. `build_admission`, `build_folders`, `build_steps`, `lint`, `gate_rename_deploy`, `copies`, `design_roles` and `waits` use group comments.
+- Every key keeps its name and value (before-and-after proof: 244 + 279 rows).
+- `design_roles.py` reads through `conf.read`; `DESIGN_ROLES_CONFIG` is gone. `queue_place.py` names `program_first_peak_gib.<name>` in its refusal.
+- `config/README.md` and `config_form_exceptions_test_support.py` are updated.
+**Gotchas:**
+- A fixture that edited a section must replace the row in place: `test_build_folders.py` replaces the `roots.scratch=` row.
 
 ### Phase 9 — Comments and limit lines for every setting  · status: todo
 **Depends on:** Phase 6, Phase 8
@@ -630,48 +493,26 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 - A cleanup of an old lock left by an interrupted late opener: a rerun of the move deletes it.
 - A guard for a symlinked `accounts.json`: the live files are regular files, and every writer replaces the file atomically.
 
-### Phase 15 — Context deferral rules to the common form  · status: todo
-**Depends on:** Phase 4
+### Phase 15 — Context deferral rules to the common form  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `config/context_deferral.conf` holds only the `window` key as a commented, limit-checked `key=value` row, the hook's phrase patterns live in a data file, and the hook reads `window` through `conf.read`.
-
-**Spec:**
-
-0. **Wait.** nate gave the go for all four moves on 11-24 at 07:50 PST (Questions page); the 35 working names stand. This is Move 4 of the question. Start only after Phases 1 and 2 (the rules and checks) are on main.
-1. **window.** `config/context_deferral.conf` keeps one row, `window=200`, with its comment and the limit line `# whole: 1..`. The key name and the value stay.
-2. **Patterns.** The `action`, `marker`, `state`, `later` and `exclude` rows move with their comments, in order and byte for byte, to the data file `config/context_deferral_patterns.txt` (rule 10). Each line is `<kind>: <regular expression>`; a kind can repeat.
-3. **Reader.** `scripts/hooks/stop-context-deferral.py` (line 44 reads `conf.path("context_deferral")` by hand) reads `window` with `conf.read("context_deferral").whole("window")` at use. It parses the pattern file as data from the same folder (`conf.directory()`), so a test sets both with `CONF_DIR`. The hook runs on each stop: time it before and after, and name the added cost in the reply.
-   - **Config faults.** Today any failure permits the stop (`main` at line 123). A `window` that `conf.read` recovers from the committed file applies, as for every conf key. An unusable `window` or an unreadable pattern file permits the stop, as today. Test each case.
-   - **Duplicate rows.** Today two `window` rows permit the stop (`test_invalid_entries_allow_the_stop_without_output`). The common parser keeps the first value, so `whole("window")` alone would block the same stop. Keep today's behavior: the hook treats a duplicate `window` row as a config fault and permits the stop, while a single valid `window` recovered from Git still applies. Keep that test. Find the duplicate in the same read that gives `window`. A config fault permits the stop with no output: the `conf.read` diagnostic must not reach stderr (`test_invalid_entries_allow_the_stop_without_output` asserts empty output). The test lane adds a case where a single committed `window` recovered from Git still blocks the stop (architect after Phase 14).
-4. **Allow lists.** Remove the `FORMAT_FILES` row of `config/context_deferral.conf`. Replace the `stop-context-deferral.py` reader row with a `PERMANENT` row that reads `context_deferral_patterns.txt` as data. Add `config/context_deferral_patterns.txt` to `DATA_FILES`.
-5. **README.** Update the `## context_deferral.conf` section of `config/README.md` (line 159), and name the data file.
-6. **Tests.** `scripts/hooks/test_stop_context_deferral.py` writes `context_deferral.conf` with `write_config_fixture` and a pattern file in `CONF_DIR`. The same transcripts give the same decisions before and after.
+- On main as 730c2a0e07 (tip 03763b4330).
+- `config/context_deferral.conf` holds one row, `window=200`, under `# whole: 1..`.
+- The `action`, `marker`, `state`, `later` and `exclude` rows moved byte for byte to the data file `config/context_deferral_patterns.txt`. Each line is `<kind>: <regular expression>`.
+- `scripts/hooks/stop-context-deferral.py` reads `window` with `conf.read("context_deferral").whole("window")` inside `conf.diagnostics(report=False)`. It reads the patterns from `conf.directory() / "context_deferral_patterns.txt"`.
+- A `window` that `conf.read` recovers from the committed file applies and blocks the stop. An unusable `window` or an unreadable pattern file permits the stop with no output.
+- A repeated `window` row uses the first value, as in every `.conf` file. This replaces the Work Order's duplicate-row rule: a private loader for one hook was a second idiom. linus accepted it under P807 rule 10.
+- `config_form_exceptions_test_support.py`: the `FORMAT_FILES` row is gone, the hook has a `PERMANENT` data-file row, and the pattern file is on `DATA_FILES`. `config/README.md` names the data file.
 
 **Files:**
-- `config/context_deferral.conf`, `config/context_deferral_patterns.txt` — new data file
-- `scripts/hooks/stop-context-deferral.py`, `scripts/hooks/test_stop_context_deferral.py`
-- `scripts/hooks/test_hook_dispatch.py` — writes `context_deferral.conf` and copies `context_deferral_patterns.txt` into `CONF_DIR`; keeps the exit 2 dispatch assertion and its diagnostic
-- `scripts/lib/config_form_exceptions_test_support.py`, `config/README.md`
+- `config/context_deferral.conf`, `config/context_deferral_patterns.txt`, `config/README.md`
+- `scripts/hooks/stop-context-deferral.py`, `scripts/hooks/test_stop_context_deferral.py`, `scripts/hooks/test_hook_dispatch.py`
+- `scripts/lib/config_form_exceptions_test_support.py`
 
-**Workers:** 1 writer + 1 tester — the hook and its data are one change.
-- `impl` — `config/context_deferral.conf`, `config/context_deferral_patterns.txt`, `scripts/hooks/stop-context-deferral.py`, `config/README.md`; hub: `scripts/lib/config_form_exceptions_test_support.py`
-- `test` — `scripts/hooks/test_stop_context_deferral.py`: the fixture form and the before-and-after decision rows; `scripts/hooks/test_hook_dispatch.py`: both files in `CONF_DIR`
-
-**State:** none
-
-**Constraints from prior phases:**
-- Phase 3 put `config/context_deferral.conf` on `FORMAT_FILES` and `scripts/hooks/stop-context-deferral.py` on the reader allow list (`reads=("context_deferral.conf",)`), both with `RemoveInPhase("Context deferral rules to the common form")`.
-- Phase 4 made `conf.read` the reader pattern; tests use `CONF_DIR` with `write_config_fixture`.
-- Phase 1 rules: a limit line directly above each number key; a blank line between blocks. `check_format` reports a `.conf` line that is not blank, a comment, a section line or a `key=value` row.
-
-**Acceptance gate:**
-- The hook tests pass, and the same transcripts give the same decisions.
-- `test_config_form.py` passes with the `FORMAT_FILES` row removed.
-- `scripts/production/fixture_conf_keys.py --repo <worktree> --base <phase start> --tip <candidate commit>` exits 0. It does not check dotted keys, so the director also reads each `CONF_DIR` fixture of each changed reader, shell and subprocess fixtures included.
-- The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
-- basedpyright reports zero errors and zero warnings on each changed Python file.
+**Gotchas:**
+- Tests set both files with `CONF_DIR`. `test_hook_dispatch.py` copies the pattern file into `CONF_DIR`.
+- The hook is 19 ms faster than before after the private loader was removed. The seven long-input cases take 80–317 ms.
 
 ### Phase 16 — User zone helper start time  · status: done
 

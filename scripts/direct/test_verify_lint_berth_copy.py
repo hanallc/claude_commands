@@ -183,11 +183,15 @@ done
             self.assertEqual(manifest, str(self.root / "target/package/verify-lint-copy/tree/Cargo.toml"))
         self.assert_copy_removed(output)
 
-    def test_foreign_fix_is_reported_and_not_written(self) -> None:
+    def test_foreign_fix_fails_lint_and_names_its_findings(self) -> None:
         status, output = self.lint({"src/foreign.rs": "pub(crate) fn foreign() {}\n"})
-        self.assertEqual(status, 0, output)
+        self.assertEqual(status, 1, output)
         self.assertEqual(self.text("src/foreign.rs"), "fn foreign() {}\n")
-        self.assertIn("not written: src/foreign.rs is held by reservation other-2 (refs/heads/theirs)", output)
+        self.assertIn("verify.sh: not written: src/foreign.rs is held by reservation other-2 (refs/heads/theirs).\n"
+                      + "  --- worktree/src/foreign.rs\n  +++ fixed/src/foreign.rs\n  @@ -1 +1 @@\n"
+                      + "  -fn foreign() {}\n  +pub(crate) fn foreign() {}\n"
+                      + "verify.sh: lint fails: the worktree keeps the findings above in 1 file.\n", output)
+        self.assertFalse(any("clippy" in cast(list[str], call["args"]) for call in self.copy_calls()))
         self.assert_copy_removed(output)
 
     def test_free_fix_fails_lint_and_is_not_written(self) -> None:

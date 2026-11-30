@@ -2388,15 +2388,25 @@ class LocalReviewTests(unittest.TestCase):
 
     def test_claude2_reviewer_uses_its_numbered_folder_instead_of_the_callers_login(self) -> None:
         runner = FakeReviewer(verdict(self.draft))
+        session_root = self.root / "session"
+        session_root.mkdir()
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "writer token",
                                          "ANTHROPIC_API_KEY": "writer key", "CLAUDE_CONFIG_DIR": "writer config",
-                                         "MESSAGE_TEST_KEEP": "kept"}):
+                                         "MESSAGE_TEST_KEEP": "kept", "SESSION_TEMP_ROOT": str(session_root)}):
             _ = review.review(self.draft, False, runner=runner)
         for call in runner.calls:
             for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
                 self.assertNotIn(key, call.environment)
             self.assertEqual(call.environment["CLAUDE_CONFIG_DIR"], str(self.root / ".claude2"))
             self.assertEqual(call.environment["MESSAGE_TEST_KEEP"], "kept")
+        launches = [call for call in runner.calls if Path(call.argv[0]).name == "claude"]
+        self.assertTrue(launches)
+        for launch in launches:
+            folder = Path(launch.environment["TMPDIR"])
+            self.assertEqual(folder.parent, session_root)
+            self.assertEqual(folder.name, launch.environment["CLAUDE_SESSION_FOLDER"])
+            identity = launch.argv[launch.argv.index("--session-id") + 1]
+            self.assertEqual(os.readlink(session_root / ".id" / identity), folder.name)
 
     def test_named_unit_account_replaces_the_callers_directory(self) -> None:
         runner = FakeReviewer(verdict(self.draft))

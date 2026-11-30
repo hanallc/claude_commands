@@ -202,7 +202,10 @@ def process_allows_kill(pid: int) -> bool:
     if not isinstance(started, process_start.Started):
         return isinstance(started, (process_start.Gone, process_start.Zombie))
     arguments = live_process_arguments(PROC / str(pid), started.start)
-    return isinstance(arguments, list) and bool(arguments) and not detached_runs.command_requires_own_stop(arguments)
+    if isinstance(arguments, list) and arguments:
+        return not detached_runs.command_requires_own_stop(arguments)
+    # A process that ends during the read has no arguments; a second state read shows the end.
+    return isinstance(process_start.proc_table_start(pid, PROC), (process_start.Gone, process_start.Zombie))
 
 
 def gate_ancestor(pid: int, processes: dict[int, memory_admit.ProcessIdentity]) -> bool:
@@ -437,7 +440,8 @@ def wait_outside_tree(tree: OutsideTree, sent: set[process_stop.ProcessLifetime]
                       number: signal.Signals, grace: float) -> set[process_stop.ProcessLifetime]:
     deadline = time.monotonic() + grace
     while members := tree.scan():
-        check_outside_members(members)
+        # A member passed the check before its signal. A new check would race its exit.
+        check_outside_members(members - sent)
         tree.send(members - sent, number, grace)
         sent.update(members)
         remaining = deadline - time.monotonic()

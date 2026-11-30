@@ -76,9 +76,9 @@ class GeneratedSourceTests(unittest.TestCase):
                 (other_worker / "proof").mkdir(parents=True)
                 sentinel = other_worker / "proof/source.txt"
                 _ = sentinel.write_text("another worker's source\n")
-                index = sessions / ".id"
-                index.mkdir()
-                (index / "offload-fixture").symlink_to(other_worker.name)
+                session_folder.write_record(other_worker, {"owner": "offload-fixture", "session_id": "offload-fixture"})
+                with session_folder.root_lock(sessions):
+                    session_folder.link(sessions, "offload-fixture", other_worker)
                 before = sorted(path.relative_to(sessions) for path in sessions.rglob("*"))
                 with mock.patch.dict(os.environ, {
                     "SESSION_TEMP_ROOT": str(sessions if live_session else sessions / "absent"),

@@ -1636,8 +1636,15 @@ function bind(){
   const selected=columns[Number(button.dataset.sort)];direction=sort===selected && direction==='asc' ? 'desc' : 'asc';
   sort=selected;changePlace();
  }));
+ // A drag that starts in a text field and ends on the row selects text; the release does not toggle the row.
+ let pressedInField=false;
+ content.addEventListener('pointerdown',event=>{
+  pressedInField=event.target instanceof Element && Boolean(event.target.closest('input,textarea,[contenteditable]'));
+ },true);
  content.addEventListener('click',event=>{
-  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item) return;
+  // A keyboard click (detail 0) has no press of its own.
+  const fromField=pressedInField && event.detail>0;pressedInField=false;
+  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
   if(event.target.closest('a') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
   if(expanded) openCard(key);else closeCard(key,{write:false});

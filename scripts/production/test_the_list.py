@@ -530,6 +530,23 @@ class TheListTests(unittest.TestCase):
                                   the_list.ItemChange(START, update, "morty")))
         self.assertEqual(list(the_list.log_field_changes(item))[-2:], [{}, {"next_step": "Read the page."}])
 
+    def test_log_field_changes_shows_only_new_sentences_of_text_fields(self) -> None:
+        item = self.add()
+        steps = ("Ask a question. The repair is due about 06:15 EST.",
+                 "Ask a question. The repair is due about 06:45 EST.",
+                 "Ask a question.\nThe repair is due about 06:45 EST. Then press Works.",
+                 "Ask a question.")
+        for step in steps:
+            _ = the_list.update(MORTY.id, item.id, {"next_step": step, "latest_status": "The repair is live."},
+                                source="morty")
+        shown = list(the_list.log_field_changes(the_list.load(MORTY.id, item.id)))[-len(steps):]
+        self.assertEqual(shown, [
+            {"next_step": steps[0], "latest_status": "The repair is live."},
+            {"next_step": "The repair is due about 06:45 EST."},
+            {"next_step": "Then press Works."},
+            {"next_step": "Ask a question."},
+        ])
+
     def test_log_field_changes_replays_legacy_reopened(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         path = the_list.folder(MORTY.id) / f"{item.id}.md"

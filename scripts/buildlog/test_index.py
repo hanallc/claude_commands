@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
 import sqlite3
@@ -210,7 +211,7 @@ def table_rows(table: str, where: str = "", *parameters: object) -> list[Record]
         records = cast(list[sqlite3.Row],
                        connection.execute(f"SELECT * FROM {table} {where} ORDER BY 1", parameters).fetchall())
         return [{name: cast(object, row[name]) for name in row.keys()
-                 if not (table == "gate_modules" and name in {"config_reads", "folder_scans", "content_reads"} and row[name] is None)}
+                 if not (table == "gate_modules" and name in {"config_reads", "folder_scans_set", "content_reads_set"} and row[name] is None)}
                 for row in records]
 
 
@@ -244,12 +245,15 @@ if loaded or "BUILDLOG_DIR" in os.environ:
     raise SystemExit(f"a preload set the log: {loaded}")
 
 results = []
-for module in sys.argv[2:]:
+for module in sys.argv[3:]:
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         pid = os.fork()
         if pid == 0:
             os.dup2(output.fileno(), 1)
             os.dup2(errors.fileno(), 2)
+            # Share compiled imports. Each child still executes its module in isolation.
+            sys.pycache_prefix = sys.argv[2]
+            sys.dont_write_bytecode = False
             try:
                 importlib.import_module(module)
                 print(store.root(), flush=True)
@@ -271,13 +275,14 @@ print(json.dumps(results))
             and not module.name.endswith("_test_support.py")
             and module.name != "__init__.py"
         )
-        parent = subprocess.run(
-            [str(CLI.parents[1] / "lib/py"), "-c", bootstrap,
-             json.dumps([*production_modules, *shared_support_modules(modules)]),
-             *("scripts.buildlog." + module.stem for module in modules)],
-            cwd=Path(__file__).resolve().parents[2], env=environment,
-            capture_output=True, text=True, check=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="buildlog-isolation-bytecode-") as bytecode:
+            parent = subprocess.run(
+                [str(CLI.parents[1] / "lib/py"), "-c", bootstrap,
+                 json.dumps([*production_modules, *shared_support_modules(modules)]), bytecode,
+                 *("scripts.buildlog." + module.stem for module in modules)],
+                cwd=Path(__file__).resolve().parents[2], env=environment,
+                capture_output=True, text=True, check=True,
+            )
         results = cast(list[tuple[int, str, str]], json.loads(parent.stdout))
         for module, (status, output, errors) in zip(modules, results, strict=True):
             with self.subTest(module=module.name):
@@ -287,13 +292,13 @@ print(json.dumps(results))
 
 
 def shared_support_modules(modules: list[Path]) -> list[str]:
-    """Return the modules the test modules import that load no buildlog test module.
+    """Return top-level imports that load no buildlog test module.
 
     The isolation test imports them once before its forks, so each fork imports only its own module.
     """
     names: set[str] = set()
     for module in modules:
-        for node in ast.walk(ast.parse(module.read_text())):
+        for node in ast.parse(module.read_text()).body:
             if isinstance(node, ast.Import):
                 names.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
@@ -361,15 +366,22 @@ class IndexTests(unittest.TestCase):
                                    {**template, "module": "test_read.py", "config_reads": ["z", "a", "z"],
                                     "folder_scans": ["scripts/", "docs", "scripts/"],
                                     "content_reads": ["scripts/z.py", "scripts/a.py", "scripts/z.py"]}]}
-        self.write(self.host_file, run)
+        self.write(self.host_file, run, {**run, "id": "config-reads-again"})
         _ = index.update()
         self.assertIn("config_reads", [row[1] for row in self.rows("PRAGMA table_info(gate_modules)")])
-        self.assertEqual(self.rows("SELECT module, config_reads FROM gate_modules ORDER BY module"),
+        # Two runs with the same lists keep each distinct list once: [], the folders and the file reads.
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_read_sets"), [(3,)])
+        self.assertEqual(self.rows("SELECT run_id, module, folder_scans, content_reads FROM gate_module_reads "
+                                   + "WHERE run_id = 'config-reads-again' ORDER BY module"),
+                         [("config-reads-again", module, folders, contents) for _, module, folders, contents in
+                          self.rows("SELECT run_id, module, folder_scans, content_reads FROM gate_module_reads "
+                                    + "WHERE run_id = 'config-reads' ORDER BY module")])
+        self.assertEqual(self.rows("SELECT module, config_reads FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None), ("test_read.py", '["a", "z"]')])
-        self.assertEqual(self.rows("SELECT module, folder_scans FROM gate_modules ORDER BY module"),
+        self.assertEqual(self.rows("SELECT module, folder_scans FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None),
                           ("test_read.py", '["docs", "scripts/"]')])
-        self.assertEqual(self.rows("SELECT module, content_reads FROM gate_modules ORDER BY module"),
+        self.assertEqual(self.rows("SELECT module, content_reads FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None),
                           ("test_read.py", '["scripts/a.py", "scripts/z.py"]')])
 
@@ -424,6 +436,8 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.ids(), ["new", "retained"])
 
     def test_a_waiting_update_reads_nothing_after_an_update_that_started_later(self) -> None:
+        self.write(self.host_file)
+        self.assertEqual(index.update(), 0)
         self.write(self.host_file, step("first"))
         real_lock = index.update_lock_in
 
@@ -439,7 +453,7 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(index.update(), 0)
         self.assertEqual(self.ids(), ["first"])
         self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
-                         [index.index_path_in(self.root).name, "1", "1"])
+                         [index.index_path_in(self.root).name, "2", "2"])
 
     def test_update_adds_gate_history_indexes_to_the_existing_file(self) -> None:
         self.write(self.host_file, step("retained"))
@@ -649,7 +663,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 1)
         old = time.time() - 2 * 86400
         unlink = Path.unlink
-        for name in ("index.sqlite", "index-" + "a" * 64 + ".sqlite"):
+        for name in ("index.sqlite", "index-" + "a" * 64 + ".sqlite", "index-" + "c" * 64 + ".sqlite.building"):
             with self.subTest(name=name):
                 obsolete = self.root / name
                 paths = [obsolete, *(obsolete.with_name(name + suffix) for suffix in SQLITE_SIDECARS)]
@@ -678,6 +692,52 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 0)
         self.assertFalse(orphan.exists())
         self.assertEqual(self.ids(), ["retained"])
+
+    def staging_paths(self) -> tuple[Path, Path, list[Path]]:
+        current = index.index_path()
+        staging = current.with_name(current.name + index.STAGING_SUFFIX)
+        left = [current.with_name(current.name + index.BUILD_LOCK_SUFFIX), staging,
+                *(staging.with_name(staging.name + suffix) for suffix in SQLITE_SIDECARS)]
+        return current, staging, left
+
+    def test_a_missing_index_builds_in_staging_without_the_update_lock(self) -> None:
+        self.write(self.host_file, step("first"), step("second"))
+        current, staging, left = self.staging_paths()
+        seen: list[tuple[bool, bool, bool]] = []
+        read_file = index.read_file
+
+        def observed(connection: sqlite3.Connection, path: Path, src: str, known: tuple[int, str] | None,
+                     touched_calls: set[str]) -> int:
+            descriptor = os.open(self.root / index.LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free = True
+            except BlockingIOError:
+                lock_free = False
+            finally:
+                os.close(descriptor)
+            seen.append((current.exists(), staging.exists(), lock_free))
+            return read_file(connection, path, src, known, touched_calls)
+
+        with mock.patch.object(index, "read_file", observed):
+            self.assertEqual(index.update(), 2)
+        # The build reads with the update lock free and no file at the index name; the update then reads the rest.
+        self.assertEqual(seen, [(False, True, True), (True, False, False)])
+        self.assertEqual(self.ids(), ["first", "second"])
+        for path in left:
+            self.assertFalse(path.exists(), path.name)
+
+    def test_a_failed_build_leaves_no_index_and_no_staging_file(self) -> None:
+        self.write(self.host_file, step("first"))
+        current, _, left = self.staging_paths()
+        with mock.patch.object(index, "read_file", side_effect=RuntimeError("read stopped")), \
+                self.assertRaisesRegex(RuntimeError, "read stopped"):
+            _ = index.update()
+        self.assertFalse(current.exists())
+        for path in left[1:]:
+            self.assertFalse(path.exists(), path.name)
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.ids(), ["first"])
 
     def test_reindex_removes_current_index_sidecars_before_rebuilding(self) -> None:
         _ = configure_cleanup(self, self.root)
