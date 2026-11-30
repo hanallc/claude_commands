@@ -212,6 +212,8 @@ def replace_older_copies(root: Path, record: image_store.ImageRecord) -> tuple[s
     """
     directory = images_root(root)
     replaced: list[str] = []
+    if not directory.is_dir():
+        return ()
     with file_lock.exclusive(directory / LOCK):
         for older in records(root):
             if (older["id"] == record["id"] or older["owner"] != record["owner"]
@@ -1404,13 +1406,14 @@ def main(arguments: list[str]) -> int:
                               f"Change {change}" if change is not None else f"Phase {phase}",
                               look_for=tuple(cast(list[str], args.look_for)), before=before,
                               list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves))
-            for older in replace_older_copies(review_link.review_root().resolve(), record):
-                print(f"replaced {older}: the same owner, List item and title")
+            replaced = replace_older_copies(review_link.review_root().resolve(), record)
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             place = console.place_query("images", f"{PAGE_PATH}#image={record['id']}")
             print(f"Image link: {origin}/{change_page.CONSOLE_FOLDER}/{place}")
+            for older in replaced:
+                print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
             answer_question(review_link.review_root().resolve(), cast(str, args.id),
                             cast(str, args.question), cast(str, args.text))
