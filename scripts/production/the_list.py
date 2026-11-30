@@ -5679,15 +5679,29 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
             and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
 
 
+_NO_LINKED_CHANGES: frozenset[str] = frozenset()
+
+
+def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
+                ) -> list[tuple[int, str, str | dict[str, object], str]]:
+    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
+                and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
+    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
+            if not (_own_page_entry(entry) or _is_tell_move(log, index))]
+
+
+def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
+    """Find List updates that the open Question must show on request."""
+    text = json.dumps(_update_log(item, linked_changes), ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
     """Keep an update identity stable when page feedback adds log entries."""
     since = item.unread_at
     if not isinstance(since, datetime):
         return NoUnreadUpdate.ABSENT
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged))
-    changes = [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
-               if not (_own_page_entry(entry) or _is_tell_move(log, index))]
-    text = json.dumps((since.isoformat(), changes), ensure_ascii=False)
+    text = json.dumps((since.isoformat(), _update_log(item)), ensure_ascii=False)
     return UnreadUpdate(hashlib.sha256(text.encode()).hexdigest())
 
 
@@ -5774,7 +5788,8 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
-                   read_linked_answers: Callable[[ListItem], frozenset[ReturnedAnswerId]] | None = None) -> ListEdit:
+                   prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
+                   ) -> ListEdit:
     """Return the result and the item read under the write lock.
 
     Mark read of an unread answer keeps the state of an ordinary item.
@@ -5783,6 +5798,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
     def edit(item: ListItem, moment: datetime) -> ListItem:
         question = question_item(item) is not NoQuestionItem.ORDINARY
         changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
+        save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
         if question:
             if changed:
                 raise ListError(NEW_ANSWER_REFUSAL)
@@ -5790,8 +5806,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
-        linked_answers: frozenset[ReturnedAnswerId] = (
-            read_linked_answers(item) if read_linked_answers is not None else frozenset())
+        linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
         unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
         if question:
             if not question_can_mark_read(item, unread_answers):

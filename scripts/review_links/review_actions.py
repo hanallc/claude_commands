@@ -7,7 +7,7 @@ import re
 import secrets
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
@@ -311,6 +311,43 @@ def read_linked_change_target(address: str, change: review_items.ReviewItem) -> 
     if target is None or item.state is the_list.ItemState.CLOSED:
         raise review_items.ReviewRecordChanged('The change is no longer on this open List item.')
     return target
+
+
+def file_linked_change_reply(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot) -> None:
+    """Use the shared reply filer with the linked item's destination."""
+    from scripts.review_links import answer_sources
+
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    zone = user_zone()
+
+    def reload() -> Iterable[answer_sources.Exchange]:
+        accepted = answer_sources._reload_review(  # pyright: ignore[reportPrivateUsage]
+            root, item, members, zone, filing=the_list.QuestionFiling.LIVE)
+        if not isinstance(accepted, answer_sources.AcceptedExchanges) or not accepted.exchanges:
+            return accepted
+        links = accepted.exchanges[0].list_links
+        if not links:
+            return ()
+        if len(links) == 1:
+            return accepted
+        # A separate report can name this change without carrying its List link.
+        linked: list[investigation.ListDestination] = []
+        for link in links:
+            if not isinstance(link, investigation.ListDestination):
+                return accepted
+            row = the_list.load(link.keeper, f'L{link.number}')
+            if item.key in row.reviews:
+                if row.id != source.row.get(change_review.ITEM):
+                    return accepted
+                linked.append(link)
+        if len(linked) != 1:
+            return accepted
+        destination, = linked
+        return replace(accepted, exchanges=tuple(replace(exchange, list_links=(destination,))
+                                                 for exchange in accepted.exchanges))
+
+    answer_sources._file_live(reload, members, item.key)  # pyright: ignore[reportPrivateUsage]
 
 
 def require_linked_fault_target(target: change_page.LinkedChange) -> None:

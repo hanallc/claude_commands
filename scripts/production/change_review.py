@@ -2406,18 +2406,25 @@ def checked_review_write(path: Path, root: Path, check: Callable[[], Result]) ->
 
 
 @contextmanager
+def _list_image_lock(folder: Path) -> Generator[None]:
+    """Lock the Review directory and then the shared images."""
+    with _list_directory_lock(folder), _image_reference_lock():
+        yield
+
+
+@contextmanager
 def linked_answer_read_lock(root: Path) -> Generator[None]:
     """Keep change answers stable while the List saves a read."""
     folder = change_routing.lists_directory_if_configured()
-    with review_delivery_lock(root), _list_directory_lock(folder) if folder is not None and folder.is_dir() else nullcontext():
+    with (review_delivery_lock(root),
+          _list_image_lock(folder) if folder is not None and folder.is_dir() else nullcontext()):
         yield
 
 
 @contextmanager
 def item_link_write(path: Path) -> Generator[None]:
     """Keep the List destination stable until the Review row saves its Item."""
-    # Acquire the Review directory, image, and List destination locks in this order.
-    with _list_lock(path), _image_reference_lock(), record_store.list_destination_lock():
+    with _list_image_lock(path.parent), record_store.list_destination_lock():
         yield
 
 

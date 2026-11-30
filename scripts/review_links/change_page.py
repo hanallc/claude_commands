@@ -3985,7 +3985,6 @@ def _change_answer_item(status: DeliveryStatus, page: ReviewPage, row: str,
 
 def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: str, question_id: str,
                                 words: str, author: staff.StaffId) -> bool:
-    from scripts.production import the_list
     from scripts.review_links import review_items
 
     answered_at = status.save_question_answer(page, row, question_id, words, author=author)
@@ -3999,14 +3998,13 @@ def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: s
         current = _change_answer_item(status, page, row, members)
         if current is not None:
             if question_id.startswith('list-'):
-                # Open items show the reply in Changes. Closed items use the List log.
-                destination = the_list.review_fallback_destination(current.key)
-                if not isinstance(destination, investigation.ListDestination) or the_list.load(
-                        destination.keeper, f'L{destination.number}').state is not the_list.ItemState.CLOSED:
-                    return changed
-            file_saved_review = cast(Callable[[review_items.ReviewItem, staff.StaffSnapshot, Path], None],
-                                     import_module("scripts.review_links.answer_sources").file_saved_review)
-            file_saved_review(current, members, status.root)
+                file_linked_change_reply = cast(Callable[[Path, ReviewItem, staff.StaffSnapshot], None],
+                    import_module("scripts.review_links.review_actions").file_linked_change_reply)
+                file_linked_change_reply(status.root, current, members)
+            else:
+                file_saved_review = cast(Callable[[review_items.ReviewItem, staff.StaffSnapshot, Path], None],
+                                         import_module("scripts.review_links.answer_sources").file_saved_review)
+                file_saved_review(current, members, status.root)
     return changed
 
 

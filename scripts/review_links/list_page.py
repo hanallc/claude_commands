@@ -1430,11 +1430,11 @@ class LinkedAnswerChanged(the_list.ListError):
     """A linked change has an answer the form did not show."""
 
 
-def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mapping[str, str],
-                             item: the_list.ListItem) -> frozenset[the_list.ReturnedAnswerId]:
+def prepare_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mapping[str, str],
+                                item: the_list.ListItem) -> Callable[[], frozenset[the_list.ReturnedAnswerId]]:
     """Check every linked answer before marking any of them read."""
     if not item.reviews:
-        return frozenset()
+        return frozenset
     members = staff.snapshot()
     changes = item_changes(ListRecord(keeper, item),
                            review_page.read_linked_changes(root, set(item.reviews), members, zone=user_zone()))
@@ -1452,10 +1452,13 @@ def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mappin
         if not isinstance(production, Path):
             raise question_record.AnswerRefused('The change has no production document.')
         writes.append((source, production, answer.time))
-    for source, production, stamp in writes:
-        change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
-    # A retry can see the read in the change log before it sees the List receipt.
-    return frozenset(the_list.ReturnedAnswerId(key, revision) for key, revision in observed.items())
+    def save() -> frozenset[the_list.ReturnedAnswerId]:
+        for source, production, stamp in writes:
+            change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
+        # A retry can see the read in the change log before it sees the List receipt.
+        return frozenset(the_list.ReturnedAnswerId(key, revision) for key, revision in observed.items())
+
+    return save
 
 
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
@@ -1574,8 +1577,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     report = review_page.list_report_details(item.report) if isinstance(item.report, the_list.ListReport) else ''
     links = item_links_html(entry, log, progress.next_step)
     exchanges = filed_exchange_sections(item, today, names, unread_answers, change_keys=change_keys)
-    update = the_list.unread_update(item) if question else the_list.NoUnreadUpdate.ABSENT
-    fingerprint = f' data-question-update="{update.fingerprint}"' if isinstance(update, the_list.UnreadUpdate) else ''
+    fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     question_first = item.state is the_list.ItemState.WAITING_FOR_NATE and item.question_kind is the_list.QuestionItemKind.TO_NATE
     return ('<div class="list-panel"><div>' + report + asks + (exchanges if question_first else '')
             + '<div class="list-item-fields">' + fields + '</div>' + changes_html + linked_items + links
@@ -2565,7 +2567,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         with change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=the_list.PAGE_SOURCE, update=prefix.seen_update,
                 page_request=the_list.PageRequest(request, "read", words),
-                read_linked_answers=partial(mark_linked_changes_read, root, keeper, observed))
+                prepare_linked_read=partial(prepare_linked_changes_read, root, keeper, observed))
         delivery = _with_action_words(keeper, read_edit.item, request,
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
@@ -4896,7 +4898,7 @@ function isActiveStudioQuestion(item){
  return item?.hasAttribute('data-question-item') && item.dataset.state!=='Closed';
 }
 function hasStudioQuestionUpdate(item,next){
- if(!isActiveStudioQuestion(item) || !isActiveStudioQuestion(next)) return false;
+ if(!isActiveStudioQuestion(item) || !isActiveStudioQuestion(next) || next.dataset.unread!=='true') return false;
  const fingerprint=row=>recordDetails(row)?.querySelector('[data-list-item-content]')?.dataset.questionUpdate;
  const update=fingerprint(next);
  return Boolean(update && update!==fingerprint(item));

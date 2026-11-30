@@ -4693,10 +4693,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
 
-    @contextmanager
-    def studio_linked_changes_fixture(self, item: the_list.ListItem | None = None, *,
-                                      delivery_finished: threading.Event | None = None) -> Generator[
-            tuple[the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
+    def linked_change_records(self, item: the_list.ListItem | None = None) -> tuple[
+            the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
         if item is None:
             item = self.add("Keep the New item window usable", the_list.ItemState.DELIVERED, owner=OTHER.id,
                             evidence="Check the window from each console page.")
@@ -4717,6 +4715,13 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             .replace('\n## Reviewed', ''.join(f'| C{i} | {title} | {(NOW - timedelta(days=6)).date()} | Open the console and check the window. | {identity} |\n'
                                                for i, title in enumerate(titles, 1)) + '\n## Reviewed'))
         _ = the_list.link(MORTY.id, identity, tuple(f'sdlc/C{number}' for number in range(1, 6)), source='test')
+        return item, change_page.ReviewPage(listing, doc, (), ''), change_page.DeliveryStatus(root)
+
+    @contextmanager
+    def studio_linked_changes_fixture(self, item: the_list.ListItem | None = None, *,
+                                      delivery_finished: threading.Event | None = None) -> Generator[
+            tuple[the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
+        item, page, status = self.linked_change_records(item)
         deliveries: list[change_page.MessageDelivery] = []
 
         def deliver(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
@@ -4739,7 +4744,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             _ = browser.command('Emulation.setEmulatedMedia', {'features': [
                 {'name': 'prefers-color-scheme', 'value': 'dark'},
                 {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
-            yield item, change_page.ReviewPage(listing, doc, (), ''), change_page.DeliveryStatus(root), deliveries
+            yield item, page, status, deliveries
 
     def check_studio_linked_changes(self, steps: str) -> None:
         self.studio_review_check(r"""
@@ -4790,6 +4795,19 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         request = status.slots(page, row).question
         assert isinstance(request, change_page.OpenQuestion)
         self.assertTrue(change_page.answer_item('sdlc/' + row, words, request.question_id, status))
+
+    def save_linked_change_request(self, item: the_list.ListItem, status: change_page.DeliveryStatus,
+                                   row: str, outcome: Literal['question', 'validate'], words: str) -> None:
+        key = 'sdlc/' + row
+        browser = list_page.change_card_browser(status.root)
+        assert browser is not None
+        change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f'{MORTY.id}/{item.id}', change)
+        card = review_page.linked_change_fields(change, target, browser)
+        fields = {name: [value] for name, value in {**card, 'outcome': outcome, 'feedback': words}.items()}
+        action = review_page.submit_linked_change(status.root, browser, fields, status)
+        assert isinstance(action.delivery, change_page.MessageDelivery)
+        status.record(action.delivery)
 
     def seed_linked_change_question(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus) -> None:
         words = 'Does the window stay open?'
@@ -4911,6 +4929,85 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.assertIs(saved.state, the_list.ItemState.CLOSED)
             self.assertEqual([entry.what.words for entry in saved.log if isinstance(entry.what, the_list.ReturnedAnswer)],
                              [reply])
+
+    def test_linked_change_reply_files_on_the_item_with_a_separate_validation_report(self) -> None:
+        item, page, status = self.linked_change_records()
+        reply = 'The window stays open.'
+        with patch.object(change_review, '_commit'):
+            for row in ('C1', 'C2'):
+                self.save_linked_change_request(item, status, row, 'validate', 'Check the window.')
+                validation = status.slots(page, row).validation
+                assert isinstance(validation, change_page.ValidationRequested)
+                result = change_review.save_verdict(page.review_list, row, 'not works: The window closes.',
+                                                    page.production, validation_id=validation.attempt)
+                self.assertIsInstance(result, change_review.VerdictSaved)
+            original, report = the_list.records(MORTY.id)
+            self.assertEqual(original.id, item.id)
+            self.assertIn('sdlc/C2', original.reviews)
+            self.assertEqual(report.reviews, ())
+            assert isinstance(report.report, the_list.ListReport)
+            self.assertEqual(report.report.evidence_key, 'sdlc/C2')
+
+            self.save_linked_change_request(item, status, 'C2', 'question', 'Does the window stay open?')
+            request = status.slots(page, 'C2').question
+            assert isinstance(request, change_page.OpenQuestion)
+            _ = list_page.submit(status.root, urlencode(self.fields(original, 'remove')), status)
+            self.answer_linked_change(page, status, 'C2', reply)
+            self.assertFalse(change_page.answer_item('sdlc/C2', reply, request.question_id, status))
+
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertIs(saved.state, the_list.ItemState.CLOSED)
+        self.assertEqual([entry.what.words for entry in saved.log if isinstance(entry.what, the_list.ReturnedAnswer)],
+                         [reply])
+        self.assertFalse(the_list.load(MORTY.id, report.id).filed_exchanges)
+
+    def test_removed_item_keeps_a_change_reply_that_nate_already_read(self) -> None:
+        item, page, status = self.linked_change_records()
+        reply = 'The window stays open.'
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'validate', 'Check the window.')
+            validation = status.slots(page, 'C1').validation
+            assert isinstance(validation, change_page.ValidationRequested)
+            result = change_review.save_verdict(page.review_list, 'C1', 'not works: The window closes.',
+                                                page.production, validation_id=validation.attempt)
+            self.assertIsInstance(result, change_review.VerdictSaved)
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', reply)
+            saved = the_list.load(MORTY.id, item.id)
+            _ = list_page.submit(status.root, urlencode(self.rendered_list_read(saved, status)), status)
+            saved = the_list.load(MORTY.id, item.id)
+            _ = list_page.submit(status.root, urlencode(self.fields(saved, 'remove')), status)
+
+        closed = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+        self.assertTrue(closed.get('detail_closed'))
+        self.assertIn(reply, closed.get('detail_html', ''))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual([entry.what.words for entry in saved.log if isinstance(entry.what, the_list.ReturnedAnswer)],
+                         [reply])
+        self.assertFalse(the_list.unread_answer_ids(saved))
+
+    def test_mark_read_locks_images_before_the_list(self) -> None:
+        item, page, status = self.linked_change_records()
+        image_lock = change_routing.review_root() / '.change-image-references.lock'
+        keeper_lock = the_list.folder(MORTY.id) / '.lock'
+        probes: list[file_lock.LockAvailability] = []
+
+        @contextmanager
+        def list_lock(path: Path) -> Generator[file_lock.LockResult]:
+            if path == keeper_lock:
+                probes.append(file_lock.probe_existing_exclusive(image_lock))
+            with file_lock.exclusive(path) as result:
+                yield result
+
+        with patch.object(change_review, '_commit'):
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            saved = the_list.load(MORTY.id, item.id)
+            fields = self.rendered_list_read(saved, status)
+            with patch.object(record_store, 'exclusive', side_effect=list_lock):
+                _ = list_page.submit(status.root, urlencode(fields), status)
+
+        self.assertEqual(probes, [file_lock.LockAvailability.HELD])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_old_feedback_reply_does_not_mark_a_new_question_unread(self) -> None:
@@ -5932,16 +6029,17 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(change(1).querySelector('.review-box-meta .list-state')?.textContent==='Done','Works closes the card.');
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_mark_read_of_a_linked_change_answer_keeps_a_waiting_item(self) -> None:
         item = self.add('Read the change answer', the_list.ItemState.WAITING_FOR_NATE)
-        with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'):
             _ = the_list.mark_read(MORTY.id, item.id, source='nate')
-            self.ask_first_linked_change_question()
+            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             before = the_list.load(MORTY.id, item.id)
-            self.assertIs(before.unread_since, the_list.NoTimestamp.UNSET)
-            self.assertFalse(the_list.unread_answer_ids(before))
+            answer, = the_list.unread_answer_ids(before)
+            assert isinstance(answer, the_list.ReturnedAnswerId)
+            self.assertEqual(answer.source_key, 'sdlc/C1')
             fields = self.rendered_list_read(before, status)
             self.assertIn('change_read', fields)
 
@@ -5949,6 +6047,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
             saved = the_list.load(MORTY.id, item.id)
             self.assertIs(saved.state, the_list.ItemState.WAITING_FOR_NATE)
+            self.assertFalse(the_list.unread_answer_ids(saved))
             self.assertIsInstance(delivery, change_page.NoMessageDelivery)
             self.assertEqual(the_list.feedback_requests(saved), the_list.feedback_requests(before))
             assert state is not None
