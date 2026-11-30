@@ -5689,7 +5689,27 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const summary=()=>row(ITEM_NUMBER)?.querySelector('[data-list-review-summary]');
  await until(()=>summary()?.textContent==='1 review for you' && summary().querySelector('a[data-list-review-card]'));
 """.replace("ITEM_NUMBER", str(number)))
-                    click(f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')")
+                    link = f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')"
+                    opened = False
+                    # A slow host can drop the first click, so try it again and name the page state.
+                    for _attempt in range(3):
+                        click(link)
+                        opened = evaluate(f"""new Promise(resolve=>{{
+ const end=Date.now()+5000;
+ (function wait(){{
+  if({dialog}.open && {dialog}.querySelector('iframe')) return resolve(true);
+  if(Date.now()>end) return resolve(false);
+  setTimeout(wait,25);
+ }})();
+}})""") is True
+                        if opened:
+                            break
+                    self.assertTrue(opened, evaluate(f"""(() => {{
+ const target={link},box=target?.getBoundingClientRect();
+ const hit=box && document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
+ return JSON.stringify({{ready:document.readyState,open:{dialog}.open,frames:{dialog}.querySelectorAll('iframe').length,
+  hit:hit?.outerHTML.slice(0,160),undo:document.querySelector('[data-send-undo]:not([hidden])')?.textContent}});
+}})()"""))
                     self.studio_review_check(r"""
  const form=()=>dialog.querySelector('iframe')?.contentDocument?.querySelector('[data-review-form]');
  // A slow host can add the frame after the click returns.
