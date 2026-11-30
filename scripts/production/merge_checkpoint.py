@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
+from types import FrameType
 from typing import NamedTuple, cast
 from uuid import uuid4
 
@@ -2418,6 +2420,46 @@ class BatchRed(checkpoint_gate.Stop):
         self.rollback: ResetBatchCheckout = rollback
 
 
+class BatchStopped(BaseException):
+    """A stop signal ended the batch run.
+
+    No handler of a failed step takes it, so the batch rolls back its unpushed merges before it exits.
+    """
+
+
+@contextmanager
+def stop_signal_rolls_back() -> Generator[None]:
+    """Turn the first SIGTERM, which a stop of the run sends, into BatchStopped; ignore each later one."""
+    stopped = False
+
+    def stop(_number: int, _frame: FrameType | None) -> None:
+        nonlocal stopped
+        if not stopped:
+            stopped = True
+            raise BatchStopped
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        _ = signal.signal(signal.SIGTERM, previous)
+
+
+def batch_stopped() -> checkpoint_gate.Stop:
+    return checkpoint_gate.Stop("batch", "stopped", "the batch run was stopped", "send this checkpoint again")
+
+
+class MainRed(NamedTuple):
+    """The red modules also fail on main, so no batch row can make them pass."""
+    modules: frozenset[str]
+
+
+def main_red(command: Sequence[str], probe: subprocess.CompletedProcess[str], modules: frozenset[str]) -> MainRed | None:
+    """Read the batch's red modules that fail with an ordinary test failure in a main probe."""
+    failed = checkpoint_gate.red_names(command, probe.stdout + probe.stderr) & modules
+    return MainRed(failed) if probe.returncode == 1 and failed else None
+
+
 type CheckpointCommand = tuple[tuple[str, ...], Path]
 
 
@@ -2516,8 +2558,8 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
         raise checkpoint_gate.Stop("batch probe", "held", str(error), str(error)) from error
 
 
-def probe_batch_rows(red: BatchRed) -> MergeRequest | None:
-    """Find one unpublished row that reproduces all red modules on green main."""
+def probe_batch_rows(red: BatchRed) -> MergeRequest | MainRed | None:
+    """Find one unpublished row that reproduces all red modules on green main, or report red main."""
     checkout = red.rollback.production.checkout
     rows = tuple(notice.request for notice in red.notices)
     if (len(rows) < 2 or len(red.red) != 1 or red.red[0].step.folder != checkout
@@ -2531,9 +2573,13 @@ def probe_batch_rows(red: BatchRed) -> MergeRequest | None:
     command = red.red[0].step.command
     module_paths = red.modules | {f"scripts/{name}" for name in red.modules}
     candidates.sort(key=lambda row: -len(module_paths.intersection(red.paths.get(row.commit, ()))))
-    base, *results = run_batch_probes(red, ("", *(row.commit for row in candidates)))
+    # Main runs again before the row probes, so a red main ends the batch before any row probe starts.
+    base, = run_batch_probes(red, ("",))
+    if red_main := main_red(command, base, red.modules):
+        return red_main
     if base.returncode or checkpoint_gate.gate_rerun_red(command, base.stdout + base.stderr):
         return None
+    results = run_batch_probes(red, tuple(row.commit for row in candidates))
     owner = None
     for row, result in zip(candidates, results, strict=True):
         output = result.stdout + result.stderr
@@ -2549,6 +2595,14 @@ def probe_batch_rows(red: BatchRed) -> MergeRequest | None:
             checkpoint_gate.report("batch", "held", f"{row.commit} is an ancestor of the base or a survivor")
             return None
         owner = row
+    if owner is None:
+        return None
+    # Main can turn red while the probes run, for example a test that reads the clock, so check it again before the drop.
+    again, = run_batch_probes(red, ("",))
+    if red_main := main_red(command, again, red.modules):
+        return red_main
+    if again.returncode or checkpoint_gate.gate_rerun_red(command, again.stdout + again.stderr):
+        return None
     return owner
 
 
@@ -2678,6 +2732,10 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
         return 0
     except ValidationPushFailed as error:
         return report_validation_push_stop(error, tuple((item.request, item.own_paths) for item in items))
+    except BatchStopped:
+        stopped = batch_stopped()
+        rollback = KEEP_BATCH_CHECKOUT if publication_started else batch_checkout
+        return finish_batch_stop(stopped, batch_stop_notices(requests, stopped), rollback)
     except (OSError, ValueError, checkpoint_gate.Stop) as error:
         if (isinstance(error, BatchRed) and not publication_started
                 and not batch_checkout.record.resuming and not batch_checkout.dropped_commit):
@@ -2759,6 +2817,9 @@ def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, 
             return (), status
         except checkpoint_gate.Stop as error:
             return (), finish_batch_stop(error, batch_stop_notices(pending_rows, error), rollback)
+        except BatchStopped:
+            stopped = batch_stopped()
+            return (), finish_batch_stop(stopped, batch_stop_notices(pending_rows, stopped), rollback)
         if resumed:
             status = resumed
             failed[request.unit.staff_id] = request
@@ -2888,25 +2949,38 @@ def drop_batch_row(red: BatchRed) -> int:
     """Rebuild and gate the survivors after one row reproduces the red modules."""
     rows = tuple(notice.request for notice in red.notices)
     try:
-        owner = probe_batch_rows(red)
-    except (checkpoint_gate.Stop, OSError, ValueError) as error:
-        if isinstance(error, checkpoint_gate.Stop) and error.state == "cancelled":
-            return finish_batch_stop(error, batch_stop_notices(rows, error), red.rollback)
-        checkpoint_gate.report("batch probe", "held", str(error))
-        owner = None
-    if owner is None:
-        return finish_batch_stop(red, red.notices, red.rollback)
-    try:
-        kept = build_record.keep_log(red.log, build_store.host_name(), time.time(),
-                                     f"batch-drop-{red.tested_tip}-{owner.commit}")
-        kept_log = (build_store.root() / kept).resolve()
-    except (OSError, ValueError) as error:
-        checkpoint_gate.report("batch", "warning", f"could not keep the batch test log: {error}")
-        return finish_batch_stop(red, red.notices, red.rollback)
+        try:
+            owner = probe_batch_rows(red)
+        except (checkpoint_gate.Stop, OSError, ValueError) as error:
+            if isinstance(error, checkpoint_gate.Stop) and error.state == "cancelled":
+                return finish_batch_stop(error, batch_stop_notices(rows, error), red.rollback)
+            checkpoint_gate.report("batch probe", "held", str(error))
+            owner = None
+        if owner is None:
+            return finish_batch_stop(red, red.notices, red.rollback)
+        if isinstance(owner, MainRed):
+            stop = checkpoint_gate.Stop("red", "held", f"the red modules {', '.join(sorted(owner.modules))} "
+                                        + f"also fail on main {red.main_tip[:12]}",
+                                        "send this checkpoint again after the main repair")
+            return finish_batch_stop(stop, batch_stop_notices(rows, stop), red.rollback)
+        try:
+            kept = build_record.keep_log(red.log, build_store.host_name(), time.time(),
+                                         f"batch-drop-{red.tested_tip}-{owner.commit}")
+            kept_log = (build_store.root() / kept).resolve()
+        except (OSError, ValueError) as error:
+            checkpoint_gate.report("batch", "warning", f"could not keep the batch test log: {error}")
+            return finish_batch_stop(red, red.notices, red.rollback)
+    except BatchStopped:
+        stopped = batch_stopped()
+        return finish_batch_stop(stopped, batch_stop_notices(rows, stopped), red.rollback)
 
     record = red.rollback.record
     record.awaiting_survivor_result = True
-    result = rebuild_batch_survivors(red, owner, kept_log, rows)
+    try:
+        result = rebuild_batch_survivors(red, owner, kept_log, rows)
+    except BatchStopped:
+        stopped = batch_stopped()
+        result = finish_batch_stop(stopped, batch_stop_notices(rows, stopped), red.rollback)
     record.awaiting_survivor_result = False
     return result
 
@@ -3304,10 +3378,14 @@ def main() -> int:
             requests = batch_requests(batch, cast(str, args.production))
             production = requests[0].production
             owners = [f"{item.unit.name} {item.phase}" for item in requests]
-            with merge_lock(production.checkout, production.name), land_runs.landing([item.commit for item in requests], owners):
+            with (stop_signal_rolls_back(), merge_lock(production.checkout, production.name),
+                  land_runs.landing([item.commit for item in requests], owners)):
                 return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
+            return 1
+        except BatchStopped:
+            checkpoint_gate.report("batch", "stopped", "the batch run was stopped before or after its merges")
             return 1
     if not cast(str | None, args.started):
         parser.error("the following arguments are required: --started")
