@@ -1416,6 +1416,18 @@ If the box contains text, Decline sends those words to the record owner.
 A proposal keeps its page log in the `review_log` front matter list and its page mark in `review_state`.
 An efficiency keeps them in `<ledger stem>.review.json` beside the ledger.
 That file is keyed by the `E<n>` id and holds only the log and the mark, never a copy of the ledger line.
+
+### Efficiencies on the List
+
+`scripts/nightly_review/efficiency_items.py move` counts the ledger lines that have no List item and writes nothing.
+`move --write` files each such line as a List item with the tag `efficiency`.
+The item holds an Efficiency report with the line's Review key, so the Review page shows no card for it.
+An open line becomes a Working item; a closed line becomes a Closed item that names the ledger outcome.
+A rerun files only the lines that still have no item.
+An open efficiency item shows its proposal line in the Studio, and the inline Review card adds Approve and Decline.
+These two buttons act as they do on the Review card.
+A final ledger outcome closes the item, so Decline and a recorded `accepted` close it at once.
+The ledger stays the record of each line and its outcome.
 The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
 
 ### Accounts page
