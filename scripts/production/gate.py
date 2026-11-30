@@ -3504,10 +3504,10 @@ def read_main_run(path: Path) -> MainRun:
     return run
 
 
-def _main_red_lines(output: str) -> tuple[str, ...]:
+def _main_red_lines(output: str, limit: int) -> tuple[str, ...]:
     lines = output.splitlines()
     start = next((index for index, line in enumerate(lines) if re.match(r"(?:FAIL|ERROR): ", line)), 0)
-    return tuple(_nightly_diagnostic_line(line) for line in lines[start:start + NIGHTLY_TYPE_DIAGNOSTIC_LINES])
+    return tuple(_nightly_diagnostic_line(line, limit) for line in lines[start:start + NIGHTLY_TYPE_DIAGNOSTIC_LINES])
 
 
 def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequence[NightlyMergeReceipt],
@@ -3541,10 +3541,11 @@ def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
         owner_id = nightly_owner(GateArguments(merge_branch="main"))
         owner = members.by_id(staff.StaffId(owner_id))
         receipts = _nightly_merge_receipts()
+        limit = conf.read("gate").whole("nightly.type_line_bytes")
         for job in jobs:
             if job.returncode:
                 team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
-                red.append(MainRunRed(f"{job.suite}/{job.module}", team, change, _main_red_lines(job.output)))
+                red.append(MainRunRed(f"{job.suite}/{job.module}", team, change, _main_red_lines(job.output, limit)))
     return MainRun(commit, parent, checked_git(repo, "rev-parse", f"{commit}^{{tree}}"),
                    tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
 
