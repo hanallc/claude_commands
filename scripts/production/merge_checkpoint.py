@@ -564,6 +564,17 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
     return ""
 
 
+def branch_is_landed(checkout: Path, tip: str, target: str) -> bool:
+    """Accept an ancestor or commits with equal patches on the target."""
+    ancestor = git(checkout, "merge-base", "--is-ancestor", tip, target)
+    if ancestor.returncode == 0:
+        return True
+    if ancestor.returncode != 1:
+        _ = good(ancestor, "branch")
+    patches = good(git(checkout, "cherry", target, tip), "branch")
+    return all(line.startswith("- ") for line in patches.splitlines())
+
+
 def branch_keep_reason(checkout: Path, branch: str) -> str:
     """Check staff and Git for worktrees that use the branch."""
     record = staff.authority_snapshot()
