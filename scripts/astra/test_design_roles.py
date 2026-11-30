@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -34,7 +35,9 @@ from scripts.astra.design_role_test_support import HeldRolePaneCase, write_empty
 from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld, idle_transcript, prepare_recorder_history
 from scripts.whoami import agent_accounts  # noqa: E402
+from scripts.lib import conf
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
+from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 
 Role = Literal["designer", "reviewer"]
 
@@ -52,6 +55,54 @@ def damage_binding_repository(design: design_roles.HeldDesign) -> Path:
 
 def setUpModule() -> None:
     install_signal_pid_guard()
+
+
+class DesignRoleConfigTests(unittest.TestCase):
+    config: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = root / "design_roles.conf"
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {**environment, "CONF_DIR": str(root)}, clear=True)))
+
+    def test_router_and_authority_check_ignore_the_host_override(self) -> None:
+        _ = write_config_fixture(self.config, "host=authority-host\nhost.fixture=other-host\n")
+        payload: dict[str, object] = {"repository_id": "fixture"}
+        reply = {"accepted": True}
+        with patch.object(conf, "local_host_key_name", return_value="fixture"), \
+                patch.object(design_roles, "local_host", return_value="authority-host"), \
+                patch.object(design_roles, "_authority_local", return_value=reply) as local, \
+                patch.object(subprocess, "run") as remote:
+            self.assertEqual(design_roles.authority_request("register", payload), reply)
+            local.assert_called_once_with("register", payload)
+            local.reset_mock()
+            with patch("sys.stdin", io.StringIO(json.dumps(payload))), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(design_roles.main(["authority", "register"]), 0)
+            self.assertEqual(output.getvalue(), json.dumps(reply) + "\n")
+            local.assert_called_once_with("register", payload)
+            remote.assert_not_called()
+
+    def test_legacy_or_missing_new_open_refuses_without_a_committed_value(self) -> None:
+        for row in ("new_open=yes\n", ""):
+            with self.subTest(row=row):
+                _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
+                with conf.diagnostics(report=False), \
+                        self.assertRaisesRegex(design_roles.RoleRefused, "new_open.*no usable committed value") as caught:
+                    _ = design_roles.open_role("fixture", "design.md", "designer", "design")
+                self.assertIsInstance(caught.exception.__cause__, conf.Unusable)
+
+    def test_legacy_or_missing_new_open_recovers_a_committed_refusal(self) -> None:
+        _ = write_config_fixture(self.config, "new_open=false\n")
+        commit_config_fixture(self.config)
+        for row in ("new_open=yes\n", ""):
+            with self.subTest(row=row):
+                _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
+                with conf.diagnostics(report=False) as warnings, \
+                        self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
+                    _ = design_roles.open_role("fixture", "design.md", "designer", "design")
+                self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
 
 
 @final

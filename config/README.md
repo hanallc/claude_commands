@@ -96,7 +96,13 @@ Only the safety reminder can name more than one account.
 
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
 Choose a kind or a size from the file.
-Use an `[own]` key only when its comment explains the separate limit.
+Use a key in the `# own` group only when its comment explains the separate limit.
+
+## design_roles.conf
+
+`host` selects the authority for design identities and checkout mappings.
+Both the request router and the local authority check ignore host overrides for this key.
+`new_open` accepts `true` or `false` and controls new role opens and adoptions.
 
 ## machines.conf
 
@@ -201,7 +207,7 @@ A missing file, invalid entry, or hook error permits the stop without output.
 
 ## lint.conf
 
-The current file still groups the lint switches under `[operations]`.
+The `# operations` group lists the lint switches.
 The switches are `cache`, `mend`, `style_review`, `clippy`, `doc`, and `fmt`.
 Each switch accepts `on` or `off`.
 The current reader uses `on` if the file or key is missing.

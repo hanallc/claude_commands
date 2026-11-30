@@ -16,7 +16,6 @@ from scripts.direct import pass_record as pass_recorder
 from scripts.lib import unit_runs
 
 import argparse
-import configparser
 import fcntl
 import hashlib
 import importlib
@@ -38,7 +37,7 @@ from uuid import UUID, uuid4
 from scripts.astra import astra_work
 from scripts.agents import worker_lifecycle
 from scripts.direct import recorder_state
-from scripts.lib import conf_reads
+from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff, worker_admission
 
@@ -510,15 +509,16 @@ def _set_lifecycle(design: HeldDesign, role: Role, lifecycle: Lifecycle) -> Held
     return replace(design, roles=tuple(instances))
 
 
+def _authority_host() -> str:
+    try:
+        return conf.read('design_roles').value('host', str, host_override=conf.HostOverride.IGNORED)
+    except conf.Unusable as error:
+        raise RoleRefused(str(error)) from error
+
+
 def authority_request(operation: str, payload: dict[str, object]) -> dict[str, object]:
     """Send an ownership request after releasing all design locks."""
-    config = configparser.ConfigParser()
-    path = Path(os.environ.get('DESIGN_ROLES_CONFIG') or ROOT / 'config/design_roles.conf')
-    try:
-        config.read_string(conf_reads.read_text(path))
-    except FileNotFoundError as error:
-        raise RoleRefused('ownership authority is not configured') from error
-    authority = config.get('ownership', 'host')
+    authority = _authority_host()
     if authority == local_host():
         return _authority_local(operation, payload)
     command = ['ssh', '-o', 'BatchMode=yes', authority,
@@ -815,14 +815,18 @@ def refresh_census(design_id: str) -> None:
         _project_hold(design, instance.role, record)
 
 
+def _new_roles_open(value: str) -> bool:
+    if value not in ('true', 'false'):
+        raise ValueError('expected true or false')
+    return value == 'true'
+
+
 def _allow_new_roles() -> None:
-    config = configparser.ConfigParser()
     try:
-        config.read_string(conf_reads.read_text(
-            Path(os.environ.get('DESIGN_ROLES_CONFIG') or ROOT / 'config/design_roles.conf')))
-    except FileNotFoundError:
-        pass
-    if not config.getboolean('roles', 'new_open', fallback=True):
+        new_roles_open = conf.read('design_roles').value('new_open', _new_roles_open)
+    except conf.Unusable as error:
+        raise RoleRefused(str(error)) from error
+    if not new_roles_open:
         raise RoleRefused('new role opens and adoptions are disabled; keep existing identities and evidence')
 
 
@@ -1502,13 +1506,7 @@ def main(argv: list[str]) -> int:
                         if argument('repository_owner') else argument('checkout'))
             register_repository(argument('repository'), {argument('host'): checkout})
         elif command == 'authority':
-            config = configparser.ConfigParser()
-            try:
-                config.read_string(conf_reads.read_text(
-                    Path(os.environ.get('DESIGN_ROLES_CONFIG') or ROOT / 'config/design_roles.conf')))
-            except FileNotFoundError:
-                pass
-            if config.get('ownership', 'host') != local_host():
+            if _authority_host() != local_host():
                 raise RoleRefused('this host is not the ownership authority')
             print(json.dumps(_authority_local(argument('operation'), _object(cast(object, json.load(sys.stdin))))))
         else:
@@ -1519,7 +1517,7 @@ def main(argv: list[str]) -> int:
     except recorder_state.OldRecorderState as error:
         print(error, file=sys.stderr)
         return 1
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, configparser.Error) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         damaged = (error.__cause__ if isinstance(error, worker_lifecycle.WorkerStateUnreadable)
                    else error)
         detail = (f'{damaged.path}: missing or invalid {damaged.field}'
