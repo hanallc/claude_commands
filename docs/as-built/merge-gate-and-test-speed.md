@@ -1173,8 +1173,9 @@ If command selection failed for a row, report unknown changed paths and include 
 The batch stops at the first failed test command.
 
 If a fresh batch gate names red modules, the batch runs those modules on pinned main in a numbered copy.
-It probes unpublished checkpoints separately on the same base and tests the rows with the most changed module paths first.
-The probes request only natedev for gate placement.
+It starts the base probe and one probe for each unpublished checkpoint at one time, each in its own numbered copy of the same base.
+It reads the row probes in order: the rows with the most changed module paths first.
+Each probe requests the gate targets that a checkpoint gate step selects, so AWS can run it.
 The batch drops a row only if the base passes and that row alone reproduces every red module.
 The batch stops if the base, a survivor, or the starting tip contains the dropped checkpoint.
 A batch gate or probe treats a module that passes on rerun alone as red.
