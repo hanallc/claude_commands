@@ -2350,6 +2350,7 @@ Action messages add box text under `Nate's words:`. An empty box leaves the mess
 For Tell, the recipient is the producer named when the page renders the form.
 For Remove and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, and Make top priority send words from the box to the producer.
+During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
 A retry of a saved action changes no item fields and saves no second notice.
@@ -2586,7 +2587,9 @@ Each other open item of an active producer has the **Make top priority** button.
 An item of a retired or unknown producer has no priority button or flag.
 `list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
 **Make top priority** posts `top` and replaces the producer's top item.
-The refresh after the save moves the flag and the band.
+The save reply updates the band at once.
+The next refresh updates the flag and the signed form.
+If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
 The Studio form signs the producer and the priority revision it displays.
