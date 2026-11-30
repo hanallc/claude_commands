@@ -21,10 +21,25 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
-from scripts.aws_target.ledger_test_support import CostFixture, charge_readings, git_only, instant
+from scripts.aws_target.ledger_test_support import (
+    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
+)
 from scripts.buildlog import store
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
+
+
+class FixtureEnvironmentTests(unittest.TestCase):
+    def test_the_fixture_hides_the_live_run_slice(self) -> None:
+        live = "builds-detached-live.slice"
+        with mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: live}):
+            fixture = AwsSettingsFixture()
+            fixture.setUp()
+            try:
+                self.assertNotIn(process_stop.DETACHED_SLICE_ENV, os.environ)
+            finally:
+                fixture.doCleanups()
+            self.assertEqual(os.environ[process_stop.DETACHED_SLICE_ENV], live)
 
 
 class LedgerTests(CostFixture):
