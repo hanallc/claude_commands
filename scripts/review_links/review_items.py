@@ -46,7 +46,7 @@ def source_stamp(path: Path) -> record_store.FileStamp:
 
 
 class ReviewSourceStamps(list[Path]):
-    """Record each source and its parent before a snapshot reads them."""
+    """Record each file or directory before a snapshot reads it."""
     def __init__(self) -> None:
         super().__init__()
         self.before_read: dict[Path, record_store.FileStamp] = {}
@@ -79,9 +79,8 @@ class ReviewSourceStamps(list[Path]):
     @override
     def append(self, path: Path, /) -> None:
         super().append(path)
-        for source in (path, path.parent):
-            if source not in self.before_read:
-                self.before_read[source] = source_stamp(source)
+        if path not in self.before_read:
+            self.before_read[path] = source_stamp(path)
 
     @override
     def extend(self, paths: Iterable[Path], /) -> None:

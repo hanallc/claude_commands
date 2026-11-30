@@ -1062,7 +1062,8 @@ Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
-The worker records source timestamps before it reads the sources.
+The worker records file timestamps and timestamps for directories it scans before each read.
+Files such as the console's news record do not trigger a build when they share a source's parent directory.
 The background worker checks source timestamps every half second.
 It also checks all stores every thirty seconds.
 A complete update replaces the current snapshot.

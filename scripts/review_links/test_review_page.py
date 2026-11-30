@@ -3077,26 +3077,48 @@ function installCardTransport(view){
         self.assertIn('A newly filed question?', fresh.render().decode())
 
     def test_snapshot_detects_a_store_change_without_a_request(self) -> None:
-        cache=review_page.ReviewSnapshotCache(self.root,interval=0.02)
+        shared_state = self.fixture.temporary / 'shared-state'
+        shared_state.mkdir()
+        self.enterContext(patch.dict(os.environ, {'SHOWRUNNER_STATE_DIR': str(shared_state / 'showrunner')}))
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02, start_worker=False)
         self.addCleanup(cache.close)
-        previous=cache.get()
-        built=threading.Event()
+        previous = cache.get()
+        checked = threading.Event()
+        built = threading.Event()
         title = 'A question filed after the snapshot?'
-        original=review_page.build_snapshot
+        original = review_page.build_snapshot
+        source_stamp = review_page.source_stamp
+        last_source = next(reversed(previous.source_stamps))
+
+        def observe(path: Path) -> record_store.FileStamp:
+            stamp = source_stamp(path)
+            if path == last_source:
+                checked.set()
+            return stamp
 
         def rebuild(root: Path) -> review_page.ReviewSnapshot:
-            fresh=original(root)
+            checked.set()
+            fresh = original(root)
             if any(item.title == title for item in fresh.records.values()):
                 built.set()
             return fresh
 
-        with patch.object(review_page,'build_snapshot',side_effect=rebuild):
-            key=self.question(title)
-            self.assertTrue(built.wait(TEST_HANG_GUARD_SECS),'The background worker detects the changed store.')
+        for unrelated in (self.root / change_page.CONSOLE_FOLDER / console.SEEN_NAME,
+                          shared_state / 'account-probe.json'):
+            with self.subTest(unrelated=unrelated.name):
+                self.assertFalse(unrelated.parent in previous.source_stamps, str(unrelated.parent))
+                _ = unrelated.write_text('{}\n')
+        with (patch.object(review_page, 'build_snapshot', side_effect=rebuild) as builds,
+              patch.object(review_page, 'source_stamp', side_effect=observe)):
+            cache.start()
+            self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
+            builds.assert_not_called()
+            key = self.question(title)
+            self.assertTrue(built.wait(TEST_HANG_GUARD_SECS), 'The background worker detects the changed store.')
             cache.synchronize()
-        current=cache.get()
-        self.assertNotEqual(current.version,previous.version)
-        self.assertIn(key,current.records)
+        current = cache.get()
+        self.assertNotEqual(current.version, previous.version)
+        self.assertIn(key, current.records)
 
     def test_a_rebuild_cannot_restore_a_record_from_before_a_save(self) -> None:
         key = self.question()
