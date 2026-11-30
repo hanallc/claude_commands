@@ -1533,16 +1533,20 @@ def matches_utc_charge_day(name: str, reading: ChargeRead, day: date) -> bool:
             and (reading.period_start, reading.period_end) == period_bounds(day, ZoneInfo('UTC')))
 
 
-def _bill_day_reads(readings: Iterable[tuple[str, _ChargeReadHistory]], now: int) -> Iterator[_ChargeReadHistory]:
+def _utc_account_bill_reads(readings: Iterable[tuple[str, _ChargeReadHistory]], now: int) -> Iterator[_ChargeReadHistory]:
     for name, history in readings:
         reading = history.latest
         try:
             matches = matches_utc_charge_day(name, reading, date.fromisoformat(reading.day))
         except (OSError, ValueError, ArithmeticError):
             continue
-        if (matches and reading.at <= now
-                and reading.account_bill and reading.actual_usd >= Decimal('.01')):
+        if matches and reading.at <= now and reading.account_bill:
             yield history
+
+
+def _bill_day_reads(readings: Iterable[tuple[str, _ChargeReadHistory]], now: int) -> Iterator[_ChargeReadHistory]:
+    return (history for history in _utc_account_bill_reads(readings, now)
+            if history.latest.actual_usd >= Decimal('.01'))
 
 
 def _bill_is_complete(history: _ChargeReadHistory, settings: SpendingSettings, now: int) -> bool:
@@ -2378,6 +2382,11 @@ class CostLedger:
             except (OSError, ValueError, ArithmeticError):
                 continue
             yield path.name, history
+
+    def read_settled_bills(self, settings: SpendingSettings, now: int) -> tuple[ChargeRead, ...]:
+        """Read the latest bill for each settled UTC day."""
+        return tuple(history.latest for history in _utc_account_bill_reads(self._strict_charge_reads(), now)
+                     if is_billed_day(history.latest) and _bill_is_complete(history, settings, now))
 
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""

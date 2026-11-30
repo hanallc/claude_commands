@@ -184,16 +184,18 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
                          if (region, size) not in minimum and not notes[region])
     days = configuration.whole('run_cost_days')
     home = configuration.text('region')
+    settlement = run_cost.read_bill_settlement_policy(configuration)
     inputs = gate_pricing if gate_pricing is not None else run_cost.read_gate_pricing_inputs(
         directory, now, values, configuration)
     hours = billed_hours(directory, now, hours_check_scope(values), days, home,
-                         configuration.text('instance_type'), conf.decimal(configuration.text('billed_hours_gap_max_ratio')))
+                         configuration.text('instance_type'), conf.decimal(configuration.text('billed_hours_gap_max_ratio')),
+                         settlement=settlement)
     return SpotTables(
         tuple(reads),
         (price_table(standard, regions, minimum, notes, not_sold), price_table(gpu, regions, minimum, notes, not_sold)),
         (quota_table('Standard quota', 'standard_vcpus', standard, regions, readings, notes),
          quota_table('G and VT quota', 'gpu_vcpus', gpu, regions, readings, notes)),
-        run_costs(directory, now, standard, regions, minimum, values, configuration, inputs),
+        run_costs(directory, now, standard, regions, minimum, values, configuration, inputs, settlement=settlement),
         hours, values.whole('gpu_spot_quota_request_vcpus'), snapshot_quota_requests(document, regions))
 
 
@@ -236,7 +238,8 @@ def quota_table(label: str, field: str, sizes: tuple[str, ...], regions: tuple[s
 
 def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[str, ...],
               minimum: Mapping[tuple[str, str], Decimal], values: conf.ConfigRead,
-              policy: conf.ConfigRead, gate_pricing: run_cost.GatePricingInputs) -> tuple[RunCosts, ...]:
+              policy: conf.ConfigRead, gate_pricing: run_cost.GatePricingInputs, *,
+              settlement: run_cost.BillSettlementPolicy) -> tuple[RunCosts, ...]:
     """Build the run tables and gate estimates for standard types in each scope."""
     days = policy.whole('run_cost_days')
     home = policy.text('region')
@@ -244,7 +247,7 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
     start = end - timedelta(days=days)
     book = ledger.CostLedger(directory)
     history = run_cost.read_gate_run_history(book, start, end, home)
-    bills = run_cost.spot_bills(book, start, end)
+    bills = run_cost.spot_bills(book, start, end, now=now, settlement=settlement)
     paid_hourly = run_cost.paid_per_hour(bills)
     allocations = run_cost.billed_allocations(bills, history.runs)
     gate_minimum: dict[tuple[str, str], Decimal] = {}
@@ -333,19 +336,21 @@ def paid_run_cell(billed: list[run_cost.FinishedGateRun], due: int, allocations:
 
 
 def billed_hours(directory: Path, now: int, scope: run_cost.SpotHoursScope, days: int, home: str,
-                 builder: str, max_ratio: Decimal) -> HoursComparison | HoursComparisonUnavailable:
+                 builder: str, max_ratio: Decimal, *,
+                 settlement: run_cost.BillSettlementPolicy) -> HoursComparison | HoursComparisonUnavailable:
     """Read the hours of each type and region in the comparison window."""
     end = datetime.fromtimestamp(now, UTC)
     start = end - timedelta(days=days)
     book = ledger.CostLedger(directory)
     try:
-        checks = run_cost.hours_checks(book, start, end, home, builder, scope, max_ratio)
+        checks = run_cost.hours_checks(book, start, end, home, builder, scope, max_ratio, settlement=settlement)
         checked_regions = frozenset(region for _size, region in checks)
         size_order = {size: index for index, size in enumerate(scope.sizes)}
         active = sorted((key for key, check in checks.items() if check.billed_hours or check.box_hours),
                         key=lambda key: (size_order[key[0]], key[1]))
         if not active:
-            reason = ('There are no machine hours to compare.' if run_cost.billed_readings(book, start, end)
+            reason = ('There are no machine hours to compare.'
+                      if run_cost.billed_readings(book, start, end, now=now, settlement=settlement)
                       else f'No AWS bill is available yet for the last {days} days.')
             return HoursComparisonUnavailable(reason, checked_regions)
     except ledger.LedgerUnavailable:

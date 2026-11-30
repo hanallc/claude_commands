@@ -1,10 +1,12 @@
 """Check the published AWS table and quota case instructions."""
 
 from collections.abc import Mapping
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from html import unescape
+from io import StringIO
 import json
 from pathlib import Path
 import re
@@ -293,6 +295,38 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
 
 @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS table checks")
 class AwsCombinedTableTests(PageCostFixture):
+    def test_unavailable_settlement_policy_keeps_recorded_hours_on_the_page(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        end = ledger_test_support.instant('2026-01-15T00:00:00Z')
+        start = end - 86400
+        size, region = 'm7a.8xlarge', 'us-east-1'
+        with ledger.CostLedger(self.state).transaction() as evidence:
+            evidence.gate_reservations.append(ledger.GateReservation(
+                'fixture', start, start + 7200, Decimal(2), Decimal(0),
+                ledger.GateTerminated(start + 7200, 'i-fixture'), instance_type=size, region=region))
+        charge = ledger.ChargeRead('2026-01-14', end + 1, start, end, Decimal(1), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost(f'USE1-SpotUsage:{size}', Decimal(1), Decimal(1), 'Hrs'),))
+        ledger_test_support.write_settled_bill(self.state, charge, self.settings)
+
+        def hours() -> aws_page.HoursComparisonData:
+            page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+            raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+            data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))['hours']
+            assert data['kind'] == 'comparison', data
+            return data
+
+        with mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(self.root / 'missing.conf')}):
+            self.assertEqual([row['kind'] for row in hours()['rows']], ['compared'])
+            self.remove('cost_explorer_interval_seconds')
+            errors = StringIO()
+            with redirect_stderr(errors):
+                data = hours()
+        self.assertEqual(data['rows'], [{'kind': 'unbilled', 'region': region,
+                                       'cells': [size, region, '—', '2.0', '—', '—']}])
+        self.assertIn('AWS bill settlement unavailable', errors.getvalue())
+        self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
+
     def fixture_page(self, *, blocked: bool = False,
                      quota_history: tuple[dict[str, object], ...] = ()) -> Path:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
@@ -395,19 +429,18 @@ class AwsCombinedTableTests(PageCostFixture):
 """, blocked=True)
 
     def test_billed_hours_filters_sizes_by_activity_in_the_selected_regions(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
         start = ledger_test_support.instant('2026-01-14T00:00:00Z')
         end = start + 86400
         with ledger.CostLedger(self.state).transaction() as evidence:
             evidence.hana_compute.append(ledger.HanaComputeExposure(
                 start, start + 3600, 1, Decimal('.25'), ledger.HanaExposureClosed(start + 3600),
                 'm7a.2xlarge', region='us-east-2'))
-        charges = self.state / 'charges'
-        charges.mkdir()
         charge = ledger.ChargeRead(
-            '2026-01-14', end, start, end, Decimal(1), Decimal(0), Decimal(0),
+            '2026-01-14', end + 1, start, end, Decimal(1), Decimal(0), Decimal(0),
             (ledger.UsageTypeCost('USE1-SpotUsage:c7a.4xlarge', Decimal('.75'), Decimal(1), 'Hrs'),
              ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('.25'), Decimal('.01'), 'Hrs')))
-        _ = (charges / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(charge)))
+        ledger_test_support.write_settled_bill(self.state, charge, self.settings)
         self.run_browser_checks('', """
     const sizes = () => [...document.querySelectorAll("#hours details tbody tr")].map(row => row.cells[0].textContent);
     check(sizes().includes("c7a.4xlarge") && sizes().includes("m7a.8xlarge"), "Both active sizes show");

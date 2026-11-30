@@ -8,6 +8,8 @@ from decimal import Decimal
 import sqlite3
 from pathlib import Path
 from statistics import median
+import sys
+import time
 from typing import TYPE_CHECKING, cast
 
 from scripts.aws_target import ledger, run_cost
@@ -76,7 +78,9 @@ def trend_cost_cell(runs: list[run_cost.FinishedGateRun], allocations: dict[run_
     return f'${run_cost.billed_cost_per_run(billed, allocations):.4f}'
 
 
-def gate_type_report(directory: Path, day: str, days: int) -> GateCostReport:
+def gate_type_report(directory: Path, day: str, days: int, *,
+                     settlement: run_cost.BillSettlementPolicy | run_cost.UseAccountBillSettlementPolicy =
+                     run_cost.UseAccountBillSettlementPolicy.CURRENT) -> GateCostReport:
     """Compare costs and times by machine type, run kind, and UTC completion day."""
     end = datetime.fromisoformat(day).replace(tzinfo=UTC) + timedelta(days=1)
     start = end - timedelta(days=days)
@@ -84,7 +88,12 @@ def gate_type_report(directory: Path, day: str, days: int) -> GateCostReport:
     measured = run_cost.gate_runs(book, start, end, conf.read_or_repository('aws_target').text('region'))
     runs, omitted, fallbacks = measured.runs, measured.omitted, measured.fallbacks
     kinds = run_cost.KINDS
-    allocations = run_cost.billed_allocations(run_cost.spot_bills(book, start, end), runs)
+    if isinstance(settlement, run_cost.UseAccountBillSettlementPolicy):
+        settlement = run_cost.read_account_bill_settlement_policy()
+    elif isinstance(settlement, MeasurementUnavailable):
+        print(f'AWS bill settlement unavailable: {settlement.reason}', file=sys.stderr)
+    bills = run_cost.spot_bills(book, start, end, now=int(time.time()), settlement=settlement)
+    allocations = run_cost.billed_allocations(bills, runs)
     gate = read_step_names().shown('gate').capitalize()
     lines = [f'| Machine type | {gate}s | Targeted tests | All runs |', '|---|---:|---:|---:|']
     sizes = sorted({run.instance_type for run in runs})
