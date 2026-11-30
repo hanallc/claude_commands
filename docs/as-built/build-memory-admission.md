@@ -368,8 +368,12 @@ That place keeps the run's own need in the natedev room.
 It is not a head hold: rows behind it start in the room that is left (List 705).
 The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
-The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
-The tooltip shows `Runs on` and `Named targets`.
+The Machine cell shows the cloud icon with a 🐧 badge.
+One run has one box, so the box memory is the memory of the run (List 864).
+The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
+The feed puts that value in `used` and its time in `read_at`.
+The memory column shows the used bar in the same form as a Mac or guest row, or `Used unavailable` before the first log push.
+The tooltip shows `Runs on`, `Named targets`, and Uses, Reading age and In queue cap `no`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
