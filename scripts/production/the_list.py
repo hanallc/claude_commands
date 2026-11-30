@@ -4353,6 +4353,26 @@ def file_change_verdict_report(saved_identity: str, key: str, words: str, *, tit
                            reservation=_ChangeVerdictFiling(row, words, rows))
 
 
+def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None:
+    """Record the verdict words and return the linked item to Working once."""
+    store = _store(keeper)
+    receipt = PageRequest('change-verdict:' + attempt, ReportVerdict.NOT_FIXED, '')
+    with store.locked():
+        item = load(keeper, identity)
+        if _previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
+            sync_folder(store.folder())
+            return
+        _open(item)
+        if key not in item.reviews or item.state is ItemState.SCHEDULED:
+            raise ListError(f'{identity}: The change no longer belongs to an active item.')
+        moment = now()
+        changed = _start_working(item, moment, PAGE_SOURCE) if item.state is not ItemState.WORKING else item
+        log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
+        if words.strip():
+            log += (ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE),)
+        _save(store, replace(changed, updated=moment, log=log))
+
+
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
                 producer: staff.StaffId, unit: str, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
@@ -5618,7 +5638,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
         if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
-            raise ListError("The title changed. Open the item again.")
+            raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
@@ -5725,6 +5745,16 @@ def change_item_links() -> dict[str, tuple[str, ...]]:
             raise ListError(f"{item.id}: this List number exists in two List folders.")
         result[item.id] = item.reviews
     return result
+
+
+def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
+    """Name the change keys that a List report holds as its evidence."""
+    wanted = frozenset(keys)
+    reported: set[str] = set()
+    for row in _scan_change_links(wanted):
+        if isinstance(report := row.item.report, ListReport):
+            reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
+    return frozenset(reported)
 
 
 def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemChange:
@@ -6059,15 +6089,29 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
             and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
 
 
+_NO_LINKED_CHANGES: frozenset[str] = frozenset()
+
+
+def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
+                ) -> list[tuple[int, str, str | dict[str, object], str]]:
+    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
+                and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
+    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
+            if not (_own_page_entry(entry) or _is_tell_move(log, index))]
+
+
+def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
+    """Find List updates that the open Question must show on request."""
+    text = json.dumps(_update_log(item, linked_changes), ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
     """Keep an update identity stable when page feedback adds log entries."""
     since = item.unread_at
     if not isinstance(since, datetime):
         return NoUnreadUpdate.ABSENT
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged))
-    changes = [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
-               if not (_own_page_entry(entry) or _is_tell_move(log, index))]
-    text = json.dumps((since.isoformat(), changes), ensure_ascii=False)
+    text = json.dumps((since.isoformat(), _update_log(item)), ensure_ascii=False)
     return UnreadUpdate(hashlib.sha256(text.encode()).hexdigest())
 
 
@@ -6113,11 +6157,11 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
                 yield change
 
 
-def unread_answer_ids(item: ListItem) -> frozenset[UnreadAnswerId]:
+def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
     question = isinstance(item.native_question, NativeQuestionItem)
     read_times: list[datetime] = []
-    answers: set[UnreadAnswerId] = set()
+    answers = set(linked_answers)
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
     for change in changes:
         content = change.what
@@ -6135,10 +6179,14 @@ def _clear_unread(item: ListItem) -> ListItem:
     return replace(item, unread_since=NoTimestamp.UNSET)
 
 
-def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId]) -> bool:
+NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again."
+
+
+def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
+                           shown_linked_answer: bool = False) -> bool:
     """Allow acknowledgment of a reply in every question state."""
     return (item.question_kind is not NoQuestionItem.ORDINARY
-            and (item.state is ItemState.ANSWERED or bool(unread_answers)))
+            and (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -6149,28 +6197,36 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
-                   page_request: PageRequest | NoPageRequest) -> ListEdit:
+                   page_request: PageRequest | NoPageRequest,
+                   prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
+                   ) -> ListEdit:
     """Return the result and the item read under the write lock.
 
     Mark read of an unread answer keeps the state of an ordinary item.
     With no unread answer, a page read of the item's wait sets Working and saves a next-step notice.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        if question_item(item) is not NoQuestionItem.ORDINARY:
-            if not question_can_mark_read(item, unread_answer_ids(item)) or (
-                    update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update):
-                raise ListError("A new answer arrived. Read it, then press Mark read again.")
+        question = question_item(item) is not NoQuestionItem.ORDINARY
+        changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
+        save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
+        if question:
+            if changed:
+                raise ListError(NEW_ANSWER_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
+        linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
+        unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
+        if question:
+            if not question_can_mark_read(item, unread_answers):
+                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update:
+        if changed:
             return item
-        unread_answers = unread_answer_ids(item)
         read = _clear_unread(item)
         if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
@@ -6524,6 +6580,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
         raise ListError("invalid Unpark receipt")
     if receipt:
+        if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
+            return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "edit-title"):
             raise ListError("invalid List request receipt")
