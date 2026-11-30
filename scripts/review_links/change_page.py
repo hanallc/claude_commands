@@ -3848,7 +3848,11 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
         except review_submissions.SubmissionError as error:
             raise question_record.AnswerRefused(str(error)) from error
     from scripts.production import investigation
-    item = next((item for item in review_items.read(status.root) if key and key in (item.key,item.id)),None)
+    items = review_items.read(status.root)
+    item = next((item for item in items if key and key in (item.key,item.id)),None)
+    if item is None and key and (moved := change_review.joined_key(key)) is not None:
+        # A reply command written before a join names the row's old key.
+        item = next((item for item in items if item.key == moved),None)
     if item is None:
         raise question_record.AnswerRefused('the Review item does not exist')
     source = item.source

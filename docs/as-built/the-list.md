@@ -49,6 +49,12 @@ An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
 Each report keeps its original evidence key in storage.
+Destination rows keep their numbers in a join, so an old destination key never names another change.
+A source row takes a new number when the destination used that number.
+A dropped duplicate row gives its number to the retained row.
+A join keeps a same-title row as its own row when either row is the evidence of a List report.
+Then each report shows only its own reply and check result.
+A reply or verdict command written before a join follows `joined_rows` to the moved row.
 If a join drops a duplicate row, it uses the holder of the retained row's original key.
 If the retained row's original key has no holder, the joined row has no holder.
 The retained row keeps its own `Item` cell.

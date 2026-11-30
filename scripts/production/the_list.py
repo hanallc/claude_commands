@@ -5370,6 +5370,16 @@ def change_item_links() -> dict[str, tuple[str, ...]]:
     return result
 
 
+def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
+    """Name the change keys that a List report holds as its evidence."""
+    wanted = frozenset(keys)
+    reported: set[str] = set()
+    for row in _scan_change_links(wanted):
+        if isinstance(report := row.item.report, ListReport):
+            reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
+    return frozenset(reported)
+
+
 def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemChange:
     event = entry.what
     if isinstance(event, ChangeVerdict):

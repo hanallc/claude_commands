@@ -31,7 +31,7 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -741,6 +741,7 @@ class JoinedLists:
     text: str
     names: change_routing.ListRowRemap
     renumbered: frozenset[str]
+    dropped: frozenset[str]
     held: int
 
 
@@ -782,6 +783,14 @@ def _joined_row_history(lines: list[str]) -> Iterable[tuple[str, str, bool]]:
     for entry in issues.header_fields(lines[1:end], frozenset({JOINED_ROWS})).get(JOINED_ROWS, []):
         if match := re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*/C[1-9]\d*) (C[1-9]\d*)( list-keys-moved)?", entry):
             yield match[1], match[2], bool(match[3])
+
+
+def joined_key(key: str, *, folder: Path | None = None) -> str | None:
+    """Read the current key that join records give a key whose row is gone."""
+    lists = (lists_directory() if folder is None else folder).glob(PREFIX + "*.md")
+    targets = {f"{_owner(path)}/{number}" for path in lists
+               for old, number, _ in _joined_row_history(read(path).splitlines()) if old == key}
+    return targets.pop() if len(targets) == 1 else None
 
 
 def _record_joined_rows(source: Path, lines: list[str], incoming: list[str], names: change_routing.ListRowRemap) -> None:
@@ -834,7 +843,8 @@ def _remap_prerequisite(row: dict[str, str], names: change_routing.ListRowRemap,
     row[URGENCY] = ",".join(parts)
 
 
-def _joined_lists(source: Path, destination: Path, old: str, new: str | None, report: list[str]) -> JoinedLists:
+def _joined_lists(source: Path, destination: Path, old: str, new: str | None, report: list[str],
+                  reported: Callable[[Collection[str]], frozenset[str]]) -> JoinedLists:
     lines = old.splitlines(keepends=True)
     incoming = new.splitlines(keepends=True) if new is not None else []
     base = _join_rows(source, lines)
@@ -853,27 +863,45 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     additions: dict[str, list[dict[str, str]]] = {SECTION: [], REVIEWED: []}
     dropped: list[tuple[dict[str, str], dict[str, str]]] = []
     source_name, destination_name = _owner(source), _owner(destination)
-    number = next_number(old)
-    numbered = ((section, row) for section, rows in added.items() for row in rows)
-    for section, row in sorted(numbered, key=lambda entry: _number(entry[1]["#"])):
+    # A destination key keeps its change: destination rows keep their numbers, and a
+    # source row takes a new number unless it is above every number the destination used.
+    first_free = next_number(new or "")
+    number = max(next_number(old), first_free)
+    merged_numbers: dict[str, str] = {}
+    numbered = sorted(((section, row) for section, rows in added.items() for row in rows),
+                      key=lambda entry: _number(entry[1]["#"]))
+    # A List report keeps its own reply and check only while its row stays its own.
+    pairs = [(f"{source_name}/{duplicate['#']}", f"{destination_name}/{row['#']}") for _, row in numbered
+             if (duplicate := by_change.get(_plain(row["Change"]))) is not None and not _plain(row.get("Verdict", ""))]
+    reported_keys = reported({key for pair in pairs for key in pair}) if pairs else frozenset[str]()
+    for section, row in numbered:
         previous = row["#"]
         duplicate = by_change.get(_plain(row["Change"]))
         verdict = _plain(row.get("Verdict", ""))
-        if duplicate is not None and not verdict:
-            incoming_ids[previous] = duplicate["#"]
+        if (duplicate is not None and not verdict
+                and not reported_keys & {f"{source_name}/{duplicate['#']}", f"{destination_name}/{previous}"}):
+            incoming_ids[previous] = merged_numbers.setdefault(duplicate["#"], previous)
             dropped.append((duplicate, row))
         else:
-            row["#"] = incoming_ids[previous] = f"C{number}"
-            renumbered.add(row["#"])
+            incoming_ids[previous] = previous
             additions[section].append(row)
-            number += 1
             if duplicate is not None:
                 saved = json.dumps(_plain(duplicate.get("Verdict", "")), ensure_ascii=False)
                 incoming_verdict = json.dumps(verdict, ensure_ascii=False)
                 report.append(f"held {source_name}/{duplicate['#']} ({saved}) and "
-                              + f"{destination_name}/{previous} ({incoming_verdict}) -> {destination_name}/{row['#']}")
+                              + f"{destination_name}/{previous} ({incoming_verdict})")
                 held += 1
-    old_ids = {row["#"]: row["#"] for rows in base.values() for row in rows}
+    old_ids: dict[str, str] = {}
+    for rows in base.values():
+        for row in rows:
+            previous = row["#"]
+            if previous in merged_numbers:
+                row["#"] = merged_numbers[previous]
+            elif _number(previous) < first_free:
+                row["#"] = f"C{number}"
+                renumbered.add(row["#"])
+                number += 1
+            old_ids[previous] = row["#"]
     names = change_routing.ListRowRemap(destination, {source: old_ids, destination: incoming_ids}, producers)
     for rows in base.values():
         for row in rows:
@@ -885,7 +913,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
                 continue
             if not kept.get(column):
                 kept[column] = value
-                report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {source_name}/{kept['#']}")
+                report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {destination_name}/{kept['#']}")
             elif column == ADD_REQUEST:
                 kept[column] = ", ".join(dict.fromkeys((*kept[column].split(", "), *value.split(", "))))
             elif column == "Review log":
@@ -907,7 +935,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
         lines[first:end] = [_join_cells(row.get(column, "") for column in columns) + "\n" for row in joined]
     _join_frontmatter(destination, lines, incoming)
     _record_joined_rows(source, lines, incoming, names)
-    return JoinedLists("".join(lines), names, frozenset(renumbered), held)
+    return JoinedLists("".join(lines), names, frozenset(renumbered), frozenset(row["#"] for _, row in dropped), held)
 
 
 def _joined_queue_files(names: change_routing.ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
@@ -1074,7 +1102,7 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     except FileNotFoundError:
         new = None
     report: list[str] = []
-    joined = _joined_lists(source, destination, old.decode(), new, report)
+    joined = _joined_lists(source, destination, old.decode(), new, report, _list_items_api().reported_change_keys)
     updates = change_routing.remap_review_link_files(root, joined.names, report)
     updates.update(_joined_row_files(joined.names, report))
     retained = joined.names.rows[source]
@@ -1182,12 +1210,13 @@ def join_lists(old: str, new: str, *, dry_run: bool = False) -> list[str]:
     retained = joined.names.rows[source]
     incoming = joined.names.rows[destination]
     renumbered = joined.renumbered
-    lines = [f"keep {old}/{row} -> {new}/{moved}" for row, moved in retained.items()]
-    lines.extend(f"{'renumber' if moved in renumbered else 'drop'} {new}/{row} -> {new}/{moved}"
-                 for row, moved in incoming.items())
+    joined_rows = {incoming[row] for row in joined.dropped}
+    lines = [f"{'renumber' if moved in renumbered else 'join' if moved in joined_rows else 'keep'} {old}/{row} -> {new}/{moved}"
+             for row, moved in retained.items()]
+    lines.extend(f"drop {new}/{row} -> {new}/{incoming[row]}" for row in sorted(joined.dropped, key=_number))
     lines.extend(report)
     lines.extend(f"{'remove' if value is None else 'write'} {path}" for path, value in updates.items())
-    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(incoming) - len(renumbered)}. "
+    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(joined.dropped)}. "
                  + f"Renumbered: {len(renumbered)}. Held: {joined.held}.")
     return lines
 
@@ -2173,6 +2202,8 @@ def _named_list_items(text: str) -> Iterable[str]:
 
 class _ListItemsAPI(Protocol):
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
+
+    def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
 
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
 
@@ -3701,7 +3732,7 @@ def resolve_row(value: str, *, production: str = "", review_list: Path | None = 
         else:
             path = scope_list(doc)
     if not separator:
-        return ReviewRowTarget(path, row)
+        return _joined_target(path, row) or ReviewRowTarget(path, row)
     paths = ((path,) if review_list is not None or selected_list_only else tuple(dict.fromkeys((path, list_file(name),
         *sorted(lists_directory().glob(PREFIX + "*.md"))))))
     snapshots = _review_snapshots(paths)
@@ -3719,7 +3750,19 @@ def resolve_row(value: str, *, production: str = "", review_list: Path | None = 
         raise ChangeReviewError(f"{value} matches several lists; pass --list: {choices}")
     if review_list is not None or selected_list_only:
         raise ChangeReviewError(f"--row {value} differs from --list {path}; no matching row belongs to that showrunner")
+    if moved := _joined_target(list_file(name), row):
+        return moved
     raise RowNotListed(f"{value} is not on a review list")
+
+
+def _joined_target(path: Path, row: str) -> ReviewRowTarget | None:
+    """Follow a join for a command written before the join moved its row."""
+    if path.exists() and any(item["#"] == row for item in review_rows(path)):
+        return None
+    if (moved := joined_key(f"{_owner(path)}/{row}", folder=path.parent)) is None:
+        return None
+    owner, _, current = moved.rpartition("/")
+    return ReviewRowTarget(path.with_name(f"{PREFIX}{owner}.md"), current)
 
 
 def _row_id(name: str, value: str) -> str:
