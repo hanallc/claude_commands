@@ -48,35 +48,45 @@ The cheapest box per hour is not always the cheapest box per step. The timing gi
 3. Time a cold pass first. Then time a warm pass after a one-line change in one leaf crate.
 4. Start with three types: g4dn.2xlarge, m7a.4xlarge and c7a.8xlarge.
 5. Run GPU tests only on the GPU type. CPU types run the tests that need no GPU adapter.
-6. Reuse the GPU size trial code for source, launch, cost cap and cleanup.
+6. Run every box through the queue. `gpu_size_trial.py` is a person-only tool (`deploy.py gpu-size-trial run --approve-resources`), so no session runs it.
+7. Extend the pinned `hana-gpu` route. It is already a queued per-run Spot route with caps in `cloud_gate.conf`.
+
+Quota, from the local snapshot (aws, 14:00 EST): us-east-2 has G 32 and standard 300 vCPUs. The other 18 regions have G 8 and standard 136.
+One g4dn.2xlarge box fits in each region. m7a.4xlarge and c7a.8xlarge use the standard quota, which merge-gate boxes share (up to 8 boxes of 32 vCPUs).
+The timing round runs one box at a time, so it fits.
 
 ## Phases
 
 ### Phase 1: first number with existing code
 
 - Read the natedev buildlog for Hana step times of the last 14 days: wall time, CPU seconds and peak memory for each step.
-- Run one pinned GPU route run. The route exists and is on.
+- Get the last `hana-gpu` run record from builds. No passed live run is known: the 11-18 pilot was refused in 3 s with no AWS call.
+- Run one pinned GPU route run. This run is also the proof of the route.
   A run that names a machine needs a showrunner (List 845). chana sends the command; builds submits it after nate's yes.
   From `~/rust/hana`: `~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu`
 - Record each stage time: box request, boot, source transfer, cold build, test and result return.
 - Cost: about USD 0.15 to 0.60 at the current price. The reservation is about USD 2.
+- If the run fails, find the cause with aws before a second run.
 - Done when the run time and cost of each stage are in this plan.
 
-### Phase 2: step timing trial command
+### Phase 2: step timing on the pinned route
 
-- Add one command that runs a list of Hana verify steps at one commit on one temporary Spot box.
-- The command takes the type. It picks the cheapest region with quota for that type.
-- It records, for each step: wall time, CPU seconds, peak RSS, exit status and the step count.
+This phase design goes to bob (aws, 14:00 EST).
+
+- Extend the pinned `hana-gpu` route to take more step kinds: `check`, `lint --check`, `doc`, `build`, `example` and `test`.
+- Let the route take a CPU type list as well as the GPU type list. Each type has a price cap in `cloud_gate.conf`.
+- The route picks the cheapest region with quota for the requested type.
+- One timing request runs a list of steps on one box: a cold pass, then a warm pass.
+- It records, for each step: wall time, CPU seconds, peak RSS, exit status and the test count.
 - It records the box cost from the ledger after verified termination.
-- It reuses the GPU size trial preparation, reservation, lifetime and cleanup.
-- If `gpu_size_trial.py` is a person-only tool, no session runs it. Then the new command gets its own route through the queue.
-- Fake tests only. No AWS call in this phase.
-- Done when the command passes its fake tests and aws accepts the review.
+- A new target name or a new key needs nate's yes.
+- Fake tests only. No AWS call in this phase. aws reviews the change.
+- Done when the change passes its fake tests, aws accepts the review, and it is on main.
 
 ### Phase 3: live timing round and report
 
-- Run the command once on each of the three types, one box at a time.
-- Use one trial cap of USD 6, like the GPU size trial. The account daily and monthly caps also apply.
+- builds submits one timing request on each of the three types, one box at a time.
+- Use one round cap of USD 6, like the GPU size trial. The account daily and monthly caps also apply.
 - Write one table: step by type, with minutes and USD per step, and the natedev time.
 - Recommend the cheapest place for each step.
 - Done when the table is in this plan and builds sends it to bob.
@@ -84,20 +94,15 @@ The cheapest box per hour is not always the cheapest box per step. The timing gi
 ## Out of scope
 
 - No change to the default route of any Hana step.
-- No change to the kept Hana box or its image.
+- No kept Hana box. A new box image needs a paid image build and nate's word, and nothing is near (aws, 14:00 EST).
 
-## Questions for aws
+## Open points
 
-1. Is the pinned GPU route ready for a live run now? Which run last passed?
-2. Should the step trial be a new mode of `gpu_size_trial.py`, or a new module? I propose that chana writes it and aws reviews it.
-3. Which regions have the quota for the three types now?
-4. Is the new kept box image near? If it is, should this work time `check` and `lint` on it too?
-5. Is `gpu_size_trial.py` a person-only tool?
-
-aws works on I221 first, so its answers come after that fix.
+1. builds: the last `hana-gpu` run record.
+2. bob: the Phase 2 design, a session route through the queue with caps in config.
 
 ## Approvals that nate gives
 
 1. Phase 1 spend: one GPU route run, reservation about USD 2.
-2. Phase 3 spend: a trial cap of USD 6.
-3. Any new config key for the trial cap or lifetime.
+2. Phase 2: any new target name or config key.
+3. Phase 3 spend: a round cap of USD 6.
