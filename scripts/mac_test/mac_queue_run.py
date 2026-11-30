@@ -43,8 +43,8 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession, ow
 from scripts.build_queue import admission_wire as wire
 from scripts.lib import conf, process_group
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.mac_test import claim_state, mac_test
-from scripts.mac_test.mac_transport import (BATCH_MODE, MacPlacement, RemoteRun, RemoteState, placement_value,
+from scripts.mac_test import claim_state, eligibility, mac_test
+from scripts.mac_test.mac_transport import (MacPlacement, RemoteRun, RemoteState, placement_value,
                                             remote_command, stop_command, stop_remote, stream_remote)
 
 
@@ -304,7 +304,7 @@ def smoke_session(placement: MacPlacement, command: list[str], ssh: contextlib.E
     """Run the numbered copy with the SSH input open."""
     work = f"MAC_PLACEMENT={shlex.quote(placement_value(placement))} {shlex.join(command)}"
     process = ssh.enter_context(subprocess.Popen(
-        ["ssh", *BATCH_MODE, placement.host, "/bin/zsh -f -c " + shlex.quote(work)],
+        ["ssh", *eligibility.mac_ssh_options(), placement.host, "/bin/zsh -f -c " + shlex.quote(work)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"))
     _ = ssh.callback(stop_command, process)
     return process
@@ -364,7 +364,7 @@ def read_smoke_result(placement: MacPlacement, ssh_status: int, *, ready: bool) 
     timeout = conf.read("mac_test").number("probe_timeout_s")
     try:
         result = subprocess.run(
-            ["ssh", *BATCH_MODE, placement.host, "/bin/zsh -f -c " + shlex.quote(command)],
+            ["ssh", *eligibility.mac_ssh_options(), placement.host, "/bin/zsh -f -c " + shlex.quote(command)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=timeout)
     except subprocess.TimeoutExpired:
         return SmokeStatusReadTimedOut(timeout)
