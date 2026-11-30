@@ -24,15 +24,36 @@ class WaitingActionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, fixtures.WaitingWhyTests('runTest'))
 
+    def test_does_not_work_with_a_blank_item_files_a_report_without_following_a_reverse_link(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        keeper = the_list.report_route(owner, staff.snapshot()).keeper
+        row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: ''}
+        key = f"page-owner/{row['#']}"
+        item = the_list.add(keeper, 'Other change', owner=owner, source='test', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
+        self.assertEqual(destination, investigation.ListDestination(keeper, item.number + 1))
+        words = 'Check the other margin.'
+        self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
+        saved = the_list.records(keeper, include_closed=True)
+        self.assertEqual(len(saved), 2)
+        self.assertIn(item, saved)
+        report = next(record for record in saved if record.id != item.id)
+        self.assertEqual(report.state, the_list.ItemState.NEW)
+        self.assertEqual(report.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+
     def test_does_not_work_files_on_the_closed_item_saved_in_the_row(self) -> None:
         fixture = self.fixture.fixture
         owner = fixture.unit.id
         keeper = the_list.report_route(owner, staff.snapshot()).keeper
         item = the_list.add(keeper, 'Original work', owner=owner, source='test', changes={})
-        closed = the_list.close(keeper, item.id, 'Finished', source='test')
         row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: item.id}
         key = f"page-owner/{row['#']}"
-        _ = the_list.link_change_item(keeper, item.id, key)
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        closed = the_list.close(keeper, item.id, 'Finished', source='test')
         assignment = change_routing.ChangeAssignment(
             change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
         for words in ('Check the left margin.', 'Check the right margin.'):

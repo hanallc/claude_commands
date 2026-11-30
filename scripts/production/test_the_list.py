@@ -3085,28 +3085,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     (1, "", f"the_list: {item.id}: reopen the Closed item before changing it\n"))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
-    def test_change_item_link_keeps_closed_and_unread_state(self) -> None:
-        opened = self.add()
-        closed = self.add("Closed work")
-        closed = the_list.close(MORTY.id, closed.id, "Finished", source="nate")
-        for item, key in ((opened, "runner/C11"), (closed, "runner/C12")):
-            with self.subTest(item=item.id):
-                linked = the_list.link_change_item(MORTY.id, item.id, key)
-                self.assertEqual(linked.reviews, (key,))
-                self.assertEqual(linked.state, item.state)
-                self.assertEqual(linked.unread_since, item.unread_since)
-                self.assertEqual(linked.closed, item.closed)
-                self.assertEqual(the_list.link_change_item(MORTY.id, linked.id, key), linked)
-
     def test_change_verdict_report_preserves_the_linked_item_state(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
         key = "runner/C11"
-        item = the_list.link_change_item(MORTY.id, item.id, key)
         for words in ("Check the margin.", "Check the left margin."):
             with self.subTest(words=words):
                 report = the_list.ListReport(the_list.ReportKind.CHANGE, key, words)
-                destination = the_list.file_report(MORTY.id, report, item.title, owner=item.owner, producer=MORTY.id,
-                                                   unit="", source="nate via Review", retry=the_list.ReportRetry.UPDATE)
+                destination = the_list.file_change_verdict_report(item.id, report, words)
                 self.assertEqual(destination.number, item.number)
                 filed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(filed.report, report)

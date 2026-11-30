@@ -25,14 +25,17 @@ Review files a Change when the user sends feedback or returns the change to a te
 **Ask showrunner to check** files a Validation with the showrunner as owner.
 The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
-Review files the List report before it saves the verdict.
+Review files a **Does not work** report before it saves the verdict.
+If the `Item` cell has an item number, Review files the user's words on that item.
+If the `Item` cell is empty, Review creates a List item for the report.
+A retry with an empty `Item` cell updates the report with the same source key.
 If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
 A change review row stores its primary List item number in its Item cell.
 The change review writer saves the row key in that item's `reviews` field.
 The link can point to an open or Closed item.
-**Does not work** files on the saved Item, including a Closed item.
-The item log records the user's verdict words before Review saves the verdict.
+The saved Item can be Closed.
+The item in the `Item` cell records the user's verdict words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates all review links and report evidence keys for the row.

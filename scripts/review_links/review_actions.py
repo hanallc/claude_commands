@@ -249,30 +249,30 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
                      assignment: change_routing.ChangeAssignment, outcome: str, words: str
                      ) -> investigation.ListDestination:
     """File the List report before the change saves its action."""
-    members = staff.snapshot()
+    key = page.review_list.stem.removeprefix(change_review.PREFIX) + '/' + row['#']
+    identity = row.get(change_review.ITEM, '')
     kind = the_list.ReportKind.VALIDATION if outcome == 'validate' else the_list.ReportKind.CHANGE
-    routed = assignment.owner
-    if kind is the_list.ReportKind.VALIDATION:
-        owner, = routed.showrunner_recipients
-    elif isinstance(routed, change_routing.StaffRoutedChange):
-        owner = routed.unit_id
-    else:
-        member = next((member for member in members.rows if member.name == routed.tab), None)
-        owner = member.id if member is not None else the_list.UnassignedOwner.NOT_RECORDED
-    key = page.review_list.stem.removeprefix(change_review.PREFIX)+'/'+row['#']
     title = ' '.join(row['Change'].split())
     validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
                       if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
     report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
     try:
-        if outcome == 'not works' and (identity := row.get(change_review.ITEM)):
+        if outcome == 'not works' and identity:
             return the_list.file_change_verdict_report(identity, report, words)
+        members = staff.snapshot()
+        routed = assignment.owner
+        if kind is the_list.ReportKind.VALIDATION:
+            owner, = routed.showrunner_recipients
+        elif isinstance(routed, change_routing.StaffRoutedChange):
+            owner = routed.unit_id
+        else:
+            member = next((member for member in members.rows if member.name == routed.tab), None)
+            owner = member.id if member is not None else the_list.UnassignedOwner.NOT_RECORDED
         route = the_list.report_route(staff.StaffId(owner), members)
         retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                  else the_list.ReportRetry.KEEP)
         return the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer, unit=route.unit,
-                                    source='nate via Review', retry=retry,
-                                    verdict_words=words if outcome == 'not works' else None)
+                                    source='nate via Review', retry=retry, follow_review_links=outcome != 'not works')
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 

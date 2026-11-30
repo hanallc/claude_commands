@@ -3162,17 +3162,16 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
-A new row stores its primary List number in the `Item` cell when List filing succeeds.
-If List filing fails, the writer saves the row with an empty `Item` cell and prints a warning that names the row.
-If the row write stops after the item write, retry the same change to reuse the item.
+Publication saves the row with an empty `Item` cell.
+It uses a direct `ListItem.reviews` key unless `joined_rows` shows that a different row took the key.
+If no link qualifies, publication creates an item with the row's key.
+A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
 A verdict or withdrawal keeps the cell in Reviewed.
 A list join moves the primary item's review key with the row.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
-Publication and backfill share the same lookup for inferred links.
-The lookup uses one existing `ListItem.reviews` link or an exact alias from `joined_rows`.
-If `joined_rows` shows that a different row took the key, the lookup checks matching commits for one explicit `List <n>` reference.
-The lookup uses titles or image IDs to match commits to rows.
-It reads references only from the matching commit messages.
+Backfill can use an exact alias from `joined_rows`.
+It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+It skips List references in trailers.
 It proposes a new item when it finds conflicting references or no link.
 A change verdict never changes a List item's state.
 Delivery records store fixed staff ids.

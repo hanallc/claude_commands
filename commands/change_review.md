@@ -93,7 +93,7 @@ carries: a showrunner's own change, a fix outside a run, or a change nobody
 sees in the app, such as a table's columns or a status line.
 
 ```sh
-… add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--item L<n>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
+… add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
 ```
 
 `--urgency` is `blocks` (work stops until the user checks it), `soon` (with
@@ -111,12 +111,11 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
-Pass `--item L<n>` when you know the List item.
-`add`, `list-ready`, and `live` use an existing review link or one `List <n>` reference in a matching commit message.
-They create an item when neither identifies one.
+`add`, `list-ready`, and `live` first save the row with an empty `Item` cell.
+They use one List item whose `reviews` key names the row, unless a join record shows that a different row took the key.
+If no item qualifies, they create a List item with the row's key.
+A second edit fills the `Item` cell. If item filing or the edit fails, the command keeps the row and prints a warning.
 If an add fails during the write, repeat the original command with the reported `--request-id`.
-Use the original image when you retry.
-If the row number changes, the retry replaces the reservation's link with the published row's link.
 The row stores its request ID after publication.
 A join preserves the request ID.
 
@@ -129,9 +128,9 @@ A join preserves the request ID.
 The command reports the row ID, title, verdict, and proposed item on one line.
 It writes no files.
 The join record lets backfill recover a saved link after a row number changes.
-Older joins require one matching title, commit, and row number.
 The command trusts a direct reverse link unless join records show that a different change took its key.
-The command can use one explicit `List <n>` reference from commits that match the row title or image.
+The command can use one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+The command skips List references in trailers.
 Conflicting List numbers cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.
 Use `--repo` to supply a checkout for the commit search.
