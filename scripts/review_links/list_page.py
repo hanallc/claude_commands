@@ -215,7 +215,7 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
               report: bool = False, question_item: bool = False, open_followup: bool = False) -> ListChip:
     """Find the one status chip for this item."""
     if open_followup:
-        return ListChip.QUESTIONS
+        return ListChip.PRODUCER_ANSWERING
     if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
     if state is the_list.ItemState.SCHEDULED:
@@ -853,7 +853,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         owner = entry.item.owner
         receiver = html.escape(owner_name(members, owner), quote=True)
         field = "words-" + entry.key.replace("/", "-")
-        route = None if isinstance(owner, the_list.UnassignedOwner) else routing.followup_receiver(owner)
+        route = (None if isinstance(owner, the_list.UnassignedOwner)
+                 else routing.followup_receiver(entry.keeper, entry.item.producer))
         ask = (page_frame.send_button(review_page.ASK_FOLLOW_UP_LABEL, page_frame.SendTo(route.name),
                                       'name="action" value="question" disabled') if route is not None else '')
         signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
@@ -1599,7 +1600,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     state = state_badge(item.state)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
-    if open_question and not open_followup:
+    if open_question:
         state += producer_answering_note(names)
     state += check_row_html(item.next_check, today, parked=parked or scheduled)
     if scheduled:
@@ -3788,7 +3789,7 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.openFollowup==='true') return 'questions';
+ if(data.openFollowup==='true') return 'producer-answering';
  if(questionNeedsRead(data)) return 'answers';
  if(data.state==='Closed') return;
  if(data.state==='Repaired') return 'needs-me';
@@ -4826,7 +4827,7 @@ function bindFeedbackForm(form,view=tableView){
    if(['true','false'].includes(result.open_followup)) item.dataset.openFollowup=result.open_followup;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    const questionNote=item.querySelector('[data-open-question-note]');
-   if(item.dataset.openQuestion==='true' && item.dataset.openFollowup!=='true'){
+   if(item.dataset.openQuestion==='true'){
     if(!questionNote) state.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
    }else questionNote?.remove();
    if(typeof result.check_html==='string'){
