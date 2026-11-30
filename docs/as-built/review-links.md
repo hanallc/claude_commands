@@ -3162,23 +3162,19 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
-Each new row stores its primary List number in the `Item` cell.
+A new row stores its primary List number in the `Item` cell when List filing succeeds.
+If List filing fails, the writer saves the row with an empty `Item` cell and prints a warning that names the row.
 If the row write stops after the item write, retry the same change to reuse the item.
 A verdict or withdrawal keeps the cell in Reviewed.
 A list join moves the primary item's review key with the row.
-`change_review.py backfill-items` reads both tables.
-It uses a saved Item or an existing `ListItem.reviews` key before it searches commit or row text.
-It reads commit subjects and bodies, including merge messages.
-The search uses matching titles and image IDs to identify a row's commits.
-It includes the recorded merge when its incoming branch carries a match.
-The first reference to an existing List item supplies the link.
-The report names the other existing List items in the selected text.
+`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+It uses a saved Item or one existing `ListItem.reviews` link before it searches commits.
+It rejects a reverse link if join records show that a different change took its key.
 It uses the latest join backup for a retired key when one current row matches its number, title, and commit.
-For multiple existing links, it prefers the item with the matching report, then the lowest item number.
-The dry run reports the row's verdict and the proposed link or new item.
-With `--apply`, it creates missing items and saves the links.
+It reads commit subjects and bodies, including merge messages, for one explicit `List <n>` reference.
+The search uses matching titles or image IDs to identify a row's commits.
+Conflicting references cause the report to propose a new item.
 A change verdict never changes a List item's state.
-The backfill creates missing items in the default New state.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.

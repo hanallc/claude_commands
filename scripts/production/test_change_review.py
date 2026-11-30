@@ -31,7 +31,7 @@ from unittest import mock
 from uuid import UUID
 
 
-from scripts.production import change_review, the_list
+from scripts.production import change_review, record_store, the_list
 from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
@@ -3424,10 +3424,6 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         self.assertIn("linus/C76 | Panels keep shields | no verdict | L1 (reviews key)", output)
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("natedev/C76",))
-        status, _, error = run("backfill-items", "--list", str(latest), "--apply")
-        self.assertEqual((status, error), (0, ""))
-        self.assertEqual(change_review.pending(latest)[0][change_review.ITEM], item.id)
-        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("natedev/C76", "linus/C76"))
 
     def test_backfill_does_not_match_a_join_backup_without_a_commit(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -3465,32 +3461,24 @@ class ActionTest(unittest.TestCase):
         backup = self.path.parent / "change-review - linus.md.backup-20261129T194154562877"
         content = LIST.replace(" | 2026-10-14 |", " | 2026-10-14 · 4df0033a1a |")
         _ = backup.write_text(content)
-        _ = latest.write_text(content.replace("C76 | Panels keep shields", "C31 | Panels keep shields")
-                              .replace("C77 | Fonts redraw", "C76 | Fonts redraw"))
+        reused = content.replace("C76 | Panels keep shields", "C31 | Panels keep shields").replace(
+            "C77 | Fonts redraw", "C76 | Fonts redraw")
+        for text in (reused, '---\njoined_rows:\n  - "linus/C76 C31"\n---\n' + reused):
+            _ = latest.write_text(text)
+            status, output, error = run("backfill-items", "--list", str(latest))
+            self.assertEqual((status, error), (0, ""))
+            self.assertIn("linus/C76 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+            self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+            backup.unlink(missing_ok=True)
+
+    def test_backfill_trusts_a_direct_reverse_link_without_a_join_backup(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("linus/C76",), source="test")
+        latest = self.path.parent / "change-review - linus.md"
+        _ = latest.write_text(LIST)
         status, output, error = run("backfill-items", "--list", str(latest))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("linus/C76 | Fonts redraw | no verdict | new item: Fonts redraw", output)
-        self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
-
-    def test_backfill_checks_the_commit_or_title_and_image_for_a_direct_reverse_link(self) -> None:
-        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        _ = the_list.link(KEEPER_ID, item.id, ("linus/C1",), source="test")
-        latest = self.path.parent / "change-review - linus.md"
-        backup = self.path.parent / "change-review - linus.md.backup-20261129T194154562877"
-        contents = """## To review
-
-| # | Change | Merged | Image |
-| --- | --- | --- | --- |
-| C1 | Panels keep shields | {commit} | {image} |
-"""
-        _ = backup.write_text(contents.format(commit="4df0033a1a", image="012345abcdef"))
-        for commit, image, proof in (("4df0033a1a", "", True), ("", "012345abcdef", True), ("", "", False)):
-            with self.subTest(commit=commit, image=image):
-                _ = latest.write_text(contents.format(commit=commit, image=image))
-                status, output, error = run("backfill-items", "--list", str(latest))
-                self.assertEqual((status, error), (0, ""))
-                target = f"{item.id} (reviews key)" if proof else "new item: Panels keep shields"
-                self.assertIn(f"linus/C1 | Panels keep shields | no verdict | {target}", output)
+        self.assertIn(f"linus/C76 | Panels keep shields | no verdict | {item.id} (reviews key)", output)
 
     def test_backfill_follows_join_records_through_renumber_and_rename(self) -> None:
         source = self.path.parent / "change-review - before.md"
@@ -3527,7 +3515,7 @@ class ActionTest(unittest.TestCase):
     def test_backfill_ignores_a_merge_without_a_commit_that_matches_the_row(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, first, head = origin_commits(self.path.parent)
-        other = self.reference_commit(repo, "Change push words", item.id, first)
+        other = self.reference_commit(repo, "Change push words", f"List {item.number}", first)
         merge = self.reference_commit(repo, "Merge work", "Merge work", head, other)
         _ = self.path.write_text(LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {merge}"))
         status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
@@ -3538,10 +3526,8 @@ class ActionTest(unittest.TestCase):
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, _, head = origin_commits(self.path.parent)
         original = LIST.replace("| C77 | Fonts redraw | 2026-10-14 |", "| C77 | Fonts redraw | {sha} |")
-        forms = (f"List {item.number}", f"(List {item.number})", item.id, f"item {item.number}",
-                 f"Item #{item.number}", f"List item {item.number}", f"List {item.number} part 2",
-                 f"phase item{item.number}", f"LIST ITEM {item.id}", f"List items {item.number}, {item.number}",
-                 f"Lists {item.number}/{item.number}")
+        forms = (f"List {item.number}", f"(List {item.number})", f"List {item.number} part 2",
+                 f"LIST {item.number}, {item.number}", f"List {item.number}. Phase L999999.")
         for form in forms:
             with self.subTest(form=form):
                 sha = self.reference_commit(repo, "Fonts redraw", form, head)
@@ -3550,14 +3536,15 @@ class ActionTest(unittest.TestCase):
                 self.assertEqual((status, error), (0, ""))
                 self.assertIn(f"change-review/C77 | Fonts redraw | no verdict | {item.id} (commit text)", output)
 
-    def test_backfill_rejects_numbers_without_an_existing_item_reference(self) -> None:
+    def test_backfill_rejects_numbers_without_an_explicit_list_reference(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         number = item.number
         repo, _, head = origin_commits(self.path.parent)
         bodies = (
-            f"PR #{number} passed {number} tests at {number}:30. "
-            + f"An item {number}:30, item {number}.5, and item {number}a4cde are examples. List 999999.",
+            f"Phase {item.id} adds the tool.",
+            f"AWS table review item {number} is complete.",
             f"The replay lists {number} watchdog copies. Paths outside the phases' Owns lists: {number} recordings.",
+            f"PR #{number} passed {number} tests at {number}:30. List 999999.",
         )
         for body in bodies:
             with self.subTest(body=body):
@@ -3572,7 +3559,7 @@ class ActionTest(unittest.TestCase):
         repo, _, head = origin_commits(self.path.parent)
         for other in (item.number + 1, 999999):
             with self.subTest(other=other):
-                sha = self.reference_commit(repo, f"checkpoint(unit-item{item.number}): Fonts redraw",
+                sha = self.reference_commit(repo, f"Fonts redraw (List {item.number})",
                                             f"List {other}", head)
                 _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
                 status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
@@ -3584,8 +3571,8 @@ class ActionTest(unittest.TestCase):
                          for title in ("First item", "Second item")]
         repo, _, head = origin_commits(self.path.parent)
         forms = (f"List {first.number}, {second.number}", f"List {first.number} and {second.number}",
-                 f"Lists {first.number}/{second.number}", f"List {first.number}+{second.number}",
-                 f"item {first.number} or {second.number}", f"List {first.number} & {second.number}")
+                 f"List {first.number}/{second.number}", f"List {first.number}+{second.number}",
+                 f"List {first.number} or {second.number}", f"List {first.number} & {second.number}")
         for form in forms:
             with self.subTest(form=form):
                 sha = self.reference_commit(repo, "Fonts redraw", form, head)
@@ -3600,10 +3587,10 @@ class ActionTest(unittest.TestCase):
             for title in ("Leaf item", "Nested merge item", "Top merge item")]
         repo, first, head = origin_commits(self.path.parent)
 
-        leaf = self.reference_commit(repo, "Fonts redraw", f"List item {leaf_item.number}", first)
+        leaf = self.reference_commit(repo, "Fonts redraw", f"List {leaf_item.number}", first)
         unit = self.reference_commit(repo, "Unit change", "Unit work", first)
         nested = self.reference_commit(repo, "Fonts redraw", f"List {nested_item.number}", unit, leaf)
-        merge = self.reference_commit(repo, "Panels keep shields", f"List items {merge_item.number}, {nested_item.number}", head, nested)
+        merge = self.reference_commit(repo, "Panels keep shields", f"List {merge_item.number}, {nested_item.number}", head, nested)
         unnamed = self.reference_commit(repo, "Merge unit", "Merge work", head, nested)
         original = LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {merge}")
         _ = self.path.write_text(original.replace("Fonts redraw | 2026-10-14 | not yet", f"Fonts redraw | 2026-10-14 | {unnamed}"))
@@ -3612,11 +3599,6 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
         self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
-        self.assertEqual(run(*args, "--apply"), (0, output, ""))
-        self.assertEqual([row[change_review.ITEM] for row in change_review.pending(self.path)],
-                         ["L4", "L5"])
-        for item in (leaf_item, nested_item, merge_item):
-            self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ())
 
     def test_backfill_uses_the_row_image_to_skip_an_unrelated_merge_reference(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -3626,8 +3608,8 @@ class ActionTest(unittest.TestCase):
         leaf = self.reference_commit(repo, "Update fonts", pictured, first)
         unit = self.reference_commit(repo, "Unrelated work", "Run checks", first)
         nested = self.reference_commit(repo, "Import fonts", "Import work", unit, leaf)
-        mixed = self.reference_commit(repo, "Merge work", item.id, head, nested)
-        own = self.reference_commit(repo, "Merge fonts", f"{item.id}\n\n{pictured}", head, leaf)
+        mixed = self.reference_commit(repo, "Merge work", f"List {item.number}", head, nested)
+        own = self.reference_commit(repo, "Merge fonts", f"List {item.number}\n\n{pictured}", head, leaf)
         original = f"""## To review
 
 | # | Change | Merged | Image |
@@ -3641,21 +3623,21 @@ class ActionTest(unittest.TestCase):
         self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
         self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
 
-    def test_backfill_links_existing_items_and_creates_new_items_once_for_all_verdicts(self) -> None:
+    def test_backfill_reports_links_and_verdicts_without_writing(self) -> None:
         first = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         first = the_list.link(KEEPER_ID, first.id, ("change-review/C76",), source="test")
         second = the_list.add(KEEPER_ID, "Commit request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        repo, _, _ = origin_commits(self.path.parent)
-        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        repo, _, head = origin_commits(self.path.parent)
+        production = self.path.parent / "demo-production.md"
+        _ = production.write_text(f"- **Merge checkout:** `{repo}`\n")
         sha = self.reference_commit(repo, "Fonts redraw", f"List {second.number}", head)
-        original = LIST.replace("Panels keep shields | 2026-10-14", "Panels keep shields | 2026-10-14 · 4df0033a1a")
-        _ = self.path.with_name("change-review.md.backup-20261129T194154562877").write_text(original)
-        original = original.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | 2026-10-14 · {sha}")
+        frontmatter = f'---\nproductions:\n  - "{production}"\n---\n'
+        original = frontmatter + LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | 2026-10-14 · {sha}")
         original = original.replace("\n\n## Questions: later", "\n| C78 | New change | 2026-10-14 | | Read |\n\n## Questions: later")
         original += ("| C71 | Failed check | Does not work | 2026-10-13 |\n"
                      "| C72 | Other verdict | fine | 2026-10-13 |\n")
         _ = self.path.write_text(original)
-        args = ("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        args = ("backfill-items", "--list", str(self.path), "--repo", str(self.path.parent))
         expected = ("change-review/C76 | Panels keep shields | no verdict | L1 (reviews key)\n"
                     "change-review/C77 | Fonts redraw | no verdict | L2 (commit text)\n"
                     "change-review/C78 | New change | no verdict | new item: New change\n"
@@ -3666,25 +3648,6 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run(*args, "--dry-run"), (0, expected, ""))
         self.assertEqual(self.path.read_text(), original)
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [first, second])
-        self.assertEqual(run(*args, "--apply"), (0, expected, ""))
-        completed = change_review.review_snapshot(self.path)
-        self.assertEqual([row[change_review.ITEM] for row in completed.pending], ["L1", "L2", "L3"])
-        self.assertEqual([row[change_review.ITEM] for row in completed.reviewed], ["L4", "L5", "L6"])
-        items = the_list.records(KEEPER_ID, include_closed=True)
-        self.assertEqual([item.reviews for item in items],
-                         [("change-review/C76",), ("change-review/C77",), ("change-review/C78",),
-                          ("change-review/C70",), ("change-review/C71",), ("change-review/C72",)])
-        for item in items[2:]:
-            with self.subTest(item=item.id):
-                self.assertEqual(item.state, the_list.ItemState.NEW)
-                self.assertIs(item.closed, the_list.NoTimestamp.UNSET)
-                self.assertEqual(item.closing_words, "")
-        files = [self.path, *sorted(the_list.folder(KEEPER_ID).glob("L*.md"))]
-        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
-        status, output, error = run(*args, "--apply")
-        self.assertEqual((status, error), (0, ""))
-        self.assertEqual(output.count("(saved Item)"), 6)
-        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in files], before)
 
     def test_the_first_row_creates_a_missing_list_from_the_skeleton(self) -> None:
         rows = change_review.append_rows(self.fresh, pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 15), "", PRODUCTION, record=staff.snapshot())
@@ -3701,15 +3664,25 @@ class ActionTest(unittest.TestCase):
     def test_add_takes_the_next_number_and_fills_the_mac_build_column_only_where_the_table_has_one(self) -> None:
         repo, *commits = origin_commits(self.path.parent)
         merged = commits[-1][:8]
+        request = "a" * 32
         with mock.patch.object(change_review, "now", return_value=ADD_TIME):
             self.assertEqual(run_with_image("add", "--repo", str(repo), "--production", DOC, "--list", str(self.path), "--change", "Tabs | spaces", "--check", "Look",
-                                 "--see", "It", "--merged", merged), (0, "C81\n", ""))
+                                 "--see", "It", "--merged", merged, "--request-id", request), (0, "C81\n", ""))
         image = change_review.pending(self.path)[-1][change_review.IMAGE]
-        self.assertIn(f"| C81 | Tabs \\| spaces | 2026-11-13 16:20 · {merged} | not yet | Look. You see: It | {DEMO_ID} |  | {image} | L1 |\n\n## Questions",
+        self.assertIn(f"| C81 | Tabs \\| spaces | 2026-11-13 16:20 · {merged} | not yet | Look. You see: It | {DEMO_ID} |  | {image} | L1 | {request} |\n\n## Questions",
                       self.path.read_text(encoding="utf-8"))
         with mock.patch.object(change_review, "now", return_value=ADD_TIME):
             self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.fresh), "--change", "A", "--check", "B", "--see", "C")[1], "C1\n")
         self.assertIn("| C1 | A | 2026-11-13 16:20 | B. You see: C |", self.fresh.read_text(encoding="utf-8"))
+
+    def test_add_saves_the_row_if_the_list_has_no_active_producer(self) -> None:
+        with mock.patch.object(record_store, "list_keeper", return_value=None):
+            result = run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                    "--change", "A", "--check", "B", "--see", "C")
+        self.assertEqual(result, (0, "C81\n",
+                                 "change review: change-review/C81: Item stays empty. The List has no active producer.\n"))
+        row = next(row for row in change_review.pending(self.path) if row["#"] == "C81")
+        self.assertEqual((row["Change"], row["Item"]), ("A", ""))
 
     def test_add_refuses_a_second_row_for_the_same_merge_and_change_in_a_short_or_long_hash(self) -> None:
         repo, first, second = origin_commits(self.path.parent)
@@ -3942,7 +3915,8 @@ class ActionTest(unittest.TestCase):
         text = self.path.read_text(encoding="utf-8")
         self.assertLess(text.index("| C77 |"), text.index("| C81 |"))
         self.assertLess(text.index("| C81 |"), text.index("| C76 |"))
-        self.assertIn("| Urgency | Production | Producer | Image |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |", text)
+        header = "| # | Change | Merged | On the Mac build | How to check | Urgency | Production | Producer | Image | Item | Add request |"
+        self.assertIn(f"{header}\n| {' | '.join(['---'] * 11)} |", text)
         self.assertIn("| C76 | Panels keep shields | 2026-10-14 | not yet | Launch Hana | |", text)
         self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
                              "--see", "C", "--urgency", "soon")[0], 1)
@@ -5013,6 +4987,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
     def ready_arguments(self, *, names: tuple[str, ...] = ("First", "Second"), rows_per_merge: int = 1) -> tuple[str, ...]:
         self.path = self.path.with_name("change-review - commit-scan.md")
         _ = self.enterContext(isolated_staff_file(self.repo.parent / "staff.json", {}))
+        register_list_keeper()
         self.enterContext(mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}))
         source, _, _ = origin_commits(self.repo.parent)
         production = source / "production.md"

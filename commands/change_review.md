@@ -123,22 +123,18 @@ A join preserves the request ID.
 ## backfill-items
 
 ```sh
-… backfill-items [--list <path>] [--repo <directory>] [--dry-run | --apply]
+… backfill-items [--list <path>] [--repo <directory>] [--dry-run]
 ```
 
-Dry run is the default and writes no files.
 The command reports the row ID, title, verdict, and proposed item on one line.
+It writes no files.
 The join record lets backfill recover a saved link after a row number changes.
 Older joins require one matching title, commit, and row number.
-A direct reverse link needs an archived row with the same title and the same commit or image.
-The command can use one List number from commits that match the row title or image.
-Conflicting numbers or an unverified reverse link cause the command to propose a new item.
+The command trusts a direct reverse link unless join records show that a different change took its key.
+The command can use one explicit `List <n>` reference from commits that match the row title or image.
+Conflicting List numbers cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.
 Use `--repo` to supply a checkout for the commit search.
-Use `--apply` to save the item links and create the missing items.
-A change verdict never changes a List item's state.
-The backfill creates missing items in the default New state.
-A second apply leaves the files unchanged.
 
 ## Change images
 

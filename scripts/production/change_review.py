@@ -13,7 +13,7 @@ Reviewed rows retain the production name recorded at the verdict.
 Unknown owner names remain unresolved.
 
 Run backfill-production [--list PATH] [--write] to resolve empty cells from recorded merge history.
-Run backfill-items [--list PATH] [--repo PATH] [--dry-run | --apply] to link List items.
+Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -61,6 +61,7 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.review_links import image_store, review_events, review_later
 from scripts.agents import remote
 from scripts.worktree import worktrees
@@ -112,12 +113,7 @@ _CHECKPOINT = re.compile(r"^checkpoint\((?P<branch>[^)]+)\):")
 _HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
 _LIST_DIGITS = r"[1-9][0-9]*\b(?![-.:]\d|,0\d{2}\b)"
 _LIST_SEPARATOR = r"[ \t]*(?:,[ \t]*(?:(?i:and|or)[ \t]+)?|(?i:\b(?:and|or))[ \t]+|[/+&][ \t]*)"
-_LIST_MEMBER = rf"{_LIST_SEPARATOR}#?L?{_LIST_DIGITS}"
-# The plural label needs a second number. The verb "lists" often precedes a count.
-_LIST_NUMBER = re.compile(
-    r"\b(?:L|(?i:(?:list\b|(?P<plural>lists))(?:[ \t]+items?)?(?=[ \t:#])|items?)[ \t]*[:#]?[ \t]*L?)"
-    + rf"(?P<numbers>{_LIST_DIGITS}(?(plural){_LIST_MEMBER})(?:{_LIST_MEMBER})*)"
-)
+_LIST_NUMBER = re.compile(rf"\b(?i:list)[ \t]+(?P<numbers>{_LIST_DIGITS}(?:{_LIST_SEPARATOR}{_LIST_DIGITS})*)")
 # The columns an older row keeps its merge hash in, in the order they are read.
 HASH_COLUMNS = ("Merged", "On the Mac build")
 SCRATCH_NOT_REMOVED = "scratch not removed:"
@@ -625,7 +621,8 @@ class _ReadinessCommits:
 def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], Result],
           what: Callable[[Result], str], *, report_warning: Callable[[str], None] = _print_warning,
           publish: Callable[[Path, str], None] | None = None,
-          defer_commit: Callable[[Path, str, Result], None] | None = None, bind_items: bool = False) -> Result:
+          defer_commit: Callable[[Path, str, Result], None] | None = None,
+          item_lock_errors: list[str] | None = None) -> Result:
     """Change the list's lines under the lock, then write and commit them.
 
     A change that raises an error writes nothing. The lock is the list's directory.
@@ -635,7 +632,12 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with _list_lock(path):
-        with _image_reference_lock(), record_store.list_destination_lock() if bind_items else nullcontext():
+        with _image_reference_lock(), ExitStack() as locks:
+            if item_lock_errors is not None:
+                try:
+                    _ = locks.enter_context(record_store.list_destination_lock())
+                except OSError as error:
+                    item_lock_errors.append(str(error))
             text = path.read_text(encoding="utf-8") if path.exists() else skeleton(path, production, day)
             lines = text.splitlines(keepends=True)
             result = write(lines)
@@ -1309,6 +1311,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                   for change, owner, producer in zip(changes, row_owners, row_producers)]
     unregistered: set[str] = set()
     pending_rows: list[str] = []
+    item_lock_errors: list[str] = []
+    item_errors: dict[str, str] = {}
 
     def write(lines: list[str]) -> list[str]:
         if request_id:
@@ -1374,6 +1378,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             for offset, (index, line) in enumerate(zip(selected, rows)):
                 cells = dict(zip(columns, _cells(line)))
                 row = {column: _plain(value) for column, value in cells.items()}
+                if item_lock_errors:
+                    item_errors[row["#"]] = item_lock_errors[0]
+                    continue
                 change = changes[index]
                 sha = change.checkpoint if isinstance(change, PublicationChange) else merged
                 item = items[index]
@@ -1381,10 +1388,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                                       ensure_ascii=False).encode()
                 token = f"{request_id} " if request_id else ""
                 source = ITEM_PUBLICATION_SOURCE + token + hashlib.sha256(identity).hexdigest()
-                choice = links.choose(path, row, (repo,), explicit=list_item, commit=sha, publication=source,
-                                      request_id=request_id)
-                cells[ITEM] = links.save(path, row, choice, production=production, source=source,
-                                        move_reservation=bool(request_id))
+                try:
+                    choice = links.choose(path, row, (repo,), explicit=list_item, commit=sha, publication=source,
+                                          request_id=request_id)
+                    cells[ITEM] = links.save(path, row, choice, production=production, source=source,
+                                            move_reservation=bool(request_id))
+                except (OSError, ValueError) as error:
+                    item_errors[row["#"]] = str(error)
+                    continue
                 rows[offset] = _row(path, columns, cells)
         _insert(lines, end, rows)
         pending_rows.extend(rows)
@@ -1411,13 +1422,17 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
 
     try:
         rows = _edit(path, production, day, write, what, publish=publish,
-                     defer_commit=readiness.add if readiness is not None else None, bind_items=bind_items)
+                     defer_commit=readiness.add if readiness is not None else None,
+                     item_lock_errors=item_lock_errors if bind_items else None)
     except OSError as error:
         if request_id:
             raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {request_id}.") from error
         raise
     for name in sorted(unregistered):
         print(f"change review: no staff row for unit {name}; Producer stays empty")
+    for row, error in item_errors.items():
+        detail = " ".join(error.split())
+        _print_warning(f"change review: {_owner(path)}/{row}: Item stays empty. {detail}")
     return rows
 
 
@@ -2154,7 +2169,7 @@ class ChangeItemLink(NamedTuple):
 class _ListItemsAPI(Protocol):
     def change_item_links(self) -> dict[str, ChangeItemLink]: ...
 
-    def add_change_item(self, title: str, *, owner: staff.StaffId | None, review_key: str, source: str) -> str: ...
+    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
 
     def link_change_item(self, keeper: staff.StaffId, identity: str, key: str, *, source: str,
                          move_reservation: bool = False) -> object: ...
@@ -2188,7 +2203,7 @@ class _ChangeItems:
         return links
 
     def include_joined_links(self, snapshots: Mapping[Path, ReviewListSnapshot]) -> None:
-        """Verify current and retired keys against join records and backups."""
+        """Find current links and check join records for reused keys."""
         for folder in sorted({path.parent for path in snapshots}):
             live = {path: snapshots[path].text if path in snapshots else read(path)
                     for path in sorted(folder.glob(f"{PREFIX}*.md"))}
@@ -2196,26 +2211,28 @@ class _ChangeItems:
             owners = {_owner(path) for path in live}
             matches: dict[tuple[str, str], list[str]] = {}
             recorded: dict[str, set[str]] = {}
-            current: dict[str, dict[str, str]] = {}
+            current: dict[str, str] = {}
             for path, contents in live.items():
                 owner = _owner(path)
                 rows = {row["#"]: row for row in _changes(contents)}
                 for row in rows.values():
                     key = f"{owner}/{row['#']}"
-                    current[key] = row
+                    current[key] = row["Change"]
                     if signature := _row_signature(row):
                         matches.setdefault(signature, []).append(key)
                 for old_key, number in _joined_row_history(contents.splitlines()):
-                    if number in rows and old_key.partition("/")[0] not in owners:
+                    if number in rows:
                         recorded.setdefault(old_key, set()).add(f"{owner}/{number}")
             recovered: set[str] = set()
+            reused: set[str] = set()
             for old_key, destinations in recorded.items():
-                if len(destinations) == 1 and (linked := self.links.get(old_key)):
+                if old_key in current and any(current[key] != current[old_key] for key in destinations):
+                    reused.add(old_key)
+                if old_key.partition("/")[0] not in owners and len(destinations) == 1 and (linked := self.links.get(old_key)):
                     destination, = destinations
                     if destination not in self.links:
                         self.verified_links.setdefault(destination, set()).update(linked)
                         recovered.add(destination)
-            archived_current: dict[str, list[dict[str, str]]] = {}
             visited: set[str] = set()
             prefixes = {key.partition("/")[0] for key in self.links}
             for backup in sorted(folder.glob("*.md.backup-*"), reverse=True):
@@ -2226,8 +2243,8 @@ class _ChangeItems:
                 if owner in owners:
                     for row in rows:
                         key = f"{owner}/{row['#']}"
-                        if key in current and key in self.links:
-                            archived_current.setdefault(key, []).append(row)
+                        if key in current and current[key] != row["Change"]:
+                            reused.add(key)
                     continue
                 visited.add(owner)
                 archived = [(_row_signature(row), row["#"]) for row in rows]
@@ -2240,11 +2257,8 @@ class _ChangeItems:
                             and destinations[0] not in self.links and destinations[0] not in recovered
                             and (linked := self.links.get(old_key))):
                         self.verified_links.setdefault(destinations[0], set()).update(linked)
-            for key, archived_rows in archived_current.items():
-                if all(_same_review_row(current[key], archived) for archived in archived_rows):
-                    self.verified_links[key] = {identity for identity in self.links[key]
-                                                if all(archived.get(ITEM, identity) in ("", identity)
-                                                       for archived in archived_rows)}
+            for key in (current.keys() & self.links.keys()) - reused:
+                self.verified_links[key] = set(self.links[key])
 
     def _publication_item(self, key: str, explicit: str, source: str, request_id: str) -> str:
         pending: dict[str, set[str]] = {}
@@ -2315,7 +2329,7 @@ class _ChangeItems:
         return self.messages[key]
 
     def save(self, path: Path, row: dict[str, str], choice: _ItemChoice, *,
-             production: Path | None = None, source: str = "change review", move_reservation: bool = False) -> str:
+             production: Path, source: str, move_reservation: bool) -> str:
         key = f"{_owner(path)}/{row['#']}"
         api = _list_items_api()
         if choice.identity:
@@ -2329,7 +2343,7 @@ class _ChangeItems:
         elif isinstance(routed, change_routing.ShowrunnerOwnChange) and isinstance(routed.showrunner_id, str):
             owner = routed.showrunner_id
         else:
-            owner = unit_lookup.doc_owner(production, self.record).id if production is not None else None
+            owner = unit_lookup.doc_owner(production, self.record).id
         return api.add_change_item(_change_item_title(row), owner=owner, review_key=key, source=source)
 
 
@@ -2362,13 +2376,6 @@ def _row_signature(row: dict[str, str]) -> tuple[str, str] | None:
     return (row.get("Change", ""), commit) if commit else None
 
 
-def _same_review_row(row: dict[str, str], other: dict[str, str]) -> bool:
-    if row["Change"] != other["Change"]:
-        return False
-    image = row.get(IMAGE, "")
-    return bool(image and image == other.get(IMAGE)) or not set(_row_commits(row)).isdisjoint(_row_commits(other))
-
-
 def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
                        record: staff.StaffSnapshot) -> tuple[Path, ...]:
     """Find the checkouts named by the review lists and their productions."""
@@ -2396,36 +2403,21 @@ def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
     return tuple(repositories)
 
 
-def backfill_items(paths: Sequence[Path], repo: Path, *, apply: bool = False) -> list[str]:
-    """Plan the links and save them only when apply is set."""
+def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
+    """Report proposed List links."""
     record = staff.snapshot()
     links = _ChangeItems(record)
     report: list[str] = []
-    with ExitStack() as locks:
-        if apply:
-            for path in sorted({path.parent.resolve(): path for path in paths}.values()):
-                _ = locks.enter_context(_list_lock(path))
-            _ = locks.enter_context(record_store.list_destination_lock())
-        snapshots = {path: review_snapshot(path) for path in paths}
-        repos = _item_repositories(repo, snapshots, record)
-        links.include_joined_links(snapshots)
-        for path, snapshot in snapshots.items():
-            lines = snapshot.text.splitlines(keepends=True)
-            for section, rows in ((SECTION, snapshot.pending), (REVIEWED, snapshot.reviewed)):
-                values: dict[str, str] = {}
-                for row in rows:
-                    choice = links.choose(path, row, repos)
-                    title = _change_item_title(row)
-                    verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
-                    target = (f"{choice.identity} ({choice.source})" if choice.identity
-                              else f"new item: {title}")
-                    report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
-                    if apply:
-                        values[row["#"]] = links.save(path, row, choice)
-                if values:
-                    _ = _fill_column(path, lines, section, ITEM, values)
-            if apply and (after := "".join(lines)) != snapshot.text:
-                write_text_atomic(path, after)
+    snapshots = {path: review_snapshot(path) for path in paths}
+    repos = _item_repositories(repo, snapshots, record)
+    links.include_joined_links(snapshots)
+    for path, snapshot in snapshots.items():
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            choice = links.choose(path, row, repos)
+            title = _change_item_title(row)
+            verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
+            target = f"{choice.identity} ({choice.source})" if choice.identity else f"new item: {title}"
+            report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
     return report
 
 
@@ -3687,7 +3679,6 @@ class CommandLine(argparse.Namespace):
     from_name: str = ""
     to_name: str = ""
     dry_run: bool = False
-    apply: bool = False
 
 
 def _list(options: CommandLine) -> Path:
@@ -3982,7 +3973,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "list-path": ("production",),
     "showrunner": ("production",),
     "backfill-production": ("list", "write"),
-    "backfill-items": ("list", "repo", "dry_run", "apply"),
+    "backfill-items": ("list", "repo", "dry_run"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
@@ -3991,7 +3982,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name == "hold" else False if name in {"write", "dry_run", "apply"} else ""
+        default = "." if name == "repo" else None if name == "hold" else False if name in {"write", "dry_run"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -4107,7 +4098,7 @@ def _run(options: CommandLine) -> int:
                     print(f"  {row}: untraced, {why}")
         case "backfill-items":
             paths = [Path(options.list).expanduser()] if options.list else sorted(lists_directory().glob(f"{PREFIX}*.md"))
-            for line in backfill_items(paths, Path(options.repo).expanduser().resolve(), apply=options.apply):
+            for line in backfill_items(paths, Path(options.repo).expanduser().resolve()):
                 print(line)
         case "list-ready" | "live":
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
@@ -4143,9 +4134,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--request-id", default="")
     _ = parser.add_argument("--from", dest="from_name", default="")
     _ = parser.add_argument("--to", dest="to_name", default="")
-    mode = parser.add_mutually_exclusive_group()
-    _ = mode.add_argument("--dry-run", action="store_true")
-    _ = mode.add_argument("--apply", action="store_true")
+    _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--hold", action="append")
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))

@@ -39,9 +39,8 @@ When a join moves a change row, it updates all review links and report evidence 
 A join stops if it would give two reports the same evidence key.
 The add request ID follows the row through a join.
 The List refuses to unlink the primary item from its change review row.
-The backfill preserves the state and unread flag of an existing List item.
+The backfill reports proposed item links without writing files.
 A change verdict never changes a List item's state.
-The backfill creates missing items in the default New state.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** in the List details.
 

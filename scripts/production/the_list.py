@@ -3063,13 +3063,12 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
     return item
 
 
-def add_change_item(title: str, *, owner: staff.StaffId | None, review_key: str, source: str) -> str:
+def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str:
     """Create the item and its change review link in one List write."""
-    assigned_owner = owner if owner is not None else UnassignedOwner.NOT_RECORDED
-    route = report_route(staff.StaffId(assigned_owner), staff.authority_snapshot())
+    route = report_route(owner, staff.authority_snapshot())
     store = _store(route.keeper)
     with _list_allocation(store):
-        item = _new_item(store.next_number(), title, assigned_owner, route.keeper, source,
+        item = _new_item(store.next_number(), title, owner, route.keeper, source,
                          {"producer": route.producer, "unit": route.unit}, reviews=(review_key,))
         _require_active_producers((item.producer,), staff.authority_snapshot())
         store.reserve_number(item.number)
