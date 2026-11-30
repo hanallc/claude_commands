@@ -516,6 +516,9 @@ An absolute repository path does not supply a project name.
 Matching and history retain the original step name.
 The queue omits a live unowned scope when its run has no reservation and keeps no memory.
 A run with a memory hold shows through that hold.
+One run has one row. When a run's current step runs on another machine, the view leaves out the run's natedev scope row, and only the row on that machine shows.
+A live run that is really between steps and has no memory hold or step row shows as its own row, with its owner and the detail "between steps".
+The "unowned processes" group holds only processes with no live run.
 The services block and the block for processes from ended builds remain visible.
 The memory page keeps this memory in Other.
 `memory_admit.py` owns the readers, pure admission rules, projection, and finalizer.
