@@ -854,6 +854,29 @@ class CopyGuardTests(unittest.TestCase):
                     + 'make = unrelated\n'
                     + 'make(repo, "clone", "a", "b")\n')
 
+    def test_scan_runs_only_functions_that_reach_a_runner_and_keeps_their_enclosing_functions(self) -> None:
+        program = """import subprocess
+
+def outer():
+    argv = ["git", "clone", "a", "b"]
+    def middle():
+        def inner():
+            subprocess.run(argv)
+        return inner
+    return middle
+
+def unrelated():
+    return len("git clone a b")
+"""
+        tree = ast.parse(program)
+        functions = copy_guard._runner_functions(tree)  # pyright: ignore[reportPrivateUsage]
+        assert functions is not None
+        self.assertEqual(sorted(function.name for function in functions), ["inner", "middle", "outer"])
+        findings = copy_guard.PythonPolicy(self.root / "maker.py").scan(tree)
+        self.assertEqual([(finding.line, finding.operation) for finding in findings], [(7, "git clone")])
+        imported = ast.parse("from scripts.copies.copies import git as fetch\ndef unrelated():\n    return 1\n")
+        self.assertIsNone(copy_guard._runner_functions(imported))  # pyright: ignore[reportPrivateUsage]
+
     def test_scan_resolves_global_binding_after_later_module_import(self) -> None:
         program = '''def make():
     global run

@@ -1047,6 +1047,58 @@ class DeferredFunction:
     executions: list[FunctionExecution] = field(default_factory=list)
 
 
+# Verified public signature: copies.git(repo, *arguments) forwards ["git", "-C", str(repo), *arguments].
+STANDARD_GIT = GitForwarder(("repo",), "arguments", cast(ast.List,
+    ast.parse('["git", "-C", str(repo), *arguments]', mode="eval").body))
+FunctionDefinition = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _runner_functions(tree: ast.Module) -> frozenset[FunctionDefinition] | None:
+    """Name the functions whose execution can find an operation; None means every function can.
+
+    A finding needs a call named as a runner, copytree or a git helper. A function also counts when it
+    names a counted function, since its execution passes its bindings to that function. An import from
+    the copies module can bind its git function to any name, so then every function counts.
+    """
+    definitions: list[FunctionDefinition] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                       else [node.module or "", *(f"{node.module}.{alias.name}" if node.module else alias.name
+                                                  for alias in node.names)])
+            if any(module == name or module.startswith(name + ".") or name.startswith(module + ".")
+                   for module in modules for name in GIT_MODULES):
+                return None
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            definitions.append(node)
+    triggers = RUNNERS | {"copytree", "git"} | {definition.name for definition in definitions
+                                                 if _git_forwarder(definition) is not None}
+    called: dict[FunctionDefinition, set[str]] = {}
+    named: dict[FunctionDefinition, set[str]] = {}
+    for definition in definitions:
+        calls: set[str] = set()
+        names: set[str] = set()
+        for node in ast.walk(definition):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not definition:
+                names.add(node.name)
+            if isinstance(node, ast.Call):
+                calls.add(node.func.id if isinstance(node.func, ast.Name)
+                          else node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        called[definition] = calls
+        named[definition] = names
+    found = {definition for definition in definitions if called[definition] & triggers}
+    while True:
+        found_names = {definition.name for definition in found}
+        more = {definition for definition in definitions if definition not in found and named[definition] & found_names}
+        if not more:
+            return frozenset(found)
+        found |= more
+
+
 class PythonPolicy:
     def __init__(self, path: Path, *, static: bool = True, inspection: CopyInspection | None = None) -> None:
         self.static: bool = static
@@ -1063,10 +1115,10 @@ class PythonPolicy:
         # A definition is read again for each branch and execution; its scope facts do not change.
         self.forwarders: dict[ast.FunctionDef | ast.AsyncFunctionDef, GitForwarder | None] = {}
         self.function_names: dict[ast.FunctionDef | ast.AsyncFunctionDef, tuple[tuple[str, ...], set[str]]] = {}
-        # Verified public signature: copies.git(repo, *arguments) forwards
-        # ["git", "-C", str(repo), *arguments]. Local definitions override it.
-        self.standard_git: GitForwarder = GitForwarder(("repo",), "arguments", cast(ast.List,
-            ast.parse('["git", "-C", str(repo), *arguments]', mode="eval").body))
+        # Local definitions override the standard git signature.
+        self.standard_git: GitForwarder = STANDARD_GIT
+        # Functions that cannot find an operation are not run unless an inspection records each call.
+        self.runner_functions: frozenset[FunctionDefinition] | None = None
 
     def call(self, node: ast.Call, bindings: dict[str, PythonValue], helpers: dict[str, GitForwarder]) -> PolicyOutcome:
         name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
@@ -1114,7 +1166,7 @@ class PythonPolicy:
     def expression(self, node: ast.AST, bindings: dict[str, PythonValue], helpers: dict[str, GitForwarder]) -> None:
         if isinstance(node, ast.Call):
             for value in _possibilities(_python_value(node.func, bindings)):
-                if isinstance(value, FunctionBinding):
+                if isinstance(value, FunctionBinding) and self.can_find(value.function):
                     self.enqueue(value.function, self.execution(value.function))
             outcome = self.call(node, bindings, helpers)
             if self.inspection is not None:
@@ -1133,6 +1185,10 @@ class PythonPolicy:
                 break
         return FunctionExecution(tuple(scopes))
 
+    def can_find(self, pending: DeferredFunction) -> bool:
+        return (self.inspection is not None or self.runner_functions is None
+                or pending.definition in self.runner_functions)
+
     def enqueue(self, pending: DeferredFunction, execution: FunctionExecution) -> None:
         if execution not in pending.executions:
             pending.executions.append(execution)
@@ -1146,7 +1202,8 @@ class PythonPolicy:
         self.scope_functions = []
         self.statements(statements, bindings, helpers)
         for pending in self.scope_functions:
-            self.final_executions.append((pending, self.execution(pending)))
+            if self.can_find(pending):
+                self.final_executions.append((pending, self.execution(pending)))
         self.scopes = enclosing_scopes
         self.scope_functions = enclosing_functions
 
@@ -1261,6 +1318,7 @@ class PythonPolicy:
     def scan(self, tree: ast.Module) -> list[TreeCreation]:
         self.module_bindings = {}
         self.module_helpers = {"git": self.standard_git}
+        self.runner_functions = _runner_functions(tree)
         self.scopes = ()
         self.body(tree.body, tree, self.module_bindings, self.module_helpers)
         # Calls copy snapshots without argument values or callee assignments.
