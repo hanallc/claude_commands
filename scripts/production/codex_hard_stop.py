@@ -42,6 +42,7 @@ class WorkerCleanupTarget(TypedDict):
     session: str
     run: str
     open_pass: NotRequired[str]
+    pass_unreadable: NotRequired[str]
     killed: NotRequired[Literal[True]]
     director: NotRequired[str]
     worker_name: NotRequired[str]
@@ -54,18 +55,11 @@ class ProcessStopFailure:
 
 
 @dataclass(frozen=True)
-class ProcessSignal:
-    lifetime: ProcessLifetime
-    sent_at: float
-
-
-@dataclass(frozen=True)
 class HardStopReport:
     killed: tuple[int, ...]
     failures: tuple[ProcessStopFailure, ...]
     awaiting_exit: tuple[ProcessLifetime, ...] = ()
     unverified: tuple[ProcessStopFailure, ...] = ()
-    signals: tuple[ProcessSignal, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,10 +104,12 @@ class AccountProcess:
     arguments: tuple[str, ...]
 
     def runs_codex(self) -> bool:
-        name = Path(self.executable).name
-        return name in {"codex", "codex-real"} or (
-            name in {"node", "nodejs"} and len(self.arguments) > 1
-            and is_codex_process((name, self.arguments[1])))
+        return _runs_codex(Path(self.executable).name, self.arguments)
+
+
+def _runs_codex(name: str, arguments: tuple[str, ...]) -> bool:
+    return name in {"codex", "codex-real"} or (
+        name in {"node", "nodejs"} and len(arguments) > 1 and is_codex_process((name, arguments[1])))
 
 @dataclass(frozen=True)
 class CodexTreeProcess:
@@ -192,7 +188,11 @@ def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligib
 
 def _process_uses_home(root: Path, process: AccountProcess, home: AccountDirectory) -> bool:
     pid = process.lifetime.pid
-    entry = root / str(pid)
+    return (_read_process_home(root / str(pid)) == home
+            and process_start.proc_table_start(pid, root) == process_start.Started(process.lifetime.start))
+
+
+def _read_process_home(entry: Path) -> AccountDirectory | ProcessNotEligible:
     environment = (entry / "environ").read_bytes().split(b"\0")
     homes = tuple(value.removeprefix(b"CODEX_HOME=") for value in environment if value.startswith(b"CODEX_HOME="))
     if len(homes) > 1:
@@ -204,10 +204,30 @@ def _process_uses_home(root: Path, process: AccountProcess, home: AccountDirecto
     else:
         defaults = tuple(value.removeprefix(b"HOME=") for value in environment if value.startswith(b"HOME="))
         if len(defaults) != 1 or not os.path.isabs(defaults[0]):
-            return False
+            return ProcessNotEligible.NO_LIVE_MATCH
         directory = os.path.join(defaults[0], b".codex")
-    return (_process_home(entry / "root", directory) == home
-            and process_start.proc_table_start(pid, root) == process_start.Started(process.lifetime.start))
+    return _process_home(entry / "root", directory)
+
+
+def _unverified_for_account(entry: Path, account: AccountDirectory) -> bool:
+    """Check whether an unreadable process is relevant to the account scan."""
+    try:
+        owned = entry.stat().st_uid == os.getuid()
+    except OSError:
+        return False
+    if not owned:
+        return False
+    try:
+        return _read_process_home(entry) == account
+    except OSError:
+        try:
+            name = Path(os.readlink(entry / "exe").removesuffix(" (deleted)")).name
+            arguments = (tuple(os.fsdecode(part) for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
+                         if name in {"node", "nodejs"} else ())
+            return _runs_codex(name, arguments)
+        except OSError:
+            pass
+        return False
 
 
 def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTreeProcess | ProcessNotEligible:
@@ -263,11 +283,9 @@ def _scan_account(account: AccountDirectory, root: Path) -> AccountProcessScan:
         try:
             if isinstance(process := _codex_tree_process(root, pid, account), CodexTreeProcess):
                 processes.append(process)
-        except FileNotFoundError as error:
-            if entry.is_dir():
-                unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
         except OSError as error:
-            unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
+            if _unverified_for_account(entry, account):
+                unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
     return AccountProcessScan(tuple(processes), tuple(unverified))
 
 
@@ -276,7 +294,7 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[Cod
                     after_signals: AccountCleanupStep | StopWithoutCleanup) -> HardStopReport:
     if processes and not isinstance(before_signal, StopWithoutCleanup):
         before_signal(processes)
-    signals: list[ProcessSignal] = []
+    killed: list[int] = []
     failures: list[ProcessStopFailure] = []
     for process in processes:
         pid = process.member.lifetime.pid
@@ -285,10 +303,10 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[Cod
         except OSError as error:
             failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
-            signals.append(ProcessSignal(process.member.lifetime, time.time()))
-    if signals and not isinstance(after_signals, StopWithoutCleanup):
+            killed.append(pid)
+    if killed and not isinstance(after_signals, StopWithoutCleanup):
         after_signals(processes)
-    return HardStopReport(tuple(item.lifetime.pid for item in signals), tuple(failures), signals=tuple(signals))
+    return HardStopReport(tuple(killed), tuple(failures))
 
 
 def _account_directory(home: Path) -> AccountDirectory:
@@ -303,7 +321,7 @@ def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
     """Signal each account match in a snapshot of the process table."""
     scan = _scan_account(_account_directory(home), root)
     report = _signal_matches(scan.matches, lambda member: kill(member.member.lifetime), before_signal, after_signals)
-    return HardStopReport(report.killed, report.failures, unverified=scan.unverified, signals=report.signals)
+    return HardStopReport(report.killed, report.failures, unverified=scan.unverified)
 
 
 def _wait_for_exit(observer: select.poll, pending: dict[int, int], deadline: float) -> tuple[ProcessStopFailure, ...]:
@@ -387,4 +405,4 @@ def stop_live(home: Path, *,
 
     unconfirmed_pids = {failure.pid for failure in unconfirmed}
     awaiting = tuple(process for process in pending.values() if process.pid in unconfirmed_pids)
-    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified), report.signals)
+    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified))

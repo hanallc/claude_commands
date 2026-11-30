@@ -202,8 +202,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             (0, "off", 0, False, 1, 0, True, ""),
             (0, "off", 0, False, 1, 0, False, "leader exits on signal"),
             (0, "off", 0, False, 1, 0, False, "daemon exits on signal"),
-            (0, "off", 0, False, 1, 0, False, "pass starts after signal"),
-            (0, "off", 0, False, 1, 0, False, "pass starts before signal"),
+            (0, "off", 0, False, 1, 0, False, "pass ID changes after signal"),
             (0, "off", 0, False, 1, 0, False, "cleanup exit 1"),
             (0, "off", 0, False, 1, 0, False, "exhausted"),
             (0, "off", 0, False, 1, 0, False, "recovered"),
@@ -241,8 +240,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                     run=str(run), open_pass="active-pass", director=parent.id, worker_name=peer.name)
                 killed_peer = peer_target.copy()
                 killed_peer["killed"] = True
-                recovered_target = codex_hard_stop.WorkerCleanupTarget(worker=worker.id, session=worker.current_session,
-                    run=str(run), killed=True, director=parent.id, worker_name=worker.name)
+                unreadable_target = killed_target.copy()
+                del unreadable_target["open_pass"]
+                unreadable_target["pass_unreadable"] = "fixture cannot read the active pass"
                 transcript = account_home / "sessions" / f"{worker.current_session}.jsonl"
                 if cleanup_failed == "unreadable transcript":
                     transcript.unlink()
@@ -262,7 +262,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 scheduled: list[tuple[str, list[codex_hard_stop.WorkerCleanupTarget]]] = []
                 pane_queries: list[list[str]] = []
                 signalled: list[int] = []
-                pass_started = self.now.timestamp() - 86400
+                pass_id = "active-pass"
                 monotonic = 0.0
                 lock_path = worker_panes._worker_lock_path(worker.id)  # pyright: ignore[reportPrivateUsage]
                 if cleanup_failed == "unreadable lock":
@@ -307,22 +307,19 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 def active_dispatch(worker_id: staff.StaffId, _run: Path) -> (
                         progress_history.ActiveDispatch | progress_history.ActiveDispatchUnavailable | progress_history.NoActiveDispatch):
                     if minute == 0 and cleanup_failed != "unreadable lock":
-                        row = {worker.id: worker, peer.id: peer}[worker_id]
+                        row = staff.snapshot().by_id(worker_id)
+                        assert row is not None
                         self.assertIsInstance(worker_panes.check_worker_lock(row), worker_panes.Kept)
                     if cleanup_failed == "unreadable pass":
                         if minute == 0:
                             return progress_history.ActiveDispatchUnavailable("fixture cannot read the active pass")
                         return progress_history.NoActiveDispatch()
-                    return progress_history.ActiveDispatch("active-pass", ("fixture",))
-
-                def worker_pass(_row: staff.StaffRow, _run: Path, *, record: staff.StaffSnapshot) -> dict[str, object]:
-                    del record
-                    return {"instance_id": "active-pass", "started_at": pass_started}
+                    return progress_history.ActiveDispatch(pass_id, ("fixture",))
 
                 def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
                               after_signals: codex_hard_stop.AccountCleanupStep | codex_hard_stop.StopWithoutCleanup
                               ) -> codex_hard_stop.HardStopReport:
-                    nonlocal pass_started
+                    nonlocal pass_id
                     del after_signals
                     attempts.append(home)
                     attempt = len(attempts)
@@ -343,10 +340,18 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                     for request in requests:
                         assert "pending_owner" in request
                         self.assertEqual(request["home"], str(home))
-                        self.assertEqual(request["workers"], [])
                         self.assertEqual(request["awaiting_exit"], [request["pending_owner"]["leader"]])
                         if cleanup_failed in ("interrupted", "leader exits on signal"):
                             self.assertEqual(request["pending_owner"].get("session"), worker.current_session)
+                            self.assertEqual(request["workers"], [target])
+                        else:
+                            self.assertEqual(request["workers"], [])
+                            captured, = [item for item in request["pending_owner"].get("candidates", [])
+                                         if item["worker"] == worker.id]
+                            self.assertEqual(captured.get("director"), parent.id)
+                            self.assertEqual(captured["session"], worker.current_session)
+                            if cleanup_failed != "unreadable pass":
+                                self.assertEqual(captured.get("open_pass"), "active-pass")
                     if cleanup_failed == "interrupted":
                         shutil.rmtree(proc / str(process.pid))
                         raise KeyboardInterrupt
@@ -355,27 +360,21 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                             codex_hard_stop.ProcessStopFailure(process.pid, "fixture could not signal process"),))
 
                     signalled[:] = [item.pid for item in selected]
-                    sent_at = time.time()
-                    if cleanup_failed == "pass starts before signal":
-                        pass_started = sent_at
-                        sent_at += 1
-                    elif cleanup_failed == "pass starts after signal":
-                        pass_started = sent_at + 1
-                    signals = tuple(codex_hard_stop.ProcessSignal(item, sent_at) for item in selected)
+                    if cleanup_failed == "pass ID changes after signal":
+                        pass_id = "replacement-pass"
                     if leader_disappears:
                         shutil.rmtree(proc / str(process.pid))
                     if cleanup_failed == "peer signal refused":
                         signalled.remove(peer_process.pid)
                         return codex_hard_stop.HardStopReport(tuple(signalled), (
-                            codex_hard_stop.ProcessStopFailure(peer_process.pid, "fixture could not signal peer"),),
-                            signals=signals[:1])
+                            codex_hard_stop.ProcessStopFailure(peer_process.pid, "fixture could not signal peer"),))
                     if lookup_times_out or cleanup_failed == "peer still live":
-                        return codex_hard_stop.HardStopReport(tuple(signalled), (), selected, signals=signals)
+                        return codex_hard_stop.HardStopReport(tuple(signalled), (), selected)
                     if exit_delayed:
                         return codex_hard_stop.HardStopReport((process.pid,), (
                             codex_hard_stop.ProcessStopFailure(process.pid, "exit not confirmed after SIGKILL"),
-                        ), (process,), signals=signals)
-                    return codex_hard_stop.HardStopReport(tuple(signalled), (), signals=signals)
+                        ), (process,))
+                    return codex_hard_stop.HardStopReport(tuple(signalled), ())
 
                 def launch_cleanup(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                     if scope in arguments:
@@ -386,7 +385,6 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
                       mock.patch.object(herdr, "native_process", side_effect=native_process),
                       mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
-                      mock.patch.object(worker_panes, "worker_pass", side_effect=worker_pass),
                       mock.patch.object(quota_alert, "_write_state", side_effect=interrupt_after_recording_kills),
                       mock.patch.object(self.broadcasts, "record_command", side_effect=launch_cleanup) as launched):
                     for minute in ((0, 2, 4) if cleanup_failed else (0, 2)):
@@ -403,18 +401,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                             _ = self.alert(self.now + timedelta(minutes=minute), left=remaining, spare_left=spare)
                         with quota_alert.state_file() as state:
                             records = state.get("weekly_zero_stop_cleanups", {})
-                            if minute == 0 and cleanup_failed in ("unreadable pass", "unreadable transcript", "unreadable lock"):
+                            if minute == 0 and cleanup_failed == "unreadable pass":
                                 request, = records.values()
-                                assert "unresolved" in request
-                                self.assertEqual(request["unresolved"]["session"], worker.current_session)
-                                self.assertEqual(request["unresolved"]["worker"], worker.id)
-                                if cleanup_failed == "unreadable pass":
-                                    self.assertEqual(request["workers"], [])
-                                    self.assertEqual(request["unresolved"]["reason"], "fixture cannot read the active pass")
-                                else:
-                                    self.assertEqual(request["workers"], [target])
-                                if cleanup_failed == "unreadable lock":
-                                    self.assertIn("cannot open the worker lock", request["unresolved"]["reason"])
+                                self.assertEqual(request["workers"], [unreadable_target])
                             if timeout_pane:
                                 self.assertEqual(pane_queries, [["pane", "process-info", "--pane", "fixture"]])
                             if cleanup_failed == "daemon exits on signal":
@@ -433,7 +422,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                                     self.assertIsNone(item.get("completed"))
                             for _, token in self.broadcasts.account_cleanups:
                                 scheduled.append((token, records[token]["workers"]))
-                        failed = minute == 0 and cleanup_failed in ("recovered", "exhausted", "cleanup exit 1")
+                        failed = minute == 0 and cleanup_failed in (
+                            "recovered", "exhausted", "cleanup exit 1", "unreadable lock",
+                            "unreadable transcript", "unreadable pass")
                         self.broadcasts.finish_account_cleanups(1 if failed else 0)
                         if failed:
                             token, _ = scheduled[-1]
@@ -462,15 +453,15 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                                    if argument.startswith(f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}=")]
                 expected_attempts = {"": 2 * stops, "exhausted": 3, "recovered": 1, "another kill": 3,
                                      "leader exits on signal": 3, "cleanup exit 1": 3, "peer signal refused": 3,
-                                     "pass starts after signal": 3, "daemon exits on signal": 3,
-                                     "pass starts before signal": 3, "owner lookup recovers after credits return": 1,
+                                     "pass ID changes after signal": 3, "daemon exits on signal": 3,
+                                     "owner lookup recovers after credits return": 1,
                                      "busy worker": 3, "unreadable lock": 3, "interrupted": 3, "unreadable transcript": 3,
                                      "unreadable pass": 3, "owner lookup timeout": 3, "peer still live": 1}
                 expected_launches = {"": [2] * stops, "exhausted": [1, 2], "recovered": [1, 1],
-                                     "another kill": [1, 2], "busy worker": [1], "unreadable lock": [2], "interrupted": [2],
-                                     "unreadable transcript": [2], "unreadable pass": [2], "owner lookup timeout": [],
-                                     "pass starts after signal": [], "daemon exits on signal": [],
-                                     "pass starts before signal": [1], "owner lookup recovers after credits return": [1],
+                                     "another kill": [1, 2], "busy worker": [1], "unreadable lock": [1, 2], "interrupted": [2],
+                                     "unreadable transcript": [1, 2], "unreadable pass": [1, 2], "owner lookup timeout": [],
+                                     "pass ID changes after signal": [1], "daemon exits on signal": [],
+                                     "owner lookup recovers after credits return": [1],
                                      "leader exits on signal": [1], "cleanup exit 1": [1, 2], "peer signal refused": [1],
                                      "peer still live": [1, 1]}
                 self.assertEqual(attempts, [account_home] * expected_attempts[cleanup_failed])
@@ -481,16 +472,15 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 if cleanup_failed == "another kill":
                     self.assertEqual([workers for _, workers in scheduled], [[killed_target], [killed_target]])
                     self.assertNotEqual(scheduled[0][0], scheduled[1][0])
-                elif cleanup_failed in ("recovered", "exhausted", "cleanup exit 1"):
+                elif cleanup_failed in ("recovered", "exhausted", "cleanup exit 1", "unreadable lock", "unreadable transcript"):
                     self.assertEqual(scheduled[0], scheduled[1])
                 elif cleanup_failed == "peer still live":
                     self.assertEqual([workers for _, workers in scheduled], [[killed_target], [killed_peer]])
                 elif cleanup_failed == "unreadable pass":
-                    self.assertEqual([workers for _, workers in scheduled], [[recovered_target]])
+                    self.assertEqual([workers for _, workers in scheduled], [[unreadable_target], [unreadable_target]])
                 elif cleanup_failed == "interrupted":
                     self.assertEqual([workers for _, workers in scheduled], [[target]])
-                elif cleanup_failed and cleanup_failed not in ("owner lookup timeout", "pass starts after signal",
-                                                               "daemon exits on signal"):
+                elif cleanup_failed and cleanup_failed not in ("owner lookup timeout", "daemon exits on signal"):
                     self.assertEqual([workers for _, workers in scheduled], [[killed_target]])
                 if moves_started:
                     self.assertEqual(self.swap.call_args.kwargs["worker_moves"], "detach")

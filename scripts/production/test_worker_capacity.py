@@ -1,6 +1,7 @@
 """Tests for the Codex worker stop: which workers stop, what ends, and who gets a report."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from threading import Barrier, Event
@@ -20,7 +21,6 @@ from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.lib import atomic_file
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.message import review_hold
 from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker, worker_capacity
 from scripts.production import test_worker as worker_fixture
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
@@ -67,6 +67,7 @@ class WorkerCapacityTests(StaffTestCase):
         self.run_dir = self.root / "run"
         self.sent = []
         self.lock = object()
+        accepted_keys: set[str] = set()
 
         def record_send(session: str, sender: str, text: str, *options: str) -> str:
             del options
@@ -75,6 +76,10 @@ class WorkerCapacityTests(StaffTestCase):
 
         def record_account_send(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
             del options
+            key = argv[argv.index("--key") + 1]
+            if key in accepted_keys:
+                return subprocess.CompletedProcess(argv, 0, "SKIPPED: the earlier copy has durable acceptance\n", "")
+            accepted_keys.add(key)
             values = tuple(argv[argv.index(flag) + 1] for flag in ("--to", "--from", "--text"))
             self.sent.append((values[0], values[1], values[2]))
             return subprocess.CompletedProcess(argv, 0, "SENT: fixture delivered\n", "")
@@ -229,8 +234,11 @@ class WorkerCapacityTests(StaffTestCase):
         stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
         same_home = fixture_worker("same-home", self.parent.id, backend=staff.CodexBackend(home))
         recorded_pass = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
+        assert isinstance(self.parent.parent, staff.ReportsTo)
+        new_director = fixture_member("unit", name="new-director", parent=self.parent.parent.id)
         cases = ("none", "home", "pass", "unknown backend", "unrelated unknown pane", "unknown pane without launch",
-                 "owned pane unknown", "session", "restarted killed session")
+                 "owned pane unknown", "session", "restarted killed session", "director changed",
+                 "new pass in killed session", "unknown pane in another tab")
         for change in cases:
             with self.subTest(change=change):
                 self.first = [stopped, self.open_worker(other), self.open_worker(same_home), self.open_worker(self.claude)]
@@ -244,7 +252,7 @@ class WorkerCapacityTests(StaffTestCase):
                 self.active.return_value = recorded_pass
                 transcript = home / "sessions" / f"{self.codex.current_session}.jsonl"
                 selected: worker_panes.WorkerPane = stopped
-                inventory_case = change in ("unrelated unknown pane", "unknown pane without launch")
+                inventory_case = change in ("unrelated unknown pane", "unknown pane without launch", "unknown pane in another tab")
                 if inventory_case:
                     self.active.return_value = progress_history.NoActiveDispatch()
                     selected = worker_panes.ClosedWorker(self.codex)
@@ -256,7 +264,7 @@ class WorkerCapacityTests(StaffTestCase):
                     del args, kwargs
                     if change == "home":
                         fixture_session(self.codex.current_session, staff.CodexBackend(self.root / "new-home"))
-                    if change == "pass":
+                    if change in ("pass", "new pass in killed session"):
                         self.active.return_value = progress_history.ActiveDispatch("new-pass", ("fixture",))
                     if change in ("session", "restarted killed session"):
                         fixture_session(new_session, staff.CodexBackend(home))
@@ -265,8 +273,10 @@ class WorkerCapacityTests(StaffTestCase):
 
                 client = herdr.Herdr("fixture-session")
                 owner_pane: dict[str, object] = {"pane_id": "parent", "tab_id": "tab", "terminal_id": "parent-terminal"}
-                unknown_pane: dict[str, object] = {"pane_id": "unknown", "tab_id": "tab", "terminal_id": "another-terminal"}
-                scan = herdr.RowPaneScan({self.parent.id: [owner_pane]}, [herdr.UnknownPane("unknown", "tab", "unreadable")])
+                tab = "other-tab" if change == "unknown pane in another tab" else "tab"
+                unknown_pane: dict[str, object] = {"pane_id": "unknown", "tab_id": tab, "terminal_id": "another-terminal"}
+                scan = herdr.RowPaneScan({self.parent.id: [owner_pane]},
+                                         [herdr.UnknownPane("unknown", tab, "pane evidence is incomplete; absence is unproved")])
                 launch = {"unknown": {"staff_id": same_home.id}} if change == "unrelated unknown pane" else {}
                 selected_observation = mock.Mock(return_value=selected)
                 with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
@@ -281,16 +291,16 @@ class WorkerCapacityTests(StaffTestCase):
                       mock.patch.object(worker_panes, "worker_lock", side_effect=lock),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("cleanup cannot kill"))):
                     target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
-                                                                run=str(self.run_dir))
-                    if inventory_case or change == "restarted killed session":
+                        run=str(self.run_dir), director=self.parent.id, worker_name=self.codex.name)
+                    if inventory_case or change in ("restarted killed session", "new pass in killed session", "director changed"):
                         target["killed"] = True
-                        target["director"] = self.parent.id
-                        target["worker_name"] = self.codex.name
-                    else:
+                    if not inventory_case:
                         target["open_pass"] = recorded_pass.instance_id
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
                             home=str(home), workers=[target], awaiting_exit=[])}
+                    if change == "director changed":
+                        _ = staff.move(self.codex.id, staff.ReportsTo(new_director.id))
                     if change == "unknown backend":
                         transcript.unlink()
                         self.assertNotIn(self.codex.id, staff.local_snapshot().backends)
@@ -308,16 +318,21 @@ class WorkerCapacityTests(StaffTestCase):
                             self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
                         self.cancel.assert_not_called()
                         self.close.assert_not_called()
-                        self.assertIn("the worker's process is unknown", self.sent[0][2])
+                        self.assertIn("pane p1", self.sent[0][2])
+                        self.assertIn("the worker's process is unknown", self.sent[1][2])
                         self.sent.clear()
                         selected_observation.return_value = stopped
-                    if change == "unknown pane without launch":
+                    if inventory_case:
+                        self.assertEqual(worker_capacity.main(["stop"]), 1)
                         self.assertEqual(worker_capacity.main(["stop"]), 1)
                         with quota_alert.state_file() as state:
                             self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
                         self.cancel.assert_not_called()
                         self.close.assert_not_called()
-                        self.assertIn("absence is unproved", self.sent[0][2])
+                        self.assertEqual(len(self.sent), 2)
+                        self.assertEqual(self.sent[0][:2], (str(self.parent.id), worker_capacity.SENDER))
+                        self.assertIn("pane unknown", self.sent[0][2])
+                        self.assertIn("absence is unproved", self.sent[1][2])
                         continue
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                     with quota_alert.state_file() as state:
@@ -329,7 +344,7 @@ class WorkerCapacityTests(StaffTestCase):
                     self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
                     self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
                         HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
-                elif change in ("unrelated unknown pane", "restarted killed session"):
+                elif change in ("restarted killed session", "new pass in killed session", "director changed"):
                     self.cancel.assert_not_called()
                     self.close.assert_not_called()
                     self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER,
@@ -340,6 +355,8 @@ class WorkerCapacityTests(StaffTestCase):
                     self.assertEqual(self.sent, [])
                 if change in ("session", "restarted killed session"):
                     _ = staff.update_current_session(new_session, self.codex.current_session)
+                if change == "director changed":
+                    _ = staff.move(self.codex.id, staff.ReportsTo(self.parent.id))
 
     def test_a_stopped_codex_worker_leaves_the_restart_record_while_its_pane_stays(self) -> None:
         self.assertNotEqual(shutdown_record.record_path(), Path.home() / ".local/state/shutdown/restart.json")
@@ -452,10 +469,15 @@ class WorkerCapacityTests(StaffTestCase):
                         *([f"Detached run of implementer continues: {run}."] if held else []), line + "."])),
                     (FAULTS_TO, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
 
-    def test_a_report_that_is_not_delivered_fails_the_command(self) -> None:
+    def test_report_delivery_failure_does_not_keep_account_cleanup_open(self) -> None:
         opened = self.open_worker()
         closed = worker_panes.ClosedWorker(self.codex)
-        for check in ("no-worker mode", "account cleanup", "queued account report", "queued delivery receipt"):
+        for check, responses in (
+            ("no-worker mode", ()),
+            ("failed", ((3, "FAILED: no such session"), (0, "SENT: delivered"))),
+            ("sent", ((0, "SENT: delivered"),)),
+            ("queued", ((1, "QUEUED: durable acceptance. recipient offline"),)),
+        ):
             with self.subTest(check=check):
                 if check == "no-worker mode":
                     with mock.patch.object(broadcast, "send", return_value="no such session"):
@@ -464,62 +486,48 @@ class WorkerCapacityTests(StaffTestCase):
                 self.cancel.reset_mock()
                 home = self.root / "codex"
                 token = "cleanup-" + check
+                digest = hashlib.sha256(token.encode()).hexdigest()
                 self.active.return_value = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
                 target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
-                                                            run=str(self.run_dir), open_pass="stopped-pass")
-                queued = check != "account cleanup"
-                responses = ((1, "QUEUED: durable acceptance. recipient offline"),
-                             (0, "SKIPPED: the earlier copy has durable acceptance"),
-                             (0, "SKIPPED: the earlier copy has durable acceptance")) if queued else (
-                                 (3, "FAILED: no such session"), (0, "SENT: delivered"))
-                pending_responses = iter(responses)
-                receipt_responses = iter(((5, "PENDING: no confirmed delivery receipt"),
-                                          (0, "SKIPPED: the earlier copy has confirmed delivery"))
-                                         if check == "queued delivery receipt" else
-                                         ((5, "PENDING: no confirmed delivery receipt"),))
+                    run=str(self.run_dir), open_pass="stopped-pass", director=self.parent.id, worker_name=self.codex.name)
+                pending = iter(responses)
 
                 def send_command(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-                    code, output = next(receipt_responses if argv[2] == "once-receipt" else pending_responses)
+                    code, output = next(pending)
                     return subprocess.CompletedProcess(argv, code, output, "")
 
-                message_state = self.root / "message"
+                def start_report(_what: str, script: str, arguments: Callable[[], list[str]],
+                                 **_options: object) -> bool:
+                    self.assertEqual(script, "production/worker_capacity.py")
+                    self.assertEqual(arguments(), ["retry-report", digest])
+                    self.assertEqual(worker_capacity.main(arguments()), 0)
+                    return True
+
                 with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
                                                   codex_hard_stop.CLEANUP_REQUEST_ENV: token}),
                       mock.patch.object(quota_alert, "STATE", self.root / "quota.json"),
                       mock.patch.object(worker_capacity, "_observe_account_worker", return_value=closed) as observed,
-                      mock.patch.object(review_hold, "message_state_directory", return_value=message_state),
                       mock.patch.object(worker_capacity, "run_message_command", side_effect=send_command) as send):
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
                             home=str(home), workers=[target], awaiting_exit=[])}
-                    self.assertEqual(worker_capacity.main(["stop"]), 1)
+                    self.assertEqual(worker_capacity.main(["stop"]), 0)
                     with quota_alert.state_file() as state:
-                        self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
-                    self.active.return_value = progress_history.NoActiveDispatch()
-                    if queued:
-                        self.assertEqual(worker_capacity.main(["stop"]), 1)
-                        with quota_alert.state_file() as state:
-                            self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
-                        if check == "queued account report":
-                            argv = cast(list[str], send.call_args_list[0].args[0])
-                            message_state.mkdir()
-                            _ = (message_state / "log.jsonl").write_text(json.dumps({"key": argv[argv.index("--key") + 1],
-                                "from": worker_capacity.SENDER, "outcome": "sent"}) + "\n")
-                    self.assertEqual(worker_capacity.main(["stop"]), 0)
-                    self.assertEqual(worker_capacity.main(["stop"]), 0)
-                    sends = [call for call in send.call_args_list if call.args[0][2] == "--to"]
-                    receipts = [call.args[0][2:] for call in send.call_args_list if call.args[0][2] == "once-receipt"]
-                    argv = cast(list[str], sends[-1].args[0])
+                        requests = state.get("weekly_zero_stop_cleanups", {})
+                        self.assertTrue(requests[token].get("completed"))
+                        del requests[token]
+                    with mock.patch.object(quota_alert, "_start_detached", side_effect=start_report) as start:
+                        quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
+                        quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(start.call_count, int(check == "failed"))
+                    argv = cast(list[str], send.call_args.args[0])
                     self.assertEqual(argv[argv.index("--to") + 1], str(self.parent.id))
                     self.assertEqual(argv[argv.index("--from") + 1], worker_capacity.SENDER)
                     self.assertEqual(argv[argv.index("--text") + 1], "\n".join([
                         HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))
-                    self.assertEqual(sends, [send.call_args_list[0]] * len(responses))
-                    receipt = ["once-receipt", argv[argv.index("--key") + 1], "--delivered"]
-                    expected_receipts = 2 if check == "queued delivery receipt" else int(queued)
-                    self.assertEqual(receipts, [receipt] * expected_receipts)
+                    self.assertEqual(send.call_args_list, [send.call_args_list[0]] * len(responses))
                     self.assertIn("--once-per-key", argv)
-                    self.assertEqual(observed.call_count, 1)
+                    observed.assert_called_once()
                     self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
 
     def test_main_accepts_only_stop(self) -> None:

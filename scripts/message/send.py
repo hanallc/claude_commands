@@ -472,7 +472,6 @@ class KeyState(TypedDict):
     once_confirmed: NotRequired[bool]
     once_accepted: NotRequired[bool]
     once_remote: NotRequired[OnceRemoteDestination]
-    once_delivery_peer: NotRequired[OnceRemoteDestination]
     once_delivery_interrupted: NotRequired[bool]
 
 
@@ -1772,17 +1771,16 @@ def delivery_turn(message: Message, *, once: bool = False, codex_pane: bool = Fa
 
 
 ONCE_ACCEPTED = "the earlier copy has durable acceptance"
-ONCE_CONFIRMED = "the earlier copy has confirmed delivery"
 DURABLE_ACCEPTANCE = "durable acceptance. "
 BEFORE_ACCEPTANCE = "delivery did not start. "
 ONCE_REMOTE_UNCONFIRMED = "the earlier remote delivery is unconfirmed"
 
 
 def is_once_accepted_skip(detail: str) -> bool:
-    return detail in (ONCE_ACCEPTED, ONCE_CONFIRMED)
+    return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
 
 
-def record_once_locked(keys: Iterable[str], *, delivered: bool = False) -> None:
+def record_once_locked(keys: Iterable[str]) -> None:
     keys = tuple(keys)
     if not keys:
         return
@@ -1793,12 +1791,7 @@ def record_once_locked(keys: Iterable[str], *, delivered: bool = False) -> None:
         if not state.get("once_accepted"):
             state["once_accepted"] = True
             changed = True
-        if delivered and not state.get("once_confirmed"):
-            state["once_confirmed"] = True
-            changed = True
         if "once_remote" in state:
-            if not delivered:
-                state["once_delivery_peer"] = state["once_remote"]
             del state["once_remote"]
             changed = True
         if "once_delivery_interrupted" in state:
@@ -1808,9 +1801,9 @@ def record_once_locked(keys: Iterable[str], *, delivered: bool = False) -> None:
         write_key_states(states)
 
 
-def record_once(key: str, *, delivered: bool = False) -> None:
+def record_once(key: str) -> None:
     with locked():
-        record_once_locked((key,), delivered=delivered)
+        record_once_locked((key,))
 
 
 def queued_once(entry: QueuedMessage) -> bool:
@@ -1842,27 +1835,17 @@ def recover_once(key: str) -> bool:
     return once_accepted(key)
 
 
-def remote_once_receipt(destination: OnceRemoteDestination, key: str, *, delivered: bool = False) -> bool:
+def remote_once_receipt(destination: OnceRemoteDestination, key: str) -> bool:
     """Read the peer receipt without resolving the recipient."""
-    arguments = ["once-receipt", key, "--delivered-here"] if delivered else ["once-receipt", key]
     command = ["ssh", "-o", "BatchMode=yes", destination["host"],
-               f"{REMOTE} {shlex.join(arguments)}"]
+               f"{REMOTE} {shlex.join(['once-receipt', key])}"]
     try:
         code, out, _ = run(command, "", conf.read("send").number("remote_transport_seconds"))
     except OSError:
         return False
     result = send_outcome(code, out)
     return (not isinstance(result, UnconfirmedSendOutcome) and result.header.outcome == "skipped"
-            and result.header.detail == (ONCE_CONFIRMED if delivered else ONCE_ACCEPTED))
-
-
-def once_delivery_confirmed(key: str, *, follow_peer: bool) -> bool:
-    with locked():
-        state = read_key_states().get(key, {"last": {}})
-    if state.get("once_confirmed"):
-        return True
-    peer = state.get("once_delivery_peer")
-    return follow_peer and peer is not None and remote_once_receipt(peer, key, delivered=True)
+            and result.header.detail == ONCE_ACCEPTED)
 
 
 def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, *,
@@ -2036,8 +2019,6 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         state["last"][recipient] = pending["started"]
         if pending.get("once_per_key"):
             state["once_accepted"] = True
-            if reservation["outcome"] == "delivered":
-                state["once_confirmed"] = True
         detail = "delivery" if reservation["outcome"] == "delivered" else "queue acceptance"
         return RepeatAccepted(f"postmaster confirmed {detail} of entry {reservation['entry_id']}")
     if reservation["outcome"] == "expired" and pending.get("once_per_key"):
@@ -2467,8 +2448,7 @@ def forget_sent(key: str, to: str, at: datetime | None = None) -> None:
             if not state["pending"]:
                 del state["pending"]
         if not state["last"] and not any(field in state for field in (
-                "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
-                "once_delivery_peer")):
+                "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted")):
             del states[key]
 
 
@@ -3104,12 +3084,6 @@ def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
-        if any(queued_once(entry) for entry in entries):
-            states = read_key_states()
-            entries = [entry for entry in entries if not (
-                queued_once(entry) and (key := entry["key"]) is not None
-                and states.get(key, {"last": {}}).get("once_confirmed"))]
-        once_keys = tuple(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
         text = "\n\n".join(stamped_text(
             delivery_preview(f"Queued message {index} of {len(entries)}, from {entry['from']} at {entry['time']}:",
                              urgent=entry.get("urgent", False))
@@ -3118,12 +3092,11 @@ def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
-        record_once_locked(once_keys)
+        record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
         if emit and text:
             rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
                         if isinstance(output, CodexHookContext) else text)
             print(rendered, flush=True)
-        record_once_locked(once_keys, delivered=True)
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
         return text
@@ -5626,7 +5599,7 @@ def send_once(options: Options, key: str) -> Result:
         result = Result("failed", "the recipient could not be resolved")
     if result.outcome in ("sent", "kept", "queued") or (
             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
-        record_once(key, delivered=result.outcome == "sent")
+        record_once(key)
         if result.outcome in ("kept", "queued"):
             return result._replace(detail=DURABLE_ACCEPTANCE + result.detail)
     elif result.outcome in ("failed", "refused", "held", "closed", "absent") and not isinstance(
@@ -6590,12 +6563,6 @@ def main(argv: list[str]) -> int:
             print(acknowledge(key))
         case ["reopen", key]:
             print(reopen(key))
-        case ["once-receipt", key, "--delivered" | "--delivered-here" as receipt]:
-            if once_delivery_confirmed(key, follow_peer=receipt == "--delivered"):
-                print(f"SKIPPED: {ONCE_CONFIRMED}")
-                return EXIT["skipped"]
-            print("PENDING: no confirmed delivery receipt")
-            return EXIT["pending"]
         case ["once-receipt", key]:
             if recover_once(key) or isinstance(once_relay_status(key), RepeatAccepted):
                 print(f"SKIPPED: {ONCE_ACCEPTED}")

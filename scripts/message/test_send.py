@@ -2259,47 +2259,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.held_text().count("Continue where you stopped."), 1)
 
     def test_once_queue_drain_records_acceptance_without_staff_calls_under_the_lock(self) -> None:
-        for recipient, key, verify_receipt in (
-            ("recipient", "agents-resume:recipient:2026-11-24T08:31:00-08:00", False),
-            ("director", "quota-stop-report", True),
-        ):
-            with self.subTest(key=key):
-                address = f"session:{recipient}"
-                options = local_options(["--to", address, "--key", key, "--once-per-key",
-                                         "--text", "Continue where you stopped."])
-                self.assertEqual(send.send(options).outcome, "queued")
-                if verify_receipt:
-                    self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
-                    with redirect_stdout(io.StringIO()) as receipt:
-                        self.assertEqual(send.main(["once-receipt", key, "--delivered"]), 5)
-                    self.assertEqual(receipt.getvalue(), "PENDING: no confirmed delivery receipt\n")
-                with send.key_states() as states:
-                    del states[key]
-                self.session(recipient, recipient.title())
-                membership = staff.snapshot()
+        key = "agents-resume:recipient:2026-11-24T08:31:00-08:00"
+        options = local_options(["--to", "session:recipient", "--key", key, "--once-per-key",
+                                 "--text", "Continue where you stopped."])
+        self.assertEqual(send.send(options).outcome, "queued")
+        with send.key_states() as states:
+            del states[key]
+        self.session("recipient", "Recipient")
+        membership = staff.snapshot()
 
-                def read_staff() -> staff.StaffSnapshot:
-                    with (self.root / ".lock").open("a") as lock:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return membership
+        def read_staff() -> staff.StaffSnapshot:
+            with (self.root / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return membership
 
-                with (mock.patch.object(staff, "snapshot", side_effect=read_staff) as read,
-                      mock.patch.object(staff, "initial_snapshot", side_effect=AssertionError("unexpected staff read")),
-                      mock.patch.object(staff, "set_hold", side_effect=AssertionError("unexpected staff write"))):
-                    if verify_receipt:
-                        with redirect_stdout(io.StringIO()) as delivery:
-                            self.assertEqual(send.main(["pending", address]), 0)
-                        delivered = delivery.getvalue()
-                    else:
-                        delivered = send.pending(address)
-                    self.assertEqual(delivered.count("Continue where you stopped."), 1)
-                read.assert_called_once_with()
-                self.assertEqual(send.pending(address), "")
-                self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
-                if verify_receipt:
-                    with redirect_stdout(io.StringIO()) as receipt:
-                        self.assertEqual(send.main(["once-receipt", key, "--delivered"]), 0)
-                    self.assertEqual(receipt.getvalue(), "SKIPPED: the earlier copy has confirmed delivery\n")
+        with (mock.patch.object(staff, "snapshot", side_effect=read_staff) as read,
+              mock.patch.object(staff, "initial_snapshot", side_effect=AssertionError("unexpected staff read")),
+              mock.patch.object(staff, "set_hold", side_effect=AssertionError("unexpected staff write"))):
+            self.assertEqual(send.pending("session:recipient").count("Continue where you stopped."), 1)
+        read.assert_called_once_with()
+        self.assertEqual(send.pending("session:recipient"), "")
+        self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
 
     def test_once_send_retries_definite_failure_and_stops_after_acceptance(self) -> None:
         self.session("recipient", "Recipient")

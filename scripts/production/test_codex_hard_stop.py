@@ -67,12 +67,20 @@ class CodexHardStopTests(unittest.TestCase):
             (38, 37, b"/usr/bin/git", account),
             (39, 10, b"/bin/bash", other),
             (40, 39, b"/usr/bin/git", account),
+            (41, 1, b"/usr/bin/git", b""),
+            (42, 1, b"/usr/bin/git", account),
+            (43, 1, b"/opt/codex", other),
         ):
             environ = write_process(root, pid, parent, command, environment,
                                      executable="/bin/bash" if pid in (27, 35) else "")
             if pid == 19:
                 environ.unlink()
                 environ.mkdir()
+            if pid == 41:
+                environ.unlink()
+                environ.with_name("status").unlink()
+            if pid == 43:
+                environ.with_name("cmdline").unlink()
             if pid in (28, 30, 34):
                 process_root = environ.with_name("root")
                 process_root.unlink()
@@ -89,7 +97,7 @@ class CodexHardStopTests(unittest.TestCase):
         old_readlink = os.readlink
 
         def readlink(path: Path) -> str:
-            if path in (root / "37/exe", root / "39/exe"):
+            if path in (root / "37/exe", root / "39/exe", root / "42/exe"):
                 raise PermissionError("fixture cannot read the parent executable")
             return old_readlink(path)
 
@@ -99,12 +107,11 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31, 36, 40])
         self.assertCountEqual(report.killed, [10, 11, 13, 29, 31, 36, 40])
         unverified = {failure.pid: failure.reason for failure in report.unverified}
-        self.assertEqual(set(unverified), {19, 24, 30, 35, 37, 39})
-        self.assertIn("fixture cannot read the parent executable", unverified[37])
+        self.assertEqual(set(unverified), {19, 24, 30, 42})
+        self.assertIn("fixture cannot read the parent executable", unverified[42])
         self.assertIn("cannot read process", unverified[19])
         self.assertIn("CODEX_HOME is relative", unverified[24])
         self.assertIn("cannot read process", unverified[30])
-        self.assertIn("the command line is unavailable", unverified[35])
         self.assertEqual([failure.pid for failure in report.failures], [20])
         self.assertIn("fixture refused the signal", report.failures[0].reason)
 
@@ -172,7 +179,6 @@ class CodexHardStopTests(unittest.TestCase):
                 signals: list[tuple[int, signal.Signals]] = []
                 pinned: list[ProcessLifetime] = []
                 received: list[tuple[ProcessLifetime, ...]] = []
-                sent_at: dict[int, float] = {}
                 now = 0.0
                 grace = conf.read("shutdown").whole("kill_grace_seconds")
 
@@ -198,7 +204,6 @@ class CodexHardStopTests(unittest.TestCase):
                         for pid in pids:
                             (root / str(pid) / "environ").unlink()
                     signals.append((fd, sent))
-                    sent_at[fd] = 100.0 + len(signals)
 
                 def after_signals(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
                     nonlocal now
@@ -216,13 +221,10 @@ class CodexHardStopTests(unittest.TestCase):
                 with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
                       mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
                       mock.patch.object(select, "poll", return_value=observer),
-                      mock.patch.object(time, "time", side_effect=lambda: 100.0 + len(signals)),
                       mock.patch.object(time, "monotonic", side_effect=lambda: now)):
                     report = codex_hard_stop.stop_live(home, before_signal=save, after_signals=after_signals)
 
                 self.assertCountEqual(report.killed, pids)
-                self.assertCountEqual(report.signals, [codex_hard_stop.ProcessSignal(process, sent_at[fd])
-                                                       for process, fd in descriptors.items()])
                 self.assertEqual(report.unverified, ())
                 self.assertEqual(report.awaiting_exit, pending)
                 self.assertEqual([failure.pid for failure in report.failures], [child] if expires else [])
