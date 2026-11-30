@@ -6162,6 +6162,58 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(details.page, page)
                     send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
+    def test_browser_saves_a_scheduled_new_item(self) -> None:
+        _ = self.review_fixture()
+        keeper = self.configure_list_keeper()
+        producer = fixture_member("producer", name="dwight")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        self.server.verified_tailscale_address = self.server.bound_address
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              capture_sender("send_message")):
+            browser.navigate(f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async () => {
+ document.querySelector('[data-owner-new]').click();
+ const dialog = document.querySelector('#review-new-item');
+ const recipients = dialog.querySelector('[data-recipients]');
+ const producer = () => [...recipients.querySelectorAll('input')].find(input => input.value === __PRODUCER__);
+ if (!producer()) await new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (producer()) { observer.disconnect(); resolve(); }
+  });
+  observer.observe(recipients, {childList:true});
+ });
+ producer().click();
+ dialog.querySelector('[name="kind"][value="scheduled"]').click();
+ const words = dialog.querySelector('[name="words"]');
+ words.value = 'Check the Scheduled item. Start 2099-11-30T09:00Z.';
+ words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+ const send = dialog.querySelector('[type="submit"]');
+ if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
+ const form = send.form;
+ const finished = new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
+  });
+  observer.observe(form, {attributes:true, attributeFilter:['aria-busy']});
+ });
+ send.click();
+ await finished;
+ const confirmation = dialog.querySelector('[data-saved-confirmation]');
+ if (confirmation.hidden || !confirmation.textContent.includes('Saved List item 1.'))
+  throw new Error(dialog.querySelector('.new-item-error').textContent || confirmation.textContent);
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id))}, browser.session)
+            self.finish_new_item_posts()
+        self.assertNotIn("exceptionDetails", result, result)
+        item, = the_list.records(keeper.id)
+        self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
+        self.assertIsNotNone(item.schedule)
+
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
         producer = fixture_member("producer", name="dwight")
@@ -10759,7 +10811,34 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(sum(isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"
                                  for entry in closed.log), 1)
 
-    def test_studio_followup_keeps_two_replies_unread_under_questions(self) -> None:
+    def test_studio_followup_on_a_unit_item_goes_to_the_producer(self) -> None:
+        keeper = self.configure_list_keeper()
+        showrunner = fixture_member("showrunner", name="layout")
+        owner = fixture_member("unit", name="layout-check", parent=showrunner.id)
+        producer = fixture_member("producer", name="layout-producer")
+        item = self.working_studio_question(keeper.id, owner.id)
+        _ = the_list.update(keeper.id, item.id, {"producer": producer.id}, source="fixture")
+        status = self.server.delivery_status
+        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True) as available,
+              patch.object(change_page, "send_question", return_value=question_outcome()) as send,
+              redirect_stdout(StringIO())):
+            for index, (online, recipient) in enumerate(((True, producer), (True, producer), (False, keeper)), 1):
+                available.return_value = online
+                request = the_list.PageRequest(uuid4().hex, "question", f"Which layout fits for case {index}?")
+                change_page.deliver(the_list.ask_question(keeper.id, item.id, request, status), status)
+                saved = the_list.load(keeper.id, item.id)
+                self.assertEqual(saved.owner, owner.id)
+                self.assertEqual(saved.questions[-1].recipient_id(keeper.id), recipient.id)
+                if not online:
+                    self.assertEqual(saved.questions[-1].recipient,
+                                     question_record.KeeperForUnavailableProducer(keeper.id, producer.id))
+                self.assertEqual(send.call_args.args[0], recipient.id)
+                self.assertEqual(the_list.has_open_followup(saved), index > 1)
+                with patch.object(staff, "caller_identity", return_value=recipient.current_session):
+                    self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index}",
+                                                    "--text", "Use the wide layout."]), 0)
+
+    def test_studio_followup_keeps_two_replies_unread_under_producer_answering(self) -> None:
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -10779,7 +10858,10 @@ addEventListener('DOMContentLoaded', async () => {
         pending = the_list.load(keeper.id, item.id)
         self.assertEqual(the_list.unread_answer_ids(pending), {"Q1", "Q2"})
         self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(item.number)])
+        self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
+        visible, chips = self.list_filter_markup("?show=producer-answering")
+        self.assertEqual(visible, [str(item.number)])
+        self.assertEqual(chips["show", "producer-answering"], ("true", "1"))
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -10792,7 +10874,8 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
-        with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
+        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               redirect_stdout(StringIO())):
             initial_words = "Which layout fits?"
             initial = the_list.PageRequest(uuid4().hex, "question", initial_words)
@@ -10808,7 +10891,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.list_filter_markup("?show=answers")[0], [str(item.number)])
                 if index + 1 == len(questions):
                     break
-                route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(owner.id)
+                route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(keeper.id, answered.producer)
                 request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
                     list_page.form_secret(self.root), ask_signature=route.signature)
                 body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
@@ -10827,7 +10910,8 @@ addEventListener('DOMContentLoaded', async () => {
                 status, _, saved = self.held_http("GET", endpoint)
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
                 self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
-                self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
+                self.assertEqual(self.list_filter_markup("?show=producer-answering")[0], [str(item.number)])
                 self.assertEqual(send.call_args.args[0], owner.id)
             self.assertEqual(send.call_count, 3)
         saved_item, = the_list.records(keeper.id)
