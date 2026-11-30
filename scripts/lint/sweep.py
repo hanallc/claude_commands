@@ -898,8 +898,8 @@ FolderChoices = AvailableFolderChoices | InsufficientFolderChoices | HeldOnlyFol
 
 
 class FloorAlertChannels(Enum):
-    NATEDEV = "natedev"
-    NATEDEV_AND_PHONE = "natedev_and_phone"
+    HOME = "home"
+    HOME_AND_PHONE = "home_and_phone"
 
 
 class TrimRecovery(Enum):
@@ -3993,8 +3993,8 @@ def disk_floor_channels() -> FloorAlertChannels:
     else:
         prepare_push_texts()
         from scripts.notify.push_texts import approval_date
-    return (FloorAlertChannels.NATEDEV_AND_PHONE if approval_date("sweep.disk_floor")
-            else FloorAlertChannels.NATEDEV)
+    return (FloorAlertChannels.HOME_AND_PHONE if approval_date("sweep.disk_floor")
+            else FloorAlertChannels.HOME)
 
 
 def send_phone_push(phone: RenderedPush, *,
@@ -5291,7 +5291,7 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                            and crossing.natedev is CrossingReceipt.PENDING)
         phone_due = (crossing_ready and free < phone_floor and isinstance(crossing, OpenPhoneCrossing)
                      and crossing.phone is CrossingReceipt.PENDING and not assessment.status)
-        phone_pending = phone_due and disk_floor_channels() is FloorAlertChannels.NATEDEV_AND_PHONE
+        phone_pending = phone_due and disk_floor_channels() is FloorAlertChannels.HOME_AND_PHONE
         crossing_pending = natedev_pending or phone_pending
         pending_failure = isinstance(failure, FailurePending)
         if not crossing_pending and not pending_failure:

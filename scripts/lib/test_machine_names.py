@@ -30,9 +30,7 @@ ALLOWED_NAMES: Mapping[str, str] = {
     "natedev_won": NAME_WAITS_FOR_NATE,
     "on_natedev": NAME_WAITS_FOR_NATE,
     "copy_natedev_s": NAME_WAITS_FOR_NATE,
-    "natedev_record": NAME_WAITS_FOR_NATE,
     "_natedev_hold": NAME_WAITS_FOR_NATE,
-    "natedev_and_phone": NAME_WAITS_FOR_NATE,
     "aws - natedev - console-admin account": "title of a 1Password item",
 }
 # The files that still name a machine in code, with the owner unit that removes each one (List 846).

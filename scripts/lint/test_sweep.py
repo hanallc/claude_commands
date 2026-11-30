@@ -2042,7 +2042,7 @@ class FloorTests(SweepCase):
         _ = write_config_fixture(conf.path("lint"), "sweep_measurement_paths=2\nsweep_message_path_widths=48\n"
                                  + "sweep_phone_floor_gib=300\n")
         with (mock.patch.object(sweep, "measure_directory", wraps=sweep.measure_directory) as measure,
-              mock.patch.object(sweep, "disk_floor_channels", return_value=sweep.FloorAlertChannels.NATEDEV),
+              mock.patch.object(sweep, "disk_floor_channels", return_value=sweep.FloorAlertChannels.HOME),
               mock.patch.object(sweep, "send_floor_alert", return_value=DELIVERED_NATEDEV_ALERT) as send):
             status, text = self.hold(base, 10 * GIB, [0], recorded=False)
         self.assertEqual(status, 0)
@@ -4642,7 +4642,7 @@ class FloorTests(SweepCase):
                 "KEPT: silence" if kept else "SENT: fixture" if accepted else "SKIPPED: fixture", "")
 
         with (mock.patch.object(subprocess, "run", side_effect=send),
-              mock.patch.object(sweep, "disk_floor_channels", return_value=sweep.FloorAlertChannels.NATEDEV_AND_PHONE),
+              mock.patch.object(sweep, "disk_floor_channels", return_value=sweep.FloorAlertChannels.HOME_AND_PHONE),
               mock.patch.object(sweep, "send_floor_alert", wraps=send_floor_alert),
               mock.patch.object(sweep, "send_phone_push", wraps=fixture_send_phone_push),
               mock.patch.object(sweep, "send_holder_message", wraps=send_holder_message),
@@ -5799,7 +5799,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             assert_locked()
             return sweep.FloorChannelOutcome.DELIVERED
 
-        with (mock.patch.object(sweep, "disk_floor_channels", return_value=sweep.FloorAlertChannels.NATEDEV_AND_PHONE),
+        with (mock.patch.object(sweep, "disk_floor_channels", return_value=sweep.FloorAlertChannels.HOME_AND_PHONE),
               mock.patch.object(sweep, "send_floor_alert", side_effect=deliver) as send,
               mock.patch.object(sweep, "send_phone_push", side_effect=push) as phone):
             self.assertEqual(self.hold(base, 300 * GIB, [140 * GIB], recorded=True)[0], 0)

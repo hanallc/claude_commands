@@ -789,12 +789,12 @@ def natedev_counts(path: Path, tree: str) -> dict[str, ModuleCounts]:
     return counts
 
 
-def write_modules(repo: Path, mac_result: Path, natedev_record: Path) -> None:
+def write_modules(repo: Path, mac_result: Path, home_record: Path) -> None:
     row = cloud_gate.read(mac_result)
     tree = ledger.text(row, 'tree')
     if cloud_gate.working_tree(repo)[0] != tree:
         raise GateRefused('The checkout tree differs from the Mac result')
-    baseline = natedev_counts(natedev_record, tree)
+    baseline = natedev_counts(home_record, tree)
     observed = set(baseline)
     passed: set[str] = set()
     for job in gate_box.decode_run(row['gate']).jobs:
@@ -822,7 +822,7 @@ class Arguments(argparse.Namespace):
     output: Path = Path()
     modules: list[str] = field(default_factory=list)
     mac_result: Path = Path()
-    natedev_record: Path = Path()
+    home_record: Path = Path()
     owner: str = ''
     repository: str = ''
     session: str = ''
@@ -839,7 +839,7 @@ def main() -> int:
     writer = commands.add_parser('write-list', help='write exclusions from a Mac result and a natedev gate log')
     _ = writer.add_argument('repo', type=Path)
     _ = writer.add_argument('mac_result', type=Path)
-    _ = writer.add_argument('natedev_record', type=Path)
+    _ = writer.add_argument('home_record', type=Path)
     for phase in ('prepare', 'cleanup', 'cleanup-ended'):
         callback = commands.add_parser(phase)
         _ = callback.add_argument('argv_file', type=Path)
@@ -871,7 +871,7 @@ def main() -> int:
         elif args.action == 'stop':
             print(stop_checkout(args.folder, args.checkout))
         elif args.action == 'write-list':
-            write_modules(args.repo.resolve(), args.mac_result, args.natedev_record)
+            write_modules(args.repo.resolve(), args.mac_result, args.home_record)
         else:
             repo = args.repo.resolve()
             selected = (gate.TreeSelection(tuple(args.modules), gate.checked_git(repo, 'rev-parse', 'HEAD^{tree}'))
