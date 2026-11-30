@@ -827,12 +827,13 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
-    def retirement_document(self, runner: staff.StaffRow, document: Path) -> staff.StaffRow:
+    def retirement_document(self, runner: staff.StaffRow, filename: str) -> staff.StaffRow:
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",
-                                             "staff@example.invalid", {"file": "merged\n"})
-        _ = document.write_text(f"# Production\n- **Merge branch:** main\n"
-                                + f"- **Showrunner checkout:** {repository.checkout}\n- **Log:** log.md\n")
-        return staff.set_doc(runner.id, staff.LiveDoc("natedev", document))
+                                             "staff@example.invalid", {
+                                                 "file": "merged\n",
+                                                 filename: "# Production\n- **Merge branch:** main\n- **Log:** log.md\n",
+                                             })
+        return staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
 
     def save_retirement_branch(self, unit: staff.StaffRow, branch: str = "models") -> None:
         path = production_lifecycle.wrap_branch_path(unit)
@@ -1708,7 +1709,7 @@ class StaffTests(StaffCommandTestCase):
                          worker.current_session)
 
     def test_pending_retirement_keeps_ids_and_edges_and_waits_for_workers_and_known_locations(self) -> None:
-        runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), self.root / "doc.md")
+        runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), "doc.md")
         child = fixture_member("showrunner", name="child", parent=runner.id)
         unit = fixture_member("unit", name="models", parent=runner.id,
                             worktree=staff.PresentWorktree("natedev", self.root / "models"))
@@ -1720,14 +1721,15 @@ class StaffTests(StaffCommandTestCase):
         _ = staff.retire(worker.id)
         self.assertEqual(staff.retire_pending(), (child.id,))
         self.assertIsNone(staff.by_id(unit.id))
-        self.assertEqual(staff.by_id(runner.id), replace(runner, doc=staff.WrappedDoc("natedev", self.root / "doc.md")))
+        self.assertEqual(staff.by_id(runner.id), replace(
+            runner, doc=staff.WrappedDoc("natedev", self.root / "retirement/checkout/doc.md")))
         self.assertEqual(staff.by_id(child.id), child)
         before = self.staff_file.read_bytes()
         self.assertEqual(staff.retire_pending(), (child.id,))
         self.assertEqual(self.staff_file.read_bytes(), before)
 
     def test_seed_retirement_removes_the_row_and_refuses_stale_membership(self) -> None:
-        runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), self.root / "doc.md")
+        runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), "doc.md")
         unit = fixture_member("unit", name="models", parent=runner.id,
                             worktree=staff.PresentWorktree("natedev", self.root / "models"))
         self.save_retirement_branch(unit)
@@ -1745,7 +1747,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_seed_and_pending_retirement_keep_a_unit_with_a_worktree(self) -> None:
         _ = self.enterContext(mock.patch.object(production_lifecycle, "local_machine", return_value=remote.local_machine()))
-        runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), self.root / "doc.md")
+        runner = self.retirement_document(fixture_member("showrunner", name="sdlc"), "doc.md")
         checkout = self.root / "retirement/checkout"
         tree = self.root / "models"
         tree.mkdir()
@@ -1905,16 +1907,17 @@ class StaffTests(StaffCommandTestCase):
 
     def test_owner_location_changes_keep_unknown_fields(self) -> None:
         runner, unit = self.tree()[:2]
-        runner = self.retirement_document(runner, self.root / "doc.md")
+        runner = self.retirement_document(runner, "doc.md")
+        doc = runner.doc
+        assert isinstance(doc, staff.LiveDoc)
         kept = {"future_location": {"items": [False, None, 3]}}
         for action in ("set_worktree", "set_doc", "retire_unit", "retire_showrunner"):
             with self.subTest(action=action):
                 worktree = (staff.RemovedWorktree("natedev", self.root / "unit")
                             if action == "retire_showrunner" else
                             staff.PresentWorktree("natedev", self.root / "unit"))
-                doc = staff.LiveDoc("natedev", self.root / "doc.md")
                 unit_value = replace(unit, worktree=worktree).to_json()
-                runner_value = replace(runner, doc=doc).to_json()
+                runner_value = runner.to_json()
                 unit_value["worktree"] = {**cast(dict[str, object], unit_value["worktree"]), **kept}
                 runner_value["doc"] = {**cast(dict[str, object], runner_value["doc"]), **kept}
                 _ = self.write_document({"schema": 2, "rows": [runner_value, unit_value]})
@@ -2632,7 +2635,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertIsNone(staff.by_path("sdlc/missing/impl1"))
         self.assert_refused(lambda: staff.retire(unit.id))
         location = staff.PresentWorktree("natedev", self.root / "models")
-        _ = self.retirement_document(showrunner, self.root / "doc.md")
+        _ = self.retirement_document(showrunner, "doc.md")
         self.save_retirement_branch(staff.set_worktree(unit.id, location, expected=unit.worktree))
         staff.defer_retire((unit.id,))
         self.assertEqual(staff.retire_pending(), (unit.id,))
@@ -3226,7 +3229,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_pending_retirement_waits_for_workers_then_retires_units_before_showrunners(self) -> None:
         runner, unit, worker = self.tree()
-        runner = self.retirement_document(runner, self.root / "sdlc.md")
+        runner = self.retirement_document(runner, "sdlc.md")
         unit = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.root / "models"), expected=unit.worktree)
         self.save_retirement_branch(unit)
         child = fixture_member("showrunner", name="child", parent=runner.id)
@@ -3241,7 +3244,8 @@ class StaffTests(StaffCommandTestCase):
         _ = staff.retire(worker.id)
         self.assertEqual(staff.retire_pending(), ())
         self.assertIsNone(staff.by_id(unit.id))
-        self.assertEqual(staff.by_id(runner.id), replace(runner, doc=staff.WrappedDoc("natedev", self.root / "sdlc.md")))
+        self.assertEqual(staff.by_id(runner.id), replace(
+            runner, doc=staff.WrappedDoc("natedev", self.root / "retirement/checkout/sdlc.md")))
         self.assertEqual(staff.by_id(child.id), child)
         completed = self.staff_file.read_bytes()
         self.assertEqual(staff.retire_pending(), ())
@@ -3249,7 +3253,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_pending_retirement_round_trips_over_mac_transport(self) -> None:
         runner, unit, worker = self.tree()
-        runner = self.retirement_document(runner, self.root / "sdlc.md")
+        runner = self.retirement_document(runner, "sdlc.md")
         unit = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.root / "models"), expected=unit.worktree)
         self.save_retirement_branch(unit)
         with (foreign_hostname(), mock.patch.dict(os.environ, {"GATE_TEST_HOST": "natedev"}),
@@ -3263,7 +3267,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(remaining, (), diagnostics.getvalue())
         self.assertFalse(self.mac_file.exists())
         self.assertCountEqual(staff.snapshot().rows, (
-            replace(runner, doc=staff.WrappedDoc("natedev", self.root / "sdlc.md")),
+            replace(runner, doc=staff.WrappedDoc("natedev", self.root / "retirement/checkout/sdlc.md")),
         ))
         mac_unit = fixture_member("unit", name="remote", parent=runner.id,
                                   worktree=staff.RemovedWorktree("mac", self.root / "mac-models", staff.ParkedBranch("models")))
@@ -3291,6 +3295,80 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(self.staff_file.read_bytes(), before)
         self.assertEqual(staff.by_id(unit.id), unit)
         self.assertEqual(staff.by_id(runner.id), runner)
+
+    def test_ensure_worker_commits_the_design_claim_with_the_row(self) -> None:
+        runner = fixture_member("showrunner", name="designs")
+        claim = staff.DesignWorkerClaim("9a01e67d-6c33-4637-8fa8-2e760dfd9445", "designer")
+        worker_id = staff.native_id(fixture_runtime_id("published-design-worker"))
+        original = self.staff_file.read_bytes()
+        with mock.patch.object(os, "replace", side_effect=OSError("staff publish interrupted")):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "staff publish interrupted"):
+                _ = staff.ensure_worker(worker_id, "design-worker", runner.id, design_claim=claim)
+        self.assertEqual(self.staff_file.read_bytes(), original)
+        self.assertIsNone(staff.by_id(worker_id))
+        result = self.cli("ensure-worker", worker_id, "--name", "design-worker", "--parent", runner.id,
+                          "--design-role", str(claim), "--json", "--row-write")
+        worker = staff.StaffRow.from_json(cast(object, json.loads(result.stdout)))
+        self.assertEqual((worker.id, worker.design_claim), (worker_id, claim))
+        self.assertEqual(staff.by_id(worker_id), worker)
+        self.assertEqual(staff.authority_snapshot().design_workers, {claim: worker_id})
+        fields = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        self.assertEqual(fields["design_workers"], {str(claim): worker_id})
+        self.assertEqual(staff.ensure_worker(worker_id, worker.name, runner.id, design_claim=claim), worker)
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "_remote_row", return_value=worker) as remote_row):
+            self.assertEqual(staff.ensure_worker(worker_id, worker.name, runner.id, design_claim=claim), worker)
+        remote_row.assert_called_once_with(["ensure-worker", worker_id, "--name", worker.name,
+                                            "--parent", runner.id, "--design-role", str(claim)])
+        with self.assertRaisesRegex(staff.StaffRefused, "the design role already has a worker"):
+            another = staff.native_id(fixture_runtime_id("another-worker"))
+            _ = staff.ensure_worker(another, "other-worker", runner.id, design_claim=claim)
+
+    def test_seal_design_start_preserves_an_admission_and_blocks_late_publication(self) -> None:
+        owner = fixture_member("showrunner", name="designs")
+        design_id = "9a01e67d-6c33-4637-8fa8-2e760dfd9445"
+        opened = staff.DesignWorkerClaim(design_id, "designer")
+        stopped = staff.DesignWorkerClaim(design_id, "reviewer")
+        identity = staff.native_id(fixture_runtime_id("design-worker"))
+        worker = staff.ensure_worker(identity, "designer", owner.id, design_claim=opened)
+        staff.seal_design_worker_start(opened)
+        _ = self.cli("seal-design-start", str(stopped))
+        saved = staff.StaffSnapshot.decode(staff.authority_snapshot().encode())
+        self.assertEqual(saved.design_workers, {opened: worker.id})
+        self.assertEqual(saved.sealed_design_starts, frozenset({stopped}))
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "_remote", return_value=None) as transport):
+            staff.seal_design_worker_start(stopped)
+        transport.assert_called_once_with(["seal-design-start", str(stopped)])
+        late_id = staff.native_id(fixture_runtime_id("late-design-worker"))
+        with self.assertRaisesRegex(staff.StaffRefused, "the design startup has ended"):
+            _ = staff.ensure_worker(late_id, "reviewer", owner.id, design_claim=stopped)
+        self.assertIsNone(staff.by_id(late_id))
+
+    def test_mac_seals_a_design_start_with_the_remote_argument_list(self) -> None:
+        claim = staff.DesignWorkerClaim("9a01e67d-6c33-4637-8fa8-2e760dfd9445", "reviewer")
+        with self.machine("mac"):
+            staff.seal_design_worker_start(claim)
+        self.assertEqual(self.ssh_commands(), [["seal-design-start", str(claim), "--json"]])
+        self.assertEqual(staff.authority_snapshot().sealed_design_starts, frozenset({claim}))
+
+    def test_staff_row_writes_preserve_live_and_retired_design_records(self) -> None:
+        owner = fixture_member("showrunner", name="designs")
+        design_id = "9a01e67d-6c33-4637-8fa8-2e760dfd9445"
+        designer = staff.DesignWorkerClaim(design_id, "designer")
+        reviewer = staff.DesignWorkerClaim(design_id, "reviewer")
+        worker = staff.ensure_worker(staff.native_id(fixture_runtime_id("design-worker")), "designer", owner.id,
+                                     design_claim=designer)
+        staff.seal_design_worker_start(reviewer)
+        _ = staff.rename(owner.id, "renamed-designs")
+        self.assertEqual(staff.authority_snapshot().design_workers, {designer: worker.id})
+        _ = staff.retire(worker.id)
+        _ = staff.rename(owner.id, "retired-designs")
+        saved = staff.authority_snapshot()
+        self.assertIsNone(saved.by_id(worker.id))
+        self.assertEqual(saved.design_workers, {designer: worker.id})
+        self.assertEqual(saved.sealed_design_starts, frozenset({reviewer}))
+
 
 
 if __name__ == "__main__":

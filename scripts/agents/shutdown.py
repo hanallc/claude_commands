@@ -2651,7 +2651,7 @@ def retirement_close_idle_shell(place: RetiringPane | herdr.NoPane,
                     terminal = str(pane.get("terminal_id", "")) if pane is not None else ""
                 if pane is not None and pane.get("terminal_id") != terminal and isinstance(place, RetiringPane):
                     if mode is RetirementPaneCleanup.OLD_RECORD and pane.get("terminal_id"):
-                        print(f"{session}:{identity}: terminal identity changed. The replacement terminal stays open.")
+                        print(f"anomaly: {session}:{identity}: pane close failed: terminal identity changed")
                         continue
                     shell = place.shell
                     if isinstance(shell, RetirementShell) and not any(

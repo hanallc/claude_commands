@@ -1585,10 +1585,30 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(git(self.checkout, "rev-parse", branch), tip)
         self.assertEqual(git(self.root / "origin.git", "rev-parse", branch), tip)
 
+    def test_retired_record_removal_preserves_a_tree_kept_while_busy(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        location = staff.RemovedWorktree(remote.local_machine(), self.worktree, staff.ParkedBranch("alpha-branch"))
+        _ = staff.set_worktree(row.id, location, expected=row.worktree)
+        _ = self.stop_session(DIRECTOR)
+        _ = self.stop_session(SEAT)
+        with copies.standing(row.id, self.checkout, copies.CommittedSource("HEAD")) as tree:
+            with mock.patch.object(copies, "remove_trees", wraps=copies.remove_trees) as remove_trees:
+                code, output = self.retire()
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"checkout {self.worktree} still exists", output)
+                self.assertEqual(self.unit_worktree(), location)
+                remove_trees.assert_not_called()
+            _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+            code, output = self.retire()
+            self.assertEqual(code, 0, output)
+            self.assertIn("retired record removed", output)
+            self.assert_slot_held(tree)
+            self.assertTrue(tree.exists())
+
     def test_retired_record_removal_waits_for_busy_trees(self) -> None:
         cases = (
             ("local idle tree", False, False),
-            ("a numbered copy stays held", False, True),
             ("local busy tree", False, True),
             ("peer busy tree", True, True),
             ("idle tree is removed while another copy is busy", False, True),
@@ -1612,21 +1632,6 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                         staff.ParkedBranch("alpha-branch")), expected=row.worktree)
                     _ = case.stop_session(DIRECTOR)
                     _ = case.stop_session(SEAT)
-                    if scenario == "a numbered copy stays held":
-                        with copies.standing(row.id, case.checkout, copies.CommittedSource("HEAD")) as numbered:
-                            with mock.patch.object(copies, "remove_trees", wraps=copies.remove_trees) as remove_trees:
-                                code, output = case.retire()
-                                case.assertEqual(code, 1, output)
-                                case.assertIn(f"checkout {case.worktree} still exists", output)
-                                case.assertIsInstance(case.unit_worktree(), staff.RemovedWorktree)
-                                remove_trees.assert_not_called()
-                            _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
-                            code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            case.assertIn("retired record removed", output)
-                            case.assert_slot_held(numbered)
-                            case.assertTrue(numbered.exists())
-                        continue
                     copy_environment = {
                         "SCRATCH_COPIES_ROOT": str(case.root / "peer-copies"),
                         "SCRATCH_HOLDS": str(case.root / "peer-holds.json"),
