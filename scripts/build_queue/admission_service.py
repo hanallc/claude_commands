@@ -169,7 +169,8 @@ def _aws_call_limit() -> float:
 
 
 class CloudGateProvider(Protocol):
-    def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
+    def availability(self, *, mode: SuiteMode
+                     ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
     def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
 
@@ -179,19 +180,26 @@ def scaler_provider() -> CloudGateProvider:
     return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate")))
 
 
-def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+# The scaler gives no answer yet when a cost file changes during its spending check.
+type ScalerEligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
+
+
+def scaler_availability(mode: SuiteMode) -> ScalerEligibility:
     try:
         result = scaler_provider().availability(mode=mode)
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
-    return placement.AllowedHost() if isinstance(result, placement.Available) else placement.TemporaryExclusion(result.reason)
+    if isinstance(result, placement.Available):
+        return placement.AllowedHost()
+    # A cost file that changed during the spending check gives no answer yet.
+    return result if isinstance(result, placement.EvidenceNeeded) else placement.TemporaryExclusion(result.reason)
 
 
 class ScalerReader(Protocol):
-    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
+    def read(self, mode: SuiteMode) -> ScalerEligibility: ...
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
+                 ) -> Future[ScalerEligibility]: ...
 
     def close(self) -> None: ...
 
@@ -199,17 +207,17 @@ class ScalerReader(Protocol):
 class InProcessScalerReader:
     """Read AWS availability and check AWS spending on the calling thread."""
 
-    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+    def read(self, mode: SuiteMode) -> ScalerEligibility:
         return scaler_availability(mode)
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
+                 ) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending
 
         _ = wake
 
-        answer: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+        answer: Future[ScalerEligibility] = Future()
         answer.set_result(aws_gate_spending(bindings, now))
         return answer
 
@@ -222,7 +230,7 @@ class SpendingAnswer:
     """One AWS spending check for the AWS grants that the service held when the check started."""
     bindings: tuple[gate_dispatch.GateDispatchBinding, ...]
     started_at: float
-    eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
+    eligibility: Future[ScalerEligibility]
 
 
 @dataclass(frozen=True)
@@ -235,7 +243,7 @@ class ScalerReading:
     """One AWS availability reading that every scaler key of the same target and gate mode shares."""
     started_at: float
     finished_at: float
-    eligibility: placement.AllowedHost | placement.TemporaryExclusion
+    eligibility: ScalerEligibility
 
 
 class GuestSettlementProvider(Protocol):
@@ -6742,7 +6750,12 @@ done
             return None
         # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
         lifetime = self._waiting_pass_interval() + _aws_call_limit()
-        return answer.eligibility.result() if now - answer.started_at < lifetime else None
+        if now - answer.started_at >= lifetime:
+            return None
+        eligibility = answer.eligibility.result()
+        # A cost file changed during the check: a new check starts after one waiting pass, and later targets wait
+        # for its answer up to the AWS call limit.
+        return None if isinstance(eligibility, placement.EvidenceNeeded) else eligibility
 
     def _wake_loop(self) -> None:
         """Make a pass due from another thread."""
