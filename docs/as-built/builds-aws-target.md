@@ -905,6 +905,14 @@ The queue offers AWS only when both the registry and the scaler settings enable 
 The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
+The spending child reuses the decoded ledger, bills, and launch records while their file stamps match.
+After a ledger rewrite, it reuses unchanged observations and gate reservations.
+It validates changed rows and checks all rules that use more than one row.
+It decodes the full launch history when its file stamp changes.
+It checks the ledger stamp from the snapshot used for the decision.
+It refuses a booking if the cost files change during the check.
+It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
+It recalculates the current booking, open charges, and bill eligibility for each request.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
@@ -958,6 +966,12 @@ It exits 80 if a launch remains possible and no test verdict is available.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
+A SIGTERM or SIGINT during permission or execution triggers settlement for the exact claim and holder.
+The route keeps a validated verdict for that claim before it imports the record or prints the log.
+If import or log output fails, the route prints the error and keeps the verdict.
+The route omits the fallback launch row when it has a validated verdict.
+The gate defers stop signals from the start of settlement through the report.
+The original interrupt continues after the report.
 A completed AWS run with open settlement keeps its verdict and prints one warning on standard error.
 The stop cleanup looks up an unknown instance by client token.
 Cleanup accepts a saved termination for the same booking, region, and set of instances.
