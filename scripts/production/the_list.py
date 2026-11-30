@@ -5263,7 +5263,6 @@ def change_item_links() -> dict[str, change_page.change_review.ChangeItemLink]:
         item = row.item
         if item.id in result:
             raise ListError(f"{item.id}: this List number exists in two List folders.")
-        report_key = item.report.evidence_key if isinstance(item.report, ListReport) else ""
         publications: dict[str, list[str]] = {}
         for entry in item.log:
             if isinstance(entry.what, ReviewLinksChanged) and _is_change_publication(entry.source):
@@ -5271,7 +5270,7 @@ def change_item_links() -> dict[str, change_page.change_review.ChangeItemLink]:
                     if key in item.reviews:
                         publications.setdefault(key, []).append(entry.source)
         result[item.id] = change_page.change_review.ChangeItemLink(
-            row.keeper, item.reviews, report_key, {key: tuple(sources) for key, sources in publications.items()})
+            row.keeper, item.reviews, {key: tuple(sources) for key, sources in publications.items()})
     return result
 
 
@@ -5315,7 +5314,18 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         return (item.id in primary or any(names.key(key) != key for key in item.reviews)
                 or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key)
 
-    rows = [row for row in scan_list_records() if moves(row.item)]
+    records = scan_list_records()
+    reports: dict[str, tuple[str, str]] = {}
+    for row in records:
+        if not isinstance(report := row.item.report, ListReport):
+            continue
+        original = report.evidence_key
+        key = names.key(original)
+        previous, identity = reports.setdefault(key, (original, row.item.id))
+        if identity != row.item.id and (key != original or key != previous):
+            raise ListError(f"{key}: the join would give reports on {identity} and {row.item.id} the same evidence key")
+
+    rows = [row for row in records if moves(row.item)]
     for identity in primary.keys() - {row.item.id for row in rows}:
         raise ListError(f"{identity}: the change review Item does not exist")
     if locks is not None:

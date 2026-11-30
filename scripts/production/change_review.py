@@ -1380,7 +1380,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                                       ensure_ascii=False).encode()
                 token = f"{request_id} " if request_id else ""
                 source = ITEM_PUBLICATION_SOURCE + token + hashlib.sha256(identity).hexdigest()
-                choice = links.choose(path, row, (repo,), explicit=list_item, commit=sha, publication=source)
+                choice = links.choose(path, row, (repo,), explicit=list_item, commit=sha, publication=source,
+                                      request_id=request_id)
                 cells[ITEM] = links.save(path, row, choice, production=production, source=source)
                 rows[offset] = _row(path, columns, cells)
         _insert(lines, end, rows)
@@ -2130,7 +2131,6 @@ def backfill(path: Path, tree: Tree, write: bool) -> tuple[dict[str, str], dict[
 class _ItemChoice:
     identity: str
     source: str
-    others: tuple[str, ...] = ()
 
 
 def _named_list_items(text: str) -> Iterable[str]:
@@ -2147,7 +2147,6 @@ def _named_list_items(text: str) -> Iterable[str]:
 class ChangeItemLink(NamedTuple):
     keeper: staff.StaffId
     reviews: tuple[str, ...]
-    report_key: str
     publications: dict[str, tuple[str, ...]]
 
 
@@ -2172,6 +2171,7 @@ class _ChangeItems:
     def __init__(self, record: staff.StaffSnapshot) -> None:
         self.record: staff.StaffSnapshot = record
         self.messages: dict[tuple[tuple[Path, ...], str], tuple[Commit, ...]] = {}
+        self.verified_links: dict[str, set[str]] = {}
 
     @cached_property
     def items(self) -> dict[str, ChangeItemLink]:
@@ -2186,19 +2186,21 @@ class _ChangeItems:
         return links
 
     def include_joined_links(self, snapshots: Mapping[Path, ReviewListSnapshot]) -> None:
-        """Find retired keys in join records and older backups."""
-        direct = set(self.links)
+        """Verify current and retired keys against join records and backups."""
         for folder in sorted({path.parent for path in snapshots}):
             live = {path: snapshots[path].text if path in snapshots else read(path)
                     for path in sorted(folder.glob(f"{PREFIX}*.md"))}
+            live.update((path, snapshot.text) for path, snapshot in snapshots.items() if path.parent == folder)
             owners = {_owner(path) for path in live}
             matches: dict[tuple[str, str], list[str]] = {}
             recorded: dict[str, set[str]] = {}
+            current: dict[str, dict[str, str]] = {}
             for path, contents in live.items():
                 owner = _owner(path)
                 rows = {row["#"]: row for row in _changes(contents)}
                 for row in rows.values():
                     key = f"{owner}/{row['#']}"
+                    current[key] = row
                     if signature := _row_signature(row):
                         matches.setdefault(signature, []).append(key)
                 for old_key, number in _joined_row_history(contents.splitlines()):
@@ -2208,53 +2210,74 @@ class _ChangeItems:
             for old_key, destinations in recorded.items():
                 if len(destinations) == 1 and (linked := self.links.get(old_key)):
                     destination, = destinations
-                    if destination not in direct:
-                        self.links.setdefault(destination, []).extend(linked)
+                    if destination not in self.links:
+                        self.verified_links.setdefault(destination, set()).update(linked)
                         recovered.add(destination)
+            archived_current: dict[str, list[dict[str, str]]] = {}
             visited: set[str] = set()
             prefixes = {key.partition("/")[0] for key in self.links}
-            for backup in sorted(folder.glob(f"{PREFIX}*.md.backup-*"), reverse=True):
+            for backup in sorted(folder.glob("*.md.backup-*"), reverse=True):
                 owner = backup.name.removeprefix(PREFIX).partition(".md.backup-")[0]
-                if owner in owners or owner in visited or owner not in prefixes:
+                if owner in visited or owner not in prefixes:
+                    continue
+                rows = _changes(read(backup))
+                if owner in owners:
+                    for row in rows:
+                        key = f"{owner}/{row['#']}"
+                        if key in current and key in self.links:
+                            archived_current.setdefault(key, []).append(row)
                     continue
                 visited.add(owner)
-                archived = [(_row_signature(row), row["#"]) for row in _changes(read(backup))]
+                archived = [(_row_signature(row), row["#"]) for row in rows]
                 repeated = Counter(signature for signature, _ in archived)
                 for signature, number in archived:
                     old_key = f"{owner}/{number}"
                     destinations = matches.get(signature, []) if signature else []
                     if (old_key not in recorded and repeated[signature] == 1 and len(destinations) == 1
                             and destinations[0].endswith(f"/{number}")
-                            and destinations[0] not in direct and destinations[0] not in recovered
+                            and destinations[0] not in self.links and destinations[0] not in recovered
                             and (linked := self.links.get(old_key))):
-                        self.links.setdefault(destinations[0], []).extend(linked)
+                        self.verified_links.setdefault(destinations[0], set()).update(linked)
+            for key, archived_rows in archived_current.items():
+                if all(_same_review_row(current[key], archived) for archived in archived_rows):
+                    self.verified_links[key] = {identity for identity in self.links[key]
+                                                if all(archived.get(ITEM, identity) in ("", identity)
+                                                       for archived in archived_rows)}
+
+    def _publication_item(self, key: str, explicit: str, source: str, request_id: str) -> str:
+        pending: dict[str, set[str]] = {}
+        if request_id:
+            prefix = f"{ITEM_PUBLICATION_SOURCE}{request_id} "
+            pending = {identity: matching for identity, item in self.items.items()
+                       if (matching := {saved for sources in item.publications.values() for saved in sources
+                                        if saved.startswith(prefix)})}
+        if not pending:
+            pending = {identity: set(sources) for identity in self.links.get(key, ())
+                       if (sources := self.items[identity].publications.get(key))}
+        if not pending:
+            return ""
+        message = f"{key}: retry the original change with its saved Item first"
+        if len(pending) == 1:
+            identity, sources = next(iter(pending.items()))
+            if source in sources and (not explicit or identity == explicit):
+                return identity
+            if len(sources) == 1:
+                request, separator, _ = next(iter(sources)).removeprefix(ITEM_PUBLICATION_SOURCE).partition(" ")
+                if separator:
+                    message += f"\nUse --request-id {request} with the original add."
+        raise ChangeReviewError(message)
 
     def choose(self, path: Path, row: dict[str, str], repos: tuple[Path, ...], *,
-               explicit: str = "", commit: str | None = None, publication: str = "") -> _ItemChoice:
+               explicit: str = "", commit: str | None = None, publication: str = "", request_id: str = "") -> _ItemChoice:
         key = f"{_owner(path)}/{row['#']}"
-        linked = self.links.get(key, [])
-        if publication:
-            pending = {identity: sources for identity in linked
-                       if (sources := self.items[identity].publications.get(key))}
-            if pending:
-                if (len(pending) != 1 or publication not in next(iter(pending.values()))
-                        or (explicit and explicit not in pending)):
-                    message = f"{key}: retry the original change with its saved Item first"
-                    if len(pending) == 1:
-                        saved = next(iter(pending.values()))[-1]
-                        request, separator, _ = saved.removeprefix(ITEM_PUBLICATION_SOURCE).partition(" ")
-                        if separator:
-                            message += f"\nUse --request-id {request} with the original add."
-                    raise ChangeReviewError(message)
-                return _ItemChoice(next(iter(pending)), "reviews key")
+        if publication and (pending := self._publication_item(key, explicit, publication, request_id)):
+            return _ItemChoice(pending, "reviews key")
         if selected := (row.get(ITEM) or explicit):
             if selected not in self.items:
                 raise ChangeReviewError(f"{key}: List item {selected} does not exist")
             return _ItemChoice(selected, "saved Item" if row.get(ITEM) else "--item")
-        if linked:
-            def rank(identity: str) -> tuple[bool, int]:
-                return self.items[identity].report_key != key, int(identity[1:])
-            return _ItemChoice(min(linked, key=rank), "reviews key")
+        if (linked := self.verified_links.get(key, set())) or key in self.links:
+            return _ItemChoice(next(iter(linked)), "reviews key") if len(linked) == 1 else _ItemChoice("", "")
         return self.from_text(row, repos, commit)
 
     def from_text(self, row: dict[str, str], repos: tuple[Path, ...], commit: str | None) -> _ItemChoice:
@@ -2265,10 +2288,11 @@ class _ChangeItems:
         messages = [entry.message for entry in commits.values() if _commit_matches_row(entry, title, image)]
         candidates = (messages,) if commit is None else (messages, [row["Change"]])
         for candidate in candidates:
-            named = list(dict.fromkeys(identity for message in candidate for identity in _named_list_items(message)
-                                       if identity in self.items))
+            named = {identity for message in candidate for identity in _named_list_items(message)}
+            if len(named) == 1 and (identity := next(iter(named))) in self.items:
+                return _ItemChoice(identity, "commit text")
             if named:
-                return _ItemChoice(named[0], "commit text", tuple(named[1:]))
+                break
         return _ItemChoice("", "")
 
     def history(self, repos: tuple[Path, ...], commit: str) -> tuple[Commit, ...]:
@@ -2335,6 +2359,12 @@ def _row_signature(row: dict[str, str]) -> tuple[str, str] | None:
     return (row.get("Change", ""), commit) if commit else None
 
 
+def _same_review_row(row: dict[str, str], other: dict[str, str]) -> bool:
+    image = row.get(IMAGE, "")
+    return (bool(set(_row_commits(row)).intersection(_row_commits(other)))
+            or bool(image and image == other.get(IMAGE) and row["Change"] == other["Change"]))
+
+
 def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
                        record: staff.StaffSnapshot) -> tuple[Path, ...]:
     """Find the checkouts named by the review lists and their productions."""
@@ -2385,8 +2415,6 @@ def backfill_items(paths: Sequence[Path], repo: Path, *, apply: bool = False) ->
                     verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
                     target = (f"{choice.identity} ({choice.source})" if choice.identity
                               else f"new item: {title}")
-                    if choice.others:
-                        target += f" (also named {', '.join(choice.others)})"
                     report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
                     if apply:
                         values[row["#"]] = links.save(path, row, choice)
