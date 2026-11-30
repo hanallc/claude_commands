@@ -19,18 +19,23 @@ def scans_stream_fallbacks(path: Path) -> bool:
     return path.suffix == ".py" and not path.name.startswith("test_") and path.name != "process_failure.py"
 
 
-def starts_with_a_strip(node: ast.BoolOp) -> bool:
-    """Keep each or-expression whose text can start with a strip call, so only those are unparsed."""
-    first = node.values[0]
-    return isinstance(first, ast.BoolOp) or (isinstance(first, ast.Call) and isinstance(first.func, ast.Attribute)
-                                             and first.func.attr == "strip")
+def may_be_a_stripped_stream(node: ast.expr) -> bool:
+    """Select operands that can match a stripped stream in the text check."""
+    if isinstance(node, ast.BoolOp):
+        return True
+    if not isinstance(node, ast.Call) or node.args or node.keywords:
+        return False
+    method = node.func
+    return (isinstance(method, ast.Attribute) and method.attr == "strip"
+            and isinstance(method.value, ast.Attribute) and method.value.attr in ("stderr", "stdout"))
 
 
 def tree_stream_fallbacks(tree: ast.AST) -> list[int]:
     """Give the line of each failure expression that discards one captured stream for the other."""
     lines: list[int] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and starts_with_a_strip(node):
+        if (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)
+                and may_be_a_stripped_stream(node.values[0]) and may_be_a_stripped_stream(node.values[1])):
             matched = STREAM_FALLBACK.match(ast.unparse(node))
             if matched and matched[2] != matched[3]:
                 lines.append(node.lineno)
