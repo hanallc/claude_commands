@@ -1446,8 +1446,9 @@ class LinkedReviewCache:
         except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
             pass
         else:
-            if not sources.notices:
-                stamps = sources.before_read if review_sources_current(sources.before_read) else None
+            if not sources.retry_without_stamps:
+                stamps = (sources.before_read
+                          if not sources.notices and review_sources_current(sources.before_read) else None)
                 return {item.key: item for item in items}, stamps
         items = read_linked_reviews(root, members=members, history_scope=history_scope)
         return {item.key: item for item in items}, None

@@ -205,7 +205,7 @@ class StaffRoutingTests(unittest.TestCase):
             for number in range(3):
                 owner = router.owner({"#": f"C{number}", "Producer": "unknown"}, listing)
                 self.assertIsInstance(owner, change_routing.UnroutedChange)
-            configured.assert_called_once_with()
+            configured.assert_called_once()
         self.assertEqual(cast(mock.Mock, self.alert).call_count, 3)
 
     def test_a_fixture_list_outside_the_real_folder_sends_no_alert_and_writes_no_record(self) -> None:

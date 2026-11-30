@@ -2644,7 +2644,7 @@ function installCardTransport(view){
         self.assertIn(doc, snapshot.source_stamps)
         self.assertEqual(snapshot.notices, ())
 
-    def test_snapshot_ignores_producer_documents_and_reports_missing_production(self) -> None:
+    def test_snapshot_tracks_unavailable_producer_documents_without_a_notice(self) -> None:
         directory = self.fixture.temporary / 'brain'
         directory.mkdir()
         missing_producer = self.fixture.temporary / 'current.md'
@@ -2657,7 +2657,7 @@ function installCardTransport(view){
         self.assertIn(f'Could not load {missing_production}.', snapshot.notices)
         for path in (directory, missing_producer):
             self.assertNotIn(f'Could not load {path}.', snapshot.notices)
-            self.assertNotIn(path, snapshot.source_stamps)
+            self.assertIn(path, snapshot.source_stamps)
 
     def test_change_projection_isolates_an_unreadable_production_path(self) -> None:
         doc = self.fixture.temporary / 'unreadable.md'

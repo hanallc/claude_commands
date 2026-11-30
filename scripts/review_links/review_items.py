@@ -98,6 +98,15 @@ class LinkedReviewSourceStamps(ReviewSourceStamps):
     # The readers add each directory they enumerate.
     stamp_parents: ClassVar[bool] = False
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.retry_without_stamps: bool = False
+
+    @override
+    def skipped(self, path: Path, entry: str, error: Exception, *, retry: bool = True) -> None:
+        super().skipped(path, entry, error)
+        self.retry_without_stamps |= retry
+
 
 @contextmanager
 def guard_source(path: Path, sources: list[Path] | None, *,
@@ -771,8 +780,15 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                         continue
                     if not row.get('Verdict') and states == (ReviewState.DONE,):
                         continue
-                    fields = (_read_change_delivery_fields(delivery_path, sources)
-                              if delivery_names is None or delivery_path.name in delivery_names else None)
+                    try:
+                        fields = (_read_change_delivery_fields(delivery_path, sources)
+                                  if delivery_names is None or delivery_path.name in delivery_names else None)
+                    except OSError as error:
+                        if not isinstance(sources, LinkedReviewSourceStamps):
+                            raise
+                        # The read without stamps also skips this row.
+                        sources.skipped(delivery_path, row['#'], error, retry=False)
+                        continue
                     slots = decode_change_delivery(fields)
                     state = change_state(row, slots)
                     if state not in states:

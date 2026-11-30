@@ -13464,7 +13464,8 @@ addEventListener('DOMContentLoaded', async () => {
         _ = the_list.link(keeper, item.id, ("page-owner/C1", "page-owner/C2"), source="nate")
         with patch.object(self.server, "root", case.root):
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
-            change_routing.delivery_path(case.root, case.fixture.review_list, "C1").mkdir()
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            delivery.mkdir()
             with patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read:
                 response = self.request(studio_page.PAGE_PATH)
                 read.assert_not_called()
@@ -13473,8 +13474,14 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn(b"Checking linked reviews", response.body)
                 review = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
                 read.assert_called_once()
+                self.assertIs(self.server.list_review_cache.projection, list_page.LinkedReviewRead.FROM_DISK)
+                delivery.rmdir()
+                repaired = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                self.assertEqual(read.call_count, 2)
         self.assertEqual(review.status, 200)
         self.assertIn(b">page-owner/C2</a>", review.body)
+        self.assertEqual(repaired.status, 200)
+        self.assertIn(b">page-owner/C1</a>", repaired.body)
 
     def test_older_console_browser_and_rebuild_links_forward_to_the_fixed_address(self) -> None:
         for path, location in (
