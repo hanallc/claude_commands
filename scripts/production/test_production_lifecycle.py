@@ -1372,8 +1372,8 @@ esac
             for local_merge in ("behind", "absent"):
                 with self.subTest(local_merge=local_merge):
                     if local_merge == "absent":
-                        _ = self.git("switch", "--detach")
-                        _ = self.git("branch", "-D", "production")
+                        _ = self.git("branch", "-m", "production-before-fetch")
+                        _ = self.git("checkout", "--orphan", "production")
                     production_lifecycle.require_deferred_branch(removed.to_json(), owner.to_json())
                     self.assertEqual(self.git("cat-file", "-t", target), "commit")
                     self.assertEqual(self.staff.staff_file.read_bytes(), before)

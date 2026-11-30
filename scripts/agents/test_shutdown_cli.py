@@ -2324,7 +2324,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
         _ = self.doc.write_text(
-            "# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n",
+            "# Production\n\n- **Log:** log.md\n",
             encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
@@ -2491,14 +2491,17 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             if not isinstance(row.worktree, staff.WorktreeUnfilled) and row.worktree.machine != "mac":
                 receiver = "nates-macbook-pro.example.net"
 
-        def read_document(_host: remote.MachineAlias, *arguments: str) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(arguments, ("cat", str(self.doc)))
-            return subprocess.CompletedProcess(arguments, 0, self.doc.read_text(encoding="utf-8"), "")
+        def read_production_facts(_host: remote.MachineAlias, *arguments: str) -> subprocess.CompletedProcess[str]:
+            if arguments == ("cat", str(self.doc)):
+                return subprocess.CompletedProcess(arguments, 0, self.doc.read_text(encoding="utf-8"), "")
+            self.assertEqual(arguments, ("git", "-C", str(self.checkout), "symbolic-ref", "--quiet", "HEAD"))
+            head = git(self.checkout, "symbolic-ref", "--quiet", "HEAD")
+            return subprocess.CompletedProcess(arguments, 0, head + "\n", "")
 
         with (mock.patch.object(sys, "stdin", io.StringIO(stdin)),
               mock.patch.object(shutdown, "local_machine", return_value=receiver),
               mock.patch.object(remote, "local_machine", return_value=receiver),
-              mock.patch.object(production_doc, "_remote_protection_command", side_effect=read_document),
+              mock.patch.object(production_doc, "_remote_protection_command", side_effect=read_production_facts),
               mock.patch.object(shutdown, "other_machine", return_value="natedev"),
               mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "remote-shutdown")}),
               redirect_stdout(output)):
@@ -2775,7 +2778,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                                 if changed == "parent document":
                                     _ = staff.set_doc(parent.id, staff.LiveDoc(remote.local_machine(), case.root / "replacement.md"))
                                 elif changed == "merge branch":
-                                    write_text_atomic(case.doc, case.doc.read_text().replace("Merge branch:** main", "Merge branch:** next"))
+                                    _ = git(case.checkout, "switch", "-c", "next")
                                 else:
                                     _ = fixture_worker("late-worker", row.id)
                         return case.remote_call(args, stdin, limit)
