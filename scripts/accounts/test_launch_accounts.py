@@ -250,7 +250,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                             self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(self.home / ".claude4"))
                         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", environment)
                         tool = "claude"
-                    resolve.assert_called_once_with(tool, environment=environment)
+                    resolve.assert_called_once_with(tool, environment=environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)
 
@@ -353,6 +353,35 @@ class ExecLaunchShellTests(unittest.TestCase):
                 self.assertEqual((launched, argv), (program, [program, *arguments]))
                 self.assertEqual({key: environment[key] for key in account}, account)
                 self.assertEqual(environment.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID"))
+
+    def test_bare_exec_rejects_a_missing_override_before_loading_the_shell(self) -> None:
+        for tool in ("claude", "codex"):
+            _ = fixtures.installed_program(self.home, tool)
+            override = self.root / "missing"
+            key = f"{tool.upper()}_BIN"
+            error = io.StringIO()
+            with (self.subTest(tool=tool), patch.dict(os.environ, {key: str(override)}), redirect_stderr(error),
+                  patch.object(self.loader, "ensure") as ensure, patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", tool]), 2)
+                self.assertIn(f"{key} is not executable: {override}", error.getvalue())
+                ensure.assert_not_called()
+                launch.assert_not_called()
+
+    def test_bare_exec_uses_the_callers_override_and_the_loaded_shell(self) -> None:
+        for tool in ("claude", "codex"):
+            default = fixtures.installed_program(self.home, tool)
+            override = fixtures.installed_program(self.root / "overrides", f"custom-{tool}")
+            key = f"{tool.upper()}_BIN"
+            caller = {key: Path(override).name, "PATH": str(Path(override).parent)}
+            shell = {**os.environ, key: default, "PATH": str(Path(default).parent), "IN_NIX_SHELL": "impure"}
+            with (self.subTest(tool=tool), patch.dict(os.environ, caller),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")) as ensure,
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", tool, "argument with spaces"]), 0)
+                ensure.assert_called_once_with(self.folder, os.environ)
+                program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((program, argv), (override, [override, "argument with spaces"]))
+                self.assertEqual(environment["IN_NIX_SHELL"], "impure")
 
     def test_bare_claude_resume_on_a_terminal_starts_claude_directly(self) -> None:
         program = fixtures.installed_program(self.home, "claude")
