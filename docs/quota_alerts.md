@@ -269,7 +269,7 @@ Requests omit an unknown `reset`; waits carry a known reset.
 Refusal state stays in `refusals.json`, with one all-model record and one record for each model family for each account.
 The watcher records “Fable limit” as `weekly_fable`, even when the provider reports a generic weekly rate type.
 A Fable account pick or automatic group destination requires room in both weekly windows.
-The existing Claude usage response supplies the Fable window in `limits.weekly_scoped`.
+The existing Claude usage response supplies the Fable window as the `limits` list entry with `kind` `weekly_scoped` and `scope.model.display_name` `Fable`.
 The usage store saves it beside the all-model weekly and five-hour readings.
 The picker skips the account when that window is unavailable or expired.
 The watcher claims a fresh read for an automatic Fable move if either weekly window has reset.
