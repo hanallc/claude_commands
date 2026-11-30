@@ -44,7 +44,7 @@ class StyleConfigTests(unittest.TestCase):
         self.doc = self.repo / "production.md"
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN}))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        self.git("init", "-q", "--initial-branch=cargo-liner-style")
+        self.git("init", "-q", "--initial-branch=integration/main")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "-qm", "Create fixture", "--allow-empty")
 
@@ -53,7 +53,7 @@ class StyleConfigTests(unittest.TestCase):
 
     def document(self, kind: str = "style", table: str = "") -> None:
         _ = self.doc.write_text(
-            f"# Production\n- **Kind:** {kind}\n- **Merge branch:** integration/main\n" +
+            f"# Production\n- **Kind:** {kind}\n" +
             "- **Branch point:** refs/heads/product/main\n" + table)
 
     def read(self) -> StyleRepositoryConfig:

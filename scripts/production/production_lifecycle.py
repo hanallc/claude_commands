@@ -305,7 +305,7 @@ def move_plan(production: Production, lines: list[str]) -> MovePlan:
         raise Refusal(f"{production.name}: the live staff document must be on this machine")
     if staff.declares_merge_checkout(lines):
         raise Refusal(f"{production.name}: the live staff document is already enrolled")
-    main = Path(production_field(lines, "Repository")).expanduser().resolve(strict=True)
+    main = session_staff.showrunner_git(production.doc).repository
     main_git = git_files.at(main)
     if main_git.git_dir != main_git.common_dir or git_files.head(main_git) != git_files.OnBranch("main"):
         raise Refusal(f"{main}: expected the main checkout on main")
@@ -363,20 +363,17 @@ def require_move_window(approval: MoveApproval) -> datetime:
 
 
 def migrated_document(production: Production, lines: list[str], plan: MovePlan) -> bytes:
-    fields = {
-        "Repository": f"- **Repository:** `{plan.main}`",
-        "Merge branch": (f"- **Merge branch:** `{plan.merge_branch}`\n"
-                         + f"- **{MERGE_CHECKOUT_FIELD}:** `{plan.main}`"),
-    }
     result: list[str] = []
     merge_tests = False
-    for line in lines:
+    for line in production_doc.without_retired_checkout_fields(lines):
+        if line.startswith("- **Log:**"):
+            result.append(f"- **{MERGE_CHECKOUT_FIELD}:** `{plan.integration}`")
         if line.startswith(("- **", "## ")):
             merge_tests = line.startswith("- **Merge tests:**")
         if merge_tests:
             line = line.replace(str(production.checkout), str(plan.integration))
             line = re.sub(r"showrunner checkout", "integration checkout", line, flags=re.IGNORECASE)
-        result.append(next((value for field, value in fields.items() if line.startswith(f"- **{field}:**")), line))
+        result.append(line)
     return ("\n".join(result) + "\n").encode("utf-8")
 
 
@@ -824,7 +821,7 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
                         f"+refs/heads/{production.merge_branch}:{remote_ref}")
             for destination in promotion.checkouts:
                 verified.require_current(production.merge_branch, production.checkout)
-                if destination.resolve() == production.merge_checkout:
+                if destination.resolve() == production.enrolled_main:
                     result = promote_local_checkout(destination, production.merge_branch, approved,
                                                     integration=production.checkout)
                 else:
@@ -840,7 +837,7 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
                 report("promote", "ok", detail)
         try:
             if (publication.is_main_branch(production.merge_branch)
-                    and isinstance(production.merge_checkout, production_doc.LegacyProduction)):
+                    and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
                 published = publication.publish_legacy_main(production.checkout, tip, publish_destinations)
             else:
                 published = publication.publish(approval, production.checkout, production.merge_branch, tip, publish_destinations)
@@ -885,43 +882,13 @@ def wrap_production(name: str) -> Production:
                           "--diff-filter=R", "--find-renames", "-z").split("\0")
         for before, after in zip(renames[1::3], renames[2::3]):
             if checkout / before == source:
-                document = production_doc.read_new_production(checkout / after, owner.name, infer_legacy_branch=True)
+                document = production_doc.read_new_production(checkout / after, owner.name)
                 production = document.for_owner(owner)
                 if archived_doc(replace(production, doc=source)) == production.doc:
                     return production
     if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
-        return production_doc.read_new_production(owner.doc.path, owner.name, infer_legacy_branch=True).for_owner(owner)
+        return production_doc.read_new_production(owner.doc.path, owner.name).for_owner(owner)
     return read_production(owner)
-
-
-def record_wrap_merge_branch(production: Production) -> None:
-    """Keep the resolved branch in the production record before removing worktrees."""
-    before = production.doc.read_bytes()
-    document = before.decode("utf-8")
-    lines = document.splitlines()
-    field = production_doc.optional_field(lines, "Merge branch")
-    if isinstance(field, production_doc.FieldPresent) and (saved := production_doc.cell_value(field.text)):
-        if saved != production.merge_branch:
-            raise LifecycleStop("retire", "held", f"{production.doc}: Merge branch changed to {saved}")
-        return
-    head = git_files.head(git_files.at(production.checkout))
-    if head != git_files.OnBranch(production.merge_branch):
-        raise LifecycleStop("retire", "held", f"{production.checkout}: expected {production.merge_branch}")
-    line = f"- **Merge branch:** `{production.merge_branch}`"
-    if isinstance(field, production_doc.FieldPresent):
-        updated = re.sub(r"(?m)^- \*\*Merge branch:\*\*[^\r\n]*", lambda _match: line, document, count=1)
-    else:
-        separator = "\r\n" if "\r\n" in document else "\n"
-        log_field = re.search(r"(?m)^- \*\*Log:\*\*", document)
-        if log_field is None:
-            raise LifecycleStop("retire", "held", f"{production.doc}: Log is missing")
-        position = log_field.start()
-        updated = document[:position] + line + separator + document[position:]
-    if production.doc.read_bytes() != before:
-        raise LifecycleStop("retire", "held", f"{production.doc}: changed while recording Merge branch")
-    write_text_atomic(production.doc, updated)
-    report("retire", "ok", f"recorded Merge branch {production.merge_branch}")
-
 
 
 def retire_reservations(worktree: Path) -> None:
@@ -1191,7 +1158,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         if current != tip:
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
         if (publication.is_main_branch(production.merge_branch)
-                and isinstance(production.merge_checkout, production_doc.LegacyProduction)):
+                and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
             _ = checked(production.checkout, "push", "push", "origin", "main")
         else:
             push_integration_tip(production, tip, "push")
@@ -1201,7 +1168,10 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         tip = promote_main(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip))
     if isinstance(status, ProductionRunning):
         _ = capture_release(production.name, record=record)
-    record_wrap_merge_branch(production)
+    current_lines = production.doc.read_text(encoding="utf-8").splitlines()
+    branch = session_staff.production_merge_git(production.doc, current_lines).branch
+    if branch != production.merge_branch:
+        raise LifecycleStop("retire", "held", f"{production.checkout}: branch changed to {branch}")
     for item in prepared:
         unit = item.unit
         removing = unit.worktree.resolve() if unit.worktree.exists() else None
@@ -1293,7 +1263,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         raise LifecycleStop("wrap", "failed", remote_tip.stderr.strip())
     if not remote_tip.stdout.startswith(current_tip):
         if (publication.is_main_branch(production.merge_branch)
-                and isinstance(production.merge_checkout, production_doc.LegacyProduction)):
+                and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
             _ = checked(production.checkout, "wrap", "push", "origin", "main")
         else:
             push_integration_tip(production, current_tip, "wrap")

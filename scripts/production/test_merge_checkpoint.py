@@ -159,15 +159,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 live_doc = self.checkout / "docs/plans/example-production-live.md"
                 self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text().replace(
                     "- **Log:** `production.log`", "- **Log:** `live/ledger`")
-                    + f"- **Merge checkout:** `{self.checkout}`\n")
+                    + f"- **Merge checkout:** `{integration}`\n")
                 self.write(self.checkout, "live/ledger", "live bytes\n")
                 with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
                     _ = exclude.write("\n/live/ledger\n")
                 with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
                     if merge_on_main:
                         _ = recorded_showrunner("other", live_doc)
-                        _ = self.doc.write_text(self.doc.read_text().replace(
-                            "- **Merge branch:** `production`", "- **Merge branch:** `main`"))
                     else:
                         owner = showrunners.owner_for("example")
                         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), live_doc))
@@ -549,7 +547,7 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_staff_parent_authorizes_a_checkpoint_in_the_units_repository(self) -> None:
-        for outcome in ("parent commit", "wrong branch", "test policy", "push", "promotion", "overlap", "batch"):
+        for outcome in ("parent commit", "detached checkout", "test policy", "push", "promotion", "overlap", "batch"):
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -571,11 +569,10 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                 _ = self.git("worktree", "add", "-b", repo_branch, str(destination), "production")
                 _ = self.git("push", "-u", "origin", repo_branch, cwd=destination)
                 destination_before = self.git("rev-parse", "HEAD", cwd=destination)
-                doc = self.doc.read_text()
-                repo_text = doc.replace("Merge branch:** `production`", f"Merge branch:** `{repo_branch}`")
-                parent_text = doc.replace(str(self.checkout), str(parent))
-                if outcome == "wrong branch":
-                    _ = self.git("checkout", "-b", "wrong-branch", cwd=destination)
+                repo_text = self.doc.read_text()
+                parent_text = repo_text.replace(str(self.checkout), str(parent))
+                if outcome == "detached checkout":
+                    _ = self.git("checkout", "--detach", cwd=destination)
                 if outcome == "test policy":
                     parent_text = parent_text.replace("`checkpoint-test`", "`checkpoint-test parent-policy`")
                     repo_text = repo_text.replace("`checkpoint-test`", "`checkpoint-test repo-policy`")
@@ -653,8 +650,8 @@ if "-E" not in args:
                     self.assertIn("Alpha result", (review_dir / "change-review - cargo-liner.md").read_text())
                     continue
                 result = self.run_checkpoint(checkpoint, "--production", "sdlc")
-                if outcome == "wrong branch":
-                    self.assert_stopped_before_merge(result, "failed", f"on wrong-branch, expected {repo_branch}")
+                if outcome == "detached checkout":
+                    self.assert_stopped_before_merge(result, "failed", "the Git checkout has a detached HEAD")
                     self.assertEqual(self.git("rev-parse", "HEAD", cwd=destination), destination_before)
                     continue
                 self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
@@ -837,8 +834,13 @@ exec {shlex.quote(real_git)} "$@"
         _ = self.git("commit", "-m", "checkpoint(other): imported paths\n\nChange-Review: none — internal check", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/other-production", cwd=self.other)
         _ = self.git("merge", "--no-ff", "-m", "merge other production", "origin/other-production", cwd=self.unit)
-        doc = self.root / "other-production.md"
-        lines = [f"- **Repository:** `{self.checkout}`", "- **Merge branch:** `other-production`"]
+        return self.other_production_doc(review_rows=review_rows)
+
+    def other_production_doc(self, *, review_rows: bool = True) -> Path:
+        checkout = self.root / "other-production"
+        _ = self.git("worktree", "add", "-b", "other-production", str(checkout), "origin/other-production")
+        doc = checkout / "production.md"
+        lines = ["# Other production"]
         if review_rows:
             lines.append(f"- **Change review:** `{self.root / 'other-review.md'}`")
         _ = doc.write_text("\n".join(lines) + "\n")
@@ -929,10 +931,7 @@ raise SystemExit(1)
         _ = self.git("fetch", "origin", cwd=self.unit)
         _ = self.git("merge", "--no-ff", "-m", "merge other production", "origin/other-production", cwd=self.unit)
         sha = self.checkpoint(subject="checkpoint(alpha): own work\n\nChange-Review: none — internal check")
-        other_doc = self.root / "other-production.md"
-        _ = other_doc.write_text(f"- **Repository:** `{self.checkout}`\n"
-                                 + "- **Merge branch:** `other-production`\n"
-                                 + f"- **Change review:** `{self.root / 'other-review.md'}`\n")
+        other_doc = self.other_production_doc()
         with mock.patch.object(showrunners, "timer_docs", return_value={}):
             held = self.run_checkpoint(sha)
         self.assert_stopped_before_merge(held, "held", "change review: held")
@@ -1090,8 +1089,10 @@ raise SystemExit(1)
                     _ = staff.ensure("producer", name="dwight", runtime_id=fixture_runtime_id("dwight"),
                                      worktree=staff.PresentWorktree(local_machine(), self.root / "producer-folder"))
                 if outcome == "merge-branch":
-                    doc = self.checkout / "other-production.md"
-                    _ = doc.write_text("- **Merge branch:** alpha-phase\n")
+                    other = self.root / "other-integration"
+                    _ = self.git("worktree", "add", str(other), "alpha-phase")
+                    doc = other / "other-production.md"
+                    _ = doc.write_text("# Other production\n")
                     _ = recorded_showrunner("other", doc)
                 if outcome == "unresolved production":
                     doc = self.root / "unresolved-production.md"
@@ -1104,8 +1105,7 @@ raise SystemExit(1)
                     _ = self.git("worktree", "add", str(other), "alpha-phase")
                     live = self.checkout / "docs/plans/other-production-live.md"
                     self.write(self.checkout, str(live.relative_to(self.checkout)),
-                               f"- **Repository:** `{self.checkout}`\n- **Merge branch:** `alpha-phase`\n"
-                               + f"- **Merge checkout:** `{self.checkout}`\n"
+                               f"- **Merge checkout:** `{other}`\n"
                                + "- **Log:** `other.log`\n")
                     _ = recorded_showrunner("other", live)
                     target = self.root / "integration"
@@ -1226,7 +1226,7 @@ raise SystemExit(1)
                                "direct-extra": "work has not reached main (local, origin)",
                                "local-unlanded": "work has not reached main (local)",
                                "delete-failed": "delete failed", "no-promotion": "no promotion configured",
-                               "unresolved production": "no Merge branch and no checkout with an attached HEAD"}
+                               "unresolved production": "no checkout with an attached HEAD"}
                     self.assertIn(reasons[outcome], result.process.stdout)
                     kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch: kept")]
                     self.assertEqual(len(kept), int(outcome != "no-promotion"))
