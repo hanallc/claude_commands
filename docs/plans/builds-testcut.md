@@ -116,15 +116,17 @@ Read each commit with `git show <hash>` before you change its file. A reverted c
 
 1. Commit each changed file as its own commit. The message gives the cause and the test count before and after.
 2. Push the branch.
-3. Queue the after side: `copies.py run --repo "$PWD" --commit <tip> -- ./scripts/lib/py scripts/production/gate.py --tests-only --module <files>`, no `--targets`. The before side of the same files runs on the phase base while the workers write.
-4. Keep each file with a gain of 3 CPU s or more. Revert each other file change, with the pair line in the revert message.
-5. Queue `copies.py run --repo "$PWD" --commit <tip> -- ./scripts/lib/py scripts/production/gate.py --affected`.
-6. Send builds the round as one /unit:checkpoint: one gain line for each file, the green --affected log and its exit line, git cherry, and merge-tree against origin/main and origin/builds. Name each file owner unit.
-7. Merge origin/builds at the start of the next phase. Write the next round from each group's next files by AWS s.
+3. Queue the after side: `copies.py run --repo "$PWD" --commit <tip> -- ./scripts/lib/py scripts/production/gate.py --tests-only --module <files>`, no `--targets`. The before side of the same files runs on the phase base while the workers write. Add the 13 control modules (no changed file or import) to both sides.
+4. Compare the pair by bob's method (bob, 01:27 EST): best, both sides on the same machine; else the same instance type and region; else divide each after value by the control ratio and mark the line "normalized". A normalized gain is an estimate until a same-box pair confirms it.
+5. Keep each file with a gain of 3 CPU s or more. Revert each other file change, with the pair line in the revert message.
+6. Merge origin/main with `git merge --no-ff`, never origin/builds (builds, 00:56 EST). `git merge-base --is-ancestor 2905da6353 <join>` must exit 1. Push the join.
+7. Run `gate.py --affected` on the join as one detached run, and `fixture_conf_keys.py --base origin/main --tip <join>`.
+8. Send builds the round as one /unit:checkpoint: one gain line for each file, the green --affected log and its exit line, git cherry, and merge-tree against origin/main, origin/natedev and each owner branch. Name each file owner unit.
+9. Write the next round from each group's next files by AWS s.
 
 ## Phases
 
-### Phase 1 — Round 1: the first two files of each group  · status: todo
+### Phase 1 — Round 1: the first two files of each group  · status: done
 
 #### Work Order
 
@@ -224,6 +226,10 @@ The browser slot also takes one support lever (builds, 00:29 EST, from a report 
 
 **State:** none.
 
-**Constraints from prior phases:** written at the Phase 1 end.
+**Constraints from prior phases:**
+- Round 1 kept 11 of 26 changes; 15 gained under 3 CPU s and were reverted (02117388b9). The levers that paid: a Git or file fixture made once per class with a private copy for each test (worktrees, copies, mac_linux, shutdown_cli, style_proposals); fewer interpreter starts, through one driver process or forked children (codex_hooks); a browser data clear for one origin only (serve, review_page, browser_test_support).
+- Disk-sync skips and lighter stubs alone gained under 3 CPU s in each file where they were the only lever.
+- A fake director transcript stays at `Path.home()/.codex/sessions`: `pass_record._main_identity_from_codex` reads only that path (fb47d306f0).
+- lib/test_source_scans.py: the round 1 skip of ASCII sources without both stream names gained under 3 CPU s. A second try needs a different lever.
 
 **Acceptance gate:** the Phase 1 gate, on these files.
