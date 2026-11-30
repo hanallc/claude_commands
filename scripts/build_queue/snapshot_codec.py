@@ -320,13 +320,17 @@ def legacy_pressure_shape(record: dict[str, object]) -> dict[str, object]:
 
 
 GPU_SLOT_SUFFIX = "_gpu_slot"
-NATEDEV_HOLD_SUFFIX = "_natedev_hold"
+HOME_HOLD_SUFFIX = "_home_hold"
+# Records written before List 846 keep the home hold wait under this suffix.
+OLD_HOME_HOLD_SUFFIX = "_natedev_hold"
 CARGO_FOLDER_SUFFIX = "_cargo_folder"
 BUILD_SPACE_SUFFIX = "_build_space"
 RUN_LIMIT_SUFFIX = "_run_limit"
 MACHINE_CHOICE_SUFFIX = "_machine_choice"
-LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, NATEDEV_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX, RUN_LIMIT_SUFFIX,
-                        MACHINE_CHOICE_SUFFIX)
+LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
+                        RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
+# Records written before List 846 carry the old kind of a renamed record class.
+OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld"}
 
 
 @lru_cache(maxsize=None)
@@ -353,8 +357,8 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
         elif wait.get("kind") == "RunLimitWait":
             head = f"{wait['used']} of {wait['limit']} {wait['repository']} runs on {wait['machine']}"
             suffix = RUN_LIMIT_SUFFIX
-        elif wait.get("kind") == "NatedevHeld":
-            head, suffix = f"the natedev hold by {wait['holder']} for {wait['purpose']}", NATEDEV_HOLD_SUFFIX
+        elif wait.get("kind") == "HomeHeld":
+            head, suffix = f"the natedev hold by {wait['holder']} for {wait['purpose']}", HOME_HOLD_SUFFIX
         elif wait.get("kind") == "CargoFolderWait":
             head, suffix = "the build in the same Cargo folder", CARGO_FOLDER_SUFFIX
         elif wait.get("kind") in ("BuildSpaceLow", "BuildSpaceUnreadable"):
@@ -524,7 +528,8 @@ def parse_snapshot_value(value: object, schema: object) -> object:
             raise ValueError("missing snapshot row field")
         return {name: parse_snapshot_value(item, annotations[name]) for name, item in record.items()
                 if name in annotations}
-    if not is_dataclass(schema) or record.get("kind") != schema.__name__:
+    kind = record.get("kind")
+    if not is_dataclass(schema) or OLD_RECORD_KINDS.get(cast(str, kind), kind) != schema.__name__:
         raise ValueError("invalid snapshot record tag")
     record = current_wait_shape(wire_record(schema, record, writing=False))
     if schema.__name__ == "MemoryPressure" and record.get("condition") == "swap":
