@@ -305,7 +305,7 @@ Unit directors and showrunners use `director` and `showrunner` in `[production.c
 Producers on two families, or an unreadable setting, give an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
-The existing Claude usage reader saves `limits.weekly_scoped` as `weekly_fable`.
+The existing Claude usage reader saves the Fable entry of the `limits` list (`kind` `weekly_scoped`, `scope.model.display_name` `Fable`) as `weekly_fable`.
 The picker checks the saved Fable window for the signed-in account.
 The reading must meet the usage age limit.
 An expired or unreadable Fable window blocks the candidate.
