@@ -1,4 +1,4 @@
-"""Stop the live processes of one Codex account on Linux."""
+"""Stop the live processes of one agent account on Linux."""
 from __future__ import annotations
 
 import ctypes
@@ -23,6 +23,10 @@ from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
+CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = (
+    b"ANTHROPIC_AUTH_TOKEN=", b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=",
+    b"CLAUDE_CODE_USE_BEDROCK=", b"CLAUDE_CODE_USE_VERTEX=", b"ANTHROPIC_BASE_URL=",
+)
 
 
 class HardStopUnsupported(OSError):
@@ -30,11 +34,16 @@ class HardStopUnsupported(OSError):
 
 
 class ProcessNotEligible(Enum):
-    NO_LIVE_MATCH = "no live match for the account and Codex tree"
+    NO_LIVE_MATCH = "no live match for the account and agent"
+    CLAUDE_ACCOUNT_OVERRIDE = "the Claude process has an authentication or provider override"
 
 
 class StopWithoutCleanup(Enum):
     REQUESTED = "the caller does not save a cleanup request"
+
+
+class StopWithoutMoveGuard(Enum):
+    REQUESTED = "the caller does not check Claude move coverage"
 
 
 class WorkerCleanupTarget(TypedDict):
@@ -88,7 +97,7 @@ def _process_home(root: Path, home: bytes) -> AccountDirectory:
     try:
         fd = syscall(openat2, root_fd, home, ctypes.byref(options), ctypes.sizeof(options))
         if fd < 0:
-            raise OSError(ctypes.get_errno(), "cannot verify CODEX_HOME in the process root")
+            raise OSError(ctypes.get_errno(), "cannot verify the account home in the process root")
         try:
             return AccountDirectory.from_stat(os.fstat(fd))
         finally:
@@ -106,15 +115,32 @@ class AccountProcess:
     def runs_codex(self) -> bool:
         return _runs_codex(Path(self.executable).name, self.arguments)
 
+    def runs_claude(self) -> bool:
+        executable = Path(self.executable)
+        if is_claude_process((executable.name, *self.arguments[1:])):
+            return True
+        return (executable.parent.parts[-4:] == (".local", "share", "claude", "versions")
+                and executable.name.count(".") >= 2
+                and all(part.isascii() and part.isdecimal() for part in executable.name.split(".")))
+
 
 def _runs_codex(name: str, arguments: tuple[str, ...]) -> bool:
     return name in {"codex", "codex-real"} or (
         name in {"node", "nodejs"} and len(arguments) > 1 and is_codex_process((name, arguments[1])))
 
+
 @dataclass(frozen=True)
-class CodexTreeProcess:
+class AccountStopProcess:
     member: AccountProcess
     leader: ProcessLifetime
+
+
+CodexTreeProcess = AccountStopProcess
+AgentKind = Literal["codex", "claude"]
+
+
+class VerifiedAccountHome(Enum):
+    MATCH = "the process uses the account home"
 
 
 @dataclass(frozen=True)
@@ -133,7 +159,7 @@ def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession 
     root = proc_root()
     started = process_start.Started(leader.start)
     try:
-        observed = _process_identity(root, leader.pid)
+        observed = _process_identity(root, leader.pid, "codex")
     except OSError:
         return CodexSessionUnreadable.CURRENT
     if (not isinstance(observed, AccountProcess) or observed.lifetime != leader or not observed.runs_codex()
@@ -168,7 +194,7 @@ def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession 
     return RecordedCodexSession(sessions.pop())
 
 
-def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligible:
+def _process_identity(root: Path, pid: int, agent: AgentKind) -> AccountProcess | ProcessNotEligible:
     entry = root / str(pid)
     if entry.stat().st_uid != os.getuid():
         return ProcessNotEligible.NO_LIVE_MATCH
@@ -179,33 +205,42 @@ def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligib
         return ProcessNotEligible.NO_LIVE_MATCH
     arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
     executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
-    if Path(executable).name == "claude" or is_claude_process(arguments):
+    process = AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
+    if agent == "codex" and (process.runs_claude() or is_claude_process(arguments)):
         return ProcessNotEligible.NO_LIVE_MATCH
     if process_start.proc_table_start(pid, root) != start:
         return ProcessNotEligible.NO_LIVE_MATCH
-    return AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
+    return process
 
 
-def _process_uses_home(root: Path, process: AccountProcess, home: AccountDirectory) -> bool:
+def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirectory,
+                         agent: AgentKind) -> VerifiedAccountHome | ProcessNotEligible:
     pid = process.lifetime.pid
-    return (_read_process_home(root / str(pid)) == home
-            and process_start.proc_table_start(pid, root) == process_start.Started(process.lifetime.start))
-
-
-def _read_process_home(entry: Path) -> AccountDirectory | ProcessNotEligible:
+    entry = root / str(pid)
     environment = (entry / "environ").read_bytes().split(b"\0")
-    homes = tuple(value.removeprefix(b"CODEX_HOME=") for value in environment if value.startswith(b"CODEX_HOME="))
+    if (_read_process_home(entry, environment, agent) != home
+            or process_start.proc_table_start(pid, root) != process_start.Started(process.lifetime.start)):
+        return ProcessNotEligible.NO_LIVE_MATCH
+    if agent == "claude" and any(value.startswith(CLAUDE_ACCOUNT_OVERRIDE_PREFIXES) for value in environment):
+        return ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE
+    return VerifiedAccountHome.MATCH
+
+
+def _read_process_home(entry: Path, environment: list[bytes], agent: AgentKind) -> AccountDirectory | ProcessNotEligible:
+    variable = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
+    prefix = variable.encode() + b"="
+    homes = tuple(value.removeprefix(prefix) for value in environment if value.startswith(prefix))
     if len(homes) > 1:
-        raise OSError("the process has more than one CODEX_HOME")
-    if homes:
+        raise OSError(f"the process has more than one {variable}")
+    if homes and (agent == "codex" or homes[0]):
         directory = homes[0]
         if not os.path.isabs(directory):
-            raise OSError("CODEX_HOME is relative")
+            raise OSError(f"{variable} is relative")
     else:
         defaults = tuple(value.removeprefix(b"HOME=") for value in environment if value.startswith(b"HOME="))
         if len(defaults) != 1 or not os.path.isabs(defaults[0]):
             return ProcessNotEligible.NO_LIVE_MATCH
-        directory = os.path.join(defaults[0], b".codex")
+        directory = os.path.join(defaults[0], f".{agent}".encode())
     return _process_home(entry / "root", directory)
 
 
@@ -218,7 +253,8 @@ def _unverified_for_account(entry: Path, account: AccountDirectory) -> bool:
     if not owned:
         return False
     try:
-        return _read_process_home(entry) == account
+        environment = (entry / "environ").read_bytes().split(b"\0")
+        return _read_process_home(entry, environment, "codex") == account
     except OSError:
         try:
             name = Path(os.readlink(entry / "exe").removesuffix(" (deleted)")).name
@@ -230,23 +266,30 @@ def _unverified_for_account(entry: Path, account: AccountDirectory) -> bool:
         return False
 
 
-def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTreeProcess | ProcessNotEligible:
-    member = _process_identity(root, pid)
+def _stop_process(root: Path, pid: int, home: AccountDirectory, agent: AgentKind) -> AccountStopProcess | ProcessNotEligible:
+    member = _process_identity(root, pid, agent)
     if isinstance(member, ProcessNotEligible):
         return member
     if not member.arguments:
         raise OSError("the command line is unavailable")
+    if agent == "claude":
+        if not member.runs_claude():
+            return ProcessNotEligible.NO_LIVE_MATCH
+        verified = _verify_process_home(root, member, home, agent)
+        if isinstance(verified, ProcessNotEligible):
+            return verified
+        return AccountStopProcess(member, member.lifetime)
     branch = member
     visited = {pid}
     member_home_verified = False
     while True:
         if isinstance(branch, AccountProcess) and branch.runs_codex():
             if not member_home_verified:
-                if not _process_uses_home(root, member, home):
+                if _verify_process_home(root, member, home, agent) is not VerifiedAccountHome.MATCH:
                     return ProcessNotEligible.NO_LIVE_MATCH
                 member_home_verified = True
-            if branch is member or _process_uses_home(root, branch, home):
-                return CodexTreeProcess(member, branch.lifetime)
+            if branch is member or _verify_process_home(root, branch, home, agent) is VerifiedAccountHome.MATCH:
+                return AccountStopProcess(member, branch.lifetime)
         for line in (root / str(pid) / "status").read_bytes().splitlines():
             if line.startswith(b"PPid:") and (parent := line.removeprefix(b"PPid:").strip()).isdigit():
                 pid = int(parent)
@@ -257,23 +300,23 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
             return ProcessNotEligible.NO_LIVE_MATCH
         visited.add(pid)
         try:
-            branch = _process_identity(root, pid)
+            branch = _process_identity(root, pid, agent)
         except PermissionError:
             branch = ProcessNotEligible.NO_LIVE_MATCH
 
 
-AccountCleanupStep = Callable[[tuple[CodexTreeProcess, ...]], None]
+AccountCleanupStep = Callable[[tuple[AccountStopProcess, ...]], None]
 AccountSignalStep = Callable[[tuple[ProcessLifetime, ...]], None]
 
 
 @dataclass(frozen=True)
 class AccountProcessScan:
-    matches: tuple[CodexTreeProcess, ...]
+    matches: tuple[AccountStopProcess, ...]
     unverified: tuple[ProcessStopFailure, ...]
 
 
-def _scan_account(account: AccountDirectory, root: Path) -> AccountProcessScan:
-    processes: list[CodexTreeProcess] = []
+def _scan_account(account: AccountDirectory, root: Path, agent: AgentKind = "codex") -> AccountProcessScan:
+    processes: list[AccountStopProcess] = []
     unverified: list[ProcessStopFailure] = []
     for entry in root.iterdir():
         if not entry.name.isascii() or not entry.name.isdecimal() or (pid := int(entry.name)) <= 1:
@@ -282,15 +325,22 @@ def _scan_account(account: AccountDirectory, root: Path) -> AccountProcessScan:
             # The quota pass must finish the stop and start record cleanup.
             continue
         try:
-            if isinstance(process := _codex_tree_process(root, pid, account), CodexTreeProcess):
+            process = _stop_process(root, pid, account, agent)
+            if isinstance(process, AccountStopProcess):
                 processes.append(process)
+            elif process is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
+                unverified.append(ProcessStopFailure(pid, process.value))
         except OSError as error:
-            if _unverified_for_account(entry, account):
+            if agent == "claude":
+                unverified_match = not isinstance(error, FileNotFoundError) or entry.is_dir()
+            else:
+                unverified_match = _unverified_for_account(entry, account)
+            if unverified_match:
                 unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
     return AccountProcessScan(tuple(processes), tuple(unverified))
 
 
-def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[CodexTreeProcess], None],
+def _signal_matches(processes: tuple[AccountStopProcess, ...], kill: Callable[[AccountStopProcess], None],
                     before_signal: AccountCleanupStep | StopWithoutCleanup,
                     after_signals: AccountSignalStep | StopWithoutCleanup) -> HardStopReport:
     if processes and not isinstance(before_signal, StopWithoutCleanup):
@@ -317,10 +367,11 @@ def _account_directory(home: Path) -> AccountDirectory:
 
 
 def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
+         agent: AgentKind = "codex",
          before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
          after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Signal each account match in a snapshot of the process table."""
-    scan = _scan_account(_account_directory(home), root)
+    scan = _scan_account(_account_directory(home), root, agent)
     report = _signal_matches(scan.matches, lambda member: kill(member.member.lifetime), before_signal, after_signals)
     return HardStopReport(report.killed, report.failures, unverified=scan.unverified)
 
@@ -358,6 +409,8 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
 
 
 def stop_live(home: Path, *,
+              agent: AgentKind = "codex",
+              move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard = StopWithoutMoveGuard.REQUESTED,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Check every pinned match, then send SIGKILL."""
@@ -366,37 +419,41 @@ def stop_live(home: Path, *,
     root = proc_root()
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
-    scan = _scan_account(account, root)
+    scan = _scan_account(account, root, agent) if agent == "claude" else _scan_account(account, root)
     unverified = list(scan.unverified)
     with ExitStack() as pins:
-        pinned: dict[CodexTreeProcess, int] = {}
+        pinned: dict[AccountStopProcess, int] = {}
         for member in scan.matches:
             process = member.member.lifetime
             try:
                 pinned[member] = pins.enter_context(pin_process(process))
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
-        if pinned and not isinstance(before_signal, StopWithoutCleanup):
+        if agent == "codex" and pinned and not isinstance(before_signal, StopWithoutCleanup):
             before_signal(tuple(pinned))
             if _account_directory(home) != account:
                 raise OSError("the account home changed before the stop")
-        checked: dict[CodexTreeProcess, int] = {}
+        checked: dict[AccountStopProcess, int] = {}
         for member, descriptor in pinned.items():
             process = member.member.lifetime
             try:
-                if _codex_tree_process(root, process.pid, account) != member:
-                    raise PermissionError("the process no longer matches the account and Codex tree")
+                if _stop_process(root, process.pid, account, agent) != member:
+                    raise PermissionError("the process no longer matches the account and agent")
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
             else:
+                if agent == "claude" and not isinstance(move_guard, StopWithoutMoveGuard) and move_guard(member.member):
+                    continue
                 checked[member] = descriptor
         if not checked:
-            if pinned and not isinstance(after_signals, StopWithoutCleanup):
+            if agent == "codex" and pinned and not isinstance(after_signals, StopWithoutCleanup):
                 after_signals(())
             return HardStopReport((), (), unverified=tuple(unverified))
+        if agent == "claude" and _account_directory(home) != account:
+            raise PermissionError("the account home changed during the process check")
 
         report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),
-                                 StopWithoutCleanup.REQUESTED, after_signals)
+                                 before_signal if agent == "claude" else StopWithoutCleanup.REQUESTED, after_signals)
 
         killed = set(report.killed)
         pending = {fd: member.member.lifetime for member, fd in checked.items() if member.member.lifetime.pid in killed}

@@ -1101,7 +1101,7 @@ class AgentNotesTests(unittest.TestCase):
         replace.assert_not_called()
         self.assertEqual(note.path.read_bytes(), before)
         self.assertEqual(result.updates["codex2"]["weekly_remaining_usage"], "60")
-        self.assertEqual([(reading["account"], reading["remaining"]) for reading in result.readings], [("codex2", 60)])
+        self.assertEqual([(reading["account"], reading.get("remaining")) for reading in result.readings], [("codex2", 60)])
         self.assertFalse((self.root / "readings.jsonl").exists())
 
     def test_mark_tier_clears_the_former_worker_after_the_role_moves(self) -> None:
@@ -1697,7 +1697,7 @@ class AgentNotesTests(unittest.TestCase):
         })
         readings = [cast(agent_notes.StoredReading, json.loads(line))
                     for line in (self.root / "readings.jsonl").read_text().splitlines()]
-        self.assertCountEqual([(reading["account"], reading["remaining"]) for reading in readings],
+        self.assertCountEqual([(reading["account"], reading.get("remaining")) for reading in readings],
                               [("claude2", 80), ("claude3", 4), ("claude1", 90)])
         watched = cast(list[Report], watch.call_args.args[0])
         self.assertEqual({report.plan for report in watched}, {"max"})
@@ -2147,6 +2147,24 @@ class AgentNotesTests(unittest.TestCase):
             "remaining": 60,
             "credits": 60498.0,
         }, {"account": "codex1", "at": later.isoformat(timespec="seconds"), "remaining": 60}])
+
+    def test_claude_spend_history_keeps_credit_only_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        login = "credits@example.invalid"
+        note = self.note("claude1.md", login)
+        for minute, spent in ((0, 12.5), (5, 13)):
+            credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                       spent_usd=spent, limit_usd=25)
+            _ = apply_quota_and_write([note], Report("Claude", email=login, claude_credits=credits),
+                                      self.now + timedelta(minutes=minute))
+        history = run_out.read_account_history(self.root / "readings.jsonl")
+        self.assertEqual(history.claude_spend, {"claude1": [
+            run_out.ClaudeSpendReading(self.now, {"limit_usd": 25, "spent_usd": 12.5}),
+            run_out.ClaudeSpendReading(self.now + timedelta(minutes=5), {"limit_usd": 25, "spent_usd": 13}),
+        ]})
+        self.assertEqual(history.weekly, {})
+        self.assertEqual(history.credits, {})
 
     def test_codex_reading_omits_absent_or_non_numeric_credit_balance(self):
         absent = self.note("codex1.md", "a@example.com")
