@@ -338,6 +338,44 @@ def showrunner_git(document: Path) -> CheckoutGit:
     return _checkout_git(showrunner_folder(document))
 
 
+def showrunner_log_binding(
+        document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, *,
+        lines: list[str] | None = None,
+        default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
+) -> staff.ShowrunnerLog:
+    """Read the log path from staff or from a legacy production document."""
+    from scripts.production.production_doc import FieldPresent, Refusal, cell_value, optional_field
+
+    if isinstance(binding, staff.ShowrunnerLog):
+        return binding
+    # Remove this fallback when every showrunner row has showrunner_log.
+    if lines is None:
+        lines = document.read_text(encoding="utf-8").splitlines()
+    field = optional_field(lines, "Log")
+    value = cell_value(field.text) if isinstance(field, FieldPresent) else ""
+    if not value:
+        if isinstance(default, staff.ShowrunnerLog):
+            return default
+        raise Refusal(f"{document}: production doc lacks Log")
+    try:
+        return staff.ShowrunnerLog(Path(value))
+    except staff.StaffRefused as error:
+        raise Refusal(f"{document}: {error}") from error
+
+
+def showrunner_log(document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled,
+                   folder: Path, lines: list[str] | None = None,
+                   default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED) -> Path:
+    """Resolve the log in the Git checkout that contains the document."""
+    from scripts.production.production_doc import Refusal
+
+    binding = showrunner_log_binding(document, binding, lines=lines, default=default)
+    log = (folder / binding.path).resolve()
+    if not log.is_relative_to(folder) or log in (folder, document.resolve()) or log.is_dir():
+        raise Refusal(f"{document}: showrunner_log must name a separate file below {folder}")
+    return log
+
+
 def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
     """Read Git in the checkout that receives the production's checkpoints."""
     from scripts.production.production_doc import FieldAbsent, Refusal, cell_value, optional_field
@@ -730,6 +768,32 @@ class RowResolver:
     def member_by_folder(self, machine: str, path: Path) -> MemberFound | NoSuchMember:
         row = self.record.by_worktree(machine, path)
         return MemberFound(row) if row is not None else NoSuchMember(FolderMember(machine, path))
+
+
+def fill_legacy_showrunner_logs(rows: list[staff.StaffRow]) -> tuple[list[str], list[str]]:
+    """Fill missing log paths while the staff writer holds its lock; return the filled and failed rows."""
+    from scripts.production.production_doc import Refusal
+
+    resolver = RowResolver(staff.StaffSnapshot(tuple(rows)))
+    machine = remote.local_machine()
+    filled: list[str] = []
+    failed: list[str] = []
+    for index, row in enumerate(rows):
+        if row.kind != "showrunner" or isinstance(row.showrunner_log, staff.ShowrunnerLog):
+            continue
+        try:
+            document = resolver.production_doc(row)
+            if not isinstance(document, ProductionDoc):
+                raise Refusal(document.reason)
+            binding = showrunner_log_binding(document.path, row.showrunner_log, lines=document.text.splitlines())
+            if document.machine == machine:
+                _ = showrunner_log(document.path, binding, showrunner_folder(document.path))
+        except (Refusal, OSError, RuntimeError, ValueError) as error:
+            failed.append(f"{row.name} {row.id}: {' '.join(str(error).splitlines())}")
+            continue
+        rows[index] = replace(row, showrunner_log=binding)
+        filled.append(f"{row.name} {row.id}: {binding.path.as_posix()}")
+    return filled, failed
 
 
 @dataclass(frozen=True)
