@@ -2339,7 +2339,7 @@ window.fetch=()=>new Promise(resolve=>{
  try{
   const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
   row(2).querySelector('.list-toggle').click();
-  recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+  await openLinked(2);
   const overlay=document.querySelector('[data-list-linked-overlay] [data-list-item]');
   const words=recordDetails(overlay).querySelector('textarea');
   words.value='Keep these words.';words.dispatchEvent(new Event('input'));
@@ -4922,6 +4922,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   control.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   control.click();
  };
+ const linkedItem=()=>dialog.querySelector('[data-list-item]');
+ const openLinked=async number=>{
+  recordDetails(row(number)).querySelector('[data-list-linked-card]').click();
+  await ready(()=>recordDetails(linkedItem())?.querySelector('.list-panel'),'the loaded detail of the linked item');
+ };
  const openChange=async number=>{
   await ready(()=>change(number),'the loaded detail of C'+number);
   const details=change(number).querySelector('details');
@@ -4995,7 +5000,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             _ = listing.write_text(''.join(lines))
             original = next(row for row in change_review.pending(listing) if row['#'] == 'C1')
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  press(1,'validate','Please check the window.');
  await ready(()=>!!change(1).querySelector('.change-check-pending'),'the pending check');
@@ -5037,7 +5042,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             change_page.deliver(action.delivery, status)
             self.answer_linked_change(page, status, 'C1', 'The filter now stays visible.')
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  const exchange=change(1).querySelector('[data-change-exchange]');
  check(exchange?.querySelector('p')?.textContent==='Keep the filter visible.',
@@ -5062,7 +5067,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                                             event_time=answered)
             self.check_studio_linked_changes(r"""
  turn();
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  const exchange=change(1).querySelector('[data-change-exchange]');
  check(exchange?.textContent.includes('Feedback from nate'),'The exchange shows feedback.');
@@ -5189,7 +5194,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                                         console.AvailablePage(studio_page.PAGE_PATH), list_page.waiting_updates),)
             self.assertEqual(console.news(status.root, pages, 'studio'), ())
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  press(1,'question','Can I clear the filter?');
  await ready(()=>change(1).querySelector('[data-change-exchange]')?.textContent.includes('Can I clear the filter?'),
@@ -5205,7 +5210,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     def test_linked_change_quick_fault_undo_names_the_recipients(self) -> None:
         with self.studio_linked_changes_fixture():
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  const read=window.fetch;
  const hold='/send-hold/'+'a'.repeat(24);
  window.fetch=(url,options={})=>{
@@ -5268,7 +5273,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             change_review.record_review_log(page.review_list, 'C1', 'Answer: The wide layout fits.', page.production,
                 OWNER.id, feedback_request_id=legacy_id, event_time=stamp)
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  check(change(1).querySelector('[data-change-exchange]').textContent.includes('Which layout fits?'),
        'The card shows the question from the delivery record.');
@@ -5301,7 +5306,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                                             page.production, OWNER.id, event_time=stamp)
             change_review.record_review_log(page.review_list, 'C1', 'Marked read', page.production, event_time=NOW)
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  check(answerChip().dataset.filterCount==='0','The item starts outside Answers.');
  press(1,'question','Which view uses it?');
@@ -5386,8 +5391,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.ask_first_linked_change_question()
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
+ await openRow(row(1));
  turn();
- await ready(()=>change(1).querySelector('.question-unread'),'the unread change answer');
+ await ready(()=>change(1)?.querySelector('.question-unread'),'the unread change answer');
  itemRead().click();
  await ready(()=>row(1)?.dataset.state==='Closed','the closed Question item');
 """)
@@ -5480,10 +5486,10 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         with self.studio_linked_changes_fixture(target):
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  row(1).querySelector('.list-toggle').click();
- row(2).querySelector('.list-toggle').click();
+ await openRow(row(2));
  const link=recordDetails(row(2)).querySelector('[data-list-linked-card]');
  link.click();
  const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
@@ -5518,8 +5524,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
         with self.studio_linked_changes_fixture(target):
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const item=dialog.querySelector('[data-list-item]');
  item.querySelector('[data-edit-title]').click();
  item.querySelector('[data-title-editor]').elements.title.value='Keep my title draft';
@@ -5559,8 +5565,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.ask_first_linked_change_question()
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const card=dialog.querySelector('[data-studio-change="sdlc/C1"]');
  if(!card.querySelector('details').open) card.querySelector('summary').click();
  await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
@@ -5592,8 +5598,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.ask_first_linked_change_question()
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const card=dialog.querySelector('[data-studio-change="sdlc/C1"]');
  if(!card.querySelector('details').open) card.querySelector('summary').click();
  await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
@@ -5626,8 +5632,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         with self.studio_linked_changes_fixture(target):
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const card=number=>dialog.querySelector('[data-studio-change="sdlc/C'+number+'"]');
  const form=number=>card(number).querySelector('[data-review-form]');
  const post=window.fetch.bind(window), refused=new Set();
@@ -5665,8 +5671,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         with self.studio_linked_changes_fixture(target):
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const overlay=()=>dialog.querySelector('[data-list-item]');
  const down=()=>overlay().querySelector('[data-change-verdict="not works"]');
  down().click();
@@ -5694,7 +5700,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.assertIsNotNone(review_page.linked_change_answer(review_page.read_linked_changes(
                 status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())['sdlc/C1']))
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  const exchange=change(1).querySelector('[data-change-exchange]')?.textContent ?? '';
  const parts=['Which layout fits?','The wide layout fits.','Which view uses it?',
@@ -5711,8 +5717,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         with self.studio_linked_changes_fixture(target):
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const overlay=()=>dialog.querySelector('[data-list-item]');
  const up=()=>overlay().querySelector('[data-change-verdict="works"]');
  const closed=()=>overlay().querySelector('.list-changes>h3').textContent;
@@ -5733,8 +5739,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.check_studio_linked_changes(r"""
  itemRead().click();
  await ready(()=>!itemRead(),'the item read before any change reply');
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const overlay=dialog.querySelector('[data-list-item]');
  const card=overlay.querySelector('[data-studio-change="sdlc/C1"]');
  if(!card.querySelector('details').open) card.querySelector('summary').click();
@@ -5777,8 +5783,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
             self.seed_linked_change_question(page, status)
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const overlay=dialog.querySelector('[data-list-item]');
  overlay.querySelector('[data-later-toggle]').click();
  overlay.querySelector('[data-later-choose]').click();
@@ -5808,8 +5814,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
             self.seed_linked_change_question(page, status)
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const overlay=dialog.querySelector('[data-list-item]');
  const card=overlay.querySelector('[data-studio-change="sdlc/C1"]');
  if(!card.querySelector('details').open) card.querySelector('summary').click();
@@ -5847,8 +5853,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
             self.seed_linked_change_question(page, status)
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const overlay=dialog.querySelector('[data-list-item]');
  check(overlay.querySelector('.list-row .list-state').textContent==='New','The header starts at New.');
  check(recordDetails(overlay).querySelector('.list-field-state').textContent.includes('New'),'The details start at New.');
@@ -5872,8 +5878,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
             self.check_studio_linked_changes(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ await openRow(row(2));
+ await openLinked(2);
  const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
  const form=()=>card().querySelector('[data-review-form]');
  card().querySelector('summary').click();
@@ -6016,7 +6022,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         delivered = threading.Event()
         with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  const words=button(1,'not works').form.elements.feedback;
  words.value='The window closes too soon.';
@@ -6033,7 +6039,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     def test_linked_change_refresh_renders_only_expanded_cards(self) -> None:
         with self.studio_linked_changes_fixture():
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await paint();
  check(!document.querySelector('.studio-change-card'),'No card renders before a change opens.');
  await openChange(1);
@@ -6048,7 +6054,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     def test_linked_change_shows_age_open_badge_and_closed_title(self) -> None:
         with self.studio_linked_changes_fixture():
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  thumb(1,'works').click();
  await ready(()=>thumb(1,'works').getAttribute('aria-pressed')==='true','Works');
  await openChange(2);
@@ -6156,7 +6162,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             assert isinstance(action.delivery, (change_page.MessageDelivery, change_page.NoMessageDelivery))
             change_page.deliver(change_page.finish_verdict_cleanup(action.delivery, status), status)
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  turn();
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','the standalone verdict');
  await openChange(1);
@@ -6252,7 +6258,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
     def ask_first_linked_change_question(self) -> None:
         self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await openChange(1);
  press(1,'question','Does the window stay open?');
  await ready(()=>change(1).querySelector('[data-change-exchange]'),'the saved question');
@@ -6263,7 +6269,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
             browser = self.chrome()
             self.check_studio_linked_changes(r"""
- row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await ready(()=>change(5)?.getClientRects().length,'the Changes section');
  check(heading()==='Changes · 0 of 5 closed','No change starts closed.');
  check(!document.querySelector('.studio-change-card'),'Closed change rows do not render a card.');
@@ -6355,7 +6361,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  itemRead().click();
  await ready(()=>row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
- if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+ await openRow(row(1));
  await ready(()=>change(1).getClientRects().length,'the open item');
  thumb(1,'not works').click();
  await ready(()=>heading()==='Changes · 0 of 5 closed','changing a Works verdict');

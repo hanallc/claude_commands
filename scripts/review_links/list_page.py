@@ -1941,8 +1941,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["report"] = item.report.kind.value
     if isinstance(question_kind := the_list.question_item(item), the_list.QuestionItemKind):
         attributes["question-item"] = question_kind.value
-        if isinstance(unread_update := the_list.unread_update(item), the_list.UnreadUpdate):
-            attributes["question-update"] = unread_update.fingerprint
+        attributes["question-update"] = the_list.question_update_fingerprint(item, change_keys)
     keys = linked_review_keys(item)
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
