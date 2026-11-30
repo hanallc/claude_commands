@@ -1653,7 +1653,6 @@ The page reads its color tokens and base type from `console_theme.py`, and its m
 It refreshes every 15 seconds through `page_refresh_seconds` while the page is visible.
 It also refreshes when the console shows it again and when the tab becomes visible.
 Review, Images and Accounts use the same refresh helper in `page_frame.py`.
-Images has no interval timer.
 
 The shared status line shows the last server render time.
 The render value's hover text shows the median of at most 10 successful renders.
@@ -2613,7 +2612,7 @@ The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 An expanded item shows a Lucide pencil after its title if the item is open.
-Select the pencil to edit the title.
+Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
 While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
 On a phone the cells stack, and the box keeps its cell width.
 A drag that starts in a text field and ends on the row selects text; it does not close the item.
@@ -2743,6 +2742,7 @@ Add `--apply` to file them with the live List route and print their List numbers
 The command files each open staff question and each open sent question that has no List item.
 A sent question with a native receipt files as a new item, as a live send does.
 It also adds the missing exchanges of a question that the List holds only in part.
+It also closes a **Working** question to Nate whose original question is closed and that has no open exchange.
 A second run finds nothing to move and changes no file.
 Review hides each moved question.
 
@@ -2787,6 +2787,7 @@ A question to Nate starts in **Waiting for nate** and appears under **Questions*
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until the asker closes it.
 The asker can use `the_list close` while that question is **Working**.
+A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
@@ -3016,7 +3017,8 @@ The panel stays in place while the cards scroll.
 Each row shows a hover color, and a click on a row goes to the first image of its group.
 On a narrow screen the panel goes above the cards and scrolls with them, and its owner column takes the spare width.
 When no images wait for an answer, the page shows **No images registered.**
-The page refreshes its cards when the console shows it again and when the tab becomes visible.
+The page reads its cards every `page_refresh_seconds` while the tab is visible, as Accounts and List do.
+It also reads them when the console shows it again and when the tab becomes visible.
 A hidden frame makes no request.
 When a refresh brings a newer page script, the shared `reloadForNewScript` loads the page again in place of the swap.
 An older script does not bind the new card forms, so a form would post outside the script.

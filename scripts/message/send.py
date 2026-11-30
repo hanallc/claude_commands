@@ -584,7 +584,7 @@ class FixedStaffLookup:
 
     def member(self, membership: staff.StaffSnapshot) -> staff.StaffRow | RecipientLookupFailed:
         for row in staff.active(membership, self.kind):
-            if row.id == self.to and not isinstance(row.retirement, staff.RetiredProducer):
+            if row.id == self.to and not row.awaits_legacy_removal:
                 return row
         return RecipientLookupFailed(f"staff ID {self.to} has no current {self.kind} row")
 
@@ -2734,7 +2734,7 @@ def relay_socket(message: Message, timeout: float, *,
     # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
     if isinstance(mailbox, StaffClaudeRecipient):
         member = staff.snapshot().by_id(mailbox.staff_id)
-        if member is None or isinstance(member.retirement, staff.RetiredProducer):
+        if member is None or member.awaits_legacy_removal:
             return message, Result("failed", "the staff recipient is unavailable")
         mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
     plan = _claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
@@ -3356,7 +3356,7 @@ def _conversation_staff_owner(conversation: str, membership: staff.StaffSnapshot
 
 def _checked_staff_recipient(target: str, member: staff.StaffRow | None
                              ) -> staff.StaffRow | NoStaffRecipient | RecipientLookupFailed:
-    if member is not None and isinstance(member.retirement, staff.RetiredProducer):
+    if member is not None and member.awaits_legacy_removal:
         return RecipientLookupFailed(f"{target}: {member.name} is a retired producer")
     return member or NoStaffRecipient()
 
@@ -3441,7 +3441,7 @@ def _staff_recipient_match(
                 matches[candidate.id] = candidate
                 paths[candidate.id] = path
 
-    match_names(membership.rows)
+    match_names(tuple(row for row in membership.rows if not row.awaits_legacy_removal))
     # Each unit form ends in "-unit"; other references skip the costly copies import.
     if allow_unit_form and not matches and normalized.endswith("-unit"):
         from scripts.copies import copies
