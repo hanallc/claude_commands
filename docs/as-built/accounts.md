@@ -620,6 +620,8 @@ It selects a process when its own Codex home and its nearest Codex ancestor use 
 It reads processes through libproc and signals each one by its PID version.
 It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
 The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
+The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
+So a failed Mac stop is tried again on the next pass, also with a stale reading.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
