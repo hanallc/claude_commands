@@ -598,6 +598,36 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(self.sent, [])
 
+    def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
+        roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")
+        for role in roles:
+            reviewer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole(role))
+            with (self.subTest(role=role),
+                  patch.dict(os.environ, {"CODEX_THREAD_ID": reviewer.current_session, "UNIT_TEAM_ROLE": "impl"}),
+                  patch.object(Path, "mkdir") as mkdir,
+                  patch.object(worker_panes, "worker_id_lock") as lock,
+                  self.supervisor_spawns() as spawn,
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+                mkdir.assert_not_called()
+                lock.assert_not_called()
+                spawn.assert_not_called()
+                self.assertFalse((self.session / detached_runs.DETACHED_RUNS_DIR).exists())
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(errors.getvalue(), f"detached_runs: {reviewer.name} is a read-only seat. "
+                                 + "Send run work to a seat with write access.\n")
+
+    def test_start_records_a_run_for_a_worker_with_write_access(self) -> None:
+        writer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole("impl"))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": writer.current_session, "UNIT_TEAM_ROLE": "review"}):
+            spawn, output = self.start(["true"])
+        spawn.assert_called_once()
+        path, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+        record = worker_lifecycle.read_json_object(path)
+        self.assertEqual((record["staff_id"], record["command"], record["status"]), (writer.id, ["true"], "running"))
+        self.assertIn(path.stem, output)
+
     def test_start_detaches_a_supervisor_and_records_the_run(self) -> None:
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
         environment = {"CODEX_THREAD_ID": THREAD_ONE, "CLAUDE_CODE_SESSION_ID": "director-session",

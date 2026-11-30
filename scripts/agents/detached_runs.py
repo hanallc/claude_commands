@@ -175,6 +175,13 @@ class NotDetachedWorker:
 
 
 @dataclass(frozen=True)
+class ReadOnlyReviewerCaller:
+    """A registered reviewer whose seat cannot start a detached run."""
+
+    name: str
+
+
+@dataclass(frozen=True)
 class PaneCaller:
     """A worker with a published staff parent."""
 
@@ -191,7 +198,7 @@ class DirectorCaller:
     staff_id: staff.StaffId
 
 
-Caller = PaneCaller | DirectorCaller | NotDetachedWorker
+Caller = ReadOnlyReviewerCaller | PaneCaller | DirectorCaller | NotDetachedWorker
 
 
 def caller_from_environment(environment: dict[str, str]) -> Caller:
@@ -204,6 +211,8 @@ def caller_from_environment(environment: dict[str, str]) -> Caller:
     if member is not None and member.kind == "worker":
         from scripts.herdr import worker_panes
 
+        if isinstance(member.role, staff.KnownWorkerRole) and member.role.value in worker_panes.REVIEW_ROLES:
+            return ReadOnlyReviewerCaller(member.name)
         parent = membership.parent_of(member)
         if parent is not None:
             return PaneCaller(str(worker_panes.worker_run(member, record=membership)), member.name, member.id)
@@ -2532,6 +2541,10 @@ def command_start(args: argparse.Namespace) -> int:
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
     caller = caller_from_environment(environment)
+    if isinstance(caller, ReadOnlyReviewerCaller):
+        print(f"detached_runs: {caller.name} is a read-only seat. Send run work to a seat with write access.",
+              file=sys.stderr)
+        return 2
     target: PaneRunSeat | DirectorCaller | UnregisteredRunSeat
     if isinstance(caller, PaneCaller):
         if requested_name and requested_name != caller.name:

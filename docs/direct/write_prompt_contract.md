@@ -32,10 +32,12 @@ Codex review prompts also include section 3's command block.
    ```
    ## Builds and tests
 
-   Run only commands that finish within one call. Never make an empty
-   write_stdin poll, for any command, build or not. Anything longer runs
-   detached: each verify.sh line as listed, which detaches itself, or any
-   other command as
+   Run only commands that finish within one call. Never make an empty write_stdin poll.
+   From a read-only seat, run single test functions directly. Never start a detached run.
+   Send longer test work to a seat with write access.
+   From a seat with write access, start longer commands as detached runs.
+   Use each verify.sh line as listed. It detaches itself.
+   Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
    For Python test runs, pass `--kind python-tests` before `--`.
    To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
