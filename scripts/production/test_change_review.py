@@ -395,18 +395,17 @@ class NativeVerdictTests(unittest.TestCase):
         assert isinstance(delivery, change_page.MessageDelivery)
         change_page.deliver(delivery, case.status)
         lock = case.root/'.review-link-delivery.lock'
-        record_verdict = change_review.record_verdict
+        record_verdict = cast(Callable[..., object], change_review.record_verdict)
         blocked: list[bool] = []
 
-        def replace_before_write(path: Path, row: str, verdict: str, day: date, production: Path, *,
-                                 report_warning: Callable[[str], None]) -> change_review.VerdictRecorded | change_review.VerdictAlreadyRecorded | change_review.VerdictConflict:
+        def replace_before_write(*args: object, **kwargs: object) -> object:
             with file_lock.exclusive(lock, wait=False) as held:
                 blocked.append(held == file_lock.LockResult.BUSY)
                 if held == file_lock.LockResult.ACQUIRED:
                     case.status.write_slots(delivery.page, delivery.row,
                         change_page.DeliverySlots(change_page.NoDelivery(), change_page.NoDelivery(),
                             change_page.OpenQuestion('replacement', 'A newer question.', change_page.NoDelivery())))
-            return record_verdict(path, row, verdict, day, production, report_warning=report_warning)
+            return record_verdict(*args, **kwargs)
 
         with mock.patch.object(change_review, 'record_verdict', side_effect=replace_before_write):
             result = change_review.save_verdict(delivery.page.review_list, delivery.row, 'works', case.fixture.production,
