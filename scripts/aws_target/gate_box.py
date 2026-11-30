@@ -307,7 +307,7 @@ cpu_started = None
 try:
     repo = root / 'repo'
     from scripts.production import gate as gate_runner
-    from scripts.lib import cancellation
+    from scripts.lib import build_folders, cancellation
     timings = {}
     if 'module_seconds' in links:
         get('module_seconds', root / 'module_seconds.json')
@@ -336,13 +336,16 @@ try:
             margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
+            # bob, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
             gate = gate_runner.run_suites(repo, full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
+                                        suite_location=gate_runner.GateBoxParent(build_folders.configured_gate_root()),
                                         time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
         else:
             gate = gate_runner.run_suites(repo, full=True, machine=gate_runner.WholeMachine(timings),
+                                        suite_location=gate_runner.GateBoxParent(build_folders.configured_gate_root()),
                                         module_time_limit_s=links['module_time_limit_s'])
         if links.get('production'):
             result['record'] = completion_record(gate, links['attempt'], links['commit'], links['tree'], os.uname().nodename,

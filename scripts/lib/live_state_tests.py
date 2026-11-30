@@ -475,9 +475,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
-        (1913, "test_tests_only_sigterm_closes_the_active_record",
+        (1917, "test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
-        (1932, "test_tests_only_sigterm_closes_the_active_record",
+        (1936, "test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
     )),
     *kept_sites("scripts/production/test_staff_mac_copy.py", Access.SIGNAL, Effect.PRIVATE_WRITE,

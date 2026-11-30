@@ -235,6 +235,13 @@ class NativeMacGateParent:
 
 
 @dataclass(frozen=True)
+class GateBoxParent:
+    """Use the AWS gate box's memory root, so its suites do not wait on the box disk."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
 class MacLinuxGuestGateParent:
     """Use the guest gate parent that Bubblewrap binds at the same path."""
 
@@ -247,7 +254,7 @@ class CheckoutTestRuns:
 
 
 CHECKOUT_TEST_RUNS = CheckoutTestRuns()
-GateSuiteLocation = CheckoutTestRuns | NativeMacGateParent | MacLinuxGuestGateParent
+GateSuiteLocation = CheckoutTestRuns | NativeMacGateParent | GateBoxParent | MacLinuxGuestGateParent
 SHARED_MACHINE = SharedMachine()
 
 
@@ -1982,7 +1989,7 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
             parent = location.path
             if parent.resolve() != parent or parent.is_relative_to(location.account_home.resolve()):
                 raise GateRefused(f"{parent}: the guest gate folder must be a directory outside the account home")
-        elif isinstance(location, NativeMacGateParent):
+        elif isinstance(location, (NativeMacGateParent, GateBoxParent)):
             parent = location.path
         else:
             parent = build_folders.test_runs_parent(repo, placement=build_folders.TestRunPlacement.GATE)

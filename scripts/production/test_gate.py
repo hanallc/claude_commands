@@ -107,6 +107,10 @@ class GateFolderGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(GateRefused, "inside a Git checkout"):
                 _ = gate.gate_suite_parent(unmodeled, gate.CHECKOUT_TEST_RUNS)
         self.assertFalse((unmodeled / "gate-test-runs").exists())
+        # The AWS gate box names its memory root; the checkout guard still applies.
+        self.assertEqual(gate.gate_suite_parent(unmodeled, gate.GateBoxParent(scratch)), scratch)
+        with self.assertRaisesRegex(GateRefused, "inside a Git checkout"):
+            _ = gate.gate_suite_parent(unmodeled, gate.GateBoxParent(unmodeled))
 
     def test_direct_cleanup_preserves_an_inherited_gate_folder_and_record(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

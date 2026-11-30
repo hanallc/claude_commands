@@ -383,10 +383,11 @@ Direct tests on a guest numbered copy use `<copy>/target/test-runs`.
 A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
 Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
 The native Mac gate uses `/private/tmp` until it has a fixed build folder.
+The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.
 The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).
 
-The command lists each direct entry under the legacy root `roots.gate`.
+The command lists each direct entry under `roots.gate`.
 The list shows `t-` and `targeted-test-` rows first.
 A row includes its lock and lease files and shows its kind, size, newest modification time, lease state, and live use.
 The newest time includes the lock and lease files.

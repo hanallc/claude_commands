@@ -888,6 +888,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
   The gate refuses a parent inside a Git checkout.
   The native Mac gate uses `/private/tmp` until it has a fixed build folder.
+  The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
   The gate keeps the folders and recovery records of earlier runs.
 
   Tests bind Unix sockets in a short folder under `roots.system` (`scripts/lib/socket_test_support.py`), not below `TMPDIR`, so the depth of the module folder does not change the socket length.
