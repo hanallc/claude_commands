@@ -1,7 +1,6 @@
 """Measure finished cloud gate runs and their billed cost by machine type and kind."""
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right, insort_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
@@ -9,15 +8,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
-from functools import lru_cache
 import json
-from math import isnan
-from os import stat_result
 from pathlib import Path
 from statistics import median
 import sys
-from threading import Lock
-from typing import Final, cast, final
+from typing import Final, cast
 
 from scripts.aws_target import config, hana_spend, ledger
 from scripts.aws_target.ledger import gate_vcpus as gate_vcpus
@@ -553,111 +548,21 @@ class PlacementRunHistory:
     run_history: GateRunHistory
 
 
-@dataclass(frozen=True)
-class _GateJournalVersion:
-    device: int
-    inode: int
-    size: int
-    modified_ns: int
-    changed_ns: int
-
-    @classmethod
-    def from_stat(cls, status: stat_result) -> _GateJournalVersion:
-        return cls(status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
-
-
-class _GateJournalNotRead(Enum):
-    NOT_READ = 'the journal has no indexed version'
-
-
-class _GateJournalIndex:
-    """Find rows by time and the last appended launch for each attempt."""
-
-    def __init__(self) -> None:
-        self.launches: dict[str, dict[str, object]] = {}
-        self._rows: list[tuple[float, dict[str, object]]] = []
-        self._by_time: list[tuple[float, int]] = []
-
-    def extend(self, content: bytes) -> None:
-        records: list[tuple[float, dict[str, object]]] = []
-        for line in content.split(b'\n'):
-            if not line:
-                continue
-            try:
-                row = ledger.mapping(cast(object, json.loads(line)))
-                at = float(str(row['time']))
-            except (ValueError, KeyError, TypeError, UnicodeError):
-                continue
-            records.append((at, row))
-        for at, row in records:
-            if row.get('result') == 'launched':
-                self.launches[str(row.get('attempt', ''))] = row
-            if not isnan(at):
-                insort_right(self._by_time, (at, len(self._rows)))
-                self._rows.append((at, row))
-
-    def window(self, start: float, end: float) -> list[tuple[float, dict[str, object]]]:
-        """Return rows in the closed time window in journal order."""
-        left = bisect_left(self._by_time, (start, 0))
-        right = bisect_right(self._by_time, (end, len(self._rows)))
-        return [self._rows[position] for position in sorted(position for _, position in self._by_time[left:right])]
-
-
-@final
-class _GateJournalReader:
-    """Reuse the index for this journal and decode new rows after an append."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._version: _GateJournalVersion | _GateJournalNotRead = _GateJournalNotRead.NOT_READ
-        self._content = b''
-        self._index = _GateJournalIndex()
-        self._lock = Lock()
-
-    def _read_index(self) -> _GateJournalIndex:
-        version = _GateJournalVersion.from_stat(self._path.stat())
-        if version == self._version:
-            return self._index
-        content = self._path.read_bytes()
-        stable = version == _GateJournalVersion.from_stat(self._path.stat())
-        # A rewrite can also grow the file. Verify the prefix before reusing the index.
-        appended = stable and self._content.endswith(b'\n') and content.startswith(self._content)
-        index = self._index if appended else _GateJournalIndex()
-        index.extend(content[len(self._content):] if appended else content)
-        if stable:
-            self._version, self._content, self._index = version, content, index
-        return index
-
-    def placement(self, start: datetime, end: datetime, cooldown_start: float, now: float,
-                  home: str) -> PlacementRunHistory:
-        with self._lock:
-            try:
-                index = self._read_index()
-            except OSError:
-                index = _GateJournalIndex()
-            rows = index.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
-            history = _gate_history(rows, index.launches, start, end, home)
-        zones = frozenset(
-            (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-            for at, row in rows if cooldown_start <= at <= now
-            and row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
-        )
-        return PlacementRunHistory(zones, history)
-
-
-@lru_cache(maxsize=4)
-def _placement_journal(path: Path) -> _GateJournalReader:
-    return _GateJournalReader(path)
-
-
-def read_placement_run_history(directory: Path, now: float, values: conf.ConfigRead,
+def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Select recent rows and match their outcomes to launches from any time."""
-    cooldown = values.whole('capacity_cooldown_seconds')
-    days = policy.whole('run_cost_days')
+    cooldown_start = now - values.whole('capacity_cooldown_seconds')
     end = datetime.fromtimestamp(now, UTC)
-    journal = _placement_journal(ledger.CostLedger(directory).launch_history_path)
-    return journal.placement(end - timedelta(days=days), end, now - cooldown, now, home)
+    start = end - timedelta(days=policy.whole('run_cost_days'))
+    journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
+    rows = journal.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
+    history = _gate_history(rows, journal.launches, start, end, home)
+    zones = frozenset(
+        (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
+        for at, row in rows if cooldown_start <= at <= now
+        and row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
+    )
+    return PlacementRunHistory(zones, history)
 
 
 def deployed_gate_prices(
@@ -674,6 +579,7 @@ class GatePricingInputs:
     deployed: tuple[GateLaunchVariant, ...]
     prices: dict[GateLaunchVariant, Decimal]
     history: GateRunHistory
+    launch_records: tuple[Mapping[str, object], ...]
 
 
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
@@ -681,8 +587,9 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
     home = policy.text('region')
     deployed = read_deployed_gate_variants(directory, values.words('instance_types'), home)
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
-    placement = read_placement_run_history(directory, now, values, policy, home)
-    return GatePricingInputs(deployed, deployed_gate_prices(deployed, zone_prices), placement.run_history)
+    journal = ledger.GateSpendingReader(directory).read_launch_history()
+    placement = read_placement_run_history(journal, now, values, policy, home)
+    return GatePricingInputs(deployed, deployed_gate_prices(deployed, zone_prices), placement.run_history, journal.records)
 
 
 @dataclass(frozen=True)
@@ -758,21 +665,23 @@ class GateRunHistory:
 
 
 def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRunHistory:
-    """Read the full journal to match outcomes inside the window."""
-    return _gate_history_from_rows(book.launches(), start, end, home)
+    """Read the indexed outcomes and their launches."""
+    journal = ledger.GateSpendingReader(book.directory).read_launch_history()
+    return _gate_history(journal.window(start.timestamp(), end.timestamp()), journal.launches, start, end, home)
 
 
-def run_evidence(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
+def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
     return _gate_history_from_rows(rows, start, end, home).evidence
 
 
-def _gate_history_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: datetime,
+def _gate_history_from_rows(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime,
                             home: str) -> GateRunHistory:
     launches = {str(row.get('attempt', '')): row for row in rows if row.get('result') == 'launched'}
     return _gate_history(((float(str(row['time'])), row) for row in rows), launches, start, end, home)
 
 
-def _gate_history(rows: Iterable[tuple[float, dict[str, object]]], launch_rows: Mapping[str, dict[str, object]],
+def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
+                  launch_rows: Mapping[str, Mapping[str, object]],
                   start: datetime, end: datetime, home: str) -> GateRunHistory:
     """Select outcomes in [start, end) and pair them with launches from any time."""
     runs: list[FinishedGateRun] = []
@@ -803,7 +712,7 @@ def _gate_history(rows: Iterable[tuple[float, dict[str, object]]], launch_rows: 
         if result == 'launched':
             launched[key] += 1
         elif result == 'fallback':
-            fallback = deepcopy(row)
+            fallback = deepcopy(dict(row))
             if 'mode' in row and isinstance(recorded_mode, str):
                 fallback['mode'] = mode
             fallbacks.append((datetime.fromtimestamp(seconds, UTC), fallback))

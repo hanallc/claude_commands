@@ -929,14 +929,17 @@ The queue offers AWS only when both the registry and the scaler settings enable 
 The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
-The spending child reuses the decoded ledger, bills, and launch records while their file stamps match.
+The availability and spending checks use `GateSpendingReader`.
+The reader reuses the decoded ledger, bills, and launch records while their file stamps match.
 After a ledger rewrite, it reuses unchanged observations and gate reservations.
 It validates changed rows and checks all rules that use more than one row.
-It decodes the full launch history when its file stamp changes.
+It reuses the launch index when the journal version matches.
+It reads only new journal rows when the writer confirms an append.
 It checks the ledger stamp from the snapshot used for the decision.
 It refuses a booking if the cost files change during the check.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
+The worker reads launch history again before it checks a start or saves costs.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
@@ -1555,11 +1558,13 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking and the AWS page use an in-process index of `cloud-gate-launches.jsonl`.
+Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 An unchanged journal needs no row decoding.
-After an append, the reader checks that the prior bytes match before it decodes the new rows.
-The reader rebuilds the index after a rewrite.
+The reader keeps up to 4 KiB from the end of the journal in memory.
+When the same file grows, the reader checks that the old tail ends at a newline and still matches.
+If it matches, the reader decodes only the new rows.
+The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.

@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import textwrap
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -170,8 +171,9 @@ class IsolatedHookTests(unittest.TestCase):
 class RealHookEquivalenceTests(IsolatedHookTests):
     def test_context_deferral_block_reaches_the_caller(self) -> None:
         config = self.root / "config"
-        config.mkdir()
-        _ = copy_config_file_fixture(ROOT / "config/context_deferral.conf", config / "context_deferral.conf")
+        _ = write_config_fixture(config / "context_deferral.conf", "# whole: 1..\nwindow=200\n")
+        patterns = ROOT / "config/context_deferral_patterns.txt"
+        _ = shutil.copyfile(patterns, config / patterns.name)
         self.environment["CONF_DIR"] = str(config)
         result = self.run_python([str(DISPATCH), "stop"], {
             "last_assistant_message": "I will do it after the context reset.",

@@ -405,7 +405,7 @@ The launcher fixture replaces non-Git commands; the formatter still runs real ta
 `scripts/production/gate.py` merges a checkpoint into the production's merge branch.
 It tests all modules before it pushes the merge.
 It discovers every `scripts/**/test_*.py` module outside `__pycache__`.
-Run a unit's targeted tests with `copies.py run` and `scripts/production/gate.py --affected`.
+In a Claude session, start a unit's affected gate as a [detached run](#targeted-tests).
 A direct `--affected` call prints the `copies.py run` command on standard error and exits with status 1.
 The command uses the Git worktree root and its current `HEAD` commit.
 The inner gate command always has one `--repo '{tree}'` option for the prepared checkout.
@@ -510,8 +510,26 @@ See [Mac gate cleanup](mac-test-offload.md#mac-gate-cleanup) for the queue callb
 
 ### Targeted tests
 
-Run `gate.py --affected` through `copies.py run` from the unit worktree root.
-Use the command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
+During an account move, Claude's shell cleanup sends SIGTERM to the background process group.
+A detached gate runs in a separate process session and continues after the move.
+The supervisor uses the caller's staff ID to send the result message to the current session.
+The log is beside the run record in `<run folder>/detached_runs/`.
+The next start in that folder deletes each delivered run's record and log.
+When the result arrives, copy the log to keep it as evidence.
+
+A Claude session uses this form: a unit director, a showrunner or a worker.
+Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
+A worker's run always uses its own run folder, so `--session-dir` has no effect for it.
+A terminal caller runs the inner `copies.py run` command directly.
+Run this command from the `claude_commands` worktree root.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+```
+
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
 `SuiteMode.GATE` runs all modules and takes the `gate` step.
 Both modes accept `--full` because existing repository callers use it.

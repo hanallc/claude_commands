@@ -666,7 +666,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             with self.book.transaction() as state:
                 state.observations.clear()
             before = self.book.path.read_bytes()
-            self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+            with mock.patch.object(ledger.CostLedger, 'launches', side_effect=AssertionError('Availability uses the cache')):
+                self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
             self.assertEqual(self.book.path.read_bytes(), before)
             now = int(self.now)
             booking = ledger.gate_booking(cloud_gate.settings(), 'fixture-booking', now,

@@ -24,7 +24,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from threading import Lock
+from threading import Lock, local
 import time
 from typing import BinaryIO, Literal, cast, final
 from uuid import uuid4
@@ -169,6 +169,19 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     return GateQuotaCapacity(quotas, live, refused)
 
 
+class _AvailabilitySpending(local):
+    def __init__(self) -> None:
+        self.readers: dict[Path, ledger.GateSpendingReader] = {}
+
+    def reader(self, directory: Path) -> ledger.GateSpendingReader:
+        if directory not in self.readers:
+            self.readers = {directory: ledger.GateSpendingReader(directory)}
+        return self.readers[directory]
+
+
+_availability_spending = _AvailabilitySpending()
+
+
 def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable:
     """Check local deployment, capacity and spending evidence without reserving resources."""
     try:
@@ -190,17 +203,18 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, values.words('instance_types')).variants
         if not variants:
             return Unavailable('image or stack is absent for configured gate types')
-        book = ledger.CostLedger(directory)
-        snapshot = book.read_snapshot()
+        reader = _availability_spending.reader(directory)
+        snapshot = reader.read_snapshot()
         checked_at = time.time()
         now = int(checked_at)
         cooldown = values.whole('capacity_cooldown_seconds')
-        history = run_cost.read_placement_run_history(directory, checked_at, values, policy, policy.text('region'))
+        history = run_cost.read_placement_run_history(snapshot.launch_history, checked_at, values, policy,
+                                                       policy.text('region'))
         eligible = run_cost.gate_variant_eligibility(variants, history.run_history.evidence, mode.value,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
             return Unavailable(NO_GATE_RUN_TIME_VARIANT)
-        quotas = gate_quota_capacity(directory, snapshot, checked_at,
+        quotas = gate_quota_capacity(directory, snapshot.evidence, checked_at,
                                      max_age=policy.whole('price_max_age_seconds'), cooldown=cooldown)
         ready = [variant for variant in eligible.variants if (fit := quotas.fit(variant)).known
                  and not fit.full and not fit.recently_refused]
@@ -211,7 +225,7 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
             return Unavailable('All gate variants with Spot quota room are in a zone refusal cooldown')
         proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
         try:
-            reason = book.gate_booking_refusal(snapshot, policy_path, proposed)
+            reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
         except (OSError, ValueError, ArithmeticError) as error:
             return Unavailable(str(error) or 'The gate booking cost is unavailable')
         return Unavailable(reason) if reason else Available()

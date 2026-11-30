@@ -12,15 +12,17 @@ from enum import Enum
 import fcntl
 from hashlib import sha256
 import json
-from math import ceil, inf, isfinite
+from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import local
 import time
+from types import MappingProxyType
 from uuid import uuid4
-from typing import Literal, cast
+from typing import Literal, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
@@ -2420,21 +2422,24 @@ def decision_record(decision: SpendingDecision) -> dict[str, object]:
     return record
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _GateLaunch:
     at: int
     instance_type: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _LaunchIndex:
-    rows: dict[str, _GateLaunch]
-    counts: dict[str, int]
+    rows: Mapping[str, _GateLaunch]
+    counts: Mapping[str, int]
 
 
-def _launch_index(rows: Iterable[dict[str, object]]) -> _LaunchIndex:
-    launches: dict[str, _GateLaunch] = {}
-    counts: dict[str, int] = {}
+_EMPTY_LAUNCH_INDEX = _LaunchIndex(MappingProxyType({}), MappingProxyType({}))
+
+
+def _launch_index(rows: Iterable[dict[str, object]], prior: _LaunchIndex = _EMPTY_LAUNCH_INDEX) -> _LaunchIndex:
+    launches = dict(prior.rows)
+    counts = dict(prior.counts)
     utc = ZoneInfo('UTC')
     for row in rows:
         if row.get('result') != 'launched':
@@ -2447,7 +2452,11 @@ def _launch_index(rows: Iterable[dict[str, object]]) -> _LaunchIndex:
         launches[attempt] = _GateLaunch(int(at), kind if isinstance(kind, str) else '')
         day = datetime.fromtimestamp(at, utc).date().isoformat()
         counts[day] = counts.get(day, 0) + 1
-    return _LaunchIndex(launches, counts)
+    return _LaunchIndex(MappingProxyType(launches), MappingProxyType(counts))
+
+
+def _decode_gate_rows(content: str) -> tuple[dict[str, object], ...]:
+    return tuple(mapping(cast(object, json.loads(line))) for line in content.splitlines())
 
 
 def _fixed_reserve(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
@@ -2566,7 +2575,7 @@ class CostLedger:
 
     def launches(self) -> tuple[dict[str, object], ...]:
         path = self.launch_history_path
-        return tuple(mapping(cast(object, json.loads(line))) for line in path.read_text().splitlines()) if path.exists() else ()
+        return _decode_gate_rows(path.read_text()) if path.exists() else ()
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None) -> None:
@@ -2634,10 +2643,11 @@ class CostLedger:
     def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
         state = self.read_snapshot()
         readings = self.read_bills()
-        self.price_gates(state, readings, now)
+        journal = GateSpendingReader(self.directory).read_launch_history()
+        self.price_gates(state, readings, now, launch_index=journal.index)
         days = gate_spend_days(state, settings, readings, now)
-        launches = self.launches()
-        logged_attempts = {str(row.get('attempt', '')) for row in launches if row.get('result') == 'launched'}
+        launches = journal.records
+        logged_attempts = journal.launches
         return tuple(replace(day, runs=sum(row.get('result') == 'launched'
             and datetime.fromtimestamp(float(str(row['time'])), ZoneInfo('UTC')).date().isoformat() == day.day
             for row in launches) + sum(r.attempt not in logged_attempts and isinstance(r.state, (GateRunning, GateTerminated))
@@ -3342,7 +3352,7 @@ class _GatePricing:
         self.bill_key: tuple[tuple[ChargeRead, ...], dict[str, int], tuple[str, ...], int] = ((), {}, (), 0)
         self.builder: tuple[_ClosedBuilderUsage, int, tuple[ChargedInterval, ...]] | None = None
 
-    def select_pricing_inputs(self, readings: Sequence[ChargeRead], now: int, counts: dict[str, int],
+    def select_pricing_inputs(self, readings: Sequence[ChargeRead], now: int, counts: Mapping[str, int],
                               regions: tuple[str, ...], root_gib: int) -> None:
         eligible = tuple(_billed_readings(readings, now))
         key = eligible, {row.day: counts.get(row.day, 0) for row in eligible}, regions, root_gib
@@ -3391,11 +3401,132 @@ class _ChargeFileRead:
     history: tuple[tuple[str, _ChargeReadHistory], ...]
 
 
+@dataclass(frozen=True, eq=False, slots=True)
+class _LaunchRowView(Mapping[str, object]):
+    """Give callers private copies of containers in a launch row."""
+
+    _row: Mapping[str, object]
+
+    @classmethod
+    def from_row(cls, row: dict[str, object]) -> _LaunchRowView:
+        return cls(MappingProxyType({key: cls._freeze_container(value) for key, value in row.items()}))
+
+    @staticmethod
+    def _freeze_container(value: object) -> object:
+        if isinstance(value, dict):
+            return _LaunchRowView.from_row(cast(dict[str, object], value))
+        if isinstance(value, list):
+            return tuple(_LaunchRowView._freeze_container(item) for item in cast(list[object], value))
+        return value
+
+    @override
+    def __getitem__(self, key: str) -> object:
+        return self._copy_container(self._row[key])
+
+    @staticmethod
+    def _copy_container(value: object) -> object:
+        if isinstance(value, _LaunchRowView):
+            return dict(value)
+        if isinstance(value, tuple):
+            return [_LaunchRowView._copy_container(item) for item in cast(tuple[object, ...], value)]
+        return value
+
+    @override
+    def get(self, key: str, default: object = None) -> object:
+        if key in self._row:
+            return self._copy_container(self._row[key])
+        return default
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._row)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._row)
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        return key in self._row
+
+
+@dataclass(frozen=True, slots=True)
+class GateLaunchHistory:
+    """One journal version for spending and outcome-time reports."""
+
+    index: _LaunchIndex
+    records: tuple[Mapping[str, object], ...]
+    launches: Mapping[str, Mapping[str, object]]
+    _by_time: tuple[tuple[float, int], ...]
+
+    def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
+        """Return the closed time window in journal order."""
+        first = bisect_left(self._by_time, (since, 0))
+        end = bisect_right(self._by_time, (through, len(self.records)))
+        ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
+        return [(at, self.records[position]) for at, position in ordered]
+
+    def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
+        """Index the new rows and keep the original snapshot available."""
+        indexed = _launch_index(rows, self.index)
+        launches = dict(self.launches)
+        records: list[Mapping[str, object]] = []
+        by_time: list[tuple[float, int]] = []
+        for position, row in enumerate(rows, len(self.records)):
+            view = _LaunchRowView.from_row(row)
+            records.append(view)
+            try:
+                at = float(str(row['time']))
+            except (ValueError, KeyError):
+                continue
+            if row.get('result') == 'launched':
+                launches[str(row.get('attempt', ''))] = view
+            if not isnan(at):
+                by_time.append((at, position))
+        return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
+                                 tuple(sorted((*self._by_time, *by_time))))
+
+
+_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
+_GATE_JOURNAL_TAIL_BYTES = 4096
+
+
+@dataclass(frozen=True)
+class _CachedGateJournal:
+    history: _SpendingFileRead[GateLaunchHistory]
+    tail: bytes
+
+    def append_tail(self, version: _SpendingFileVersion) -> bytes:
+        old = self.history.version
+        if (old.size < version.size and (old.device, old.inode) == (version.device, version.inode)
+                and self.tail.endswith(b'\n')):
+            return self.tail
+        return b''
+
+
+class _GateLaunchCache(local):
+    """Share journal versions among readers in the same thread."""
+
+    def __init__(self) -> None:
+        self.versions: dict[Path, _CachedGateJournal] = {}
+
+
+_gate_launch_cache = _GateLaunchCache()
+
+
 @dataclass(frozen=True)
 class GateSpendingSnapshot:
-    """A request's evidence and the ledger version that supplied it."""
+    """The ledger and launch history for one spending check."""
     evidence: LedgerEvidence
     version: _SpendingFileVersion
+    launches: _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing
+
+    @property
+    def launch_history(self) -> GateLaunchHistory:
+        return self.launches.value if isinstance(self.launches, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
+    def recent_launches(self, since: float, through: float) -> Iterator[Mapping[str, object]]:
+        return (row for _, row in reversed(self.launch_history.window(since, through)))
 
 
 class GateSpendingReader:
@@ -3405,7 +3536,6 @@ class GateSpendingReader:
         self._book: CostLedger = CostLedger(directory)
         self._snapshot: _SpendingFileRead[LedgerEvidence] | None = None
         self._ledger_rows: _LedgerRows = _LedgerRows()
-        self._launches: _SpendingFileRead[_LaunchIndex] | None = None
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
 
@@ -3429,22 +3559,43 @@ class GateSpendingReader:
                             hana_compute=source.hana_compute.copy(), hana_storage=source.hana_storage.copy(),
                             hana_attempts=source.hana_attempts.copy(), gate_quota_refusals=source.gate_quota_refusals.copy())
             _read_hana_exclusions(state, self._book.directory)
-            return GateSpendingSnapshot(state, saved.version)
+            return GateSpendingSnapshot(state, saved.version, self._read_launch_history())
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
 
-    def _launch_index(self) -> _LaunchIndex:
-        path = self._book.launch_history_path
+    def read_launch_history(self) -> GateLaunchHistory:
+        """Read the journal for reports that need no cost ledger snapshot."""
+        saved = self._read_launch_history()
+        return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
+    def _read_launch_history(self) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
+        path = self._book.launch_history_path.absolute()
+        versions = _gate_launch_cache.versions
         version = _spending_file_version(path)
         if isinstance(version, _SpendingFileMissing):
-            self._launches = None
-            return _LaunchIndex({}, {})
-        saved = self._launches
-        if saved is None or saved.version != version:
-            rows = (mapping(cast(object, json.loads(line)))
-                    for line in _read_spending_bytes(path, version).decode().splitlines())
-            saved = self._launches = _SpendingFileRead(version, _launch_index(rows))
-        return saved.value
+            _ = versions.pop(path, None)
+            return version
+        saved = versions.get(path)
+        if saved is not None and saved.history.version == version:
+            return saved.history
+        prior, start, tail = _EMPTY_GATE_HISTORY, 0, b''
+        with path.open('rb') as stream:
+            if saved is not None and (old_tail := saved.append_tail(version)):
+                old_size = saved.history.version.size
+                _ = stream.seek(old_size - len(old_tail))
+                if stream.read(len(old_tail)) == old_tail:
+                    prior, start, tail = saved.history.value, old_size, old_tail
+                else:
+                    _ = stream.seek(0)
+            content = stream.read()
+            if (len(content) != version.size - start
+                    or _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version):
+                raise LedgerUnavailable(f'{path.name} changed during the spending check')
+        current = _SpendingFileRead(version, prior.with_appended_rows(_decode_gate_rows(content.decode())))
+        if saved is None and len(versions) == 4:
+            del versions[next(iter(versions))]
+        versions[path] = _CachedGateJournal(current, (tail + content[-_GATE_JOURNAL_TAIL_BYTES:])[-_GATE_JOURNAL_TAIL_BYTES:])
+        return current
 
     def _read_bills(self) -> tuple[tuple[ChargeRead, ...], tuple[tuple[str, _ChargeReadHistory], ...]]:
         files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
@@ -3480,20 +3631,21 @@ class GateSpendingReader:
         if pricing.minimum_seconds != settings.box_minimum_seconds:
             pricing.closed.clear()
             pricing.minimum_seconds = settings.box_minimum_seconds
-        self._book.price_gates(state, readings, now, launch_index=self._launch_index(), memory=pricing)
+        index = snapshot.launch_history.index
+        self._book.price_gates(state, readings, now, launch_index=index, memory=pricing)
         complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
                          for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
         reason = self._book.priced_reservation_cap(state, settings, now, fixed, readings, complete, pricing)
-        self._require_current_inputs(snapshot.version)
+        self._require_current_inputs(snapshot)
         if reason:
             _ = state.gate_reservations.pop()
         return reason
 
-    def _require_current_inputs(self, ledger_version: _SpendingFileVersion) -> None:
-        launches = self._launches
-        if (_spending_file_version(self._book.path) != ledger_version
+    def _require_current_inputs(self, snapshot: GateSpendingSnapshot) -> None:
+        launches = snapshot.launches
+        if (_spending_file_version(self._book.path) != snapshot.version
                 or _spending_file_version(self._book.launch_history_path) != (
-                    launches.version if launches is not None else _SpendingFileMissing())
+                    launches.version if isinstance(launches, _SpendingFileRead) else launches)
                 or self._book.bill_paths() != tuple(self._charge_files)
                 or any(_spending_file_version(path) != saved.version for path, saved in self._charge_files.items())):
             raise LedgerUnavailable('Cost files changed during the spending check')
