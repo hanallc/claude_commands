@@ -444,6 +444,7 @@ The browser keeps the scroll place across the reload. The address keeps the open
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
 It requests the compact index only when the version changes.
+Review rejects a snapshot with a read time earlier than the newest one it has seen.
 On machines that read staff over SSH, GET, HEAD, News polls, and background Review builds share a staff snapshot.
 The server reuses this snapshot for `staff_snapshot_seconds`.
 After a cache read fails, readers use direct staff reads for the same interval.
@@ -3032,6 +3033,13 @@ The retry card leaves the page when delivery is confirmed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
+The Images snapshot omits pictures with active sends and pictures with a saved verdict.
+The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
+Images rejects snapshots older than the newest one it has seen.
+After an approval times out, the tab hides that picture until a snapshot acknowledges the request ID.
+The server only acknowledges a request that it handled before it started the snapshot.
+The receipt stays in server memory, and the tab does not store the pending approval across a reload.
+Images and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
@@ -3637,6 +3645,8 @@ The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
 Images, Review, and List usually hide the item while the Undo toast is available.
+The page frame keeps this visibility in memory for the view that sent the request.
+Studio reads the current Review card when it refreshes an open Review window.
 A Studio row hides when the Tell Undo toast appears.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.

@@ -5813,6 +5813,40 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        with patch.object(answer_sources, "file_saved_investigation"):
+            _ = investigation.answer(review.owner, review.id, "The timeout was too short.")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
+ await until(link);
+ const doc=await open(link());
+ check(!!doc.querySelector('[data-review-form] button[value="read"]'),'The linked answer starts unread.');
+""")
+            _ = investigation.mark_read(review.owner, review.id)
+            self.studio_review_check(r"""
+ const doc=dialog.querySelector('iframe').contentDocument;
+ const unread=()=>doc.querySelector('[data-review-form] button[value="read"]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  const timeout=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The linked card still offers Mark read.'));
+  },5000);
+  function check(){
+   if(!unread()){clearTimeout(timeout);observer.disconnect();resolve();}
+  }
+  observer.observe(doc.body,{subtree:true,childList:true,attributes:true});check();
+ });
+ check(dialog.open,'The linked card stays open after its update.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:
         undo_seconds = 8
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")

@@ -1765,8 +1765,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return self.studio_avatar(route.path.removeprefix(f"{studio_page.AVATAR_PATH}/"))
         if route.path == images.PAGE_PATH:
             try:
+                requested = parse_qs(route.query).get('after-approval', [])
                 with server.staff_read_scope():
-                    content = images.render(server.delivery_status)
+                    content = images.render(
+                        server.delivery_status, held_bodies=lambda: server.send_holds.active_bodies(images.PAGE_PATH),
+                        handled_approvals=lambda sequence: server.handled_image_requests(requested, sequence))
             except (OSError, ValueError) as error:
                 print(f"review-links images: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Images page is not available.</p>"))
@@ -1985,8 +1988,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.wfile.flush()
 
     def do_POST(self) -> None:
-        server = cast(ReviewLinksServer, self.server)
         route = urlsplit(self.path)
+        request_id = ''
+        if route.path == images.PAGE_PATH and self.headers.get(send_hold.HOLD_HEADER) == '1':
+            request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
+            if len(request_ids) == 1 and send_hold.valid_hold_id(request_ids[0]):
+                request_id = request_ids[0]
+        try:
+            self._post_route(route)
+        finally:
+            if request_id:
+                cast(ReviewLinksServer, self.server).finish_image_request(request_id)
+
+    def _post_route(self, route: SplitResult) -> None:
+        server = cast(ReviewLinksServer, self.server)
         if (server.mode is ServerMode.LIST_FIXTURE and route.path not in LIST_ACTION_PATHS
                 and not route.path.startswith(send_hold.HOLD_PATH + "/")):
             self.send_error(404)
@@ -2059,7 +2074,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self._write_post(self.review_post)
             return
         if route.path == images.PAGE_PATH:
-            self._write_post(self.image_post)
+            if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+                proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
+                with server.send_holds.replay_handler(proof) as accepted:
+                    if accepted:
+                        self._write_post(self.image_post)
+                    else:
+                        self.send_error(409, "The hold is no longer active.")
+            else:
+                self._write_post(self.image_post)
             return
         if route.path == investigations_page.PAGE_PATH:
             self._write_post(self.investigation_post)
@@ -4490,7 +4513,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.review_attempts: ReviewSaveAttempts = ReviewSaveAttempts(self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER)
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
-            record_replay=self.review_attempts.record_hold_replay)
+            record_replay=self.review_attempts.record_hold_replay, tracked_path=images.PAGE_PATH)
+        self._image_request_lock: threading.Lock = threading.Lock()
+        self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return
@@ -4525,6 +4550,18 @@ class ReviewLinksServer(ThreadingHTTPServer):
             threading.Thread(target=self.recover_page_captures, daemon=True).start()
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
+
+    def finish_image_request(self, request_id: str) -> None:
+        with self._image_request_lock:
+            self._image_request_receipts.append((request_id, page_frame.next_snapshot_sequence()))
+
+    def handled_image_requests(self, requested: list[str], sequence: int) -> tuple[str, ...]:
+        if not requested:
+            return ()
+        # A request can finish between the start of a snapshot and its read of the holds.
+        with self._image_request_lock:
+            handled = {request_id for request_id, receipt in self._image_request_receipts if receipt < sequence}
+        return tuple(request_id for request_id in requested if request_id in handled)
 
     def start_new_item_delivery(self, deliver: Callable[[], object], *,
                                 claim: change_page.MessageDelivery | None) -> threading.Thread | None:

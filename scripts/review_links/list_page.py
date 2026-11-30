@@ -6285,6 +6285,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const facts=pageRefreshFacts(page);
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ activeReview?.frame.contentWindow?.postMessage('console-shown',location.origin);
  reviewRefreshError.textContent='';
  reviewRefreshError.hidden=true;
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
