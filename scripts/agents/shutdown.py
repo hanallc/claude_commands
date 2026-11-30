@@ -2179,10 +2179,17 @@ class RenamePlan:
     move: KeepDocBranch | DocBranchMove | UnitBranchMove
 
 
+@dataclass(frozen=True)
+class SuggestedName:
+    label: str
+    option: str
+    value: str
+
+
 class RenameConfirmationRequired(Exception):
-    def __init__(self, targets: tuple[tuple[str, str, str], ...]) -> None:
+    def __init__(self, targets: tuple[SuggestedName, ...]) -> None:
         super().__init__(targets)
-        self.targets: tuple[tuple[str, str, str], ...] = targets
+        self.targets: tuple[SuggestedName, ...] = targets
 
 
 def rename_member(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffRow:
@@ -2267,8 +2274,8 @@ def _require_rename_confirmation(row: staff.StaffRow, name: str) -> None:
     if not branch:
         raise RenameRefused(f"{source}: no current branch. Check out the document branch and run rename again.")
     raise RenameConfirmationRequired((
-        ("document", "--to-doc", str(source.with_name(filename))),
-        ("branch", "--to-branch", target_branch),
+        SuggestedName(label="document", option="--to-doc", value=str(source.with_name(filename))),
+        SuggestedName(label="branch", option="--to-branch", value=target_branch),
     ))
 
 
@@ -2775,9 +2782,9 @@ def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str 
             _ = rename_apply(old, new, to_doc=to_doc, to_branch=to_branch)
         except RenameConfirmationRequired as suggestion:
             arguments = [old, new]
-            for label, option, value in suggestion.targets:
-                print(f"Suggested {label} {value}")
-                arguments.extend((option, value))
+            for target in suggestion.targets:
+                print(f"Suggested {target.label} {target.value}")
+                arguments.extend((target.option, target.value))
             print("agents rename " + shlex.join(arguments))
             return 3
         except worker_lifecycle.OperationDeadlineExpired as error:
