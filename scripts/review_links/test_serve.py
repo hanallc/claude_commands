@@ -6162,6 +6162,58 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(details.page, page)
                     send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
+    def test_browser_saves_a_scheduled_new_item(self) -> None:
+        _ = self.review_fixture()
+        keeper = self.configure_list_keeper()
+        producer = fixture_member("producer", name="dwight")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        self.server.verified_tailscale_address = self.server.bound_address
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+              capture_sender("send_message")):
+            browser.navigate(f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async () => {
+ document.querySelector('[data-owner-new]').click();
+ const dialog = document.querySelector('#review-new-item');
+ const recipients = dialog.querySelector('[data-recipients]');
+ const producer = () => [...recipients.querySelectorAll('input')].find(input => input.value === __PRODUCER__);
+ if (!producer()) await new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (producer()) { observer.disconnect(); resolve(); }
+  });
+  observer.observe(recipients, {childList:true});
+ });
+ producer().click();
+ dialog.querySelector('[name="kind"][value="scheduled"]').click();
+ const words = dialog.querySelector('[name="words"]');
+ words.value = 'Check the Scheduled item. Start 2099-11-30T09:00Z.';
+ words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+ const send = dialog.querySelector('[type="submit"]');
+ if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
+ const form = send.form;
+ const finished = new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
+  });
+  observer.observe(form, {attributes:true, attributeFilter:['aria-busy']});
+ });
+ send.click();
+ await finished;
+ const confirmation = dialog.querySelector('[data-saved-confirmation]');
+ if (confirmation.hidden || !confirmation.textContent.includes('Saved List item 1.'))
+  throw new Error(dialog.querySelector('.new-item-error').textContent || confirmation.textContent);
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id))}, browser.session)
+            self.finish_new_item_posts()
+        self.assertNotIn("exceptionDetails", result, result)
+        item, = the_list.records(keeper.id)
+        self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
+        self.assertIsNotNone(item.schedule)
+
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
         producer = fixture_member("producer", name="dwight")
