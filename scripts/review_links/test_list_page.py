@@ -4668,7 +4668,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const total=document.querySelector('[data-list-count]');
  check(count('questions')==='1' && count('answers')==='1','Show one question and one answer.');
  check(count('needs-me')==='0','Show zero on the Needs me chip.');
- check(total.textContent.includes(' · 0 need you · '),'Use only the Needs me count in the total.');
+ check(total.textContent.endsWith(' · 0 need you'),'Use only the Needs me count in the total.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -17833,9 +17833,11 @@ const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
 check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
 if(innerWidth>640){
- check(words.left>=producerBox.right &&
-  Math.abs(words.top+words.bottom-producerBox.top-producerBox.bottom)<=2,
-  'Search is centered at the right of the picture tabs.');
+ const side=document.querySelector('.studio-side').getBoundingClientRect();
+ const count=document.querySelector('[data-list-count]').getBoundingClientRect();
+ check(words.left>=producerBox.right && count.top>=words.bottom &&
+  Math.abs(side.top+side.bottom-producerBox.top-producerBox.bottom)<=2,
+  'Search and the count under it are centered at the right of the picture tabs.');
 }else{
  check(words.top>=producerBox.bottom && Math.abs(words.left-producerBox.left)<=1,
   'Search takes the full width below the picture tabs on a phone.');
