@@ -22,6 +22,7 @@ from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
+NO_PROTECTED_SESSIONS: frozenset[str] = frozenset()
 
 
 class HardStopUnsupported(OSError):
@@ -30,6 +31,7 @@ class HardStopUnsupported(OSError):
 
 class ProcessNotEligible(Enum):
     NO_LIVE_MATCH = "no live match for the account and agent"
+    CLAUDE_AUTH_OVERRIDE = "the Claude process has an authentication override"
 
 
 class StopWithoutCleanup(Enum):
@@ -158,6 +160,9 @@ def _account_process(root: Path, pid: int, home: AccountDirectory, agent: AgentK
     process = AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
     if agent == "codex" and (process.runs_claude() or is_claude_process(arguments)):
         return ProcessNotEligible.NO_LIVE_MATCH
+    if agent == "claude" and process.runs_claude() and any(
+            entry.startswith((b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=")) for entry in environment):
+        return ProcessNotEligible.CLAUDE_AUTH_OVERRIDE
     return process
 
 
@@ -204,8 +209,11 @@ def _scan_account(account: AccountDirectory, root: Path, agent: AgentKind = "cod
             # The quota pass must finish the stop and start record cleanup.
             continue
         try:
-            if isinstance(process := _stop_process(root, pid, account, agent), AccountStopProcess):
+            process = _stop_process(root, pid, account, agent)
+            if isinstance(process, AccountStopProcess):
                 processes.append(process)
+            elif process is ProcessNotEligible.CLAUDE_AUTH_OVERRIDE:
+                unverified.append(ProcessStopFailure(pid, process.value))
         except FileNotFoundError as error:
             if entry.is_dir():
                 unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
@@ -282,8 +290,18 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
     return tuple(remaining)
 
 
+def _covered_by_claude_move(pid: int, protected_sessions: frozenset[str]) -> bool:
+    from scripts.production import staff
+
+    try:
+        return staff.runtime_id(pid) in protected_sessions
+    except (OSError, ValueError, staff.StaffRefused):
+        return False
+
+
 def stop_live(home: Path, *,
               agent: AgentKind = "codex",
+              protected_sessions: frozenset[str] = NO_PROTECTED_SESSIONS,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Check every pinned match, then send SIGKILL."""
@@ -305,6 +323,8 @@ def stop_live(home: Path, *,
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
             else:
+                if agent == "claude" and protected_sessions and _covered_by_claude_move(process.pid, protected_sessions):
+                    continue
                 checked[member] = descriptor
         if not checked:
             return HardStopReport((), (), unverified=tuple(unverified))

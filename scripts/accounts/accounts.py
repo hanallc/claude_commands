@@ -4426,6 +4426,33 @@ def claude_status_labels() -> frozenset[str]:
     return frozenset(_noted_labels() | {named.label for named in _existing_named_accounts()})
 
 
+def claude_status_labels_on_both_machines() -> frozenset[str]:
+    """Combine this machine's labels with the peer's stored Accounts inventory."""
+    local = claude_status_labels()
+    peer = remote.other_machine()
+    try:
+        document = cast(object, json.loads(role_map.ssh_role_map(("status", "--stored", "--json"), machine=peer)))
+        if not isinstance(document, dict) or not isinstance(rows := cast(dict[str, object], document).get("accounts"), list):
+            raise ValueError("Invalid Accounts inventory.")
+        labels: set[str] = set()
+        for row in cast(list[object], rows):
+            if not isinstance(row, dict):
+                raise ValueError("Invalid Accounts row.")
+            fields = cast(dict[str, object], row)
+            label, tool = fields.get("label"), fields.get("tool")
+            if not isinstance(label, str) or tool not in ("claude", "codex"):
+                raise ValueError("Invalid Accounts label or tool.")
+            if tool != "claude":
+                continue
+            account = note_file.parse_account_label(label)
+            if not isinstance(account, note_file.NumberedAccountLabel) or account.tool != "claude" or account.label != label:
+                raise ValueError("Invalid Claude account label.")
+            labels.add(label)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+    return local | labels
+
+
 def account_statuses() -> list[AccountStatus]:
     """Inspect numbered folders and show noted accounts not yet set up."""
     statuses: list[AccountStatus] = []

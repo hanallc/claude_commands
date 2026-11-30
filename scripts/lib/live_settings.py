@@ -182,9 +182,9 @@ def stage_credit_use(label: str, enabled: bool, *,
         if (all_claude or label in labels) == enabled:
             return UnchangedSave()
         if all_claude:
-            from scripts.accounts.accounts import claude_status_labels
+            from scripts.accounts.accounts import claude_status_labels_on_both_machines
 
-            labels = set(claude_status_labels())
+            labels = set(claude_status_labels_on_both_machines())
         updated = labels | {label} if enabled else labels - {label}
         value = " ".join(sorted(updated)) or "none"
         conf.check(stem, key, value)

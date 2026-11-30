@@ -1516,6 +1516,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertLess(order.index(labels.index(enabled)), order.index(labels.index(disabled)))
 
     def test_claude_credit_cells_show_the_provider_state_amounts_and_read_time(self) -> None:
+        stale_after = timedelta(minutes=17)
+        _ = write_config_fixture(conf.path("accounts"), f"usage_stale_minutes={stale_after // timedelta(minutes=1)}\n")
         make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
         login = "fixture@example.invalid"
         status = accounts.AccountStatus("~/.claude1", self.review_root / ".claude1", True, True, True,
@@ -1535,7 +1537,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
                 self.assertEqual(cells[12], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
                 self.assertIn("The weekly quota is used up.", cells[6])
-                later = AT + timedelta(minutes=11)
+                later = AT + stale_after + timedelta(seconds=1)
                 stale = make_row(status, recorded, later, ())
                 self.assertEqual(stale.claude_credits, agent_accounts.NoClaudeCreditReading())
                 markup = accounts_page.board(accounts.StatusReading((stale,), (), (), zone, later))
@@ -2091,19 +2093,22 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       + 'title="At this rate, quota lasts until the weekly reset.">Mon 11-16 06:00 UTC</time>', claude1)
 
     def test_claude_empty_time_uses_credit_spend_with_both_switches_on(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        lookback = timedelta(minutes=48)
+        hour = timedelta(hours=1)
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback // timedelta(minutes=1)}\n")
         row = replace(status_row("claude3"), weekly_left_percent=10,
             resets_at=AT + timedelta(days=1), claude_credit_read_at=AT,
             claude_credit_use=agent_accounts.CreditsOn(),
             claude_credits=agent_accounts.ClaudeCreditUsage(
                 agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=70, limit_usd=100))
         records = [
-            {"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
-             "remaining": 10 + age / 6,
-             "claude_spend": {"limit_usd": 100, "spent_usd": 70 - age / 6}}
-            for age in range(60, -1, -10)
+            {"account": row.label, "at": (AT - age).isoformat(),
+             "remaining": 10 + 10 * age / hour,
+             "claude_spend": {"limit_usd": 100, "spent_usd": 70 - 10 * age / hour}}
+            for age in (lookback * step / 6 for step in range(6, -1, -1))
         ]
-        for scenario in ("spend history", "weekly only", "local switch off", "Claude switch off"):
+        for scenario in ("spend history", "weekly only", "local switch off", "Claude switch off",
+                         "balance empty", "balance below cap", "balance above cap", "weekly lasts until reset"):
             with self.subTest(scenario=scenario):
                 found = [dict(record) for record in records]
                 if scenario == "weekly only":
@@ -2116,11 +2121,20 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 elif scenario == "Claude switch off":
                     view = replace(row, claude_credits=agent_accounts.ClaudeCreditUsage(
                         agent_accounts.ClaudeProviderCreditUse.DISABLED, spent_usd=70, limit_usd=100))
+                elif scenario in ("balance empty", "balance below cap", "balance above cap"):
+                    assert isinstance(row.claude_credits, agent_accounts.ClaudeCreditUsage)
+                    balances = {"balance empty": 0, "balance below cap": 5, "balance above cap": 60}
+                    view = replace(row, claude_credits=replace(row.claude_credits, balance_usd=balances[scenario]))
+                elif scenario == "weekly lasts until reset":
+                    view = replace(row, resets_at=AT + hour)
                 markup = accounts_page.board(accounts.StatusReading((view,), (), (), timezone.utc, AT))
-                hours = 4 if scenario == "spend history" else 1
-                self.assertIn(f'<time datetime="{(AT + timedelta(hours=hours)).isoformat()}"', markup)
+                hours = {"spend history": 4, "balance below cap": 1.5, "balance above cap": 4}.get(scenario, 1)
+                self.assertIn(f'<time datetime="{(AT + hours * hour).isoformat()}"', markup)
                 continuation = "Credits pay for work after the weekly allowance runs out."
-                self.assertEqual(continuation in markup, scenario in ("spend history", "weekly only"))
+                self.assertEqual(continuation in markup,
+                                 scenario in ("spend history", "weekly only", "balance below cap", "balance above cap"))
+                self.assertEqual("At this rate, quota lasts until the weekly reset." in markup,
+                                 scenario == "weekly lasts until reset")
 
     def test_empty_codex_account_projects_its_paid_credits(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\ncodex_credit_accounts=codex2\n")
@@ -3195,9 +3209,13 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         config = conf.path("accounts")
         journal = live_settings.journal_path()
         arguments = ["--why", "Fixture reason.", "--user-words", "Fixture approval."]
+        peer_inventory = json.dumps({"accounts": [{"tool": "claude", "label": "claude3"},
+                                                   {"tool": "codex", "label": "codex1"}]})
         with (patch.object(main_publish, "checkout_of", return_value=config.parent),
               patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
               patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(role_map, "ssh_role_map", return_value=peer_inventory) as peer,
               patch.object(platform, "system", return_value="Linux"),
               patch.object(live_settings, "start_readers", return_value=[]),
               patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
@@ -3208,17 +3226,30 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(agent_accounts.claude_credits_setting(label), agent_accounts.CreditsOn())
             self.assertEqual(console_tune.main(["claude1", "on", *arguments]), 0)
             self.assertFalse(journal.exists())
-            for order, label, state, expected in ((1, "claude1", "off", "claude2"),
-                    (2, "claude2", "off", "none"), (3, "claude1", "on", "claude1")):
+            for order, label, state, expected in ((1, "claude1", "off", "claude2 claude3"),
+                    (2, "claude2", "off", "claude3"), (3, "claude3", "off", "none"), (4, "claude1", "on", "claude1")):
                 with self.subTest(label=label, state=state):
                     self.assertEqual(console_tune.main([label, state, *arguments]), 0)
                     self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), expected)
                     self.assertEqual(agent_accounts.claude_credits_setting(label),
                                      agent_accounts.CreditsOn() if state == "on" else agent_accounts.CreditsOff())
                     mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
-            self.assertEqual(mac.call_count, 3)
-            self.assertEqual(publish.call_count, 4)
+            peer.assert_called_once_with(("status", "--stored", "--json"), machine="mac")
+            self.assertEqual(mac.call_count, 4)
+            self.assertEqual(publish.call_count, 5)
         self.assertEqual(conf.read("accounts").text("codex_credit_accounts"), "codex2")
+
+    def test_claude_credit_switch_keeps_all_if_the_peer_inventory_is_unavailable(self) -> None:
+        config = conf.path("accounts")
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1",))),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture peer unavailable"))):
+            with self.assertRaisesRegex(conf.Unusable, "Cannot read the Claude account inventory on mac"):
+                _ = live_settings.stage_credit_use("claude1", False, describe=lambda old, new: f"{old} to {new}")
+        self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), "all")
+        self.assertFalse(live_settings.journal_path().exists())
 
     def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
         args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]

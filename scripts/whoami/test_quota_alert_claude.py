@@ -18,7 +18,7 @@ from unittest import mock
 from scripts.lib import conf
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import codex_hard_stop
+from scripts.production import codex_hard_stop, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert
@@ -80,16 +80,43 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         _ = (target_home / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "fixture", "expiresAt": int((self.now + timedelta(days=1)).timestamp() * 1000)}}))
         _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        _ = accounts.set_group_account("showrunners", owner.label, why="fixture", now=self.now)
         entry = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), target, self.now)
         next_moves.write_next_moves((entry,))
         member = accounts.LiveGroupMember("fixture-session", "fixture", "units", owner.home)
-        with (mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
+        staff_row = staff.StaffRow(staff.StaffId("fixture-staff"), "unit", member.name, staff.STAFF_ROOT,
+                                   current_session=staff.StaffId(member.session_id))
+        progress = moves.MoveProgress("fixture-batch", "units", target, "fixture", moves.MoveInitiator.AUTOMATIC, self.now, (
+            moves.MoveMemberProgress(moves.MoveMember(staff_row.id, member.name), moves.MemberMoving(self.now, target),
+                                     moves.MoveMemberKind.STAFF),
+            moves.MoveMemberProgress(moves.MoveMember("queued-session", "queued"), moves.MoveQueued()),
+            moves.MoveMemberProgress(moves.MoveMember("failed-session", "failed"),
+                                     moves.MemberMoveFailed(self.now, timedelta(), "fixture failure")),
+        ))
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            yield process.pid
+
+        sessions = {2001: member.session_id, 2002: "showrunner-session", 2003: "failed-session", 2004: "queued-session"}
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2002, select.POLLIN), (2003, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
               mock.patch.object(accounts, "move_sessions", return_value=()) as move,
-              mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("unexpected stop"))):
+              mock.patch.object(moves, "read_move_progress", return_value=(progress,)),
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((staff_row,))),
+              mock.patch.object(staff, "runtime_id", side_effect=sessions.__getitem__),
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            for pid in sessions:
+                _ = write_process(proc, pid, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home))
             _ = self.alert([note], self.now, selection=selection)
         move.assert_called_once_with(("fixture-session",), target, why=f"{owner.label} at 0%", cause="auto",
                                      intent=moves.FollowGroupAccount("units"))
+        self.assertCountEqual(send.call_args_list, [mock.call(2002, signal.SIGKILL), mock.call(2003, signal.SIGKILL)])
         self.assertEqual(accounts.group_accounts().get("units"), target)
+        self.assertEqual(accounts.group_accounts().get("showrunners"), owner.label)
         self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_claude_weekly_zero_stops_and_records_only_the_exhausted_account(self) -> None:

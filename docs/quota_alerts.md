@@ -53,7 +53,9 @@ Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
-If the pass cannot move the account, Linux stops its verified Claude processes.
+The stop runs on natedev only.
+It stops verified Claude processes on the exhausted account unless an active group move covers them.
+It skips processes with `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`.
 The stop checks the login and credit policy again before it sends signals.
 It uses `CLAUDE_CONFIG_DIR` or the process's default Claude directory and pins the matching process lifetime.
 The pass records the process lifetimes before it sends SIGKILL and logs each signal.

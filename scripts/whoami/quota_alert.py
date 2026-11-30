@@ -2032,6 +2032,8 @@ def _claude_at_weekly_zero(usage: usage_store.StoredUsage, now: datetime, stale_
 
 def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAccountsInUse,
                                     clock: Callable[[], datetime]) -> list[str]:
+    if not role_map.is_role_map_host():
+        return []
     off: dict[str, str] = {}
     for note in notes:
         label = note_file.parse_account_label(note.label)
@@ -2062,35 +2064,36 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
     if not targets:
         return []
 
-    def selected_groups() -> dict[accounts.ClaudeGroup, str]:
-        if not role_map.is_role_map_host():
-            return {}
-        groups = accounts.group_accounts(fresh=True)
-        return {group: label for group in accounts.CLAUDE_GROUPS
-                if isinstance(label := accounts.group_label(groups, group), str)}
-
-    before = selected_groups()
+    groups = accounts.group_accounts(fresh=True)
     labels = {identity.label for identity in targets}
-    due: frozenset[accounts.ClaudeGroup] = frozenset(group for group, label in before.items() if label in labels)
+    due = frozenset(group for group in accounts.CLAUDE_GROUPS
+                    if isinstance(label := accounts.group_label(groups, group), str) and label in labels)
     log = (refusal_watch.run_auto_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due)
            if due else [])
     with ExitStack() as claims:
-        busy: set[str] = set()
         for group in accounts.CLAUDE_GROUPS:
-            if group in due:
-                try:
-                    _ = claims.enter_context(accounts.claim_group_selection(group))
-                except accounts.GroupMoveBusy:
-                    busy.add(before[group])
-        after = selected_groups() if due else before
-        moved = {before[group] for group in due if after.get(group) != before[group]}
+            try:
+                _ = claims.enter_context(accounts.claim_group_selection(group))
+            except accounts.GroupMoveBusy:
+                continue
+        protected_sessions = _active_claude_move_sessions()
         with state_file(stop_on_mode_entry=False) as state:
             for identity in targets:
-                if identity.label in moved or identity.label in busy:
-                    continue
                 if _claude_stop_is_due(identity, clock(), stale_after):
-                    _ = _stop_account(state, identity, clock)
+                    _ = _stop_account(state, identity, clock, protected_sessions=protected_sessions)
     return log
+
+
+def _active_claude_move_sessions() -> frozenset[str]:
+    from scripts.production import staff
+
+    members = tuple(row for move in moves.read_move_progress() if move.group in role_map.CLAUDE_GROUPS
+                    for row in move.members if isinstance(row.state, (moves.MoveQueued, moves.MemberMoving)))
+    sessions = {row.member.reference for row in members if row.kind is moves.MoveMemberKind.NATIVE}
+    staff_members = {staff.StaffId(row.member.reference) for row in members if row.kind is moves.MoveMemberKind.STAFF}
+    if staff_members:
+        sessions.update(str(row.current_session) for row in staff.local_snapshot().rows if row.id in staff_members)
+    return frozenset(sessions)
 
 
 def _claude_stop_is_due(owner: agent_accounts.NumberedAccount, now: datetime, stale_after: timedelta) -> bool:
@@ -2231,7 +2234,8 @@ def _verify_unresolved_cleanup(request: WeeklyZeroStopCleanup, fault: Unresolved
 
 
 def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_accounts.NumberedAccount,
-                  clock: Callable[[], datetime]) -> bool:
+                  clock: Callable[[], datetime], *,
+                  protected_sessions: frozenset[str] = codex_hard_stop.NO_PROTECTED_SESSIONS) -> bool:
     cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     captured: dict[str, WeeklyZeroStopCleanup] = {}
     captured_at = datetime.now(timezone.utc).timestamp()
@@ -2267,7 +2271,8 @@ def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_
 
         try:
             if isinstance(owner, agent_accounts.NumberedAccount):
-                report = codex_hard_stop.stop_live(owner.home, agent="claude", before_signal=save_request)
+                report = codex_hard_stop.stop_live(owner.home, agent="claude", before_signal=save_request,
+                                                   protected_sessions=protected_sessions)
             else:
                 report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=resolve_owners)
         except (OSError, ValueError) as error:

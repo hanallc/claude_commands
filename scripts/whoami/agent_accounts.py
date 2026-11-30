@@ -913,12 +913,10 @@ def _claude_spend_amount(value: object, currency: object) -> ClaudeCreditAmount:
     return ClaudeCreditAmountUnavailable.UNAVAILABLE
 
 
-def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage | NoClaudeCreditReading:
+def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
     """Decode credit fields from the same response as the usage windows."""
     spend = _claude_fields(usage.get("spend"))
     extra = _claude_fields(usage.get("extra_usage"))
-    if "spend" not in usage and "extra_usage" not in usage:
-        return NoClaudeCreditReading()
     enabled = spend.get("enabled")
     if not isinstance(enabled, bool):
         enabled = extra.get("is_enabled")

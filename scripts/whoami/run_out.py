@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
-from typing import TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, TypedDict, TypeGuard, cast
 
 
 from scripts.lib import conf
 from scripts.lib.conf import UseConfiguredValue
 from scripts.whoami.note_file import NoResetKnown, NumberedAccountLabel, canonical_label
+
+if TYPE_CHECKING:
+    from scripts.whoami.agent_accounts import ClaudeCreditAmount
 
 STATE = Path.home() / ".local/state/agent-notes"
 READINGS_LOG = STATE / "readings.jsonl"
@@ -54,7 +57,7 @@ class ClaudeSpendReading:
     at: datetime
     spend: ClaudeCreditSpend
 
-    def balance(self) -> CreditReading:
+    def remaining_limit(self) -> CreditReading:
         return CreditReading(self.at, max(0, self.spend["limit_usd"] - self.spend["spent_usd"]))
 
 
@@ -486,12 +489,15 @@ def credit_forecast(history: list[CreditReading], current: CurrentCreditBalance,
 
 
 def claude_credit_run_out(history: list[ClaudeSpendReading], current: ClaudeSpendReading,
-                         now: datetime, *, lookback: timedelta, weekly_empty: datetime) -> RunOut:
-    """Estimate when paid usage reaches Claude's reported limit."""
+                         now: datetime, *, reported_balance: ClaudeCreditAmount,
+                         lookback: timedelta, weekly_empty: datetime) -> RunOut:
+    """Estimate when recent spending uses the available credit balance."""
     limit = current.spend["limit_usd"]
     earlier = [item for item in history if item.at < current.at]
     changed = max((item.at for item in earlier if item.spend["limit_usd"] != limit), default=None)
-    balance = current.balance()
-    forecast = credit_forecast([item.balance() for item in earlier if changed is None or item.at > changed],
-                               balance, now, lookback=lookback)
-    return forecast.empty if weekly_empty <= now else credit_run_out(forecast.rate, balance.credits, weekly_empty)
+    current_limit_room = current.remaining_limit()
+    available = (min(reported_balance, current_limit_room.credits)
+                 if isinstance(reported_balance, (int, float)) else current_limit_room.credits)
+    balances = [item.remaining_limit() for item in earlier if changed is None or item.at > changed]
+    rate = hourly_credit_rate([*balances, current_limit_room], now, lookback=lookback)
+    return credit_run_out(rate, available, max(now, weekly_empty))

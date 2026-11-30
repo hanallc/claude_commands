@@ -23,7 +23,7 @@ from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
-from scripts.whoami.note_file import InvalidAccountLabel
+from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
@@ -684,12 +684,15 @@ class ClaudeEmptyForecast:
 
 
 def _claude_empty_forecast(row: accounts.StatusRow, weekly: run_out.RunOut, title: str,
-                           inputs: accounts.AccountUsageRateInputs) -> ClaudeEmptyForecast:
+                           inputs: accounts.AccountUsageRateInputs,
+                           reset: datetime | NoResetKnown) -> ClaudeEmptyForecast:
     credits = row.claude_credits
     if (not isinstance(row.claude_credit_use, agent_accounts.CreditsOn)
             or not isinstance(credits, agent_accounts.ClaudeCreditUsage)
             or credits.provider_use is not agent_accounts.ClaudeProviderCreditUse.ENABLED
-            or credits.credits_can_pay is agent_accounts.ClaudeCreditsCanPay.NO):
+            or credits.credits_can_pay is agent_accounts.ClaudeCreditsCanPay.NO
+            or credits.balance_usd == 0
+            or (isinstance(reset, datetime) and isinstance(weekly, run_out.RunOutAt) and weekly.at >= reset)):
         return ClaudeEmptyForecast(weekly, title)
     continuation = "Credits pay for work after the weekly allowance runs out."
     spend = run_out.claude_credit_spend(credits.limit_usd, credits.spent_usd)
@@ -697,10 +700,13 @@ def _claude_empty_forecast(row: accounts.StatusRow, weekly: run_out.RunOut, titl
             or (not isinstance(weekly, run_out.RunOutAt) and weekly is not run_out.RunOutWithoutTime.ALREADY_EMPTY)):
         return ClaudeEmptyForecast(weekly, " ".join(filter(None, (title, continuation))))
     credit_end = run_out.claude_credit_run_out(inputs.history.claude_spend.get(row.label, []),
-        run_out.ClaudeSpendReading(row.claude_credit_read_at, spend), inputs.now, lookback=inputs.lookback,
+        run_out.ClaudeSpendReading(row.claude_credit_read_at, spend), inputs.now,
+        reported_balance=credits.balance_usd, lookback=inputs.lookback,
         weekly_empty=weekly.at if isinstance(weekly, run_out.RunOutAt) else inputs.now)
     if isinstance(credit_end, run_out.RunOutAt):
-        return ClaudeEmptyForecast(credit_end, continuation + " The forecast uses the credit limit and recent spend.")
+        return ClaudeEmptyForecast(credit_end, continuation + " The forecast uses the available credit and recent spend.")
+    if credit_end is run_out.RunOutWithoutTime.CREDITS_EMPTY:
+        return ClaudeEmptyForecast(weekly, title)
     return ClaudeEmptyForecast(weekly, " ".join(filter(None, (title, continuation))))
 
 
@@ -759,7 +765,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             elif empty.at >= reset:
                 empty_title = f"At this rate, {until_reset} until the weekly reset."
         if row.tool == "claude":
-            claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs)
+            claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs, reset)
             empty, empty_title = claude_empty.empty, claude_empty.title
         empty_text = _empty_cell(empty, reading.zone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")

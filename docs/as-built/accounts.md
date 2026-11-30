@@ -779,9 +779,12 @@ Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_C
 The stop saves process lifetimes before it sends signals and checks that each signaled process exits.
 The setting `all` keeps the existing behavior.
 The default `all` enables every Claude account.
-If you turn off one account while `all` is set, the save lists the remaining enabled accounts.
+If you turn off one account while `all` is set, the save lists the remaining accounts on both machines.
+The save keeps `all` if it cannot read either inventory.
 Use `none` for an empty list.
 The Credits column shows Claude's reported credit use and USD amounts.
+If a successful response omits credit data, the column shows an unknown state with the new read time.
+A failed request keeps the previous credit reading until it expires.
 It shows `off` if Claude reports that credit use is off.
 It shows `on · cannot pay` if credit use is on and Claude reports that credits cannot pay.
 When Claude reports spend, the column shows `on · $<spent> spent`.
@@ -839,7 +842,9 @@ For Codex with paid credits enabled and a current weekly balance of 0%, both for
 The credit rate includes the balance from the usage store at its recorded time.
 A zero Codex credit balance shows a dash and the tooltip **The paid credits are used up.**
 For Claude with both switches on, the empty-time title explains when credits pay for work.
-With a credit limit and enough spend history, the date includes the time to use the remaining credits.
+With enough spend history, the date includes the time to use the reported balance, capped by the remaining limit.
+If Claude supplies no balance, the forecast uses the remaining limit.
+If the weekly allowance lasts until reset, the page keeps the weekly date and its reset explanation.
 If the forecast uses weekly quota and that balance is zero, the tooltip says **The weekly quota is used up.**
 If the rate is missing, both cells show a dash with an explanation.
 If the forecast reaches or passes the weekly reset, **empty at** shows the date.

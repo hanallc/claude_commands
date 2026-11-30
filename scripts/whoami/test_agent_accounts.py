@@ -260,6 +260,25 @@ class SharedUsageReadTests(unittest.TestCase):
                 assert "claude_credits" in stored
                 self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), case.credit_usage)
 
+    def test_claude_credit_omission_replaces_a_reading_and_request_failure_keeps_it(self) -> None:
+        with patch.object(urllib.request, "urlopen",
+                          return_value=io.BytesIO(b'{"spend":{"enabled":true,"currency":"USD","balance":42}}')):
+            self.assertEqual(self.read().claude_credits,
+                             agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, balance_usd=42))
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(b"{}")):
+            unknown = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
+            self.assertEqual(self.read().claude_credits, unknown)
+        stored, = usage_store.load().values()
+        self.assertEqual(stored.get("claude_credits"), {
+            "provider_use": "unknown", "credits_can_pay": "unknown", "at": self.now.isoformat(),
+        })
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("fixture request failed")):
+            self.assertEqual(self.read().claude_credits, agent_accounts.NoClaudeCreditReading())
+        after, = usage_store.load().values()
+        self.assertEqual(after.get("claude_credits"), stored.get("claude_credits"))
+
     def test_unrecognized_credit_payment_values_are_unknown(self) -> None:
         values: tuple[object, ...] = (None, 0, 1, "YES", "false", "", [], {})
         for value in values:

@@ -36,13 +36,16 @@ class CodexHardStopTests(unittest.TestCase):
             (47, b"/opt/claude", account + b"\0" + account, ""),
             (48, b"/opt/claude", b"CLAUDE_CONFIG_DIR=.claude", ""),
             (49, b"/opt/claude", b"OTHER_" + account, ""),
+            (50, b"/opt/claude", account + b"\0CLAUDE_CODE_OAUTH_TOKEN=", ""),
+            (51, b"/opt/claude", account + b"\0ANTHROPIC_API_KEY=", ""),
+            (52, b"/opt/claude", account + b"\0OTHER_ANTHROPIC_API_KEY=", ""),
         ):
             _ = write_process(root, pid, 1, command, environment, executable=executable)
         attempted: list[ProcessLifetime] = []
         report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
-        self.assertCountEqual(attempted, [ProcessLifetime(pid, str(pid)) for pid in (41, 42, 43)])
-        self.assertCountEqual(report.killed, [41, 42, 43])
-        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48])
+        self.assertCountEqual(attempted, [ProcessLifetime(pid, str(pid)) for pid in (41, 42, 43, 52)])
+        self.assertCountEqual(report.killed, [41, 42, 43, 52])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48, 50, 51])
 
     def test_stops_only_readable_processes_with_the_matching_home_except_claude(self) -> None:
         root = self.enterContext(isolated_hard_stop())
