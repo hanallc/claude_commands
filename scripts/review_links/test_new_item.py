@@ -193,7 +193,8 @@ class NewItemTests(ServerFixture):
         self.map_row(POSTMASTER, BOB)
         notices: list[tuple[staff.StaffId, str]] = []
 
-        def send(recipient: staff.StaffRow, text: str) -> None:
+        def send(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
+            self.assertTrue(urgent)
             notices.append((recipient.id, text))
 
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)

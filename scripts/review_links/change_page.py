@@ -2486,10 +2486,10 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     return None
 
 
-def review_send_options(key: str, recipient_key: str) -> tuple[str, ...]:
+def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000")
+            "--repeat-minutes", "52560000", *(("--urgent",) if urgent else ()))
 
 
 @dataclass(frozen=True)
@@ -2506,7 +2506,7 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
                           *options: str) -> tuple[ConsoleWordsOutcome, str]:
     """Send the user's words through a review hold and check session delivery."""
     outcome, error = unrouted_alert.message_outcome(
-        recipient, sender, message, *options, *review_send_options(key, recipient_key), "--urgent")
+        recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=True))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
         if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
