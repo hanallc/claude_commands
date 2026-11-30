@@ -231,6 +231,7 @@ class RepositoryReadAudit:
 
 USED_READS_LOG: Final = "USED_READS_LOG"
 TIMES_KEY: Final = "used_reads"
+FUNCTIONS_KEY: Final = "used_functions"
 
 IN_MOVED_TO: Final = 0x00000080
 IN_CLOSE_NOWRITE: Final = 0x00000010
@@ -251,6 +252,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     import os
     import stat
     import sys
+    from types import CodeType
 
     # Tests mock these functions, so the hook keeps the real ones from install time.
     open_file, write_file, descriptor_status = os.open, os.write, os.fstat
@@ -328,9 +330,10 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                 path = absolute(arguments[0], cwd)
                 if not under_roots(path) or not is_file(path):
                     return
-                copy, _ = frames()
+                copy, imports = frames()
                 if not copy:
-                    emit("f", path)
+                    # An import uses the module body; a read of the text uses the whole file.
+                    emit("m" if imports else "f", path)
             elif event == "subprocess.Popen":
                 command = arguments[1]
                 values: list[object] = [*command] if isinstance(command, (list, tuple)) else [command]
@@ -357,6 +360,31 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             return
 
     sys.addaudithook(audit)
+    monitoring = sys.monitoring
+    # Functions set CO_NEWLOCALS; module and class bodies do not.
+    new_locals = 0x0002
+
+    def started(code: CodeType, _offset: int) -> object:
+        try:
+            if under_roots(code.co_filename):
+                # A nested function is part of the source of the function that holds it.
+                name = code.co_qualname.split(".<locals>.", 1)[0] if code.co_flags & new_locals else "<body>"
+                emit("c", f"{code.co_filename}\t{name}")
+        except Exception:
+            pass
+        return monitoring.DISABLE
+
+    for tool in (monitoring.COVERAGE_ID, 3, 4):
+        try:
+            monitoring.use_tool_id(tool, "used functions")
+        except ValueError:
+            continue
+        _ = monitoring.register_callback(tool, monitoring.events.PY_START, started)
+        monitoring.set_events(tool, monitoring.events.PY_START)
+        break
+    else:
+        # Another tool holds each free id, so the function record of this module is not complete.
+        emit("x", "")
 
 
 def imported_files(roots: tuple[str, ...]) -> list[str]:
@@ -370,11 +398,14 @@ def imported_files(roots: tuple[str, ...]) -> list[str]:
     return files
 
 
-def log_imports(roots: tuple[str, ...], log: str) -> None:
-    """Add the loaded modules to the log, also those that the runner loaded before the hook."""
+def log_imports(roots: tuple[str, ...], log: str, before: frozenset[str]) -> None:
+    """Add the loaded modules to the log, also those that the runner loaded before the hook.
+
+    The hook did not see the functions that ran before it started, so a module loaded before it counts as a whole file.
+    """
     with open(log, "a", encoding="utf-8", errors="surrogateescape") as output:
         for file in imported_files(roots):
-            _ = output.write(f"f\t{file}\n")
+            _ = output.write(f"{'f' if file in before else 'm'}\t{file}\n")
 
 
 @final
@@ -481,6 +512,8 @@ def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, 
     used: set[str] = set()
     for line in entries:
         kind, _, path = line.partition("\t")
+        if kind not in {"f", "m", "d", "r"}:
+            continue
         mapped = repository_path(path, repository, temporary, folder=kind in {"d", "r"})
         if mapped is not None:
             used.add(mapped + "**" if kind == "r" else mapped)
@@ -488,6 +521,30 @@ def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, 
         mapped = repository_path(path, repository, temporary, folder=False)
         if mapped is not None:
             used.add(mapped)
+    return sorted(used)
+
+
+def used_functions(entries: Iterable[str], watched: Iterable[str], repository: str, temporary: str) -> list[str] | None:
+    """Join the log and the watch into sorted "path:name" uses of repository Python files.
+
+    The name is a function, "<body>" for module and class bodies, or "<file>" for a read of the whole text.
+    None means that the record is not complete.
+    """
+    used: set[str] = set()
+    for line in entries:
+        kind, _, rest = line.partition("\t")
+        if kind == "x":
+            return None
+        path, _, name = rest.partition("\t") if kind == "c" else (rest, "", "")
+        if kind not in {"c", "m", "f"}:
+            continue
+        mapped = repository_path(path, repository, temporary, folder=False)
+        if mapped is not None and mapped.endswith(".py"):
+            used.add(f"{mapped}:{name if kind == 'c' else '<body>' if kind == 'm' else '<file>'}")
+    for path in watched:
+        mapped = repository_path(path, repository, temporary, folder=False)
+        if mapped is not None and mapped.endswith(".py"):
+            used.add(f"{mapped}:<file>")
     return sorted(used)
 
 
@@ -505,6 +562,9 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
         record = cast_record(cast(dict[object, object], decoded))
         record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
                                        os.path.realpath(watch.root))
+        functions = used_functions(entries, watch.reads, os.path.realpath(repository), os.path.realpath(watch.root))
+        if functions is not None:
+            record[FUNCTIONS_KEY] = functions
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,
                                          prefix=f".{times.name}.", delete=False) as handle:
             temporary = handle.name
@@ -1188,12 +1248,13 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             used_log = os.environ.get(USED_READS_LOG, "")
             roots = record_roots(Path(__file__).absolute().parents[2],
                                             Path(os.environ.get("TMPDIR", "/tmp")))
+            before = frozenset(imported_files(roots))
             if used_log:
                 install_used_read_log(roots, used_log)
             suite = unittest.defaultTestLoader.loadTestsFromNames(names)
             result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
             if used_log:
-                log_imports(roots, used_log)
+                log_imports(roots, used_log, before)
         sys.exit(1 if not result.wasSuccessful() else 5 if result.testsRun == 0 and not result.skipped else 0)
     except SystemExit:
         if "scripts.message.session_send_test_support" in sys.modules:

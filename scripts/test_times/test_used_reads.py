@@ -88,6 +88,31 @@ subprocess.run(["true", {str(REPOSITORY / "scripts/lib/unit_env.sh")!r}], check=
         self.assertEqual(used_reads.used_paths(entries, (), str(REPOSITORY), str(root)),
                          ["scripts/agents/", "scripts/lib/conf.sh", "scripts/lib/unit_env.sh"])
 
+    def test_a_python_child_logs_the_functions_that_ran_and_the_files_it_read_as_text(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        log = root / "used.log"
+        roots = used_reads.record_roots(REPOSITORY, root)
+        source = (getsource(used_reads.install_used_read_log)
+                  + f"\ninstall_used_read_log({roots!r}, {str(log)!r})\n"
+                  + f"""
+import sys
+sys.path.insert(0, {str(REPOSITORY)!r})
+from scripts.lib import proc_text
+proc_text.decode_proc_text(b"x")
+open({str(REPOSITORY / "scripts/lib/conf_reads.py")!r}).read()
+""")
+        _ = subprocess.run([sys.executable, "-I", "-c", source], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        entries = log.read_text(encoding="utf-8").splitlines()
+        functions = used_reads.used_functions(entries, (), str(REPOSITORY), str(root))
+        assert functions is not None
+        self.assertLessEqual({"scripts/lib/proc_text.py:<body>", "scripts/lib/proc_text.py:decode_proc_text",
+                              "scripts/lib/conf_reads.py:<file>"}, set(functions))
+        self.assertNotIn("scripts/lib/proc_text.py:read_proc_text", functions)
+
+    def test_a_record_with_no_free_monitoring_tool_has_no_function_list(self) -> None:
+        self.assertIsNone(used_reads.used_functions(["c\t/x.py\tf", "x"], (), str(REPOSITORY), "/build/module"))
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "The runner supervisor adopts descendants on Linux only")
 class GateModuleRecordTests(unittest.TestCase):

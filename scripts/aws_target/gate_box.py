@@ -886,7 +886,8 @@ def encode_run(run: object) -> dict[str, object]:
         if isinstance(times, dict) and 'tests_run' in times:
             # The record carries the test times and read lists; natedev reads only the counts here.
             row['times'] = {key: value for key, value in cast(dict[str, object], times).items()
-                            if key not in ('config_reads', 'folder_scans', 'content_reads', 'used_reads')} | {'tests': []}
+                            if key not in ('config_reads', 'folder_scans', 'content_reads', 'used_reads',
+                                           'used_functions')} | {'tests': []}
         return row
 
     jobs = [encode_job(job) for job in run.jobs]
