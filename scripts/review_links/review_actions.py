@@ -254,37 +254,43 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
     kind = the_list.ReportKind.VALIDATION if outcome == 'validate' else the_list.ReportKind.CHANGE
     title = ' '.join(row['Change'].split())
     try:
-        if outcome == 'not works' and identity:
-            return the_list.file_change_verdict_report(identity, key, words, title=title)
-        validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
-                          if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
-        report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
-        members = staff.snapshot()
-        routed = assignment.owner
-        if kind is the_list.ReportKind.VALIDATION:
-            owner, = routed.showrunner_recipients
-        elif isinstance(routed, change_routing.StaffRoutedChange):
-            owner = routed.unit_id
-        else:
-            member = next((member for member in members.rows if member.name == routed.tab), None)
-            owner = member.id if member is not None else the_list.UnassignedOwner.NOT_RECORDED
-        route = the_list.report_route(staff.StaffId(owner), members)
-        retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
-                 else the_list.ReportRetry.KEEP)
-        key_moved = False
+        with record_store.list_destination_lock() if outcome == 'not works' else nullcontext():
+            if outcome == 'not works':
+                linked = the_list.file_change_verdict_report(identity, key, words, title=title)
+                if isinstance(linked, investigation.ListDestination):
+                    item_id = f'L{linked.number}'
+                    if item_id != identity and isinstance(assignment.production, Path):
+                        change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
+                    return linked
+            validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
+                              if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
+            report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
+            members = staff.snapshot()
+            routed = assignment.owner
+            if kind is the_list.ReportKind.VALIDATION:
+                owner, = routed.showrunner_recipients
+            elif isinstance(routed, change_routing.StaffRoutedChange):
+                owner = routed.unit_id
+            else:
+                member = next((member for member in members.rows if member.name == routed.tab), None)
+                owner = member.id if member is not None else the_list.UnassignedOwner.NOT_RECORDED
+            route = the_list.report_route(staff.StaffId(owner), members)
+            retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
+                     else the_list.ReportRetry.KEEP)
+            key_moved = False
 
-        def mark_key_moved() -> None:
-            nonlocal key_moved
-            key_moved = True
+            def mark_key_moved() -> None:
+                nonlocal key_moved
+                key_moved = True
 
-        destination = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer,
-                                           unit=route.unit, source='nate via Review', retry=retry,
-                                           on_review_key_move=mark_key_moved)
-        item_id = f'L{destination.number}'
-        if ((key_moved or identity) and item_id != identity and isinstance(assignment.production, Path)
-                and key in the_list.load(destination.keeper, item_id).reviews):
-            change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
-        return destination
+            destination = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer,
+                                               unit=route.unit, source='nate via Review', retry=retry,
+                                               on_review_key_move=mark_key_moved)
+            item_id = f'L{destination.number}'
+            if ((key_moved or identity) and item_id != identity and isinstance(assignment.production, Path)
+                    and key in the_list.load(destination.keeper, item_id).reviews):
+                change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
+            return destination
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 

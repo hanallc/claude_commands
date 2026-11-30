@@ -4026,15 +4026,23 @@ def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
                    updated=moment)
 
 
-def file_change_verdict_report(identity: str, key: str, words: str, *, title: str) -> investigation.ListDestination:
-    """File a failed verdict on the item selected by the change review row."""
+def file_change_verdict_report(saved_identity: str, key: str, words: str, *, title: str
+                               ) -> investigation.ListDestination | investigation.NoListDestination:
+    """File a failed verdict on the item that holds the review key, or use the saved item."""
     report = ListReport(ReportKind.CHANGE, key, words if words.strip() else title)
     with record_store.list_destination_lock():
         rows = scan_list_records()
-        matches = [row for row in rows if row.item.id == identity]
-        if len(matches) != 1:
-            raise ListError(f"{identity}: expected one item for the change review row")
-        row = matches[0]
+        matches = [row for row in rows if key in row.item.reviews]
+        if len(matches) > 1:
+            raise ListError(f"{key}: more than one List item holds this change review key")
+        if not matches:
+            if not saved_identity:
+                return investigation.NoListDestination.ABSENT
+            matches = [row for row in rows if row.item.id == saved_identity]
+            if len(matches) != 1:
+                raise ListError(f"{saved_identity}: expected one item for the change review row")
+        row, = matches
+        identity = row.item.id
         report_elsewhere = any(record.item.id != identity and isinstance(saved := record.item.report, ListReport)
                                and saved.evidence_key == report.evidence_key for record in rows)
         store = _store(row.keeper)

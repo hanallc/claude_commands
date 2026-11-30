@@ -7249,6 +7249,31 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         assert isinstance(report.report, the_list.ListReport)
         self.assertEqual((report.report.evidence_key, report.report.words), (key, words))
 
+    def test_change_return_follows_a_manual_link_move(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        owner = self.fixture.unit.id
+        key = 'page-owner/C1'
+        old = the_list.add(keeper, 'Original work', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, old.id, (key,), source='test')
+        change_review.save_item_link(self.fixture.review_list, 'C1', old.id, self.fixture.production)
+        _ = the_list.close(keeper, old.id, 'Finished', source='test')
+        current = the_list.add(keeper, 'Current work', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, current.id, (key,), source='test')
+        closed = the_list.load(keeper, old.id)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+
+        words = 'Check the margin.'
+        saved = cache.save(self.card_body(cache.get(), key, 'not works', words), self.status)
+
+        self.assertIsInstance(saved.detail, review_page.ClosedReviewDetail)
+        item = the_list.load(keeper, current.id)
+        self.assertEqual((item.reviews, item.state), ((key,), current.state))
+        self.assertEqual(item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(the_list.load(keeper, old.id), closed)
+        row = next(row for row in change_review.review_rows(self.fixture.review_list) if row['#'] == 'C1')
+        self.assertEqual((row[change_review.ITEM], row['Verdict']), (current.id, 'not works: ' + words))
+
     def test_review_validation_files_a_list_item_owned_by_the_showrunner(self) -> None:
         keeper = fixture_member('producer', name='morty')
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)

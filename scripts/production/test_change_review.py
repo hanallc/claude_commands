@@ -3238,6 +3238,30 @@ class ActionTest(unittest.TestCase):
                                         "--change", title, "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
         self.assertEqual(change_review.pending(self.path)[-1]["Item"], "L2")
 
+    def test_cli_failed_verdict_follows_a_manual_link_move(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        key = "change-review/C81"
+        old = row[change_review.ITEM]
+        _ = the_list.close(KEEPER_ID, old, "Finished", source="test")
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, current.id, (key,), source="test")
+        closed = the_list.load(KEEPER_ID, old)
+
+        words = "The shield is missing."
+        code, _, error = run("verdict", "--production", DOC, "--list", str(self.path),
+                             "--row", "C81", "--verdict", f"not works: {words}")
+
+        self.assertEqual((code, error), (0, ""))
+        item = the_list.load(KEEPER_ID, current.id)
+        self.assertEqual((item.reviews, item.state), ((key,), current.state))
+        self.assertEqual(item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(the_list.load(KEEPER_ID, old), closed)
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, f"not works: {words}"))
+
     def test_add_and_backfill_ignore_a_list_number_in_a_change_trailer(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, _, head = origin_commits(self.path.parent)

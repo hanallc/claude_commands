@@ -52,7 +52,7 @@ from scripts.direct.progress_history import load_events  # noqa: E402
 from scripts.lib import urgency, file_lock  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
-from scripts.production import issues, record_store  # noqa: E402
+from scripts.production import investigation, issues, record_store  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
 from scripts.production.production_doc import (
@@ -2183,7 +2183,8 @@ class _ListItemsAPI(Protocol):
 
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
 
-    def file_change_verdict_report(self, identity: str, key: str, words: str, *, title: str) -> object: ...
+    def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
+                                   ) -> investigation.ListDestination | investigation.NoListDestination: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                primary: Mapping[str, str], original_keys: Mapping[str, str],
@@ -2637,12 +2638,15 @@ def _verdict_write(
             cells[IMAGE] = ""
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
-        _move_to_reviewed(path, lines, cells, verdict, day)
-        if file_linked_report and (identity := _plain(cells.get(ITEM, ""))):
+        if file_linked_report:
             outcome, _, words = verdict.partition(":")
             if outcome.strip().casefold() == "not works":
                 title = " ".join(_plain(cells.get("Change", "")).split())
-                _ = _list_items_api().file_change_verdict_report(identity, f"{_owner(path)}/{row}", words.strip(), title=title)
+                destination = _list_items_api().file_change_verdict_report(
+                    _plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}", words.strip(), title=title)
+                if isinstance(destination, investigation.ListDestination):
+                    cells[ITEM] = f"L{destination.number}"
+        _move_to_reviewed(path, lines, cells, verdict, day)
         return VerdictRecorded(row_merge(cells))
 
     def after() -> None:
