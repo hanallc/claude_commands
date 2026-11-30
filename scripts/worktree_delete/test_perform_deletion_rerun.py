@@ -16,7 +16,6 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote as staff_remote
-from scripts.lib.fork_test_support import forked_main
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -31,11 +30,19 @@ SCRIPTS = Path(__file__).resolve().parent
 BRANCH = "unit-topic"
 
 
+def setUpModule() -> None:
+    bytecode = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    # The Bash scripts start Python repeatedly. Their children share one private cache.
+    unittest.enterModuleContext(patch.dict(os.environ, {
+        "PYTHONPYCACHEPREFIX": bytecode,
+        "PYTHONDONTWRITEBYTECODE": "",
+    }))
+
+
 @dataclass(frozen=True)
 class DeletionScripts:
     directory: Path
     nonce_dir: Path
-    preview_ttl: str
 
     @classmethod
     def install(cls, root: Path) -> DeletionScripts:
@@ -49,9 +56,7 @@ class DeletionScripts:
             'WT_CONFIRM_DIR="/tmp/claude/worktree_delete"', f"WT_CONFIRM_DIR={shlex.quote(str(nonce_dir))}"))
         for name in ("lib", "worktree"):
             (directory.parent / name).symlink_to(SCRIPTS.parent / name, target_is_directory=True)
-        ttl = next(line.removeprefix("WT_CONFIRM_TTL_SECONDS=") for line in gate.splitlines()
-                   if line.startswith("WT_CONFIRM_TTL_SECONDS="))
-        return cls(directory, nonce_dir, ttl)
+        return cls(directory, nonce_dir)
 
     def shell(self, name: str, cwd: Path, *arguments: str | Path, environment: Mapping[str, str],
               check: bool = False) -> subprocess.CompletedProcess[str]:
@@ -59,28 +64,18 @@ class DeletionScripts:
                               cwd=cwd, env=environment, capture_output=True,
                               text=True, check=check, timeout=TEST_HANG_GUARD_SECS)
 
-    def worktree_cli(self, cwd: Path, environment: Mapping[str, str], *arguments: str) -> subprocess.CompletedProcess[str]:
-        return forked_main(worktrees.main, [str(SCRIPTS.parent / "worktree/worktrees.py"), *arguments],
-                           dict(environment), cwd, timeout=TEST_HANG_GUARD_SECS)
+    def preview(self, cwd: Path, path: Path, environment: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+        return self.shell("worktree_delete_validation.sh", cwd, path, environment=environment)
 
-    def preview(self, cwd: Path, path: Path, environment: Mapping[str, str], *,
-                real: bool = False) -> subprocess.CompletedProcess[str]:
-        if real:
-            return self.shell("worktree_delete_validation.sh", cwd, path, environment=environment)
-        return self.worktree_cli(cwd, environment, "deletion-preview", str(path), str(self.nonce_dir), self.preview_ttl)
+    def confirm(self, cwd: Path, preview_id: str, environment: Mapping[str, str]) -> None:
+        _ = self.shell("record_confirmation.sh", cwd, preview_id, environment=environment, check=True)
 
-    def confirm(self, cwd: Path, preview_id: str, environment: Mapping[str, str], *, real: bool = False) -> None:
-        if real:
-            _ = self.shell("record_confirmation.sh", cwd, preview_id, environment=environment, check=True)
-        else:
-            self.worktree_cli(cwd, environment, "confirm-deletion", str(self.nonce_dir), preview_id).check_returncode()
-
-    def confirmed_preview(self, cwd: Path, path: Path, environment: Mapping[str, str], *, real: bool = False) -> str:
-        result = self.preview(cwd, path, environment, real=real)
+    def confirmed_preview(self, cwd: Path, path: Path, environment: Mapping[str, str]) -> str:
+        result = self.preview(cwd, path, environment)
         result.check_returncode()
         fields = cast(dict[str, object], json.loads(result.stdout))
         preview_id = cast(str, fields["preview_id"])
-        self.confirm(cwd, preview_id, environment, real=real)
+        self.confirm(cwd, preview_id, environment)
         return preview_id
 
 
@@ -173,7 +168,7 @@ class DeletionRerunTests(unittest.TestCase):
         lock, lease = self.worktree.with_suffix(".lock"), self.worktree.with_suffix(".lease.json")
         lock.touch()
         _ = lease.write_text("{}\n")
-        preview_id = self.scripts.confirmed_preview(caller, relative, self.environment, real=True)
+        preview_id = self.confirmed_preview(caller, relative)
 
         result = self.script("perform_deletion.sh", caller, relative, BRANCH, preview_id)
 
@@ -374,15 +369,12 @@ class ProtectedDeletionTests(unittest.TestCase):
                     retained_doc = self.root / "preview-retained.md"
                     _ = retained_doc.write_text("- **Merge branch:** integration\n")
                     _ = staff.set_doc(owner.id, staff.WrappedDoc(local, retained_doc))
-                    protected_preview = self.scripts.confirmed_preview(
-                        checkout, worktree, os.environ, real=case == "local worktree")
+                    protected_preview = self.scripts.confirmed_preview(checkout, worktree, os.environ)
                     _ = staff_file.write_bytes(staff_bytes)
                 if case == "missing staff record":
                     staff_file.unlink()
                 refs_before_validation = git(checkout, *pattern)
-                # Check Bash preview output for one refusal and one success.
-                validation = self.scripts.preview(checkout, worktree, os.environ,
-                                                  real=case in ("local worktree", "local clone") and not confirmed)
+                validation = self.scripts.preview(checkout, worktree, os.environ)
                 self.assertEqual(git(checkout, *pattern), refs_before_validation)
                 kept = bool(refusal)
                 self.assertEqual(validation.returncode, int(kept), validation.stdout + validation.stderr)
