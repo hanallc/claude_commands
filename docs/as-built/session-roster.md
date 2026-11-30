@@ -559,7 +559,9 @@ broadcast.py [--here] --from NAME (--all TEXT | --producers TEXT | --showrunners
 
 `BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
-Every group excludes closed workers before delivery and empty-group checks.
+Every group skips workers whose reach is `CannotReceiveMessages`.
+The filter applies before delivery and empty-group checks.
+The report omits these workers.
 The roster keeps these rows for direct sends and other readers.
 
 | Flag | Members |
@@ -579,7 +581,7 @@ The roster keeps these rows for direct sends and other readers.
 - Broadcast runs `send.py --to <address> --from <sender> --here --text ...` for each selected `Messageable` row.
   It runs up to 24 sends at a time (`AT_ONCE`) without action flags.
   If a recipient disappears after the roster read, the delivery fails on that machine.
-  Each selected `CannotReceiveMessages` row prints the refusal from `send.py`.
+  Each selected non-worker with `CannotReceiveMessages` prints the refusal from `send.py`.
   These refusals do not affect the sent count or the exit status.
 - A send that saves the message for an open review reports `kept`. For a recipient selected by `--producers`, it reports `held: in a review`.
   Both outcomes leave the sent count and exit status unchanged.
@@ -734,7 +736,8 @@ Release recalculates the priority of a kept decision.
 - A source that cannot be read becomes one problem line naming it; the rest still prints. Every consumer prints `Roster.problems` and continues.
 
 - Every address is unique on both machines: `session:<id>`, `worker:<parent>/<worker>`, `codex:<thread id>`.
-  A `CannotReceiveMessages` row has an empty address and takes no messages. Broadcast skips that row.
+  A `CannotReceiveMessages` row has an empty address and takes no messages.
+  Broadcast skips worker rows with this reach.
 
 - Pane state determines whether a worker can receive a message.
 

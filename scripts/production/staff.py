@@ -1216,9 +1216,10 @@ def _holder_fields() -> dict[str, object]:
 
 
 def _write_slot_holder(lock: IO[bytes]) -> None:
+    holder = _holder_fields()
     with suppress(OSError):
         os.ftruncate(lock.fileno(), 0)
-        _ = lock.write((json.dumps(_holder_fields()) + "\n").encode("utf-8"))
+        _ = lock.write((json.dumps(holder) + "\n").encode("utf-8"))
 
 
 def _clear_slot_holder(lock: IO[bytes]) -> None:
@@ -1344,7 +1345,7 @@ class ReviewerRowWait:
     deadline: float
 
 
-def _wait_for_reviewer_row(lock: IO[bytes], path: Path, name: str, deadline: float) -> None:
+def _wait_for_reviewer_row(lock: IO[bytes], path: Path, name: str, deadline: float, *, slot_key: str) -> None:
     from scripts.agents import worker_lifecycle
 
     holder = None
@@ -1358,8 +1359,8 @@ def _wait_for_reviewer_row(lock: IO[bytes], path: Path, name: str, deadline: flo
         worker_lifecycle.acquire_flock(lock, deadline=deadline)
     except worker_lifecycle.OperationDeadlineExpired as error:
         holder = _slot_holder(lock) or holder
-        named = holder.description if holder is not None else _operation_lock_holder(path)
-        raise StaffRefused(f"{name}: timed out waiting for lock ({named})", holder=named) from error
+        named = holder.description if holder else _operation_lock_holder(path)
+        raise StaffRefused(f"{name}: timed out waiting for lock ({named})", holder=named, slot_key=slot_key) from error
 
 
 @contextmanager
@@ -1374,7 +1375,7 @@ def slot_operation(key: str, name: str, *, join: bool = True,
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b", buffering=0) as lock:
         if isinstance(reviewer_wait, ReviewerRowWait):
-            _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline)
+            _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
         else:
             _acquire_slot(lock, name, layout_deadline=layout_deadline, slot_key=key)
         previous = os.environ.get(variable)
