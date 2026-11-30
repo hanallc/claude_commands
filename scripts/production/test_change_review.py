@@ -1739,6 +1739,18 @@ class ReadyListTests(ProducerFixture):
         ])
         self.assertEqual(rows[1][change_review.IMAGE], image)
 
+    def test_list_ready_saves_both_rows_when_the_second_conflicts_with_a_reservation(self) -> None:
+        _ = the_list.add_change_item("Pending request", owner=self.unit.id, review_key="top/C2",
+                                     source=change_review.ITEM_PUBLICATION_SOURCE + "old")
+        _ = self.merge_change("Change-Review: First | Read | First result\nChange-Review: Second | Read | Second result")
+        self.promote()
+        code, _, warning = self.ready()
+        self.assertEqual(code, 0, warning)
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Change"], row["Item"]) for row in rows], [("First", "L2"), ("Second", "")])
+        self.assertEqual(len(warning.splitlines()), 1)
+        self.assertIn("top/C2: Item stays empty.", warning)
+
     def test_list_ready_and_live_keep_images_and_report_a_missing_image(self) -> None:
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")
@@ -3185,6 +3197,29 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(change_review.review_snapshot(self.fresh).reviewed[0][change_review.ITEM], item.id)
         self.assertEqual(the_list.load(KEEPER_ID, item.id), linked)
 
+    def test_add_never_reads_a_list_number_from_the_row_title(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        title = f"List {item.number} rows in the report"
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", title, "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
+        self.assertEqual(change_review.pending(self.path)[-1]["Item"], "L2")
+
+    def test_add_keeps_the_row_when_the_explicit_item_is_missing(self) -> None:
+        code, output, warning = run_with_image("add", "--production", DOC, "--list", str(self.path), "--item", "L125",
+                                               "--change", "Change", "--check", "Read", "--see", "Result")
+        self.assertEqual((code, output), (0, "C81\n"))
+        self.assertEqual(change_review.pending(self.path)[-1]["Item"], "")
+        self.assertEqual(len(warning.splitlines()), 1)
+        self.assertIn("change-review/C81: Item stays empty.", warning)
+
+    def test_add_reuses_the_item_with_a_direct_reverse_link(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("change-review/C81",), source="test")
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "New change", "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
+        self.assertEqual(change_review.pending(self.path)[-1]["Item"], item.id)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
+
     def test_join_moves_the_primary_item_key_with_its_row(self) -> None:
         item = the_list.add(KEEPER_ID, "Original request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         source = self.path.parent / "change-review - natedev.md"
@@ -3412,7 +3447,7 @@ class ActionTest(unittest.TestCase):
         self.assertFalse(source.exists())
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [item])
 
-    def test_backfill_recovers_the_review_key_from_a_join_backup(self) -> None:
+    def test_backfill_does_not_infer_a_join_from_backup_text(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         _ = the_list.link(KEEPER_ID, item.id, ("natedev/C76",), source="test")
         latest = self.path.parent / "change-review - linus.md"
@@ -3422,54 +3457,41 @@ class ActionTest(unittest.TestCase):
         _ = backup.write_text(content)
         status, output, error = run("backfill-items", "--list", str(latest))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("linus/C76 | Panels keep shields | no verdict | L1 (reviews key)", output)
-        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("natedev/C76",))
-
-    def test_backfill_does_not_match_a_join_backup_without_a_commit(self) -> None:
-        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C76",), source="test")
-        latest = self.path.parent / "change-review - linus.md"
-        backup = self.path.parent / "change-review - natedev.md.backup-20261129T194154562877"
-        _ = latest.write_text(LIST)
-        _ = backup.write_text(LIST)
-        status, output, error = run("backfill-items", "--list", str(latest))
-        self.assertEqual((status, error), (0, ""))
         self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
-
-    def test_backfill_proposes_new_items_when_an_old_join_reused_a_row_number(self) -> None:
-        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C76",), source="test")
-        latest = self.path.parent / "change-review - linus.md"
-        backup = self.path.parent / "change-review - natedev.md.backup-20261129T194154562877"
-        old = "| C76 | Panels keep shields | 2026-10-14 · 4df0033a1a | not yet | Launch Hana |"
-        content = LIST.replace("| C76 | Panels keep shields | 2026-10-14 | not yet | Launch Hana |", old)
-        _ = backup.write_text(content)
-        _ = latest.write_text(content.replace(old, old + "\n" + old.replace("C76", "C31", 1)))
-        code, output, error = run("backfill-items", "--list", str(latest))
-        self.assertEqual((code, error), (0, ""))
-        for number in ("C31", "C76"):
-            self.assertIn(f"linus/{number} | Panels keep shields | no verdict | new item: Panels keep shields", output)
-        _ = latest.write_text(content.replace(old, old.replace("C76", "C31", 1)))
-        code, output, error = run("backfill-items", "--list", str(latest))
-        self.assertEqual((code, error), (0, ""))
-        self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("natedev/C76",))
 
     def test_backfill_rejects_a_direct_reverse_link_to_a_reused_number(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         _ = the_list.link(KEEPER_ID, item.id, ("linus/C76",), source="test")
         latest = self.path.parent / "change-review - linus.md"
-        backup = self.path.parent / "change-review - linus.md.backup-20261129T194154562877"
-        content = LIST.replace(" | 2026-10-14 |", " | 2026-10-14 · 4df0033a1a |")
-        _ = backup.write_text(content)
-        reused = content.replace("C76 | Panels keep shields", "C31 | Panels keep shields").replace(
+        reused = LIST.replace("C76 | Panels keep shields", "C31 | Panels keep shields").replace(
             "C77 | Fonts redraw", "C76 | Fonts redraw")
-        for text in (reused, '---\njoined_rows:\n  - "linus/C76 C31"\n---\n' + reused):
-            _ = latest.write_text(text)
-            status, output, error = run("backfill-items", "--list", str(latest))
-            self.assertEqual((status, error), (0, ""))
-            self.assertIn("linus/C76 | Fonts redraw | no verdict | new item: Fonts redraw", output)
-            self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
-            backup.unlink(missing_ok=True)
+        _ = latest.write_text('---\njoined_rows:\n  - "linus/C76 C31"\n---\n' + reused)
+        status, output, error = run("backfill-items", "--list", str(latest))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("linus/C76 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+        self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+
+    def test_backfill_uses_a_matching_commit_when_a_join_reused_the_key(self) -> None:
+        stale = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        item = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, stale.id, ("change-review/C76",), source="test")
+        repo, _, head = origin_commits(self.path.parent)
+        sha = self.reference_commit(repo, "Panels keep shields", f"List {item.number}", head)
+        rows = LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {sha}")
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C76 C77"\n---\n' + rows)
+        status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn(f"change-review/C76 | Panels keep shields | no verdict | {item.id} (commit text)", output)
+
+    def test_backfill_rejects_a_reused_key_even_when_the_titles_match(self) -> None:
+        item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("change-review/C76",), source="test")
+        rows = LIST.replace("| C70 | Older |", "| C70 | Panels keep shields |")
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C76 C70"\n---\n' + rows)
+        status, output, error = run("backfill-items", "--list", str(self.path))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
 
     def test_backfill_trusts_a_direct_reverse_link_without_a_join_backup(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})

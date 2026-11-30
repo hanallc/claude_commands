@@ -3168,12 +3168,12 @@ If the row write stops after the item write, retry the same change to reuse the 
 A verdict or withdrawal keeps the cell in Reviewed.
 A list join moves the primary item's review key with the row.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
-It uses a saved Item or one existing `ListItem.reviews` link before it searches commits.
-It rejects a reverse link if join records show that a different change took its key.
-It uses the latest join backup for a retired key when one current row matches its number, title, and commit.
-It reads commit subjects and bodies, including merge messages, for one explicit `List <n>` reference.
-The search uses matching titles or image IDs to identify a row's commits.
-Conflicting references cause the report to propose a new item.
+Publication and backfill share the same lookup for inferred links.
+The lookup uses one existing `ListItem.reviews` link or an exact alias from `joined_rows`.
+If `joined_rows` shows that a different row took the key, the lookup checks matching commits for one explicit `List <n>` reference.
+The lookup uses titles or image IDs to match commits to rows.
+It reads references only from the matching commit messages.
+It proposes a new item when it finds conflicting references or no link.
 A change verdict never changes a List item's state.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.

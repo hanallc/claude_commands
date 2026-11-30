@@ -32,7 +32,6 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -194,6 +193,10 @@ class Commit:
 
 class ChangeReviewError(Exception):
     """A list that cannot take rows, or a git read that failed."""
+
+
+class AddRequestConflict(ChangeReviewError):
+    """A manual add conflicts with a pending request."""
 
 
 class RowNotListed(ChangeReviewError):
@@ -1374,7 +1377,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                                      IMAGE: row_images[index], ADD_REQUEST: request_id})
                 for offset, index in enumerate(selected)]
         if bind_items:
-            links = _ChangeItems(record)
+            links = _ChangeItems(record, {path: "".join(lines)})
             for offset, (index, line) in enumerate(zip(selected, rows)):
                 cells = dict(zip(columns, _cells(line)))
                 row = {column: _plain(value) for column, value in cells.items()}
@@ -1389,11 +1392,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 token = f"{request_id} " if request_id else ""
                 source = ITEM_PUBLICATION_SOURCE + token + hashlib.sha256(identity).hexdigest()
                 try:
-                    choice = links.choose(path, row, (repo,), explicit=list_item, commit=sha, publication=source,
+                    choice = links.choose(path, row, links.matching_commits(row, (repo,), (sha,)),
+                                          explicit=list_item, publication=source,
                                           request_id=request_id)
                     cells[ITEM] = links.save(path, row, choice, production=production, source=source,
                                             move_reservation=bool(request_id))
-                except (OSError, ValueError) as error:
+                except AddRequestConflict:
+                    raise
+                except (ChangeReviewError, OSError, ValueError) as error:
                     item_errors[row["#"]] = str(error)
                     continue
                 rows[offset] = _row(path, columns, cells)
@@ -2185,80 +2191,43 @@ def _list_items_api() -> _ListItemsAPI:
 class _ChangeItems:
     """Resolve List destinations for new rows and the backfill."""
 
-    def __init__(self, record: staff.StaffSnapshot) -> None:
+    def __init__(self, record: staff.StaffSnapshot, texts: dict[Path, str]) -> None:
         self.record: staff.StaffSnapshot = record
+        self.texts: dict[Path, str] = texts
         self.messages: dict[tuple[tuple[Path, ...], str], tuple[Commit, ...]] = {}
-        self.verified_links: dict[str, set[str]] = {}
 
     @cached_property
     def items(self) -> dict[str, ChangeItemLink]:
         return _list_items_api().change_item_links()
 
     @cached_property
-    def links(self) -> dict[str, list[str]]:
-        links: dict[str, list[str]] = {}
+    def links(self) -> dict[str, set[str]]:
+        """Index direct links and exact aliases from join records."""
+        direct: dict[str, set[str]] = {}
         for identity, item in self.items.items():
             for key in item.reviews:
-                links.setdefault(key, []).append(identity)
-        return links
+                direct.setdefault(key, set()).add(identity)
+        if not direct:
+            return direct
 
-    def include_joined_links(self, snapshots: Mapping[Path, ReviewListSnapshot]) -> None:
-        """Find current links and check join records for reused keys."""
-        for folder in sorted({path.parent for path in snapshots}):
-            live = {path: snapshots[path].text if path in snapshots else read(path)
-                    for path in sorted(folder.glob(f"{PREFIX}*.md"))}
-            live.update((path, snapshot.text) for path, snapshot in snapshots.items() if path.parent == folder)
-            owners = {_owner(path) for path in live}
-            matches: dict[tuple[str, str], list[str]] = {}
-            recorded: dict[str, set[str]] = {}
-            current: dict[str, str] = {}
-            for path, contents in live.items():
-                owner = _owner(path)
-                rows = {row["#"]: row for row in _changes(contents)}
-                for row in rows.values():
-                    key = f"{owner}/{row['#']}"
-                    current[key] = row["Change"]
-                    if signature := _row_signature(row):
-                        matches.setdefault(signature, []).append(key)
-                for old_key, number in _joined_row_history(contents.splitlines()):
-                    if number in rows:
-                        recorded.setdefault(old_key, set()).add(f"{owner}/{number}")
-            recovered: set[str] = set()
-            reused: set[str] = set()
-            for old_key, destinations in recorded.items():
-                if old_key in current and any(current[key] != current[old_key] for key in destinations):
-                    reused.add(old_key)
-                if old_key.partition("/")[0] not in owners and len(destinations) == 1 and (linked := self.links.get(old_key)):
-                    destination, = destinations
-                    if destination not in self.links:
-                        self.verified_links.setdefault(destination, set()).update(linked)
-                        recovered.add(destination)
-            visited: set[str] = set()
-            prefixes = {key.partition("/")[0] for key in self.links}
-            for backup in sorted(folder.glob("*.md.backup-*"), reverse=True):
-                owner = backup.name.removeprefix(PREFIX).partition(".md.backup-")[0]
-                if owner in visited or owner not in prefixes:
-                    continue
-                rows = _changes(read(backup))
-                if owner in owners:
-                    for row in rows:
-                        key = f"{owner}/{row['#']}"
-                        if key in current and current[key] != row["Change"]:
-                            reused.add(key)
-                    continue
-                visited.add(owner)
-                archived = [(_row_signature(row), row["#"]) for row in rows]
-                repeated = Counter(signature for signature, _ in archived)
-                for signature, number in archived:
-                    old_key = f"{owner}/{number}"
-                    destinations = matches.get(signature, []) if signature else []
-                    if (old_key not in recorded and repeated[signature] == 1 and len(destinations) == 1
-                            and destinations[0].endswith(f"/{number}")
-                            and destinations[0] not in self.links and destinations[0] not in recovered
-                            and (linked := self.links.get(old_key))):
-                        self.verified_links.setdefault(destinations[0], set()).update(linked)
-            for key in (current.keys() & self.links.keys()) - reused:
-                self.verified_links[key] = set(self.links[key])
+        live = self.texts.copy()
+        for folder in {path.parent for path in self.texts}:
+            for path in folder.glob(f"{PREFIX}*.md"):
+                if path not in live:
+                    live[path] = read(path)
+        owners = {_owner(path) for path in live}
+        moved: dict[str, set[str]] = {}
+        for path, text in live.items():
+            for old, number in _joined_row_history(text.splitlines()):
+                if old in direct:
+                    moved.setdefault(old, set()).add(f"{_owner(path)}/{number}")
+        links = {key: items for key, items in direct.items() if not (moved.get(key, set()) - {key})}
+        aliases: dict[str, set[str]] = {}
+        for old, targets in moved.items():
+            if len(targets) == 1 and old.partition("/")[0] not in owners:
+                target, = targets
+                aliases.setdefault(target, set()).update(direct[old])
+        return aliases | links
 
     def _publication_item(self, key: str, explicit: str, source: str, request_id: str) -> str:
         pending: dict[str, set[str]] = {}
@@ -2281,10 +2250,12 @@ class _ChangeItems:
                 request, separator, _ = next(iter(sources)).removeprefix(ITEM_PUBLICATION_SOURCE).partition(" ")
                 if separator:
                     message += f"\nUse --request-id {request} with the original add."
+        if request_id:
+            raise AddRequestConflict(message)
         raise ChangeReviewError(message)
 
-    def choose(self, path: Path, row: dict[str, str], repos: tuple[Path, ...], *,
-               explicit: str = "", commit: str | None = None, publication: str = "", request_id: str = "") -> _ItemChoice:
+    def choose(self, path: Path, row: dict[str, str], commits: Iterable[Commit], *,
+               explicit: str = "", publication: str = "", request_id: str = "") -> _ItemChoice:
         key = f"{_owner(path)}/{row['#']}"
         if publication and (pending := self._publication_item(key, explicit, publication, request_id)):
             return _ItemChoice(pending, "reviews key")
@@ -2292,24 +2263,18 @@ class _ChangeItems:
             if selected not in self.items:
                 raise ChangeReviewError(f"{key}: List item {selected} does not exist")
             return _ItemChoice(selected, "saved Item" if row.get(ITEM) else "--item")
-        if (linked := self.verified_links.get(key, set())) or key in self.links:
-            return _ItemChoice(next(iter(linked)), "reviews key") if len(linked) == 1 else _ItemChoice("", "")
-        return self.from_text(row, repos, commit)
+        if len(linked := self.links.get(key, ())) == 1:
+            return _ItemChoice(next(iter(linked)), "reviews key")
+        named = {identity for commit in commits for identity in _named_list_items(commit.message)}
+        if len(named) == 1 and (identity := next(iter(named))) in self.items:
+            return _ItemChoice(identity, "commit text")
+        return _ItemChoice("", "")
 
-    def from_text(self, row: dict[str, str], repos: tuple[Path, ...], commit: str | None) -> _ItemChoice:
-        hashes = _row_commits(row) if commit is None else (commit,)
-        commits = {entry.sha: entry for sha in hashes for entry in self.history(repos, sha)}
+    def matching_commits(self, row: dict[str, str], repos: tuple[Path, ...], hashes: tuple[str, ...]) -> Iterator[Commit]:
         title = _comparison_title(row["Change"])
         image = row.get(IMAGE, "")
-        messages = [entry.message for entry in commits.values() if _commit_matches_row(entry, title, image)]
-        candidates = (messages,) if commit is None else (messages, [row["Change"]])
-        for candidate in candidates:
-            named = {identity for message in candidate for identity in _named_list_items(message)}
-            if len(named) == 1 and (identity := next(iter(named))) in self.items:
-                return _ItemChoice(identity, "commit text")
-            if named:
-                break
-        return _ItemChoice("", "")
+        commits = {entry.sha: entry for sha in hashes for entry in self.history(repos, sha)}
+        yield from (entry for entry in commits.values() if _commit_matches_row(entry, title, image))
 
     def history(self, repos: tuple[Path, ...], commit: str) -> tuple[Commit, ...]:
         if not commit:
@@ -2371,11 +2336,6 @@ def _row_commits(row: dict[str, str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(match[0] for column in HASH_COLUMNS for match in _HASH.finditer(row.get(column, ""))))
 
 
-def _row_signature(row: dict[str, str]) -> tuple[str, str] | None:
-    commit = next(iter(_row_commits(row)), "")
-    return (row.get("Change", ""), commit) if commit else None
-
-
 def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
                        record: staff.StaffSnapshot) -> tuple[Path, ...]:
     """Find the checkouts named by the review lists and their productions."""
@@ -2406,14 +2366,13 @@ def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
 def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
     """Report proposed List links."""
     record = staff.snapshot()
-    links = _ChangeItems(record)
     report: list[str] = []
     snapshots = {path: review_snapshot(path) for path in paths}
+    links = _ChangeItems(record, {path: snapshot.text for path, snapshot in snapshots.items()})
     repos = _item_repositories(repo, snapshots, record)
-    links.include_joined_links(snapshots)
     for path, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
-            choice = links.choose(path, row, repos)
+            choice = links.choose(path, row, links.matching_commits(row, repos, _row_commits(row)))
             title = _change_item_title(row)
             verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
             target = f"{choice.identity} ({choice.source})" if choice.identity else f"new item: {title}"

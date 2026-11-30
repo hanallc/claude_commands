@@ -112,8 +112,8 @@ commit holds the change. The Merged cell holds the date and time of the add, in 
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
 Pass `--item L<n>` when you know the List item.
-Without it, the command derives the item from the change or creates one.
-`list-ready` and `live` also derive or create a List item for each new row.
+`add`, `list-ready`, and `live` use an existing review link or one `List <n>` reference in a matching commit message.
+They create an item when neither identifies one.
 If an add fails during the write, repeat the original command with the reported `--request-id`.
 Use the original image when you retry.
 If the row number changes, the retry replaces the reservation's link with the published row's link.
