@@ -15347,7 +15347,6 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertFalse(restarted.has_deferred_questions())
 
     def test_list_question_recovers_when_the_failure_cannot_be_recorded(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         keeper = self.configure_list_keeper().id
         for fault in ("read", "write"):
             with self.subTest(fault=fault):
@@ -15435,7 +15434,6 @@ addEventListener('DOMContentLoaded', async () => {
                          [("Q1", words)])
 
     def test_exhausted_list_question_saves_failure_for_the_team(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         morty, item = self.list_keeper_item("The question item")
         team = fixture_member("showrunner", name="question-team")
         morty = replace(morty, parent=staff.ReportsTo(team.id))

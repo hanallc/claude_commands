@@ -40,14 +40,25 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
         super().setUp()
 
     def batch_cases[T](self, cases: Iterable[T]) -> Generator[T]:
-        """Use the fresh fixture for the first case and restore it for each later case."""
+        """Use the fresh fixture for the first case and restore it for each later case.
+
+        A failed restore fails its own subtest and skips only that case, so the later cases still run.
+        """
         for index, case in enumerate(cases):
-            if index:
-                _ = subprocess.run(["rm", "-rf", "--", str(self.root)], check=True, timeout=TEST_HANG_GUARD_SECS)
-                _ = subprocess.run(["cp", "-a", "--", str(self.fixture_snapshot), str(self.root)],
-                                   check=True, timeout=TEST_HANG_GUARD_SECS)
-                self.bind_fixture(self.root)
+            if index and not self.restored_fixture(index):
+                continue
             yield case
+
+    def restored_fixture(self, index: int) -> bool:
+        restored = False
+        # subTest records a restore error and resumes after the block, so restored stays False.
+        with self.subTest(restore=index):
+            _ = subprocess.run(["rm", "-rf", "--", str(self.root)], check=True, timeout=TEST_HANG_GUARD_SECS)
+            _ = subprocess.run(["cp", "-a", "--", str(self.fixture_snapshot), str(self.root)],
+                               check=True, timeout=TEST_HANG_GUARD_SECS)
+            self.bind_fixture(self.root)
+            restored = True
+        return restored
 
     def batch_line(self, unit: str, phase: str, checkpoint: str, *flags: str) -> str:
         code_flags = [] if "--shrink" in flags or "--as-built" in flags else ["--delivers", DELIVERS]
