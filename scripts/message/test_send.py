@@ -1411,7 +1411,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(stored.count("Report before resume."), 1)
         self.assertEqual(stored.count("Report after refusal."), 1)
 
-    def test_unconfirmed_continuation_leaves_later_messages_on_the_active_route(self) -> None:
+    def test_unconfirmed_continuation_holds_later_messages_until_its_receipt(self) -> None:
         row = self.pause_recipient(keep_workers=True)
         path = self.paused_message("impl", "Report before the continuation.")
         resume = self.resume_recipient(row)
@@ -1421,15 +1421,43 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(sealed.read_bytes(), path.read_bytes())
         self.outcome = send.Result("sent", "fixture accepted the next message")
         late = send.send(local_options(["--to", "session:recipient", "--text", "Report before receipt recovery."]))
-        self.assertEqual(late.outcome, "sent")
-        self.assertEqual(self.relayed[-1].text, "Report before receipt recovery.")
+        self.assertEqual(late.outcome, "kept")
+        self.assertEqual(send.pending("session:recipient"), "")
         assert resume.key is not None
         send.record_once(resume.key)
         self.assertEqual(send.send(resume), send.Result("skipped", send.ONCE_ACCEPTED))
-        self.assertEqual(len(self.relayed), 2)
+        self.assertEqual(len(self.relayed), 1)
         stored = sealed.read_text(encoding="utf-8")
         self.assertEqual(stored.count("Report before the continuation."), 1)
         self.assertNotIn("Report before receipt recovery.", stored)
+        followup = review_hold.PauseFiles(row.id, resume.key).followup()
+        assert isinstance(followup, review_hold.PauseFollowup)
+        self.assertIn(str(followup.path), send.pending("session:recipient"))
+        self.assertEqual(followup.path.read_text().count("Report before receipt recovery."), 1)
+        self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_a_crash_after_the_seal_leaves_the_director_held_until_delivery(self) -> None:
+        row = self.pause_recipient(keep_workers=True)
+        _ = self.paused_message("impl", "Report before the seal.")
+        resume = self.resume_recipient(row)
+        assert resume.key is not None
+        files = review_hold.PauseFiles(row.id, resume.key)
+        with (mock.patch.object(send, "reserve_postmaster_claim", side_effect=InterruptedError("fixture crash")),
+              self.assertRaisesRegex(InterruptedError, "fixture crash")):
+            _ = send.send(resume)
+        self.assertTrue(files.sealed_path.exists())
+        _ = self.paused_message("linus", "Report after the interrupted seal.")
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.pending("session:recipient"), "")
+        self.assertEqual(send.send(resume).outcome, "sent")
+        self.assertEqual(len(self.relayed), 1)
+        self.assertIn("Report before the seal.", self.continuation_file().read_text())
+        self.assertNotIn("Report after the interrupted seal.", self.continuation_file().read_text())
+        followup = files.followup()
+        assert isinstance(followup, review_hold.PauseFollowup)
+        self.assertIn(str(followup.path), send.pending("session:recipient"))
+        self.assertIn("Report after the interrupted seal.", followup.path.read_text())
+        self.assertEqual(send.pending("session:recipient"), "")
 
     def test_sender_checks_the_pause_after_it_resolves_an_active_route(self) -> None:
         self.session("recipient", "Recipient")
@@ -1476,6 +1504,33 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
         self.assertEqual(self.continuation_file().read_text().count("Copy before the socket drain stops."), 1)
+
+    def test_resume_omits_a_socket_reply_with_a_delivery_receipt(self) -> None:
+        self.session("recipient", "Recipient")
+        address = self.relay_record(42, "recipient")
+        path = self.socket_queue(address, (send.now(), "Reply delivered before the drain stopped."),
+                                 conversation="recipient")
+        with (mock.patch.object(send, "finish_socket_reply", side_effect=InterruptedError("fixture crash")),
+              self.assertRaisesRegex(InterruptedError, "fixture crash")):
+            _ = send.recover_socket_queues(sessions.read_registry(), send.now())
+        self.assertTrue(path.exists())
+        self.assertEqual(len(self.relayed), 1)
+        self.assertIn("Reply delivered before the drain stopped.", self.relayed[0].text)
+        row = self.pause_recipient()
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        self.assertNotIn("Reply delivered before the drain stopped.", self.continuation_file().read_text())
+        self.assertFalse(path.exists())
+
+    def test_prompt_extends_an_open_review_while_the_pause_lock_is_busy(self) -> None:
+        _ = write_send_config(self.root / "config/send.conf", "review_hold=on\nreview_hold_idle_minutes=1")
+        row = self.pause_recipient()
+        key = review_hold.ReviewKey(str(row.id))
+        at = send.now().timestamp()
+        review_hold.set_count(key, 1, at, self.fail, record_keys=send.record_released_acceptances)
+        with review_hold.pause_lock(row.id):
+            review_hold.record_user_prompt(key, at + 50, self.fail, record_keys=send.record_released_acceptances)
+        self.assertTrue(review_hold.keep_native_message(key, review_hold.ReviewMessage(
+            "linus", at + 80, "The review is still open.")))
 
     def test_review_release_moves_messages_to_the_pause_before_the_continuation(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "review_hold=on")
@@ -8369,7 +8424,10 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.staff_rows: dict[str, staff.StaffRow] = {}
-        _ = self.enterContext(mock.patch.object(staff, "snapshot", side_effect=lambda: staff.StaffSnapshot(tuple(self.staff_rows.values()))))
+        def read_membership() -> staff.StaffSnapshot:
+            return staff.StaffSnapshot(tuple(self.staff_rows.values()))
+        for reader in ("snapshot", "authority_snapshot"):
+            _ = self.enterContext(mock.patch.object(staff, reader, side_effect=read_membership))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "config").mkdir()
         write_machine_config(self.root / "config")
@@ -9083,7 +9141,15 @@ class AccountDaemonRoutingTests(unittest.TestCase):
                           partial(self.serve_loaded_thread, name=name), repeat=True)
 
     def command(self, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(staff_child_command(Path(send.__file__).with_name(script), self.members, *arguments),
+        runner = self.root / "run_with_staff.py"
+        _ = runner.write_text(
+            "import runpy, sys\n"
+            + "from scripts.production import staff\n"
+            + "staff.authority_snapshot = staff.snapshot\n"
+            + "sys.argv = sys.argv[1:]\n"
+            + "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        target = Path(send.__file__).with_name(script)
+        return subprocess.run(staff_child_command(runner, self.members, str(target), *arguments),
                               capture_output=True, text=True, check=False, timeout=30)
 
     def assert_queues_unchanged(self) -> None:

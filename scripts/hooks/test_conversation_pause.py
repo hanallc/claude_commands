@@ -76,7 +76,14 @@ class ConversationPauseRegistrationTests(unittest.TestCase):
 
 
 class ConversationPauseTests(ConversationPauseFixture):
+    def isolate_pause_files(self) -> None:
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.root),
+            "XDG_STATE_HOME": str(self.root / "state"),
+        })))
+
     def test_second_pause_preserves_messages_from_an_unconfirmed_continuation(self) -> None:
+        self.isolate_pause_files()
         director = fixture_member("showrunner", name="director")
         first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
         second = replace(first, since="2026-11-24T09:31:00-08:00")
@@ -85,7 +92,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         first_hold = review_hold.director_pause(old, directory=review_hold.message_state_directory())
         assert isinstance(first_hold, review_hold.DirectorPauseHold)
         first_hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report for the first pause."),), 100)
-        _ = first_hold.continuation_notice()
+        first_batch = first_hold.path.read_text()
         paused_again = staff.set_hold(director.id, second)
         self.assertEqual(paused_again.resume_pending, staff.NoPendingResume())
         new = staff.begin_resume(director.id, second)
@@ -98,9 +105,47 @@ class ConversationPauseTests(ConversationPauseFixture):
         batch = second_hold.sealed_path.read_text()
         self.assertEqual(batch.count("Report for the first pause."), 1)
         self.assertEqual(batch.count("Report for the second pause."), 1)
-        self.assertNotIn("Report for the second pause.", first_hold.sealed_path.read_text())
+        self.assertNotIn("Report for the second pause.", first_batch)
+
+    def test_second_pause_reuses_the_key_for_a_sealed_batch_with_a_lost_receipt(self) -> None:
+        self.isolate_pause_files()
+        director = fixture_member("showrunner", name="director")
+        first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
+        second = replace(first, since="2026-11-24T09:31:00-08:00")
+        directory = review_hold.message_state_directory()
+        _ = staff.set_hold(director.id, first)
+        old = staff.begin_resume(director.id, first)
+        hold = review_hold.director_pause(old, directory=directory)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "The director read this batch."),), 100)
+        _ = hold.continuation_notice()
+        sealed = hold.sealed_path.read_text()
+
+        paused = staff.set_hold(director.id, second)
+        self.assertEqual(paused.resume_pending, old.resume_pending)
+        newer_hold = review_hold.director_pause(paused, directory=directory)
+        assert isinstance(newer_hold, review_hold.DirectorPauseHold)
+        newer_hold.keep_review((review_hold.ReviewMessage("impl", 200, "Mail during the second pause."),), 200)
+        retry = staff.begin_resume(director.id, second)
+        assert isinstance(retry.resume_pending, staff.ResumePending)
+        key = retry.resume_pending.key
+        self.assertEqual(key, hold.continuation_key)
+        with patch.object(send, "STATE", directory):
+            send.record_once(key)
+            options = send.parse(["--here", "--to", f"session:{director.current_session}", "--from", "shutdown",
+                                  "--key", key, "--once-per-key", "--text", "Continue where you stopped."])
+            self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+            finished = staff.finish_resume(director.id, key)
+            notices = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+        self.assertEqual(finished.resume_pending, staff.NoPendingResume())
+        self.assertEqual(hold.sealed_path.read_text(), sealed)
+        self.assertEqual(len(notices), 1)
+        late = Path(notices[0]["text"].rsplit(" in ", 1)[1].removesuffix(".")).read_text()
+        self.assertIn("Mail during the second pause.", late)
+        self.assertNotIn("The director read this batch.", late)
 
     def test_manual_clear_preserves_the_continuation_for_held_messages(self) -> None:
+        self.isolate_pause_files()
         director = fixture_member("showrunner", name="director")
         paused = staff.pause(director.id, "maintenance")
         hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())

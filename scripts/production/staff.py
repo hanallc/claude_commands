@@ -2631,8 +2631,9 @@ class HoldWrite(StrEnum):
 class _PauseFiles(Protocol):
     @property
     def path(self) -> Path: ...
+    @property
+    def sealed_path(self) -> Path: ...
     def restore_legacy(self) -> None: ...
-    def prepare_next_pause(self) -> None: ...
     def reopen(self) -> None: ...
     def discard_accepted(self) -> None: ...
 
@@ -2640,10 +2641,20 @@ class _PauseFiles(Protocol):
 class _PauseStorage(Protocol):
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
+    def continuation_accepted(self, key: str, directory: Path) -> bool: ...
+    def message_state_directory(self) -> Path: ...
 
 
 def _pause_storage() -> _PauseStorage:
     return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
+
+
+def _settle_pause_files(row: StaffRow, key: str, saved: _PauseFiles) -> None:
+    if saved.sealed_path.exists() and saved.path.exists():
+        queue_followup = cast(Callable[[StaffRow, str], None],
+                              import_module("scripts.message.send").queue_pause_followup)
+        queue_followup(row, key)
+        saved.discard_accepted()
 
 
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
@@ -2697,7 +2708,15 @@ def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
                 if saved.path.exists():
                     mode = HoldWrite.PRESERVE_MESSAGES
             if isinstance(hold, Paused) and isinstance(row.paused, Active) and isinstance(row.resume_pending, ResumePending):
-                _pause_storage().PauseFiles(row.id, row.resume_pending.key).prepare_next_pause()
+                storage = _pause_storage()
+                key = row.resume_pending.key
+                saved = storage.PauseFiles(row.id, key)
+                if storage.continuation_accepted(key, storage.message_state_directory()):
+                    _settle_pause_files(row, key, saved)
+                elif saved.sealed_path.exists():
+                    mode = HoldWrite.PRESERVE_MESSAGES
+                else:
+                    saved.restore_legacy()
         return _write_hold(str(row.id), hold, mode)
 
     return _guard_hold_write(reference, _hold_write_command(reference, hold), write)
@@ -2716,12 +2735,13 @@ def _write_hold(reference: str, hold: Paused | Exited | Active, mode: HoldWrite)
                     paused = replace(paused, keep_workers=False)
                 changed = replace(row, paused=paused, exited=Active())
             else:
-                changed = replace(row, paused=hold, exited=Active(), resume_pending=NoPendingResume())
+                pending = row.resume_pending if mode is HoldWrite.PRESERVE_MESSAGES else NoPendingResume()
+                changed = replace(row, paused=hold, exited=Active(), resume_pending=pending)
         elif isinstance(hold, Exited):
             changed = replace(row, exited=row.exited if isinstance(row.exited, Exited) else hold, paused=Active())
         else:
             pending = row.resume_pending
-            if mode is HoldWrite.PRESERVE_MESSAGES and isinstance(row.paused, Paused):
+            if mode is HoldWrite.PRESERVE_MESSAGES and isinstance(row.paused, Paused) and isinstance(pending, NoPendingResume):
                 pending = ResumePending(row.paused.resume_key(row.id), row.paused)
             changed = replace(row, paused=Active(), exited=Active(), resume_pending=pending)
         rows[rows.index(row)] = changed
@@ -2757,14 +2777,8 @@ def resume(reference: str) -> StaffRow:
 
 def begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
     """Save the continuation and clear the matching pause in one write."""
-    def write(row: StaffRow) -> StaffRow:
-        pending = row.resume_pending
-        if row.paused == pause and isinstance(pending, ResumePending) and pending.key != pause.resume_key(identity):
-            _pause_storage().PauseFiles(row.id, pending.key).prepare_next_pause()
-        return _write_begin_resume(row.id, pause)
-
     command = ["begin-resume", identity, "--record", json.dumps(pause.to_json())]
-    return _guard_hold_write(identity, command, write)
+    return _guard_hold_write(identity, command, lambda row: _write_begin_resume(row.id, pause))
 
 
 def _write_begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
@@ -2777,7 +2791,8 @@ def _write_begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
             return row
         if row.paused != pause or isinstance(row.exited, Exited):
             raise StaffRefused(f"{row.name}: the pause changed")
-        pending = ResumePending(pause.resume_key(identity), pause)
+        pending = (replace(row.resume_pending, original_pause=pause) if isinstance(row.resume_pending, ResumePending)
+                   else ResumePending(pause.resume_key(identity), pause))
         changed = replace(row, paused=Active(), resume_pending=pending)
         rows[rows.index(row)] = changed
         return changed
@@ -2793,7 +2808,7 @@ def finish_resume(identity: StaffId, key: str, *, restore_pause: bool = False) -
             if restore_pause:
                 saved.reopen()
             else:
-                saved.discard_accepted()
+                _settle_pause_files(row, key, saved)
         return _write_finish_resume(identity, key, restore_pause=restore_pause)
 
     command = ["finish-resume", identity, f"--resume-key={key}", *(["--restore-pause"] if restore_pause else [])]
@@ -3677,7 +3692,9 @@ def _main(arguments: _Arguments) -> int:
                                     arguments.verb == "ensure" and arguments.kind == "worker"):
         raise StaffRefused("row writes are for worker admission and retirement")
     seed_text = sys.stdin.read() if arguments.verb == "apply-seed" else ""
-    with operation() if is_owner() and not arguments.row_write and arguments.verb not in ("set-worker-role", "set-home", "set-run", "clear-run", "transfer-producer") else nullcontext():
+    record_only = ("set-worker-role", "set-home", "set-run", "clear-run", "transfer-producer",
+                   "set-hold", "begin-resume", "finish-resume")
+    with operation() if is_owner() and not arguments.row_write and arguments.verb not in record_only else nullcontext():
         result = _mutate(arguments, seed_text)
     if isinstance(result, tuple):
         print(json.dumps(result))

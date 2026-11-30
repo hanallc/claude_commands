@@ -473,7 +473,7 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     return result
 
 
-def _deliver_pending_resume(row: staff.StaffRow) -> tuple[staff.StaffRow, int]:
+def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> tuple[staff.StaffRow, int]:
     pending = row.resume_pending
     assert isinstance(pending, staff.ResumePending)
     text = review_hold.PAUSE_CONTINUATION
@@ -488,7 +488,8 @@ def _deliver_pending_resume(row: staff.StaffRow) -> tuple[staff.StaffRow, int]:
         current = staff.finish_resume(row.id, pending.key)
         if isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active):
             shutdown_record.remove_started([str(row.id)])
-            print(f"{row.name}: active")
+            if started is None:
+                print(f"{row.name}: active")
         return current, 0
     if delivery["kind"] == "rejected":
         row = staff.finish_resume(row.id, pending.key, restore_pause=True)
@@ -659,12 +660,14 @@ def _lifecycle(options: CommandLine) -> int:
                         continue
                 pause = row.paused
                 if isinstance(pause, staff.Paused):
+                    started: stop_resume.ClaudeUp | None = None
                     if not _paused_resume_needs_message(row):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
                         if not isinstance(result, stop_resume.ClaudeUp):
                             continue
-                    _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause))
+                        started = result
+                    _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
                     code = max(code, status)
                 else:
                     result = stop_resume.resume(str(row.id), why=why, to=options.to)

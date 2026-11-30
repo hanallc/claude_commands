@@ -76,16 +76,22 @@ JSON status lists the names under `kept_workers`.
 `agents resume --production SHOWRUNNER` resumes its units.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
-The receiving machine uses one lock per director for pause changes, deliveries, queue drains, and review releases.
+The receiving machine uses one pause lock per director for pause changes, deliveries, queue drains, and review releases.
+When an operation needs the pause lock and another lock, take the pause lock first.
+For a Mac director, the staff CLI forwards the hold change to the Mac.
+The Mac takes the pause lock, then asks the owner to write the staff record.
+These commands use the staff record lock. They do not take the staff operation lock.
 It saves normal messages, urgent messages, and worker results in one open file per director.
 Queue drains and review releases use the same file.
 Both queue drains use the message's saved ID to prevent a second copy after an interrupted drain.
+Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.
 The sender reports the file path with `KEPT`.
 Only the pause notice and the keyed resume continuation pass the hold.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
 The sender moves queued messages and ready review releases into the hold under the lock.
 It seals the batch before delivery and names the sealed file in the continuation.
-A message that arrives after the seal follows the active delivery route.
+The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
+The receipt queues one normal notice for all messages that arrived between the seal and acceptance.
 A retry recovers the pending continuation even when the director is active.
 A durable send or queue entry completes the pending resume.
 A retry can also recover a continuation that an older sender saved in a review entry.
@@ -104,9 +110,11 @@ If its socket is unavailable, the send fails and leaves no queued continuation.
 Definite delivery failure restores the same pause record.
 The next continuation includes the held messages and any messages saved after the pause returns.
 Uncertain delivery keeps the pending resume for a retry.
-A new pause replaces an unconfirmed continuation and keeps its held messages.
+A new pause keeps the key and file for a sealed continuation with no receipt.
+The next resume uses that key, so receipt recovery skips a continuation that already arrived.
 A manual pause clear keeps a pending continuation when the director has held messages.
 A failed start or a start exception also restores the pause record.
+The prompt hook records review activity even when the pause lock is busy.
 
 #### Continuation crash limits
 

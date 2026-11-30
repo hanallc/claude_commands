@@ -1841,8 +1841,24 @@ def director_recipient(row: staff.StaffRow | None) -> staff.StaffRow | NoStaffRe
 
 def current_director_hold(identity: staff.StaffId) -> review_hold.DirectorPauseHold | review_hold.NoDirectorPause:
     current = staff.authority_snapshot().by_id(identity)
-    return (review_hold.director_pause(current, directory=STATE) if current is not None
-            else review_hold.NoDirectorPause())
+    if current is None:
+        return review_hold.NoDirectorPause()
+    hold = review_hold.director_pause(current, directory=STATE)
+    if isinstance(hold, review_hold.NoDirectorPause) and isinstance(current.resume_pending, staff.ResumePending):
+        queue_pause_followup(current, current.resume_pending.key)
+    return hold
+
+
+def queue_pause_followup(director: staff.StaffRow, key: str) -> None:
+    """Queue one notice for messages that arrived before the continuation receipt."""
+    followup = review_hold.PauseFiles(director.id, key).followup()
+    if isinstance(followup, review_hold.NoPauseFollowup) or once_accepted(followup.key):
+        return
+    mailbox = StaffClaudeRecipient(director.id, ConversationRecipient(machine(), str(director.current_session)))
+    text = f"Read the messages that arrived while resume was pending in {followup.path}."
+    message = Message(staff_queue_key(director.id), "shutdown", "Held messages", text, followup.key,
+                      once_per_key=True, sent_header="")
+    enqueue(message, "resume continuation accepted", now(), mailbox=mailbox)
 
 
 def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.PauseHeldMessage:
@@ -2721,9 +2737,15 @@ def relay_socket(message: Message, timeout: float, *,
     return plan.message, retried
 
 
-def socket_reply_outcomes() -> dict[str, Literal["attempt", "sent", "failed"]]:
+class SocketReplyOutcome(Enum):
+    UNCONFIRMED = "attempt without a receipt"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+def socket_reply_outcomes() -> dict[str, SocketReplyOutcome]:
     """Each attempt needs a result; counts also distinguish retries with equal timestamps."""
-    outcomes: dict[str, Literal["attempt", "sent", "failed"]] = {}
+    outcomes: dict[str, SocketReplyOutcome] = {}
     attempts: dict[str, int] = {}
     results: dict[str, int] = {}
     for filename, counts in (("socket-recovery-attempts.jsonl", attempts), ("log.jsonl", results)):
@@ -2735,12 +2757,13 @@ def socket_reply_outcomes() -> dict[str, Literal["attempt", "sent", "failed"]]:
                     if key.startswith("socket-recovery:"):
                         counts[key] = counts.get(key, 0) + 1
                         if filename == "log.jsonl":
-                            outcomes[key] = "sent" if entry.get("outcome") == "sent" else "failed"
+                            outcomes[key] = (SocketReplyOutcome.SENT if entry.get("outcome") == "sent"
+                                             else SocketReplyOutcome.FAILED)
         except FileNotFoundError:
             pass
     for key, count in attempts.items():
         if count > results.get(key, 0):
-            outcomes[key] = "attempt"
+            outcomes[key] = SocketReplyOutcome.UNCONFIRMED
     return outcomes
 
 
@@ -2890,14 +2913,14 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
             outcome = outcomes.get(identity)
             metadata = as_dict(entry)
             name = socket_sender(entry["to"], metadata) or entry["to"]
-            if outcome == "attempt":
+            if outcome is SocketReplyOutcome.UNCONFIRMED:
                 target = socket_archive_path(f"{file_name(identity)}.jsonl", row.raw)
                 if not target.exists():
                     write_bytes_atomic(target, row.raw)
                 finish_socket_reply(checkpoint, remaining, row,
                     f"UNCONFIRMED: stuck reply from {entry['time']} to {name} may have arrived; archived, not resent")
                 code = EXIT["failed"]
-            elif outcome == "sent":
+            elif outcome is SocketReplyOutcome.SENT:
                 finish_socket_reply(checkpoint, remaining, row, f"SENT: stuck reply from {entry['time']} to {name}")
             else:
                 retry.append((row, stamp, identity))
@@ -2937,8 +2960,7 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 if isinstance(director, staff.StaffRow):
                     _ = delivery.enter_context(review_hold.pause_lock(director.id))
                     hold = current_director_hold(director.id)
-                if isinstance(hold, review_hold.DirectorPauseHold) and not isinstance(
-                        hold.stage, review_hold.SealedContinuation):
+                if isinstance(hold, review_hold.DirectorPauseHold):
                     checkpoint.check_current()
                     row = checkpoint.save_identity(remaining, row, identity)
                     hold.keep((queued_pause_message(entry, identity),), at.timestamp())
@@ -3086,12 +3108,11 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 _ = locks.enter_context(review_hold.pause_lock(director.id))
             hold = current_director_hold(director.id)
-        if isinstance(hold, review_hold.DirectorPauseHold) and isinstance(hold.stage, review_hold.SealedContinuation):
-            hold = review_hold.NoDirectorPause()
         _ = locks.enter_context(locked())
         entries: list[QueuedMessage] = []
         receipts: dict[int, str] = {}
         rewrites: list[tuple[Path, list[QueueRow]]] = []
+        socket_outcomes: dict[str, SocketReplyOutcome] | None = None
         candidates = list(dict.fromkeys([*paths, *(STATE / "queue").glob("*.jsonl")]))
         for path in candidates:
             selected: list[QueuedMessage] = []
@@ -3125,6 +3146,15 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     matches = bool(owner) and owner in stable_values
                 else:
                     matches = path in paths
+                if matches and (entry["to"].startswith("uds:") or path.match("uds__*.sock.jsonl")):
+                    if socket_outcomes is None:
+                        socket_outcomes = socket_reply_outcomes()
+                    outcome = socket_outcomes.get(_socket_recovery_id(path, index, row))
+                    if outcome is SocketReplyOutcome.SENT:
+                        identified.append(row)
+                        continue
+                    if outcome is SocketReplyOutcome.UNCONFIRMED:
+                        matches = False
                 if matches and isinstance(hold, review_hold.DirectorPauseHold):
                     receipt = _socket_recovery_id(path, index, row)
                     if entry.get("socket_recovery") != receipt:
@@ -3137,7 +3167,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     selected.append(entry)
                 else:
                     kept.append(row)
-            if selected:
+            if len(kept) < len(queued):
                 if identified != queued:
                     _rewrite_queue(path, identified)
                 entries.extend(selected)
@@ -6271,8 +6301,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                     and key.startswith(f"agents-resume:{director.id}:")):
                 return Result("refused", "the key does not match a pending resume continuation")
             if isinstance(pause_hold, review_hold.DirectorPauseHold):
-                if (pause_delivery is PauseDelivery.ORDINARY
-                        and not isinstance(pause_hold.stage, review_hold.SealedContinuation)):
+                if pause_delivery is PauseDelivery.ORDINARY:
                     if isinstance(member, staff.StaffRow) and member.id != director.id:
                         return Result("failed", "the pause recipient differs from the requested member")
                     evidence = recorded_delivery(replace(message, to=stable.value), window, started,
@@ -6613,8 +6642,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     if new_message_result is not None:
         result = new_message_result
     if (pause_delivery is PauseDelivery.CONTINUATION and key is not None
-            and result.outcome in ("sent", "queued")):
+            and isinstance(director, staff.StaffRow) and result.outcome in ("sent", "queued")):
         record_once(key)
+        queue_pause_followup(director, key)
     if result.outcome == "sent" and message.key is not None:
         addresses = ((native_address,) if isinstance(plan, RelayAttempt) and native_address
                      else () if isinstance(plan, RelayAttempt)

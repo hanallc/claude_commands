@@ -39,9 +39,10 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, moves, role_map, worker_names
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.whoami import account, agent_accounts
+from scripts.whoami import account, agent_accounts, quota_state
 from scripts.whoami.account_test_support import write_codex_auth
-from scripts.agents import member_account, producer_creation, producer_transfer, restart, shutdown_record, stop_resume, stop_results
+from scripts.agents import (member_account, producer_creation, producer_transfer, restart, restart_support, shutdown_record,
+                            stop_resume, stop_results)
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.transcript_test_support import compressed_copy
@@ -3717,6 +3718,10 @@ class StopResumeTests(unittest.TestCase):
                 case = StopResumeTests("runTest")
                 _ = scope.callback(case.doCleanups)
                 case.setUp()
+                continuation = scope.enter_context(patch.object(restart_support, "send_message",
+                    return_value={"kind": "sent", "how": "fixture"}))
+                _ = scope.enter_context(patch.object(quota_state, "no_worker_mode", return_value=False))
+                pause: staff.Paused | staff.Active = staff.Active()
                 if state == "pending move":
                     case.start.side_effect = herdr_types.HerdrFailure("cannot start yet")
                     self.assertIsInstance(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ResumePending)
@@ -3727,7 +3732,7 @@ class StopResumeTests(unittest.TestCase):
                         runtime_id=case.entry["session_id"],
                         worktree=staff.PresentWorktree(remote.local_machine(), case.root))
                     _ = staff.set_home(owner.id, staff.SessionHome(case.root / ".claude3"))
-                    _ = staff.pause(str(owner.id), "review")
+                    pause = staff.pause(str(owner.id), "review").paused
 
                     def launch(pane: str, command: list[str], *, terminal: str = "") -> None:
                         case.run_in_pane(pane, command, terminal=terminal)
@@ -3760,6 +3765,14 @@ class StopResumeTests(unittest.TestCase):
                         assert current is not None
                         self.assertEqual(current.home, staff.SessionHome(case.root / ".claude4"))
                         self.assertIsInstance(current.paused, staff.Active)
+                        self.assertEqual(current.resume_pending, staff.NoPendingResume())
+                        assert isinstance(pause, staff.Paused)
+                        continuation.assert_called_once_with(
+                            f"session:{current.current_session}", "agents lifecycle",
+                            "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                            key=pause.resume_key(current.id), recipient_kind=None, once_per_key=True)
+                    else:
+                        continuation.assert_not_called()
 
     def test_move_writes_target_trust_before_start(self) -> None:
         target = self.root / ".claude4/.claude.json"

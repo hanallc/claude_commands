@@ -32,7 +32,7 @@ from scripts.agents.inventory import Inventory
 from scripts.production.cli_fixture import invoke_cli
 from scripts.herdr import worker_panes
 from scripts.lib import atomic_file, models_registry, transcripts, unit_runs
-from scripts.message import sessions, session_records
+from scripts.message import review_hold, sessions, session_records
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -821,6 +821,37 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
+    def test_manual_hold_clear_on_mac_forwards_without_the_owner_operation_lock(self) -> None:
+        _, unit, _ = self.tree()
+        _ = staff.set_worktree(unit.id, staff.PresentWorktree("mac", self.root), expected=unit.worktree)
+        paused = staff.pause(unit.id, "maintenance")
+        assert isinstance(paused.paused, staff.Paused)
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before manual clear."),), 100)
+        operation_lock = self.staff_file.with_name("operation.lock")
+
+        def forward(arguments: list[str], *, machine: str) -> object:
+            self.assertEqual(machine, "mac")
+            with operation_lock.open("a", encoding="utf-8") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with review_hold.pause_lock(unit.id):
+                result = self.cli(*arguments, "--hold-write=preserve-messages", "--json")
+            return cast(object, json.loads(result.stdout))
+
+        with (mock.patch.object(staff, "_file_override", return_value=""),
+              mock.patch.object(staff, "_file", return_value=self.staff_file),
+              mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+              mock.patch.object(remote, "this_machine", return_value="natedev"),
+              mock.patch.object(staff, "_remote", side_effect=forward) as ssh):
+            result = self.cli("set-hold", unit.id, "--state", "active", "--json")
+        ssh.assert_called_once()
+        cleared = staff.StaffRow.from_json(cast(object, json.loads(result.stdout)))
+        self.assertEqual(cleared.paused, staff.Active())
+        self.assertEqual(cleared.resume_pending, staff.ResumePending(hold.continuation_key, paused.paused))
+        self.assertEqual(staff.by_id(unit.id), cleared)
+        self.assertIn("Report before manual clear.", hold.path.read_text())
+
     def test_staff_row_without_pending_resume_uses_the_named_state(self) -> None:
         _, unit, _ = self.tree()
         encoded = unit.to_json()
