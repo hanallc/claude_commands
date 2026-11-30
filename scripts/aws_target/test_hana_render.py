@@ -312,7 +312,8 @@ class HanaRenderTests(unittest.TestCase):
                 + 'from scripts.build_queue import queue_wait; '
                 + 'from scripts.lib import build_copies, git_rescue; '
                 + 'assert not any(name in sys.modules for name in '
-                + '("scripts.aws_target.aws_cli", "scripts.aws_target.hana_provider", "scripts.aws_target.hana_box", '
+                + '("scripts.agents.remote", "scripts.aws_target.aws_cli", "scripts.aws_target.hana_provider", '
+                + '"scripts.aws_target.hana_box", '
                 + '"scripts.aws_target.hana_placement", "scripts.buildlog.transfer_bytes"))',
                 str(runtime)], cwd=runtime, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)
