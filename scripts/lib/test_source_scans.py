@@ -10,6 +10,7 @@ from typing import ClassVar, override
 import unicodedata
 import unittest
 
+from scripts.direct.test_one_launch_path import without_cycle_collection
 from scripts.lib.py_floor_test_support import floor
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
 from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
@@ -114,6 +115,7 @@ class SourceScanTests(unittest.TestCase):
 
     @classmethod
     @override
+    @without_cycle_collection()
     def setUpClass(cls) -> None:
         scripts = Path(__file__).resolve().parents[1]
         version = floor()
