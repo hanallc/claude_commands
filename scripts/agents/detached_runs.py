@@ -306,13 +306,16 @@ def _failed_slice_stop_index() -> Path:
 def _read_failed_slice_stops(path: Path) -> list[process_stop.RunSliceIdentity]:
     try:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if isinstance(saved, list):
+            entries = cast(list[object], saved)
+            if all(process_stop.is_slice_identity(entry) and len(entry) == 4 for entry in entries):
+                return cast(list[process_stop.RunSliceIdentity], entries)
+        raise ValueError("expected a list of run slice identities")
     except FileNotFoundError:
         return []
-    if isinstance(saved, list):
-        entries = cast(list[object], saved)
-        if all(process_stop.is_slice_identity(entry) for entry in entries):
-            return cast(list[process_stop.RunSliceIdentity], entries)
-    raise ValueError("expected a list of run slice identities")
+    except (ValueError, RecursionError) as error:
+        print(f"detached_runs: invalid failed slice stop index {path}: {error}", file=sys.stderr)
+        return []
 
 
 def _write_failed_slice_stops(path: Path, pending: list[process_stop.RunSliceIdentity]) -> None:
@@ -326,16 +329,19 @@ def _retry_failed_slice_stops() -> None:
     try:
         with record_lock(path):
             saved = _read_failed_slice_stops(path)
-            pending: list[process_stop.RunSliceIdentity] = []
-            for run_slice in saved:
-                try:
-                    if process_stop.release_slice(run_slice) is process_stop.SliceRelease.COMPLETE:
-                        continue
-                except OSError as error:
-                    print(f"detached_runs: {run_slice['unit']}: the run slice unit did not stop: {error}", file=sys.stderr)
-                pending.append(run_slice)
-            if pending != saved:
-                _write_failed_slice_stops(path, pending)
+        ended: list[process_stop.RunSliceIdentity] = []
+        for run_slice in saved:
+            try:
+                if process_stop.release_slice(run_slice) is process_stop.SliceRelease.COMPLETE:
+                    ended.append(run_slice)
+            except OSError as error:
+                print(f"detached_runs: {run_slice['unit']}: the run slice unit did not stop: {error}", file=sys.stderr)
+        if ended:
+            with record_lock(path):
+                current = _read_failed_slice_stops(path)
+                pending = [entry for entry in current if entry not in ended]
+                if pending != current:
+                    _write_failed_slice_stops(path, pending)
     except FileNotFoundError:
         pass  # The state folder does not exist before the first failed stop.
     except (OSError, ValueError) as error:

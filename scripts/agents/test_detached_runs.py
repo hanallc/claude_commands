@@ -1786,6 +1786,73 @@ sys.exit(1)
             self.assertEqual(systemctl.call_args_list, [call(stop, capture_output=True, text=True, check=False)] * 2)
             self.assertEqual(cast(object, json.loads(index.read_text())), [])
 
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_and_failed_stop_recover_from_an_invalid_slice_index(self) -> None:
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        index.parent.mkdir(parents=True)
+        depth = 20_000
+        invalid = {"bad JSON": "[", "wrong shape": "{}", "deep nesting": "[" * depth + "]" * depth}
+        systemctl = MagicMock(return_value=subprocess.CompletedProcess[str]([], 1, "", "manager unavailable"))
+        for case, data in invalid.items():
+            with (patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+                  patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                _ = index.write_text(data, encoding="utf-8")
+                with self.subTest(case=case, operation="start"):
+                    supervisor, _ = self.start(["next command", case])
+                    supervisor.assert_called_once()
+                    self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
+
+                _ = errors.seek(0)
+                _ = errors.truncate()
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                record, cgroups, events = self.record_populated_slice()
+                identity = worker_lifecycle.read_json_object(record)["command_slice"]
+                assert process_stop.is_slice_identity(identity)
+                _ = events.write_text("populated 0\n")
+                with (self.subTest(case=case, operation="save"),
+                      patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+                      patch.object(detached_runs, "_run", return_value=0)):
+                    self.assertEqual(self.supervise(record)["status"], "finished")
+                    saved = index.read_text()
+                    self.assertTrue(saved != data, "the next failed stop must replace the invalid index")
+                    self.assertEqual(cast(object, json.loads(saved)), [identity])
+                    self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_slice_retry_releases_the_index_lock_and_keeps_new_entries(self) -> None:
+        record, cgroups, events = self.record_populated_slice()
+        identity = worker_lifecycle.read_json_object(record)["command_slice"]
+        assert process_stop.is_slice_identity(identity)
+        self.update_record(record, status="finished")
+        _ = events.write_text("populated 0\n")
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        index.parent.mkdir(parents=True)
+        _ = index.write_text(json.dumps([identity]), encoding="utf-8")
+        new_unit = "builds-detached-r2.slice"
+        new_entry: process_stop.RunSliceIdentity = {
+            **identity, "unit": new_unit, "path": str(Path(identity["path"]).with_name(new_unit)),
+        }
+
+        def stop(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[-1], identity["unit"])
+            with index.with_suffix(".record.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.fail("systemctl ran with the index lock held")
+                _ = index.write_text(json.dumps([identity, new_entry]), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=stop)),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker())):
+            supervisor, _ = self.start(["next command"])
+        supervisor.assert_called_once()
+        self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
+
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
         cgroups = self.root / "cgroups"
