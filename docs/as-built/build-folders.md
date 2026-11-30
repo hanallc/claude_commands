@@ -58,11 +58,12 @@ A new unit or style production uses `worktree` as its main short name. The branc
   It reports the path of a nonempty output that it cannot move.
   It removes the original lease and lock files for each name that it clears.
   A resume can use the staff worktree or follow the move journal to the new path.
-  The move renames the Claude transcript folder to the project name for the new checkout.
-  It refuses an occupied transcript destination unless it is a link to the source.
+  The move renames the Claude transcript and session temp folders to the project name for the new checkout.
+  It refuses an occupied project destination unless it is a link to the source.
   It leaves previous links at the source in place.
-  It refuses a live session that can use the transcript folder.
-  A failed publication restores the transcript folder and a replaced link.
+  It refuses a live session that can use a project folder.
+  It also refuses a working directory or an open file in an old session temp folder.
+  A failed publication restores the project folders and replaced links.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.

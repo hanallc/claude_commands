@@ -104,9 +104,17 @@ It reports the path of a nonempty output that it must keep.
 Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.
-The managed move renames each Claude transcript folder to the project name for the new checkout.
-The move refuses a conflicting project folder or a live session that can use the transcript folder.
-Earlier transcript links at the source stay in place.
+The managed move renames Claude transcript and session temp folders to the project name for the new checkout.
+The temp roots are `<session root>/<shown name>/claude-<uid>` and `/tmp/claude-<uid>`.
+Each temp folder retains its session IDs, scratchpads, and task output.
+A unit rename keeps the session temp root for the shown name at its original path.
+Before the first rename, the move checks all destinations and checks for live sessions that can use the folders.
+It also checks for a working directory or an open file in an old temp folder.
+For a process that uses an old temp folder, the refusal gives the PID and path.
+The move refuses a real folder at the destination and replaces a destination link to the source.
+Earlier links at the source stay in place.
+A root with no old project folder needs no move.
+A failed rename reports the path and restores earlier renames and replaced links in reverse order.
 The shared restart path can resume a live unit without an older launch record.
 
 For a showrunner folder move, staff supplies the document path and Git supplies its checkout.

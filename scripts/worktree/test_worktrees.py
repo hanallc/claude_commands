@@ -254,6 +254,188 @@ def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, 
     return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
 
 
+class SessionTempMoveTests(unittest.TestCase):
+    root: Path = Path()
+    old: Path = Path()
+    new: Path = Path()
+    projects: Path = Path()
+    first_session: Path = Path()
+    second_session: Path = Path()
+    legacy: Path = Path()
+    proc: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.old = self.root / "checkout-old"
+        self.new = self.root / "checkout-new"
+        account = self.root / "home/.claude2"
+        self.projects = account / "projects"
+        session_root = self.root / "session"
+        temp_name = f"claude-{os.getuid()}"
+        self.first_session = session_root / "first" / temp_name
+        self.second_session = session_root / "second" / temp_name
+        self.legacy = self.root / "tmp" / temp_name
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        self.enterContext(patch.dict(os.environ, SESSION_TEMP_ROOT=str(session_root), HERDR_PROC=str(self.proc)))
+        _ = self.enterContext(patch.object(sys, "platform", "linux"))
+        _ = self.enterContext(patch.object(worktree_links, "_LEGACY_TEMP_PARENT", self.legacy.parent))
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        _ = self.enterContext(patch.object(worktree_links, "live_session_starts",
+                                          return_value=worktree_links.SessionStarts((), ())))
+
+    def source(self, root: Path) -> Path:
+        return root / worktree_links.project_folder(self.old)
+
+    def destination(self, root: Path) -> Path:
+        return root / worktree_links.project_folder(self.new)
+
+    def write_temp_files(self, root: Path) -> Path:
+        project = self.source(root)
+        for relative in ("fixture-id/scratchpad/note.md", "fixture-id/tasks/task.output"):
+            path = project / relative
+            path.parent.mkdir(parents=True)
+            _ = path.write_text(relative)
+        return project
+
+    def test_live_session_refuses_temp_folder_move(self) -> None:
+        old = self.write_temp_files(self.first_session)
+        starts = worktree_links.SessionStarts((worktree_links.SessionStart("fixture-id", 102, (self.old,)),), ())
+
+        with (patch.object(worktree_links, "live_session_starts", return_value=starts),
+              patch.object(os, "rename") as rename,
+              self.assertRaisesRegex(ValueError, re.escape(str(old)) + ": live session fixture-id")):
+            worktree_links.transcript_moves(self.old, self.new).apply()
+
+        rename.assert_not_called()
+        self.assertTrue(old.is_dir())
+        self.assertFalse(os.path.lexists(self.destination(self.first_session)))
+
+    def test_process_cwd_or_open_file_refuses_temp_folder_move(self) -> None:
+        old = self.write_temp_files(self.second_session)
+        _ = self.write_temp_files(self.first_session)
+        pid = 102
+        process = self.proc / str(pid)
+        (process / "fd").mkdir(parents=True)
+        other_uid = os.geteuid() + 1
+        _ = (process / "status").write_text(f"State:\tS\nUid:\t{other_uid}\t{other_uid}\nThreads:\t1\n")
+        (process / "root").symlink_to(self.root)
+        cwd = old / "fixture-id/scratchpad"
+        opened = old / "fixture-id/tasks/task.output"
+        (process / "cwd").symlink_to(cwd)
+        with patch.object(os, "rename") as rename:
+            with self.assertRaisesRegex(ValueError, re.escape(str(cwd)) + f": pid {pid} works in it"):
+                worktree_links.transcript_moves(self.old, self.new).apply()
+            (process / "cwd").unlink()
+            (process / "cwd").symlink_to(self.root)
+            (process / "fd/3").symlink_to(opened)
+            with self.assertRaisesRegex(ValueError, re.escape(str(opened)) + f": pid {pid} holds a file open"):
+                worktree_links.transcript_moves(self.old, self.new).apply()
+        rename.assert_not_called()
+
+        for field, path in (("cwd", cwd), ("3", opened)):
+            with self.subTest(lsof_field=field):
+                result = subprocess.CompletedProcess(["lsof"], 0, f"p{pid}\nf{field}\nn{path}\n", "")
+                with (patch.object(sys, "platform", "darwin"),
+                      patch.object(subprocess, "run", return_value=result) as command,
+                      patch.object(os, "rename") as rename,
+                      self.assertRaisesRegex(ValueError, re.escape(str(path)) + f": pid {pid} ")):
+                    worktree_links.transcript_moves(self.old, self.new).apply()
+                command.assert_called_once()
+                rename.assert_not_called()
+        for root in (self.first_session, self.second_session):
+            self.assertTrue(self.source(root).is_dir())
+            self.assertFalse(os.path.lexists(self.destination(root)))
+
+    def test_real_temp_destination_refuses_move_and_prior_link_is_replaced(self) -> None:
+        first = self.write_temp_files(self.first_session)
+        second = self.write_temp_files(self.second_session)
+        first_destination = self.destination(self.first_session)
+        second_destination = self.destination(self.second_session)
+        first_destination.symlink_to(first.name, target_is_directory=True)
+        move = worktree_links.transcript_moves(self.old, self.new)
+        second_destination.mkdir()
+
+        for apply in (move.apply, lambda: worktree_links.transcript_moves(self.old, self.new).apply()):
+            with (patch.object(os, "rename") as rename,
+                  self.assertRaisesRegex(ValueError, re.escape(str(second_destination)) + ": existing session temp")):
+                apply()
+            rename.assert_not_called()
+            self.assertTrue(first.is_dir())
+            self.assertTrue(second.is_dir())
+            self.assertEqual(first_destination.readlink(), Path(first.name))
+            self.assertEqual(list(second_destination.iterdir()), [])
+
+        second_destination.rmdir()
+        worktree_links.transcript_moves(self.old, self.new).apply()
+        for root in (self.first_session, self.second_session):
+            self.assertFalse(os.path.lexists(self.source(root)))
+            destination = self.destination(root)
+            self.assertFalse(destination.is_symlink())
+            for relative in ("fixture-id/scratchpad/note.md", "fixture-id/tasks/task.output"):
+                self.assertEqual((destination / relative).read_text(), relative)
+
+    def test_prior_link_at_temp_source_stays(self) -> None:
+        project = self.write_temp_files(self.legacy)
+        earlier = project.with_name("earlier-project")
+        _ = project.rename(earlier)
+        project.symlink_to(earlier.name, target_is_directory=True)
+
+        with patch.object(os, "rename") as rename:
+            worktree_links.transcript_moves(self.old, self.new).apply()
+
+        rename.assert_not_called()
+        self.assertEqual(project.readlink(), Path(earlier.name))
+        self.assertTrue((earlier / "fixture-id/tasks/task.output").is_file())
+        self.assertFalse(os.path.lexists(self.destination(self.legacy)))
+
+    def test_failed_temp_rename_restores_all_folders_and_links_in_reverse_order(self) -> None:
+        roots = (self.projects, self.first_session, self.second_session, self.legacy)
+        transcript = self.source(self.projects) / "conversation.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        for root in roots[1:]:
+            _ = self.write_temp_files(root)
+        for root in (self.first_session, self.legacy):
+            self.destination(root).symlink_to(self.source(root).name, target_is_directory=True)
+        real_rename = os.rename
+        attempts: list[Path] = []
+
+        def fail_once(source: Path, destination: Path) -> None:
+            attempts.append(source)
+            if source == self.source(self.legacy):
+                raise OSError(errno.EACCES, "fixture rename failure")
+            real_rename(source, destination)
+
+        with (patch.object(os, "rename", side_effect=fail_once),
+              self.assertRaisesRegex(OSError, re.escape(str(self.source(self.legacy))))):
+            worktree_links.transcript_moves(self.old, self.new).apply()
+
+        self.assertEqual(attempts, [*(self.source(root) for root in roots),
+                                    *(self.destination(root) for root in reversed(roots[:-1]))])
+        self.assertEqual(transcript.read_text(), "conversation")
+        for root in roots[1:]:
+            self.assertTrue((self.source(root) / "fixture-id/tasks/task.output").is_file())
+        for root in (self.first_session, self.legacy):
+            self.assertEqual(self.destination(root).readlink(), Path(self.source(root).name))
+        for root in (self.projects, self.second_session):
+            self.assertFalse(os.path.lexists(self.destination(root)))
+
+    def test_missing_temp_source_leaves_that_root_untouched(self) -> None:
+        old = self.write_temp_files(self.legacy)
+        existing = self.destination(self.first_session)
+        existing.mkdir(parents=True)
+        _ = (existing / "keep").write_text("current data")
+
+        worktree_links.transcript_moves(self.old, self.new).apply()
+
+        self.assertFalse(os.path.lexists(old))
+        self.assertTrue((self.destination(self.legacy) / "fixture-id/tasks/task.output").is_file())
+        self.assertEqual((existing / "keep").read_text(), "current data")
+        self.assertFalse(self.second_session.parent.exists())
+
+
 class WorktreeLifecycleTests(unittest.TestCase):
     helper_tree: ClassVar[Path]
     fixture_base: ClassVar[Path]
@@ -302,6 +484,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.root.mkdir()
         self.environment = self.fixture_environment()
         _ = self.enterContext(patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
+        _ = self.enterContext(patch.object(worktree_links, "_LEGACY_TEMP_PARENT", self.root / "tmp"))
         if template is not None:
             return
         self.build_fixture()
@@ -944,11 +1127,18 @@ class WorktreeLifecycleTests(unittest.TestCase):
         _ = self.add_linked_tree(main, sibling, "test")
         new = old.parent.with_name("renamed-unit") / old.name
         projects = self.home / ".claude/projects"
+        shown = self.root / "session-root/fixture-unit"
+        temp = shown / f"claude-{os.getuid()}"
         for checkout in (old, sibling):
-            project = projects / worktree_links.project_folder(checkout)
+            name = worktree_links.project_folder(checkout)
+            project = projects / name
             project.mkdir(parents=True)
             _ = (project / "conversation.jsonl").write_text(checkout.name)
-        with patch.dict(os.environ, self.environment, clear=True):
+            tasks = temp / name / "fixture-id/tasks"
+            tasks.mkdir(parents=True)
+            _ = (tasks / "task.output").write_text(checkout.name)
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
             rename = worktrees.unit_folder_rename(old, new)
             assert rename is not None
             with rename.hold_copy_allocations(), rename.hold_outputs():
@@ -962,6 +1152,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 project = projects / worktree_links.project_folder(current)
                 self.assertFalse(project.is_symlink())
                 self.assertEqual((project / "conversation.jsonl").read_text(), former.name)
+                self.assertFalse(os.path.lexists(temp / worktree_links.project_folder(former)))
+                new_tasks = temp / worktree_links.project_folder(current) / "fixture-id/tasks"
+                self.assertEqual((new_tasks / "task.output").read_text(), former.name)
+        self.assertEqual(list(shown.parent.iterdir()), [shown])
 
     def test_unit_folder_rename_moves_output_and_clears_both_old_pairs(self) -> None:
         self.layout_fixture()
