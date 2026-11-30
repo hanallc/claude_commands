@@ -1,0 +1,18 @@
+verify · review
+
+The session’s read-only `/dev/shm` mount is empty. It does not expose the 44 source folders named in the dispatch. I could not verify their sizes, lock states, item 452 records, or removal verdicts.
+
+| Host inventory result | Count | Size |
+|---|---:|---:|
+| Confirmed removable | 0 | 0 B confirmed |
+| Keep | Unknown | Unknown |
+
+PIDs `319546`, `324769`, and `324770` are absent from this session’s process view. Their host activity remains unknown.
+
+Item 452 joins `g-*` and `t-*` folders to records using the path, folder identity, and process identity. Its `killed` result means it found a start without a matching end. `scripts/test_times/gate_record.py:547–622`
+
+There is no removal command for this review because no row qualified. The existing cleanup command uses its own approval digest and settings. `scripts/disks/cleanup_old_folders.py:1612–1627,3736–3770`
+
+The read-only sandbox also prevented writing `t542b/fix2_reply_1.txt`.
+
+DONE 2ea4cfbd-41b8-4598-a512-95cffa2f16cc

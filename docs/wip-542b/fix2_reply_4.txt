@@ -1,0 +1,16 @@
+verify · fix
+
+All 33 named tests passed individually. Basedpyright reported zero errors and zero warnings for both files. The tests used private directories and simulated mounts.
+
+1. **Lock.** The command takes a nonblocking exclusive lock and unlinks the lock file last. `cmd/remove_listed.py:260`, `:438`. Busy-lock, missing-lock, and unlink-order tests passed.
+2. **Identity.** The command renames the directory without replacing an existing path and verifies its device and inode. `cmd/remove_listed.py:274`, `:404`. Wrong-inode and occupied-name tests passed.
+3. **Recheck.** The command scans both paths after the rename and checks the age of unlocked entries again. `cmd/remove_listed.py:410`. Late-descriptor, late-write, and blocked-restore tests passed.
+4. **Removal.** The command checks mount IDs before descending and unlinks symbolic links without following them. `cmd/remove_listed.py:296`. Link-target and late-mount tests passed.
+5. **Process paths.** The scan gives `realpath` the original path components. `cmd/remove_listed.py:128`. The `TMPDIR`, `TMP`, and `TEMP` tests passed.
+6. **Audit.** The command writes the eight-field record first and appends `removed`, `kept`, or `partial` with the original path. `cmd/remove_listed.py:386`, `:463`. Audit order and all three result tests passed.
+7. **Ownership.** The different-owner test passed at `cmd/test_remove_listed.py:123`.
+8. **Inventory.** `shm_scan.py:105` remains the historical scan record. The removal command does not call it.
+
+An interruption after the rename can leave a private directory and an audit record without a result. The report is in `t542b/fix2_reply_4.txt`.
+
+DONE e1f2700f-96ca-41cc-a815-be48682f876d

@@ -1,0 +1,9 @@
+All 37 named tests passed individually in private directories. Basedpyright reported zero errors and zero warnings for both files. The checks finished before the hold notice.
+
+1. **Private name.** The command prints `/dev/shm/.removing-<32 hex digits>`. The eight-field audit record includes the exact private path and its form before the rename. The audit-order test passed. `cmd/remove_listed.py:396`, `:416`, `:492`; `cmd/test_remove_listed.py:302`.
+2. **Restore.** A failed check before deletion restores the original name, records `kept`, and continues. A failed restore records `partial` with both paths and stops. If deletion already removed some contents, the command restores the surviving contents and records `partial`. A failed audit write also stops the run. All five tests passed. `cmd/remove_listed.py:440`, `:474`, `:508`; `cmd/test_remove_listed.py:148`, `:401`, `:428`, `:446`, `:482`.
+3. **Inputs.** A list path alone starts a dry run. `--go "<who, when>"` supplies field 8. The command processes only listed paths. The list scope and CLI tests passed. `cmd/remove_listed.py:486`, `:525`; `cmd/test_remove_listed.py:502`, `:526`, `:531`, `:534`, `:544`.
+
+An interruption after the rename can leave a private directory without an audit result. The first record gives its exact path. The report is in `t542b/fix2_reply_5.txt`.
+
+DONE 46adc659-5bc8-4755-9970-3ac6ccfb0293

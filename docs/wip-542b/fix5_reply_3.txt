@@ -1,0 +1,38 @@
+verify · fix
+
+Implemented `t542b/cmd/remove_listed.py` and its tests. Removed `t542b/cmd/shm_scan.py`. The new dry run replaces that scanner.
+
+| Part | File and behavior |
+| --- | --- |
+| Input and modes | `remove_listed.py:333` reads one literal path per line. Line 370 defaults to dry run and requires `--yes "who, when"` for `--go`. |
+| Entry checks | `remove_listed.py:72` identifies known forms. The command prints and keeps unknown forms, including Chrome fetcher files. Line 239 checks the direct path, real path, owner, and side files. |
+| Activity checks | `remove_listed.py:121` reads cwd, open files, temporary variables, command lines, and maps. Line 163 compares lock device and inode. Line 184 checks mtime and ctime for entries without a lock. |
+| Audit and removal | `remove_listed.py:226` writes and syncs the eight audit fields before deletion. Line 239 rechecks identity and lock state. It removes the folder before its `.lock` and `.lease.json` files. |
+| Limit and summary | `remove_listed.py:333` counts incomplete removal attempts against the limit. It reports counts, allocated bytes, and keep reasons. Line 328 prints `df` before and after. |
+
+All 18 tests in `test_remove_listed.RemoveListedTests` passed. Each command ran one named test. Basedpyright reported zero errors and warnings on both files.
+
+1. PASS `test_refuses_link`
+2. PASS `test_refuses_nested_path`
+3. PASS `test_prints_and_keeps_unknown_forms_including_chrome`
+4. PASS `test_keeps_held_lock_by_device_and_inode`
+5. PASS `test_keeps_entry_used_as_process_cwd`
+6. PASS `test_keeps_entry_with_mapped_file`
+7. PASS `test_keeps_entry_with_full_path_in_command_line`
+8. PASS `test_keeps_entry_when_current_user_process_path_is_unreadable`
+9. PASS `test_checks_readable_paths_of_another_users_process`
+10. PASS `test_keeps_recent_file_without_lock`
+11. PASS `test_keeps_entry_with_unreadable_file`
+12. PASS `test_keeps_entry_with_a_nested_mount`
+13. PASS `test_removes_entry_then_its_side_files`
+14. PASS `test_writes_audit_record_before_removing_entry`
+15. PASS `test_limit_caps_removals`
+16. PASS `test_dry_run_checks_eligible_entry_without_writing`
+17. PASS `test_command_defaults_to_dry_run_and_limit_three`
+18. PASS `test_command_requires_approval_for_go`
+
+The updated dispatch resolved the prior stop on shared checks and audit fields 5 and 6. An audit row can remain if a final check keeps the entry.
+
+The tests used private fixtures. I did not run the command on `/dev/shm` or the reviewed list. The full report is in `t542b/fix5_reply_3.txt`.
+
+DONE 4037afbc-4e06-4d93-845a-fc042d9856fb

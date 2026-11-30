@@ -1,0 +1,7 @@
+verify · fix
+
+I stopped before implementation. The shared scanner needs changes to verify lock devices, process paths, and unreadable files. The audit record also needs values for fields 5 and 6.
+
+I recorded the blockers in `t542b/fix5_reply_1.txt`. No command or tests ran.
+
+DONE 6a1507d4-2af9-49bb-8748-1b5bb871543b
