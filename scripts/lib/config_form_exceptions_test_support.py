@@ -72,13 +72,8 @@ class InternalLiteral:
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
 _SECTION_PHASE = RemoveInPhase("Remove section lines")
 _CLI_PHASE = RemoveInPhase("config/cli.conf")
-_CONTEXT_DEFERRAL_PHASE = RemoveInPhase("Context deferral rules to the common form")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
-    ReaderException(
-        "scripts/production/stall_watch_config.py", ("*",),
-        "Read the status patterns without loading the watcher in the Stop hook.", ExceptionLifetime.PERMANENT,
-    ),
     ReaderException(
         "scripts/accounts/accounts.py", ("accounts.toml",),
         "Read tunables from config/accounts.toml.", _TOML_PHASE,
@@ -102,11 +97,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         "scripts/direct/pass_record.py", ("direct.conf",),
         "Hash the exact bytes of config/direct.conf.",
         ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
-        "scripts/hooks/stop-context-deferral.py", ("context_deferral.conf",),
-        "Parse the rule list in config/context_deferral.conf.",
-        _CONTEXT_DEFERRAL_PHASE,
     ),
     ReaderException(
         "scripts/lint/lint_config.sh", ("lint.conf",),
@@ -136,6 +126,7 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
             ("scripts/direct/simplify_result.py", "config/review/simplify.md"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
+            ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
             ("scripts/lib/names.py", "config/names.toml"),
             ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
@@ -159,8 +150,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
 )
 
 VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
-    VariableException("STALL_WATCH_CONFIG", "Select the status pattern override for the watcher and the Stop hook.",
-                      ExceptionLifetime.PERMANENT),
     VariableException("MODELS_CONFIG_FILE", "Keep the exact registry path in a newly launched Claude worker.",
                       ExceptionLifetime.PERMANENT),
     VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),
@@ -358,6 +347,7 @@ DATA_FILES: tuple[FileException, ...] = tuple(
         "config/rust_roots.txt",
         "config/mac_gate_modules.txt",
         "config/acknowledgements.txt",
+        "config/context_deferral_patterns.txt",
     )
 )
 
@@ -373,13 +363,7 @@ PENDING_TOML_FILES: tuple[FileException, ...] = tuple(
     )
 )
 
-FORMAT_FILES: tuple[FileException, ...] = (
-    FileException(
-        "config/context_deferral.conf",
-        "A rule list with repeated kind: value rows that conf.read cannot read.",
-        _CONTEXT_DEFERRAL_PHASE,
-    ),
-)
+FORMAT_FILES: tuple[FileException, ...] = ()
 
 KEY_FORM_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "Catalog keys use model IDs.", ExceptionLifetime.PERMANENT),

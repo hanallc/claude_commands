@@ -87,11 +87,10 @@ with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output
                 if outcome in ("separate lists", "second list fails", "second directory sync fails"):
                     other_checkout = self.root / "other-production"
                     _ = self.git("init", "-b", "main", str(other_checkout))
-                    other_doc = self.root / "other-production.md"
+                    other_doc = other_checkout / "other-production.md"
                     beta_review = review.with_name("change-review - other.md")
                     beta_log = other_checkout / "production.log"
                     _ = other_doc.write_text(f"- **Repository:** `{other_checkout}`\n"
-                                           + f"- **Showrunner checkout:** `{other_checkout}`\n"
                                            + "- **Merge branch:** main\n- **Log:** production.log\n"
                                            + f"- **Change review:** `{beta_review}`\n")
                     owner = recorded_showrunner("other", other_doc)

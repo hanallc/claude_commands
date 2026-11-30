@@ -51,12 +51,26 @@ The expiry template requires current approval before sending.
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
 
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
+Numbered account launch preparation uses the same weekly check as the stop.
+Native staff restart, producer admission, and both Claude exec paths also use that check.
+The bare launcher and the stop read `~/.claude/.claude.json` when `CLAUDE_CONFIG_DIR` explicitly selects `~/.claude`.
+The implicit home uses `~/.claude.json`.
+If an alternate `HOME` links `.claude` to a numbered directory, the stop checks the alternate home's `.claude.json`.
+Accepted limits: the stop does not detect a separate mount of `.claude.json` inside the process.
+It also does not stop a session whose alternate `.claude.json` names a login other than its linked directory.
+Restart refuses that layout, and no tool makes it.
+The launch and its preview report a refusal with the reset in the user zone.
+A stale or missing reading permits launch preparation. Credit use on also permits launch preparation.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
+A current weekly or 5-hour zero blocks a destination when paid credits cannot cover the move.
+A fresh zero also blocks the move when the reset time is unknown and credits cannot pay.
+The move check uses the saved Claude balance only when credit use is on.
+The queued move stays in place if this check refuses the destination before the selection changes.
 The stop runs on natedev only.
 It stops verified Claude processes on the exhausted account unless an active group move covers them.
-It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
-It checks only whether these variables are present.
+The bare launcher and the stop skip this check when they detect a credential or provider override.
+They check for the presence of the override variable.
 If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
 The stop checks the login and credit policy again before it sends signals.
@@ -239,23 +253,44 @@ After it takes the state lock, the pass checks the current time, account, credit
 On Linux, the quota pass compares the device and inode of the account home with those of `CODEX_HOME` in the process root.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 The process must run Codex or descend from a Codex process on that account.
+The ancestry check follows the parent of a wrapper with an empty command line.
+It continues past an ancestor whose executable it cannot read due to permissions.
 The quota pass scans the process table once.
 It pins each match by pidfd and verifies its account home, lifetime, and Codex tree.
 It skips Claude processes and processes from other users.
 It checks all pinned matches before it sends SIGKILL to each verified process.
-It reports the number of unverified processes and the first PID for each account.
+It reports unreadable processes (with the first PID) when account evidence matches or a Codex executable has an unreadable home.
 It reports each signal and each signal or exit check failure.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Each eligible quota pass retries the stop.
-Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
-It retains each available worker lock from capture through the stop.
-It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
-If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
-Each worker's cleanup can start once its recorded processes have exited.
+Before the first signal for an account, the quota pass checks eligibility again under the state lock.
+It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+It resolves the account's sessions directory before checking the rollout path.
+It records which leaders receive SIGKILL before it waits for exit.
+A shared Codex server's rollout does not identify a worker.
+Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
+After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
+The cleanup cancels only the saved pass ID.
+It uses each available worker lock while it reads the worker and pass records.
+It keeps requests for workers with busy locks.
+The quota pass retains one exit record for each leader whose session it cannot read.
+A later pass retries owner lookup even after credits return.
+Each worker request tracks exits for its captured session.
+New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
+Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
+It checks pane evidence for the recorded worker.
+An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The cleanup records its own completion. The quota pass retries cleanup until it completes.
+After the worker check, cleanup queues a report for the saved director.
+The notice includes canceled passes and the result and log paths for continuing detached runs.
+A kill-only notice uses a separate delivery key.
+Quota state retains notices if the report file write fails.
+Report delivery starts only after the retry restores all saved notices for that report.
+The message service accepts each notice once. A sent or queued notice ends its report retry.
+The quota pass retries failed reports separately from cleanup.
+Only a zero cleanup result records completion.
+The quota pass retries a failed cleanup.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.
 The notice `quota.codex_workers_stay` is one line: `<account> is empty; we're in self-actualize mode; worker work moves to <units>`.

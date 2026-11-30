@@ -42,7 +42,7 @@ from scripts.lib.boot_identity import boot_identity
 from scripts.lib.file_lock import LockResult
 from scripts.message import send_result
 from scripts.production import change_review as change_review
-from scripts.production import investigation, proposal_issue, unit_lookup, record_store
+from scripts.production import investigation, proposal_issue, session_staff, unit_lookup, record_store
 from scripts.production.issues import Issue
 from scripts.production import update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, next_item, showrunners, staff
@@ -55,7 +55,7 @@ from scripts.production.delivery_state import (
 )
 from scripts.lib import atomic_file, conf, urgency
 from scripts.lib.user_zone import user_zone
-from scripts.production.production_doc import Refusal as Refusal, production_field, read_production
+from scripts.production.production_doc import Refusal as Refusal, read_production
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links import (console_theme, image_store, new_item_dialog, page_frame, question_record, review_events,
@@ -2556,12 +2556,10 @@ def feature_review_id(page: ReviewPage, doc: Path, row_id: str) -> str:
     lines = doc.read_text(encoding="utf-8").splitlines()
     try:
         paths = change_review.enrolled_review_checkouts(doc, lines)
+        repo = (paths.main if isinstance(paths, change_review.EnrolledReviewCheckouts)
+                else session_staff.showrunner_folder(doc))
     except Refusal as error:
         raise RuntimeError(str(error)) from error
-    if isinstance(paths, change_review.EnrolledReviewCheckouts):
-        repo = paths.main
-    else:
-        repo = Path(production_field(lines, "Showrunner checkout")).expanduser()
     project = feature_log.project_of(str(repo))
     if project not in {name for name, spec in feature_log.PROJECTS.items() if spec.closes_by_change_review}:
         return ""

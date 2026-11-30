@@ -302,7 +302,8 @@ class OriginDeletionGuardTests(unittest.TestCase):
                         if scenario.startswith(("registered", "unresolved", "detached", "remote")):
                             if scenario == "detached registration":
                                 _ = git(repository, "switch", "--detach", later)
-                                text = f"- **Showrunner checkout:** `{repository}`\n"
+                                document = repository / document.name
+                                text = ""
                             else:
                                 text = f"- **Merge branch:** {ref.removeprefix('refs/heads/')}\n" if scenario.startswith("registered") else ""
                             _ = document.write_text(text)
