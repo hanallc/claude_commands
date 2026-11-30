@@ -32,7 +32,7 @@ SCRIPT = Path(__file__).with_name("ci_points.py")
 PUSH_REPO = "github.com/example/example"
 PUSH_URL = f"git@{PUSH_REPO.replace('/', ':', 1)}.git"
 PUSH_URL_443 = "ssh://git@ssh.github.com:443/example/example.git"
-STUB = '''#!__PYTHON__
+STUB = '''#!__PYTHON__ -IS
 import json
 import os
 from pathlib import Path
@@ -216,8 +216,13 @@ class CiPointsTests(unittest.TestCase):
         cls.addClassCleanup(builder.doCleanups)
         builder.build_fixture()
         cls.fixture_root = builder.root
-        cls.fixture_environment = dict(builder.env)
         seed_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="ci-points-seed-")))
+        # The real shell scripts start Python helpers that share this private cache.
+        cls.fixture_environment = {
+            **builder.env,
+            "PYTHONPYCACHEPREFIX": str(seed_root / "bytecode"),
+            "PYTHONDONTWRITEBYTECODE": "",
+        }
         cls.fixture_seed = seed_root / "case"
         _ = shutil.copytree(builder.root, cls.fixture_seed, symlinks=True)
         shutil.rmtree(builder.root)
@@ -385,7 +390,7 @@ class CiPointsTests(unittest.TestCase):
             _ = shutil.copy2(scripts.parent / "lib" / name, library / name)
         self.write(self.bin / "run_validation.sh", '''#!/bin/sh
 set -eu
-"$TEST_PYTHON" - <<'PY'
+"$TEST_PYTHON" -IS - <<'PY'
 import json
 import os
 from pathlib import Path

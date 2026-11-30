@@ -21,7 +21,6 @@ import io
 import json
 import os
 import select
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -91,7 +90,7 @@ def recorder_handler(name: str) -> Callable[[argparse.Namespace], progress_histo
 
 
 class ProgressHistoryTests(unittest.TestCase):
-    repository_seed: ClassVar[Path]
+    fixture_seed: ClassVar[Path]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     history_dir: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     working_dir: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -105,42 +104,41 @@ class ProgressHistoryTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         fixture = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.repository_seed = fixture / "repo"
-        _ = subprocess.run(["git", "init", "-b", "feature/rubric", str(cls.repository_seed)],
+        cls.fixture_seed = fixture / "seed"
+        cls.fixture_seed.mkdir(mode=0o700)
+        repository = cls.fixture_seed / "bevy_hana_rubric"
+        _ = subprocess.run(["git", "init", "-b", "feature/rubric", str(repository)],
                            check=True, capture_output=True, text=True, env=fixture_git_environment(fixture))
+        builder = cls("runTest")
+        builder.config_file = cls.fixture_seed / "direct.conf"
+        builder.write_interval(180)
+        _ = write_registry(cls.fixture_seed / "models.conf")
+        seed_interpreter_cache(cls.fixture_seed / "cache")
+        staff_file = cls.fixture_seed / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": []}))
+        with isolated_staff_file(staff_file, {"CONF_DIR": str(fixture / "staff-config")}):
+            _ = fixture_member("showrunner", name="recorder")
 
     @override
     def setUp(self) -> None:
         self.enterContext(patch.dict(os.environ, {"UNIT_SYNC_WRITES": "0"}))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = subprocess.run(["cp", "-Rp", f"{self.fixture_seed}/.", str(self.root)],
+                           check=True, timeout=TEST_HANG_GUARD_SECS)
         isolate_fixture_git(self, self.root)
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "unit"))
         unit_runs.RUN_ROOT.mkdir()
         _ = self.enterContext(patch.object(unit_runs, "FORMER_RUN_ROOT", self.root / "former"))
         cache = self.root / "cache"
-        seed_interpreter_cache(cache)
         self.enterContext(patch.dict(os.environ, {"CLAUDE_PYTHON": "", "XDG_CACHE_HOME": str(cache)}))
         self.enterContext(patch.dict(os.environ, source_environment(self.root / "sources")))
         self.enterContext(isolated_source_readers())
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
-        _ = fixture_member("showrunner", name="recorder")
         self.history_dir = self.root / "history"
         self.working_dir = self.root / "bevy_hana_rubric"
-        _ = shutil.copytree(self.repository_seed, self.working_dir)
-        # Pin the report interval and the timezone: without both, the clock line
-        # renders from the machine's own direct.conf and local offset, and the
-        # expected header would differ per machine.
         self.config_file = self.root / "direct.conf"
-        self.write_interval(180)
-        # The temporary home's registry path. Named so the digest hashes a file
-        # the test controls rather than the machine's own models.conf, which
-        # would differ per machine and per registry edit. write_models_registry
-        # writes to this same path: one file, so arm-review resolves the agent
-        # the test wrote instead of reading an empty one beside it.
         self.team_slot = ""
         self.models_config_file = self.root / "models.conf"
-        _ = write_registry(self.models_config_file)
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:

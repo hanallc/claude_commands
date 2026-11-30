@@ -38,9 +38,10 @@ from scripts.build_queue import step_estimator
 from scripts.mac_test import eligibility, offload
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
-from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
+from scripts.lib import build_folder_lock, build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.fork_test_support import STARTUP_WARNING_FILTERS, ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import (
@@ -1032,6 +1033,7 @@ placement_once
         self.assertTrue(any(isinstance(request, wire.CancelPlacement) for request in self.requests))
 
     def test_waiting_steps_take_numbered_copies_after_admission(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         caller_count = 7
@@ -1135,8 +1137,10 @@ placement_once
                 return self.start(command, *options)
 
         def held_folders() -> set[Path]:
+            # The callers wait at test checkpoints. Read the current locks without retries.
             return {path for path in self.copy_root.glob("*/*/[0-9]*")
-                    if path.name.isdecimal() and path.is_dir() and build_folders.build_folder_state(path) == "held"}
+                    if path.name.isdecimal() and path.is_dir()
+                    and build_folder_lock.probe(path, path.parent, lambda: build_folder_lock.NO_WAIT) == "held"}
 
         with (mock.patch.object(self.queue.server, "host_probe", new=read_host),
               mock.patch.object(self.queue.server, "reply_filter", new=observe_wait),

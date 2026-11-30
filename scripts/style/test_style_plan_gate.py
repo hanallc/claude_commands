@@ -386,11 +386,9 @@ class StylePlanTests(StylePlanFixture):
 
     def outer_binding_ticket(self, source: str) -> tuple[str, style_ledger.Ledger, style_ledger.HeldFinding, Path, str]:
         path = self.sources[0]
-        self.write(path, source)
-        self.commit_to_every_checkout()
+        ledger = self.commit_gate_source(path, source)
         rule = self.rule("prefer-type-named-fields-and-bindings", "tier: C\nfamily: names\ninput_scope: file\n")
         issue = self.approved_decision(rule, (), "rename")
-        ledger = self.ledger()
         blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
         ticket = ledger.next_ticket_id()
         judging = ledger.next_ticket_id()
@@ -406,16 +404,22 @@ class StylePlanTests(StylePlanFixture):
         _ = ledger.ticket_base(ticket)
         return ticket, ledger, finding, issue, path
 
+    def commit_gate_source(self, path: str, source: str) -> style_ledger.Ledger:
+        """Commit and sync the source in the checkout that the gate reads."""
+        self.write(path, source)
+        self.tip = self.commit()
+        ledger = self.ledger()
+        ledger.set_tip(self.tip, "style/main")
+        return ledger
+
     def approved_documentation_ticket(
         self, source: str = "//! The old module name.\n\n//! Other documentation.\nfn value() {}\n", line: int = 1,
     ) -> tuple[str, Path]:
         """A structure ticket reading an approved, filed documentation finding at its source line."""
         path = self.sources[0]
-        self.write(path, source)
-        self.commit_to_every_checkout()
+        ledger = self.commit_gate_source(path, source)
         rule = self.rule("documented-module", "tier: D\nfamily: modules\ninput_scope: file\n")
         issue = self.approved_decision(rule, (), "restructure")
-        ledger = self.ledger()
         ticket = "3001"
         ledger.ticket_add(ticket, ticket_owner_id("modules"), "structure", "modules", "crates/alpha", [path], [rule],
                           cells=((rule, path),))
@@ -541,9 +545,7 @@ class StylePlanTests(StylePlanFixture):
                           list(paths), [rule, second], cells=tuple((name, path) for name in (rule, second) for path in paths))
         ledger.ticket_assign("3001", "demo-style-names")
         _ = ledger.ticket_base("3001")
-        for path in paths:
-            self.record(second, path, self.tip, "3001")
-        self.record(rule, paths[0], self.tip, "3001")
+        self.record_cells(((second, paths[0]), (second, paths[1]), (rule, paths[0])), self.tip, "3001")
         result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
                                  "--ticket", "3001"], capture_output=True, text=True, check=False)
         self.assertEqual((result.returncode, result.stdout), (1, f"unjudged: {rule} {paths[1]}\n"))

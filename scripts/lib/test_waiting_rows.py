@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from typing import cast, override
+from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
@@ -33,25 +33,43 @@ STATUSLINE = "account.claude1=brown\n"
 
 
 class WaitingRowsTests(unittest.TestCase):
+    fixture_root: ClassVar[Path]
+    fixture_seed: ClassVar[Path]
     root: Path = Path()
     checkout: Path = Path()
     peer: Path = Path()
 
+    @classmethod
     @override
-    def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="waiting-rows-")))
+    def setUpClass(cls) -> None:
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="waiting-rows-")))
+        cls.fixture_root = directory / "case"
+        cls.fixture_seed = directory / "seed"
+        cls.fixture_root.mkdir()
+        builder = cls("runTest")
+        builder.set_fixture_paths()
+        with mock.patch.dict(os.environ, builder.fixture_environment(), clear=True):
+            builder.prepare_git_fixture()
+        _ = cls.fixture_root.rename(cls.fixture_seed)
+
+    def set_fixture_paths(self) -> None:
+        self.root = self.fixture_root
+        self.checkout = self.root / "checkout"
+        self.peer = self.root / "peer"
+
+    def fixture_environment(self) -> dict[str, str]:
         environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        _ = environment.pop("MODELS_CONFIG_FILE", None)
         environment.update(HOME=str(self.root), XDG_STATE_HOME=str(self.root / "state"),
+                           CONF_DIR=str(self.checkout / "config"),
                            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                            GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Rows Test", GIT_AUTHOR_EMAIL="rows@example.invalid",
                            GIT_COMMITTER_NAME="Rows Test", GIT_COMMITTER_EMAIL="rows@example.invalid")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
-        _ = os.environ.pop("MODELS_CONFIG_FILE", None)
-        self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        return environment
+
+    def prepare_git_fixture(self) -> None:
         origin = self.root / "origin.git"
         self.run_git(self.root, "init", "-q", "--bare", "-b", "main", str(origin))
-        self.checkout, self.peer = self.root / "checkout", self.root / "peer"
-        os.environ["CONF_DIR"] = str(self.checkout / "config")
         self.run_git(self.root, "clone", "-q", str(origin), str(self.checkout))
         (self.checkout / "config").mkdir()
         _ = (self.checkout / "config/example.conf").write_text(SETTINGS)
@@ -62,6 +80,17 @@ class WaitingRowsTests(unittest.TestCase):
         self.run_git(self.checkout, "commit", "-qm", "start")
         self.run_git(self.checkout, "push", "-q", "origin", "HEAD:main")
         self.run_git(self.root, "clone", "-q", str(origin), str(self.peer))
+
+    @override
+    def setUp(self) -> None:
+        self.set_fixture_paths()
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
+        # Restore the absolute origin paths recorded in both checkouts.
+        _ = subprocess.run(["cp", "-Rp", f"{self.fixture_seed}/.", str(self.root)],
+                           check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.fixture_environment(), clear=True)))
+        self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
 
     def run_git(self, folder: Path, *arguments: str) -> None:
         _ = subprocess.run(["git", "-C", str(folder), *arguments], check=True, capture_output=True,

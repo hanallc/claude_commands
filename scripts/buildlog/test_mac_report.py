@@ -14,7 +14,7 @@ import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, Unpack, cast, override
+from typing import ClassVar, Literal, TypedDict, Unpack, cast, override
 from unittest.mock import patch
 
 from scripts.buildlog import index
@@ -22,7 +22,7 @@ from scripts.buildlog import launches, mac_report
 from scripts.buildlog import mac_outcome
 from scripts.buildlog import store
 
-from scripts.direct.test_verify_untested_examples import FIXED_RUSTC, rust_tool_path
+from scripts.direct.verify_examples_test_support import FIXED_RUSTC, rust_tool_path
 from scripts.lint.memory_test_support import config_environment
 from scripts.buildlog.test_holds import hold_event, timed_hold_events, write_mac_block
 from scripts.buildlog.test_index import Record, call, encode, point_root_at, step
@@ -55,16 +55,29 @@ class MacCallFields(TypedDict, total=False):
 
 
 class MacReportTests(unittest.TestCase):
+    initial_config: ClassVar[dict[str, bytes]]
+    tool_path: ClassVar[str]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     log: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        folder = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        config = folder / "config"
+        _ = config_environment(config)
+        cls.initial_config = {path.name: path.read_bytes() for path in config.glob("*.conf")}
+        cls.tool_path = rust_tool_path(folder / "tools")
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "buildlog"
+        config = self.root.parent / "config"
+        config.mkdir()
+        for name, contents in self.initial_config.items():
+            _ = (config / name).write_bytes(contents)
         point_root_at(self, self.root)
-        _ = cast(object, self.enterContext(patch.dict(os.environ, config_environment(self.root.parent))))
-        tools = rust_tool_path(self.root.parent / "tools")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": tools})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": self.tool_path})))
         self.log = self.root / "natedev" / "2026-10.jsonl"
         self.log.parent.mkdir(parents=True)
         previous = os.environ.get("TZ")
@@ -692,38 +705,52 @@ class MacReportTests(unittest.TestCase):
     def test_mac_report_cli_work_grows_near_linearly_at_the_log_size(self) -> None:
         now = datetime.now(UTC)
         began = (now - timedelta(hours=20)).replace(minute=0, second=0, microsecond=0)
-        with self.log.open("wb") as handle:
-            for number in range(29_138):
-                at = store.utc_iso((began + timedelta(seconds=number * 2)).timestamp())
+        began_epoch = began.timestamp()
+        call_count = 29_138
+        step_count = 36_462
+        stride = 4
+        quarter_path = self.root.parent / "quarter.jsonl"
+        # Write both fixtures in one pass. Keep the quarter log outside the index root.
+        with self.log.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
+            for number in range(call_count):
+                at = store.utc_iso(began_epoch + number * 2)
                 reason = "blocked" if number < 100 else "busy" if number % 3 else ""
                 mac = "failed" if 100 <= number < 200 else "declined" if reason else "passed"
                 if mac == "failed":
                     reason = ""
-                _ = handle.write(encode(call(
+                row = encode(call(
                     f"call-{number}", started_at=at, mac=mac,
                     mac_reason=reason, mac_s=1, target="natedev", hold_wait_s=0,
-                )))
-            for number in range(36_462):
-                at = store.utc_iso((began + timedelta(seconds=number)).timestamp())
-                _ = handle.write(encode(step(
-                    f"step-{number}", started_at=at, call_id=f"call-{number % 29_138}",
+                ))
+                _ = full_log.write(row)
+                if number % stride == 0:
+                    _ = quarter_log.write(row)
+            for number in range(step_count):
+                at = store.utc_iso(began_epoch + number)
+                row = encode(step(
+                    f"step-{number}", started_at=at, call_id=f"call-{number % call_count}",
                     step="nextest", duration_s=1,
                     caller="verify-mac" if 100 <= number < 200 else "verify",
                     tree_key=f"tree-{number % 100}", status=1 if 100 <= number < 200 else 0,
-                )))
+                ))
+                _ = full_log.write(row)
+                if number % stride == 0:
+                    _ = quarter_log.write(row)
             with patch.object(store, "host_name", side_effect=configured_local_host):
                 hold_rows = timed_hold_events(began, now)
             for hold_row in hold_rows:
-                _ = handle.write(encode(hold_row))
-        self.assertEqual(index.update(), 65_600 + len(hold_rows))
-        full_rows = self.log.read_bytes().splitlines(keepends=True)
-        quarter_rows = full_rows[:29_138:4] + full_rows[29_138:65_600:4] + full_rows[65_600:]
+                row = encode(hold_row)
+                _ = full_log.write(row)
+                _ = quarter_log.write(row)
+        full_size = call_count + step_count + len(hold_rows)
+        quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
+        self.assertEqual(index.update(), full_size)
         environment = {**os.environ, "BUILDLOG_DIR": str(self.root), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
         # The update above built the index of the full log, which is what a reindex of it builds.
-        full_runs = [measure_cli_work("mac-report", environment, len(full_rows)) for _ in range(3)]
-        _ = self.log.write_bytes(b"".join(quarter_rows))
+        full_runs = [measure_cli_work("mac-report", environment, full_size) for _ in range(3)]
+        _ = quarter_path.replace(self.log)
         _ = index.reindex()
-        quarter_runs = [measure_cli_work("mac-report", environment, len(quarter_rows)) for _ in range(3)]
+        quarter_runs = [measure_cli_work("mac-report", environment, quarter_size) for _ in range(3)]
         runs: list[list[MeasuredCliRun]] = [quarter_runs, full_runs]
         for measured in [*runs[0], *runs[1]]:
             self.assertEqual(measured.result.returncode, 0, measured.result.stderr)
