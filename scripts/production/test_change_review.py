@@ -4044,6 +4044,39 @@ class ActionTest(unittest.TestCase):
         self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
         self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
 
+    def test_backfill_write_makes_closed_items_and_named_open_items_once(self) -> None:
+        linked = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, linked.id, ("change-review/C72",), source="test")
+        _ = self.path.write_text(LIST + "| C71 | Failed check | not works | 2026-10-13 |\n"
+                                 + "| C72 | Linked check | fine | 2026-10-13 |\n")
+        args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo")
+        self.assertEqual(run(*args, "--open", "change-review/C77"),
+                         (0, "change-review/C77 | open | L2\nchange-review/C70 | closed | L3\n"
+                          + "1 closed item\n1 linked before\n1 open item\n2 open, waits\n", ""))
+        opened, closed = the_list.load(KEEPER_ID, "L2"), the_list.load(KEEPER_ID, "L3")
+        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED),
+                         ("Fonts redraw", ("change-review/C77",), False))
+        self.assertEqual((closed.title, closed.reviews, closed.state, closed.closing_words, closed.owner),
+                         ("Older", ("change-review/C70",), the_list.ItemState.CLOSED,
+                          "Change review verdict: works", staff.StaffId(DEMO_ID)))
+        self.assertEqual([entry.what for entry in closed.log][-1],
+                         the_list.FieldChange("Closed", {"closing_words": "Change review verdict: works"}))
+        self.assertEqual(run(*args, "--open", "change-review/C77"),
+                         (0, "3 linked before\n2 open, waits\n", ""), "a rerun makes no second item")
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 3)
+
+    def test_backfill_write_refuses_an_unknown_owner_and_options_without_write(self) -> None:
+        _ = self.path.write_text(LIST)
+        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path)),
+                         (1, "", "change-review/C70: no owner; give --owner change-review=<name>\n"))
+        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=nobody"),
+                         (1, "", "--owner change-review=nobody: give LIST=NAME with one showrunner or producer NAME\n"))
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--open", "change-review/C76"),
+                         (1, "", "backfill-items takes --owner and --open only with --write\n"))
+        self.assertEqual(run("backfill-items", "--write", "--dry-run", "--list", str(self.path)),
+                         (1, "", "backfill-items takes one of --write or --dry-run\n"))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
     def test_backfill_reports_links_and_verdicts_without_writing(self) -> None:
         first = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         first = the_list.link(KEEPER_ID, first.id, ("change-review/C76",), source="test")

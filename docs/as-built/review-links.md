@@ -3258,6 +3258,8 @@ A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
 Each report keeps its original evidence key in storage.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+`backfill-items --write` makes a Closed List item for each unlinked row with a closed verdict, in one List write per item.
+`--open` names open rows that also get an item; other open rows wait. `--owner` sets the owner of a list with no routed owner.
 Backfill can use an exact alias from `joined_rows`.
 It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
 It skips List references in trailers.

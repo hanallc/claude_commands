@@ -3321,13 +3321,20 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
     return item
 
 
-def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str:
-    """Create the item and its change review link in one List write."""
+def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str, closing_words: str = "") -> str:
+    """Create the item and its change review link in one List write. Closing words make the item Closed."""
+    if closing_words:
+        _validate_closing_words(closing_words)
     route = report_route(owner, staff.authority_snapshot())
     store = _store(route.keeper)
     with _list_allocation(store):
         item = _new_item(store.next_number(), title, owner, route.keeper, source,
                          {"producer": route.producer, "unit": route.unit}, reviews=(review_key,))
+        if closing_words:
+            moment = item.log[0].time
+            item = replace(item, state=ItemState.CLOSED, closed=moment, closing_words=closing_words,
+                           log=(*item.log, ItemChange(moment, FieldChange("Closed", {"closing_words": closing_words}), source)))
+            _validate(item)
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)

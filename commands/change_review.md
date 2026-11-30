@@ -137,6 +137,19 @@ Conflicting List numbers cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.
 Use `--repo` to supply a checkout for the commit search.
 
+```sh
+… backfill-items --write [--list <path>] [--repo <directory>] [--owner <list>=<name>] [--open <list>/<row>]
+```
+
+`--write` makes one List item for each row with a closed verdict and no linked item (List 753).
+The item is saved Closed, with the closing words `Change review verdict: <verdict>`.
+A row without a closed verdict waits, unless `--open` names its key; that row gets an open item.
+A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
+A verdict that starts with `not works` or `returned` is not closed.
+The row's routed owner owns the item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The command prints one line for each new item, then the count of each result.
+A second run makes no second item, because each new item holds its review key.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.

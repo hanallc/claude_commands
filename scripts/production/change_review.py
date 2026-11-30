@@ -14,6 +14,7 @@ Unknown owner names remain unresolved.
 
 Run backfill-production [--list PATH] [--write] to resolve empty cells from recorded merge history.
 Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
+Run backfill-items --write [--owner LIST=NAME] [--open KEY] to make List items for closed rows and named open rows.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -31,6 +32,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -2214,7 +2216,8 @@ class _ListItemsAPI(Protocol):
 
     def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
 
-    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
+    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                        closing_words: str = "") -> str: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2382,6 +2385,76 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
             target = f"{choice.identity} ({choice.source})" if choice.identity else f"new item: {title}"
             report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
     return report
+
+
+_FINAL_WORDS = re.compile(r"(superseded|obsolete|closed|agent check|retired|removed|this is obsolete|it works|duplicate)")
+BACKFILL_SOURCE = "change review backfill"
+
+
+def closed_verdict(verdict: str) -> bool:
+    """Check if a verdict ends the change, by the rule morty approved for List 753."""
+    plain = " ".join(verdict.split()).casefold()
+    if not plain or plain.startswith(("not works", "returned")):
+        return False
+    return (verdict == WITHDRAWN or plain.startswith(("withdrawn", "works", "fine")) or lands(verdict)
+            or _FINAL_WORDS.match(plain) is not None)
+
+
+def _backfill_owner(path: Path, row: dict[str, str], router: change_routing.StaffRouting,
+                    owners: Mapping[str, staff.StaffId]) -> staff.StaffId:
+    if (named := owners.get(_owner(path))) is not None:
+        return named
+    routed = router.owner(row, path)
+    if isinstance(routed, change_routing.StaffRoutedChange):
+        return routed.unit_id
+    if isinstance(routed, change_routing.ShowrunnerOwnChange) and isinstance(routed.showrunner_id, str):
+        return routed.showrunner_id
+    raise ChangeReviewError(f"{_owner(path)}/{row['#']}: no owner; give --owner {_owner(path)}=<name>")
+
+
+def backfill_owners(values: Sequence[str], record: staff.StaffSnapshot) -> dict[str, staff.StaffId]:
+    """Read --owner LIST=NAME values. NAME is a showrunner or producer."""
+    owners: dict[str, staff.StaffId] = {}
+    for value in values:
+        tab, separator, name = value.partition("=")
+        found = [row.id for row in record.rows if row.name == name and row.kind in ("showrunner", "producer")]
+        if not separator or not tab or len(found) != 1:
+            raise ChangeReviewError(f"--owner {value}: give LIST=NAME with one showrunner or producer NAME")
+        owners[tab] = found[0]
+    return owners
+
+
+def write_items(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff.StaffId],
+                open_keys: Collection[str]) -> list[str]:
+    """Make a List item for each unlinked row with a closed verdict, and for each named open row.
+
+    A closed row's item is saved Closed. Other open rows wait. A rerun links the rows it made before.
+    """
+    record = staff.snapshot()
+    snapshots = {path: review_snapshot(path) for path in paths}
+    links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
+    repos = _item_repositories(repo, snapshots, record)
+    router = change_routing.StaffRouting(record, {}, sources=[])
+    report: list[str] = []
+    counts: Counter[str] = Counter()
+    for path, snapshot in snapshots.items():
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            key = f"{_owner(path)}/{row['#']}"
+            verdict = " ".join(row.get("Verdict", "").split())
+            closed = closed_verdict(row.get("Verdict", ""))
+            if not closed and key not in open_keys:
+                counts["open, waits"] += 1
+                continue
+            if links.propose(path, row, repos).identity:
+                counts["linked before"] += 1
+                continue
+            words = f"Change review verdict: {verdict}"[:300] if closed else ""
+            identity = _list_items_api().add_change_item(
+                _change_item_title(row), owner=_backfill_owner(path, row, router, owners),
+                review_key=key, source=BACKFILL_SOURCE, closing_words=words)
+            counts["closed item" if closed else "open item"] += 1
+            report.append(f"{key} | {'closed' if closed else 'open'} | {identity}")
+    return report + [f"{count} {name}" for name, count in sorted(counts.items())]
 
 
 def split_row_key(key: str) -> tuple[str, str] | None:
@@ -3882,6 +3955,8 @@ class CommandLine(argparse.Namespace):
     from_name: str = ""
     to_name: str = ""
     dry_run: bool = False
+    owner: list[str] | None = None
+    open: list[str] | None = None
 
 
 def _list(options: CommandLine) -> Path:
@@ -4209,7 +4284,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "list-path": ("production",),
     "showrunner": ("production",),
     "backfill-production": ("list", "write"),
-    "backfill-items": ("list", "repo", "dry_run"),
+    "backfill-items": ("list", "repo", "dry_run", "write", "owner", "open"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
@@ -4218,7 +4293,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name == "hold" else False if name in {"write", "dry_run"} else ""
+        default = "." if name == "repo" else None if name in {"hold", "owner", "open"} else False if name in {"write", "dry_run"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -4329,7 +4404,14 @@ def _run(options: CommandLine) -> int:
                     print(f"  {row}: untraced, {why}")
         case "backfill-items":
             paths = [Path(options.list).expanduser()] if options.list else sorted(lists_directory().glob(f"{PREFIX}*.md"))
-            for line in backfill_items(paths, Path(options.repo).expanduser().resolve()):
+            repo = Path(options.repo).expanduser().resolve()
+            if not options.write and (options.owner or options.open):
+                raise ChangeReviewError("backfill-items takes --owner and --open only with --write")
+            if options.write and options.dry_run:
+                raise ChangeReviewError("backfill-items takes one of --write or --dry-run")
+            lines = (write_items(paths, repo, backfill_owners(options.owner or (), staff.snapshot()), frozenset(options.open or ()))
+                     if options.write else backfill_items(paths, repo))
+            for line in lines:
                 print(line)
         case "list-ready" | "live":
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
@@ -4368,6 +4450,8 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--to", dest="to_name", default="")
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--hold", action="append")
+    _ = parser.add_argument("--owner", action="append")
+    _ = parser.add_argument("--open", action="append")
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
     except (ChangeReviewError, OSError, Refusal, ValueError) as error:
