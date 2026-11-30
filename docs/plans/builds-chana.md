@@ -98,8 +98,9 @@ This phase design goes to bob (aws, 14:00 EST).
 
 ## Open points
 
-1. builds: the last `hana-gpu` run record.
-2. bob: the Phase 2 design, a session route through the queue with caps in config.
+1. bob: the Phase 2 design, a session route through the queue with caps in config.
+
+builds, 14:03 EST: no `hana-gpu` run record exists. `~/.local/state/buildlog/aws-hana/2026-11.jsonl` has only four `hana-aws` records (11-19, check and clippy), all status 75. Phase 1 is the route proof.
 
 ## Approvals that nate gives
 
