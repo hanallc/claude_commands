@@ -3663,7 +3663,7 @@ function offerTagUndo(key,tag){
  tagUndos.set(notice,key);
  placeTagUndos();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
- const remove=()=>{tagUndos.delete(notice);notice.remove();};
+ const remove=()=>{tagUndos.delete(notice);notice.remove();publishVersionCardIdle();};
  void fade.finished.then(remove,remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
@@ -3846,6 +3846,7 @@ function listOverlayBlocksRefresh(){
  return activeListCard && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
 }
 function refreshAfterListSave(needed){
+ publishVersionCardIdle();
  refreshNeeded ||= needed;
  if(saving || listOverlayBlocksRefresh()) return;
  if(savedReviews.size) void refreshSavedReview();
@@ -6029,9 +6030,16 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
+function versionListHasWork(){
+ return Boolean(saving || tagUndos.size || reviewDialog.querySelector('iframe[data-saving]'));
+}
 function versionListBusy(){
- return Boolean(saving || tagUndos.size || reviewDialog.querySelector('iframe[data-saving]') ||
+ return Boolean(versionListHasWork() ||
   document.querySelector('dialog[open]:not([data-version-list-dialog])'));
+}
+function publishVersionCardIdle(){
+ if(versionHost?.hidden && !versionListHasWork())
+  versionHost.dispatchEvent(new Event('version-card-idle'));
 }
 function closeReviewCard(){
  const card=activeReview;
@@ -6284,13 +6292,23 @@ document.addEventListener('click',event=>{
 });
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
+content.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]') ||
+    window.frameElement?.closest('dialog[open]')) return;
+ const item=tableView.openItem;
+ if(!item || item.hidden || recordFromDetail(event.target)!==item ||
+    event.target.closest('[role="menu"],[role="listbox"],[popover]')) return;
+ event.preventDefault();
+ tableView.closeCard(item.dataset.key);
+ tableView.apply();
+});
 if(versionHost && tableView.openItem?.dataset.key===versionItem){
  const dialog=document.createElement('dialog'),header=document.createElement('header'),close=document.createElement('button');
  dialog.dataset.listReviewDialog='';dialog.dataset.versionListDialog='';
  dialog.setAttribute('aria-label','List item');
  close.type='button';close.className='list-review-close';close.dataset.close='';close.textContent='Close';
  header.append(close);content.before(dialog);dialog.append(header,content);
- const dismiss=()=>{if(!versionListBusy()) versionHost.dispatchEvent(new Event('version-card-closed'));};
+ const dismiss=()=>versionHost.dispatchEvent(new Event('version-card-closed'));
  bindConsoleDialog(dialog,dismiss);
  dialog.addEventListener('keydown',event=>{
   if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
@@ -6304,9 +6322,14 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
   versionHost.dispatchEvent(new CustomEvent('version-card-target',{detail:key}));
  },{capture:true});
  document.versionListBusy=versionListBusy;
+ document.versionListHasWork=versionListHasWork;
  const publish=()=>versionHost.dispatchEvent(new CustomEvent('version-card-item',{
   detail:reviewDialog.open ? '' : versionItem}));
  new MutationObserver(publish).observe(reviewDialog,{attributes:true,attributeFilter:['open']});
+ new MutationObserver(publishVersionCardIdle).observe(reviewDialog,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
+ });
+ versionHost.addEventListener('version-card-shown',publish);
  const toggle=tableView.openItem.querySelector('.list-toggle');
  toggle.disabled=true;
  dialog.showModal();publish();
