@@ -12,7 +12,6 @@ from unittest.mock import patch
 from scripts.direct import verify_token_wait_test_support
 from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY
 from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture
-from scripts.lib.process_group import fixture_process_cleanup
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -105,29 +104,16 @@ exit 0
 
     @contextmanager
     def running_reclaim_holder(self, board: Path) -> Generator[tuple[subprocess.Popen[bytes], int]]:
-        waiting = self.root / "step-waiting"
-        wait_helper = self.root / "reclaim-wait.py"
-        _ = wait_helper.write_text(
-            "from pathlib import Path\n"
-            + "import runpy\n"
-            + f"Path({str(waiting)!r}).touch()\n"
-            + f"runpy.run_path({self.environment['TEST_WAIT_HELPER']!r}, run_name='__main__')\n")
-        first_environment = {**self.environment, "UNIT_RUN_DIR": str(board),
-                             "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1", "TEST_WAIT_HELPER": str(wait_helper)}
         first = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
-                                 env=first_environment, stdout=subprocess.DEVNULL,
+                                 env=self.blocked_step_environment(board), stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
         self.started_groups.add(first.pid)
         try:
-            self.wait_for_running(waiting, first)
-            step_record = cast(dict[str, object], json.loads(
-                (board / "locks" / "cargo.d" / "owned").read_text()))
-            step_group = cast(int, step_record["group"])
+            self.wait_for_running(self.root / "step-waiting", first)
+            step_group = self.owned_step_group(board)
             self.started_groups.add(step_group)
-            # Verify and its step have different session IDs.
-            members = (*self.live_group_processes(first.pid), *self.live_group_processes(step_group))
             try:
-                with fixture_process_cleanup(members):
+                with self.verified_step_cleanup(first.pid, step_group):
                     yield first, step_group
             finally:
                 self.end_group(step_group)
@@ -154,8 +140,7 @@ exit 0
               patch.object(verify_token_wait_test_support, "TEST_HANG_GUARD_SECS", 5)):
             with self.running_reclaim_holder(self.root / "board") as (first, step_group):
                 # Release the processes if the regression check fails.
-                fallback.enter_context(fixture_process_cleanup(
-                    (*self.live_group_processes(first.pid), *self.live_group_processes(step_group))))
+                fallback.enter_context(self.verified_step_cleanup(first.pid, step_group))
                 step_pid = int((self.root / "cargo-pid").read_text())
                 first.kill()
                 _ = first.wait(timeout=TEST_HANG_GUARD_SECS)
