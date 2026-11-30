@@ -283,6 +283,16 @@ def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     return replace(row, name=name)
 
 
+def _migrated_log(doc: staff.LiveDoc | staff.WrappedDoc) -> staff.ShowrunnerLog:
+    """Copy a legacy Log line as staff.py migrate-showrunner-logs does; otherwise use the fixture default."""
+    from scripts.production import session_staff
+
+    default = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
+    if not doc.path.is_file():
+        return default
+    return session_staff.showrunner_log_binding(doc.path, staff.SHOWRUNNER_LOG_UNFILLED, default=default)
+
+
 def fixture_member(kind: staff.Kind, *, name: str,
                    parent: staff.StaffId | staff.ReportsTo | staff.StaffRoot | None = None,
                    worktree: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled = UNFILLED_WORKTREE,
@@ -301,7 +311,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
     if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
             and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
             and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
-        showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
+        showrunner_log = _migrated_log(doc)
     if kind == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")

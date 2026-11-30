@@ -608,6 +608,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         fields = cast(dict[str, object], json.loads(staff_file.read_text()))
         runner = cast(list[dict[str, object]], fields["rows"])[0]
         cast(dict[str, object], runner["doc"])["path"] = str(doc)
+        runner["showrunner_log"] = "docs/fixture-log.md"
         _ = staff_file.write_text(json.dumps(fields))
         _ = self.commit(self.merge_tree, "landed.txt", "landed\n")
         self.publish(self.merge_tree, "integration")

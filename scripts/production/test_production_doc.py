@@ -18,10 +18,11 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, integration: Path) -> None:
+def enrolled_document(doc: Path, integration: Path, *, log: str = "") -> None:
+    """Write an enrolled document; a log writes the legacy Log line that the staff fallback reads."""
     doc.parent.mkdir(parents=True, exist_ok=True)
-    _ = doc.write_text(
-        f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
+    legacy_log = f"- **Log:** `{log}`\n" if log else ""
+    _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n{legacy_log}")
 
 
 class ProductionUnitsSourceTests(unittest.TestCase):
