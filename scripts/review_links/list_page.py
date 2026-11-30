@@ -6935,7 +6935,8 @@ async function refreshListCounts(source){
   versions.get(row.dataset.key)===row.dataset.listReviewVersion;
  try{
   const markup=await readListCounts(source);
-  if(source!==listCountsSource()) return;
+  // A failed read keeps the rows on Checking; the next page refresh reads them again.
+  if(source!==listCountsSource() || markup===undefined) return;
   const rows=pendingRows().filter(wasRequested);
   tableView.preserveRecordRowTop(()=>updateLinkedRows(rows,fillListCounts(source,markup)));
  }catch(_){}finally{
@@ -6944,7 +6945,7 @@ async function refreshListCounts(source){
  }
 }
 function fillListCounts(footer,markup){
- if(markup!==undefined) footer.innerHTML=markup;
+ footer.innerHTML=markup;
  const updates=new Map();
  for(const update of footer.querySelectorAll('template[data-list-review-key]')){
   updates.set(decodeURIComponent(update.dataset.listReviewKey),update);
