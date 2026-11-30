@@ -121,6 +121,12 @@ def append_transcript_message(path: Path, role: str, content: str) -> None:
     write_text_atomic(path, path.read_text() + json.dumps(entry) + "\n")
 
 
+def detached_result_input(path: Path) -> str:
+    record = detached_run_record.read_detached_record(path)
+    result = detached_runs.result_message(record, detached_runs.command_result(record))
+    return f"Detached run: {record['run_id']}\n{result}"
+
+
 class DetachedRunsTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     session: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -668,8 +674,11 @@ class DetachedRunsTests(unittest.TestCase):
         assert isinstance(observed, staff.CodexBackend)
         path = worker_admission.transcript_source(row, observed)
         line = f"End your final reply with DONE {PASS_COMPLETION_ID}."
-        entries = [{"type": "user", "message": {"role": "user", "content": text}}
-                 for text in (line, *(f"Detached run: {run_id}\nResult: PASS (exit 0)" for run_id in run_ids))]
+        results: list[str] = []
+        for run_id in run_ids:
+            saved = self.session / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json"
+            results.append(detached_result_input(saved))
+        entries = [{"type": "user", "message": {"role": "user", "content": text}} for text in (line, *results)]
         write_text_atomic(path, "".join(json.dumps(entry) + "\n" for entry in entries))
         progress_history.save_dispatch_delivery(self.session, "pass-1",
             pass_recorder.DispatchDelivery(line, PASS_COMPLETION_ID, str(self.session / "reply.md")))
@@ -1006,7 +1015,8 @@ class DetachedRunsTests(unittest.TestCase):
         append_transcript_message(transcript, "user", f"Detached run: {path.stem}-other\nResult: PASS (exit 0)")
         append_transcript_message(transcript, "assistant", "I read the other result.")
         self.assertEqual(detached_runs.prune_finished(path.parent), [])
-        append_transcript_message(transcript, "user", script_prompt(f"Detached run: {path.stem}\nResult: PASS (exit 0)"))
+        result = detached_result_input(path)
+        append_transcript_message(transcript, "user", script_prompt(result))
         self.assertEqual(detached_runs.prune_finished(path.parent), [])
         self.assertTrue(path.is_file())
         self.assertTrue(path.with_suffix(".log").is_file())
@@ -1028,6 +1038,83 @@ class DetachedRunsTests(unittest.TestCase):
         assert isinstance(backend, staff.CodexBackend)
         path = self.finished_run("outside-pass", delivery="already delivered: outside-pass", pane_dispatch_id="")
         self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
+
+    def test_prune_does_not_count_a_quote_or_a_missing_result_as_delivery(self) -> None:
+        transcript = self.save_pass_stage()
+        path = self.finished_run("quoted-result", started_at=0, delivery="already delivered: quoted-result")
+        result = detached_result_input(path)
+        for prompt in (f"Can you find this result?\n{result}",
+                       f"Detached run: {path.stem}\nThe Result is missing."):
+            append_transcript_message(transcript, "user", script_prompt(prompt))
+            append_transcript_message(transcript, "assistant", "I will look for it.")
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+            self.assertTrue(path.with_suffix(".log").is_file())
+        self.assert_kept_until_result_reply(path, transcript)
+
+    def test_prune_uses_the_relay_recipient_instead_of_the_worker(self) -> None:
+        worker_transcript = self.save_pass_stage()
+        showrunner = staff.local_snapshot().parent_of(self.unit)
+        assert showrunner is not None
+        director = fixture_member("unit", name="former-holder", parent=showrunner.id)
+        backend = staff.ClaudeBackend()
+        fixture_session(director.current_session, backend)
+        director_transcript = worker_admission.transcript_source(director, backend)
+        delivery = detached_runs.INTERRUPTED_PASS_DELIVERY + f"sent: postmaster; verbatim; session:{director.current_session}"
+        path = self.finished_run("relayed-result", started_at=0, exit_code=143, stop_reason="Private stop.",
+                                 delivery=delivery)
+        result = detached_result_input(path)
+        append_transcript_message(worker_transcript, "user", script_prompt(result))
+        append_transcript_message(worker_transcript, "assistant", "The director has the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        forwarded = f"Worker {WORKER}: the phase interrupted the owning pass\n{result}"
+        message = send.Message("", "detached-runs", forwarded.splitlines()[0], forwarded, None, sent_header="")
+        append_transcript_message(director_transcript, "user", script_prompt(send.delivered_text(message, "a1b2c3d4")))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        append_transcript_message(director_transcript, "assistant", "I read the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_reads_the_former_worker_session_in_the_receipt(self) -> None:
+        transcript = self.save_pass_stage()
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        path = self.finished_run("former-session", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
+        result = detached_result_input(path)
+        prompt = script_prompt(result + f"\nEnd your final reply with this line alone: DONE {PASS_COMPLETION_ID}")
+        append_transcript_message(transcript, "user", prompt)
+        append_transcript_message(transcript, "assistant", "I read the earlier input.")
+        append_transcript_message(transcript, "user", prompt)
+        stream = worker_panes.transcript_stream(row, transcript)
+        _, cursor = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(transcript), stream))[-1]
+        receipt = detached_runs.WorkerResultReceipt(
+            path.stem, self.session, row.id, row.current_session, "w1:p1", "fixture",
+            detached_runs.ResultWithoutPass.OUTSIDE, cursor, worker_panes.worker_input_digest(prompt),
+            detached_runs.ParkedAssignmentAcceptance.UNRECORDED)
+        self.update_record(path, worker_result_receipt=receipt.to_json())
+        moved = self.record_worker(WORKER, THREAD_TWO)
+        backend = staff.backend(moved)
+        assert isinstance(backend, staff.CodexBackend)
+        current = worker_admission.transcript_source(moved, backend)
+        append_transcript_message(current, "user", prompt)
+        append_transcript_message(current, "assistant", "I read the copy.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        append_transcript_message(transcript, "assistant", f"I read the result.\nDONE {PASS_COMPLETION_ID}")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_skips_invalid_and_nested_transcript_lines(self) -> None:
+        transcript = self.save_pass_stage()
+        path = self.finished_run("damaged-transcript", started_at=0, delivery="already delivered: damaged-transcript")
+        depth = 20_000
+        bad_lines = (b"[" * depth + b"]" * depth + b"\n", b'{"unfinished":\n', b'{"text":"\xff"}\n')
+        _ = transcript.write_bytes(transcript.read_bytes() + b"".join(bad_lines))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        result = detached_result_input(path)
+        with transcript.open("ab") as stream:
+            user = {"type": "user", "message": {"role": "user", "content": script_prompt(result)}}
+            reply = {"type": "assistant", "message": {"role": "assistant", "content": "I read the result."}}
+            _ = stream.write((json.dumps(user) + "\n").encode())
+            _ = stream.write(b"".join(bad_lines))
+            _ = stream.write((json.dumps(reply) + "\n").encode())
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
 
     def test_prune_keeps_a_result_delivered_after_the_completed_pass_reply(self) -> None:
         opened = time.time()
