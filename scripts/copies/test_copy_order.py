@@ -299,6 +299,7 @@ class CopyOrderTests(unittest.TestCase):
         self.build_sessions = build_fixture_sessions(member.current_session)
         os.environ.update(self.build_sessions)
         self.source = self.root / "repository" / "checkout"
+        _ = copies.git(self.source, "update-index", "--refresh")
         self.copy_root = self.root / "build"
         self.processes = []
         self.requests = []
@@ -903,6 +904,8 @@ placement_once
             _ = origin.parent.rename(remotes_seed)
             cls.verify_environment = tools.environment.copy()
         _ = subprocess.run(["cp", "-a", "--", str(verify_seed), str(remotes_seed), str(self.root)], check=True)
+        # Refresh the copied index before tests save its bytes or edit tracked files.
+        _ = copies.git(tools.root, "update-index", "--refresh")
         tools.fixture_paths()
         tools.environment = self.verify_environment.copy()
         tools.environment["TEST_ROOT_COMMIT"] = token_hex(20)

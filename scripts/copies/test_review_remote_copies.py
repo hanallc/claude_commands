@@ -100,6 +100,7 @@ class RemoteEntryTests(unittest.TestCase):
         self.enterContext(own_cgroup_process_scan())
         _ = self.enterContext(mock.patch("scripts.mac_test.offload", offload))
         self.source = self.root / "checkout"
+        _ = copies.git(self.source, "update-index", "--refresh")
         self.mirror = self.root / "mirrors/repository"
 
     def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> copies.RemoteMirror:
