@@ -2882,14 +2882,23 @@ os._exit(0)
 
     def test_run_group_stop_leaves_only_free_recorded_residue(self) -> None:
         probe = "import os, pathlib, signal; print(str(pathlib.Path.cwd()), os.getpid(), flush=True); signal.pause()"
+
+        def restore_sigint() -> None:
+            _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGKILL):
             with self.subTest(signal=number):
                 process: subprocess.Popen[str] = subprocess.Popen([sys.executable, str(Path(folders.__file__)), "run", "--owner", "unit",
                                             "--name", "proof", "--", sys.executable, "-c", probe],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           start_new_session=True, preexec_fn=restore_sigint)
                 try:
                     assert process.stdout is not None
-                    path, child_pid = cast(str, process.stdout.readline()).split()
+                    descriptor = process.stdout.fileno()
+                    self.assertTrue(select.select([descriptor], [], [], 10)[0], "The child did not report readiness")
+                    ready = os.read(descriptor, select.PIPE_BUF)
+                    self.assertTrue(ready.endswith(b"\n"), "The child did not write a complete readiness line")
+                    path, child_pid = os.fsdecode(ready).split()
                     process_group.send_process_group(process.pid, number)
                     stdout, stderr = process.communicate(timeout=10)
                     self.assertEqual(process.returncode, -number, stdout + stderr)
@@ -2914,9 +2923,7 @@ os._exit(0)
                     self.assertFalse(folder.with_name(folder.name + ".lease.json").exists())
                     self.assertFalse(folder.with_name(folder.name + ".lock").exists())
                 finally:
-                    if process.poll() is None:
-                        process.kill()
-                    _ = process.communicate(timeout=10)
+                    process_group.stop_process_group(process)
 
     def test_a_sweep_without_wait_tries_a_held_lock_once(self) -> None:
         held = folders.create_build_folder(folders.UniqueBuildFolder("sweep-held-"))
