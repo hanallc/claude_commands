@@ -298,33 +298,19 @@ Two test fixtures use less AWS CPU, about 10.3 CPU s together (AWS pairs with co
 
 ### Phase 8 — Round 7: one walk of each parsed file in the source scans  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `lib/test_source_scans.py` uses less AWS CPU, with each test and each assertion kept (builds, 06:19 EST: "Continue round 7"). The module costs 37 to 53 CPU s on AWS, and nearly all of it is in `setUpClass`.
+The source scan pass walks each parsed file once: about 5.9 CPU s less on AWS (back-to-back pair, control ratio 1.004). Each test and assertion stays.
 
-**Spec:**
-1. Add `module_nodes(tree)` to a new `scripts/lib/source_scan_test_support.py`. It returns `tuple(ast.walk(tree))` in the same order. A bounded `lru_cache(maxsize=1)` keeps the nodes of the last tree, keyed by the tree's identity.
-2. Use `module_nodes` at each whole-module walk that the source scan pass reaches:
-   - `lib/test_process_group.py` `group_signal_findings`
-   - `lib/test_one_hang_guard.py` `file_violations`
-   - `lint/test_origin_deletion_guard.py` `python_tree_mutations`
-   - `lib/test_process_failure.py` `tree_stream_fallbacks`
-   - `lib/test_source_scans.py` `module_lease_uses` and `module_unheld_readers`
-3. Keep each nested walk of a statement or a function as it is. Keep each selection check (`kill`, `loor`, `local_path`) as it is.
-4. Keep `lib/test_claude_launch_scan.py` as it is: `natedev-typesafe-l747-r16` changes it now.
-5. Run one named test of each changed module. Each test and each assertion stays.
+- `module_nodes(tree)` returns `tuple(ast.walk(tree))` in the same order. A bounded `lru_cache(maxsize=1)` keeps the nodes of the last tree, keyed by the tree's identity.
+- Six whole-module walk sites read it: `group_signal_findings`, `file_violations`, `python_tree_mutations`, `tree_stream_fallbacks`, `module_lease_uses` and `module_unheld_readers`. Nested walks of a statement or a function and the selection checks are unchanged.
+- `lib/test_claude_launch_scan.py` is unchanged; `natedev-typesafe-l747-r16` changes it.
 
 **Files:**
-- `scripts/lib/source_scan_test_support.py`, `scripts/lib/test_source_scans.py`, `scripts/lib/test_process_group.py`, `scripts/lib/test_one_hang_guard.py`, `scripts/lib/test_process_failure.py` — shared (the support file is new)
-- `scripts/lint/test_origin_deletion_guard.py` — queue
+- `scripts/lib/source_scan_test_support.py` — `module_nodes`
+- `scripts/lib/test_source_scans.py` — two walk sites (+5.73 CPU s)
+- `scripts/lib/test_process_group.py`, `scripts/lib/test_one_hang_guard.py`, `scripts/lib/test_process_failure.py`, `scripts/lint/test_origin_deletion_guard.py` — one walk site each
 
-**Workers:** none. The Codex workers have no capacity (quota alert, 05:45 EST), so the director does the work as director activities.
-
-**State:** none.
-
-**Constraints from prior phases:**
-- A guard stops a direct test run at 120 s, and the queue path stops a cProfile of this class too. Scope by code reading only (builds, 06:22 EST).
-- The scan pass parses 1,852 files (66.8 MB). The six changed walk sites select 115.2 MB of source together, and 55.5 MB as a union. One shared walk removes about 59.7 MB of `ast.walk`, near one walk of the whole tree.
-- A bounded `lru_cache` on a private pure function gives reuse without a new layer (Phase 6).
-
-**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more over the changed modules. The Round flow `--affected` run on the tip is green.
+**Gotchas:**
+- The 120 s direct test limit stops `lib/test_source_scans.py`. It runs only through the AWS pair and `--affected`.
+- Parsing the 1,852 scanned files (66.8 MB) is most of the remaining cost of the scan pass.
