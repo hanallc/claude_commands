@@ -251,8 +251,6 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     import os
     import stat
     import sys
-    from inspect import currentframe
-    from typing import cast
 
     # Tests mock these functions, so the hook keeps the real ones from install time.
     open_file, write_file, descriptor_status = os.open, os.write, os.fstat
@@ -302,7 +300,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
 
     def frames() -> tuple[bool, bool]:
         """Tell whether a copy function or the import system makes this call."""
-        frame = currentframe()
+        # inspect and typing cost each Python child startup time, so the hook imports neither.
+        frame = sys._getframe()  # pyright: ignore[reportPrivateUsage]  # documented CPython API; inspect.currentframe wraps it
         copy = imports = False
         try:
             while frame is not None:
@@ -334,7 +333,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                     emit("f", path)
             elif event == "subprocess.Popen":
                 command = arguments[1]
-                values = list(cast(list[object], command)) if isinstance(command, (list, tuple)) else [command]
+                values: list[object] = [*command] if isinstance(command, (list, tuple)) else [command]
                 directory = absolute(arguments[2], cwd) if arguments[2] is not None else cwd
                 for value in values:
                     if not isinstance(value, (str, bytes, os.PathLike)):
