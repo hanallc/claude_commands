@@ -2699,7 +2699,16 @@ Add `--apply` to file the exchanges and print their List numbers.
 Each source question has one List item.
 Follow-ups use that item and keep their own read state.
 An ordinary List item that receives an exchange keeps its state and links.
-Closed staff questions without a saved answer stay outside the migration.
+A source files when one of its exchanges is open or has an answer.
+The item then also gets the closed original question, so its title and state come from that question.
+A closed staff question with no answer in any exchange stays outside the migration.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources move-open` to preview the staff questions that move.
+Add `--apply` to file them with live filing and print their List numbers.
+The command files each open staff question that has no List item.
+It also adds the missing exchanges of a staff question that the List holds only in part.
+A second run finds nothing to move and changes no file.
+Review hides each moved question.
 
 #### Question items in the Studio
 
