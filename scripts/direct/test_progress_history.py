@@ -8566,7 +8566,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -8645,7 +8644,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -10060,6 +10058,19 @@ class LastDispatchTests(StaffTestCase):
 
 
 class StaffProgressHistoryTests(StaffTestCase):
+    def test_run_end_recovery_lists_open_runs_from_the_retained_record(self) -> None:
+        run = self.root / "run"
+        row = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))
+        recover = cast(Callable[[argparse.Namespace], None], getattr(progress_history, "_recover_run_ends"))
+        for retained in (staff.StaffSnapshot((row,)), staff.StaffAbsent("no retained record")):
+            with self.subTest(retained=type(retained).__name__), \
+                 patch.object(staff, "local_snapshot", side_effect=[retained]), \
+                 patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))) as authority, \
+                 patch.object(progress_history, "end_run", return_value=progress_history.RunEndSettled.OPEN) as ended:
+                recover(argparse.Namespace(root=""))
+            ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
+            self.assertEqual(authority.call_count, int(isinstance(retained, staff.StaffAbsent)))
+
     def test_selected_events_follow_staff_for_multiple_worktrees_without_parsing_other_events(self) -> None:
         owner = fixture_member("showrunner", name="records")
         first, second = self.root / "first", self.root / "second"

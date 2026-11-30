@@ -130,6 +130,7 @@ class GuestRun:
     program: Program
     unit: str
     bootstrap: Path
+    output_tail_bytes: int
     status: int | None = None
     started_at: float | None = None
 
@@ -169,7 +170,7 @@ class GuestRun:
                 raise start_unknown(MACHINE, f"the guest got the command and gave no start line: {error}") from error
             raise GuestFailed(f"guest start: {error}") from error
         self.started_at = time.time()
-        tail = OutputTail(output)
+        tail = OutputTail(output, self.output_tail_bytes)
         with process:
             self.status = stream(process, tail)
         if offline_failure(self.program.argv, self.status, tail.tail):
@@ -186,14 +187,16 @@ class GuestRun:
 
 
 @contextmanager
-def guest_route(line: Line, placed: Placed, program: Program) -> Generator[MachineRun]:
+def guest_route(line: Line, placed: Placed, program: Program, *,
+                output_tail_bytes: int) -> Generator[MachineRun]:
     """Hold the guest for one run. A guest that takes no run before the program starts raises MachineFailed."""
     if not isinstance(placed, wire.Assignment):
         raise MachineFailed("the queue gave the guest a local grant")
     settings = run_settings()
     unit = run_owner(program.repo)
     with mac_claim(program.repo):
-        guest = GuestRun(mac_linux.GuestCommand(settings), program, unit, line.folder / "bootstrap.tar")
+        guest = GuestRun(mac_linux.GuestCommand(settings), program, unit, line.folder / "bootstrap.tar",
+                         output_tail_bytes)
         try:
             yield guest
         except MachineFailed as failure:

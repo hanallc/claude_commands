@@ -264,7 +264,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
         integration = self.root / "integration"
         _ = self.git(self.checkout, "worktree", "add", str(integration), "integration")
         doc = self.checkout / "docs/plans/cargo-liner-production-live.md"
-        legacy = "- **Log:** `production.log`\n"
+        legacy = "# Cargo-liner production\n"
         declared = legacy + f"- **Merge checkout:** `{integration}`\n"
         current_doc = doc if enrolled else integration / doc.name
         self.write(current_doc, declared if enrolled else legacy)

@@ -63,7 +63,10 @@ buildlog query "SELECT module, module_started_at, module_ended_at FROM gate_modu
 
 `show.py top` ranks live gate modules by median CPU time.
 It keeps passed, unrestarted attempts from the selected host, checkout and time window.
-Each module uses one attempt per run, up to `top_runs`.
+It reads the checkout from the staff showrunner named by `slowest.claude_commands.showrunner`.
+For `--host aws`, it uses the checkout in `slowest.claude_commands.aws_checkout`.
+The age limit comes from `slowest.nextest.max_age_days`.
+Each module uses one attempt per run, up to `slowest.claude_commands.runs`.
 The commit time of the merge base with `origin/main` orders the runs.
 The newest start time breaks ties.
 Runs with unknown commit times fill any remaining places.
@@ -178,6 +181,7 @@ A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
 Bump gates use `copies.py gate-step` when they have placement targets.
+The checkpoint passes no target names to `gate-step`; `gate-step` selects the configured targets (List 845).
 A claude gate uses the configured targets that its placement rules permit when the caller gives no targets.
 See [Gate placement](build-targets.md#gate-placement).
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.
@@ -567,7 +571,7 @@ This record changes no selection and refuses no run.
 ### Gate time limits from history
 
 The targeted time limit reads all selected module keys in one SQLite statement.
-For each key, it takes up to `top_runs` positive wall times from passing attempts without a hold restart.
+For each key, it takes up to `slowest.claude_commands.runs` positive wall times from passing attempts without a hold restart.
 The parent run must pass on the same vCPU count, without an abort or a reused selection.
 The module index orders samples by run start, run ID, and attempt, newest first.
 The indexer copies the run start into each module row.
@@ -1180,9 +1184,13 @@ If command selection failed for a row, report unknown changed paths and include 
 The batch stops at the first failed test command.
 
 If a fresh batch gate names red modules, the batch runs those modules on pinned main in a numbered copy.
-It probes unpublished checkpoints separately on the same base and tests the rows with the most changed module paths first.
-The probes request only natedev for gate placement.
+It probes main first. When main passes, it starts one probe for each unpublished checkpoint at one time, each in its own numbered copy of the same base.
+It reads the row probes in order: the rows with the most changed module paths first.
+Each probe requests the gate targets that a checkpoint gate step selects, so AWS can run it.
 The batch drops a row only if the base passes and that row alone reproduces every red module.
+If a main probe fails a red module with an ordinary test failure, main is red.
+The batch then stops at once and rolls back, and tells each row to send its checkpoint again after the main repair.
+Before it drops a row, the batch probes main again, because main can turn red while the probes run.
 The batch stops if the base, a survivor, or the starting tip contains the dropped checkpoint.
 A batch gate or probe treats a module that passes on rerun alone as red.
 The batch keeps the test log in buildlog and rolls back the original batch.
@@ -1201,6 +1209,9 @@ Exit 1 reports a failed batch. Exit 77 reports a tree change.
 
 The next queued item can proceed after the batch exits.
 Before publication, the shared stop attempts to restore the starting tip.
+A batch run turns its first SIGTERM, which a stop of the run sends, into the same stop.
+It reports `batch: stopped`, resets the checkout to the starting tip, and returns each pending row.
+This also applies while the batch resumes merged rows or rebuilds the survivors.
 The batch record lists each row tip.
 The batch adds each main target to the record before Git starts the merge.
 The stop accepts HEAD at the expected tip or at a merge with that first parent and a recorded second parent.

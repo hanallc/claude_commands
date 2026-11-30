@@ -1064,6 +1064,13 @@ def registry_assignments() -> dict[str, str]:
     return rows.get("assignments", {})
 
 
+def codex_work(assignments: dict[str, str]) -> list[str]:
+    """Codex rows the Claude switch can move; a function with no [<function>.claude] set stays on Codex."""
+    sections = models_registry.parse_registry(models_registry.registry_text())
+    return [key for key, family in assignments.items()
+            if family == "codex" and f"{key.partition('.')[0]}.claude" in sections]
+
+
 def edit_registry(editor: str, *args: str) -> str | None:
     """Run a validated registry editor and return its failure cause.
 
@@ -1175,7 +1182,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             route = role_map.NamedWorkersClaudeAccount(claude_account.label, hold.until)
         else:
             route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-        on_codex = [key for key, family in registry_assignments().items() if family == "codex"]
+        on_codex = codex_work(registry_assignments())
         if on_codex:
             previous_route = role_map.read_role_map().workers_claude
             role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))
@@ -3485,7 +3492,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
             fallback = state["fallback"]
             try:
                 already = (not isinstance(fallback, NoCodexQuotaFallback)
-                           and not any(family == "codex" for family in registry_assignments().values()))
+                           and not codex_work(registry_assignments()))
             except OSError:
                 already = False
             log: list[str] = [no_room] if owns_role else []

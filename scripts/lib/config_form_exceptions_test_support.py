@@ -70,7 +70,6 @@ class InternalLiteral:
 
 
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-_CLI_PHASE = RemoveInPhase("config/cli.conf")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
@@ -197,6 +196,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/hana_result.py", "RESULT_MAX_BYTES",
         "The Hana result sender and receiver share this message size limit.",
     ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",
+        "Use a fixed sample of the previous journal tail to check for an append.",
+    ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
@@ -288,10 +291,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
         "Git pkt-line sets the payload limit after the four-byte header.",
-    ),
-    TunableLiteral(
-        "scripts/production/hand_made_limit.py", "TAIL_BYTES", "64 * 1024",
-        "cli", "hand_made.output_tail_bytes", "# whole: 1..", _CLI_PHASE,
     ),
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
@@ -502,18 +501,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-)
-
-COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
-    FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
-    for stem, reason in (
-        ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_steps", "Some key blocks lack a comment."),
-        ("console", "Some key blocks lack a comment."),
-        ("memory_feed", "Some numeric rows lack a limit line."),
-        ("models", "Some key blocks lack comments or numeric limits."),
-        ("production", "Some numeric rows lack a limit line."),
-    )
 )
 
 BLANK_LINE_FILES: tuple[FileException, ...] = ()

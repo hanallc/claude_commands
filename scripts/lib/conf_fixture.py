@@ -707,7 +707,7 @@ TEST_CONFIG_DEFAULTS = {
         "caller_margin_seconds=15\n"
         "remote_transport_seconds=30\n"
         "failed_lookup_owners=aws-spending-guard=builds\n"
-        "review_hold=on\n"
+        "producer_batch_minutes=15\n"
     ),
     "send_repeat_guard.conf": (
         "notice_timeout_seconds=15\n"
@@ -806,8 +806,8 @@ TEST_CONFIG_DEFAULTS = {
     "test_times.conf": (
         "module_cost_stage_timeout_s=60\n"
         "module_cost_leftover_s=2\n"
-        "top_checkout=~/worktrees/claude-natedev-builds\n"
-        "top_aws_checkout=/var/lib/gate-trial/repo\n"
+        "slowest.claude_commands.showrunner=builds\n"
+        "slowest.claude_commands.aws_checkout=/var/lib/gate-trial/repo\n"
         "coverage_leaf_programs=git\n"
     ),
     "user_zone.conf": (

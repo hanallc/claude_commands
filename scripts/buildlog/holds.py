@@ -55,7 +55,7 @@ def read_current_holds() -> CurrentHolds:
     natedev: NatedevHoldsNow | HoldStateUnreadable
     mac: MacHoldsNow | HoldStateUnreadable
     try:
-        holders = build_hold.natedev_holds(build_hold.holder_directory())
+        holders = build_hold.home_holds(build_hold.holder_directory())
         natedev = NatedevHoldsNow(
             tuple(CurrentHold(item.key, item.name, item.purpose, item.since) for item in holders.in_force),
         )

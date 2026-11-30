@@ -183,6 +183,9 @@ class RunPlace:
     move_id: str = ""
     repository: str = ""
     unit_place: UnitPlace | OutsideUnitRules = field(default=OUTSIDE_UNIT_RULES, kw_only=True)
+    # The caller of the run's first step. A kept place of the run names it.
+    session_id: str = field(default="", kw_only=True)
+    folder: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -521,6 +524,8 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
+NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
 
 @dataclass(frozen=True)

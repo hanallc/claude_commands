@@ -336,7 +336,7 @@ class CiPointsTests(unittest.TestCase):
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example production.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
             "- **Showrunner session:** test-showrunner",
-            "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
+            "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "- **Push:** git", "",
             "## Production rules", "", "- CI runs on the production branch.", "",
         )))

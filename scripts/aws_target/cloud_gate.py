@@ -7,9 +7,10 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -43,7 +44,7 @@ from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOU
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
 from scripts.lib import cancellation, git_index, process_stop
 from scripts.build_targets import target_config
-from scripts.buildlog import store
+from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.process_start import process_start, Started, Unreadable
@@ -111,6 +112,7 @@ class RegionalLiveSpotRead:
 
 
 SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
+NO_GATE_RUN_TIME_VARIANT = 'Every gate variant has a recent expiry or a median box time above max_gate_minutes'
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
@@ -171,13 +173,6 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     return GateQuotaCapacity(quotas, live, refused)
 
 
-def cooling_zones(rows: Sequence[Mapping[str, object]], now: float, cooldown: int) -> set[tuple[str, str, str]]:
-    """Return the region, type, and zone of each refusal in the cooldown window."""
-    return {(str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-            for row in rows if row.get('result') == 'refused' and row.get('error_code') in run_cost.ZONE_REFUSALS
-            and now - cooldown <= float(str(row['time'])) <= now}
-
-
 class _AvailabilitySpending(local):
     def __init__(self) -> None:
         self.readers: dict[Path, ledger.GateSpendingReader] = {}
@@ -191,8 +186,11 @@ class _AvailabilitySpending(local):
 _availability_spending = _AvailabilitySpending()
 
 
-def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable:
-    """Check local deployment, capacity and spending evidence without reserving resources."""
+def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable | placement.EvidenceNeeded:
+    """Check local deployment, capacity and spending evidence without reserving resources.
+
+    A cost file that changes during the spending check gives no answer, so the next reading reads the files again.
+    """
     try:
         values = settings()
         switch = aws_switch(values)
@@ -217,26 +215,31 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         checked_at = time.time()
         now = int(checked_at)
         cooldown = values.whole('capacity_cooldown_seconds')
-        history = run_cost.read_placement_run_history(snapshot, checked_at, values, policy, policy.text('region'))
-        eligible = run_cost.gate_variant_eligibility(variants, history.evidence, mode.value,
+        history = run_cost.read_placement_run_history(snapshot.launch_history, checked_at, values, policy,
+                                                       policy.text('region'))
+        eligible = run_cost.gate_variant_eligibility(variants, history.run_history.evidence, mode.value,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
-            return Unavailable('Every gate type and region has a median gate time above max_gate_minutes')
+            return Unavailable(NO_GATE_RUN_TIME_VARIANT)
         quotas = gate_quota_capacity(directory, snapshot.evidence, checked_at,
                                      max_age=policy.whole('price_max_age_seconds'), cooldown=cooldown)
         ready = [variant for variant in eligible.variants if (fit := quotas.fit(variant)).known
                  and not fit.full and not fit.recently_refused]
         if not ready:
             return Unavailable('No gate variant has current Spot quota room')
-        zones = cooling_zones(history.launch_rows, checked_at, cooldown)
+        zones = history.cooling_zones
         if all((variant.region, variant.instance_type, variant.zone) in zones for variant in ready):
             return Unavailable('All gate variants with Spot quota room are in a zone refusal cooldown')
         proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
         try:
             reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
+        except ledger.SpendingInputsChanged:
+            raise
         except (OSError, ValueError, ArithmeticError) as error:
             return Unavailable(str(error) or 'The gate booking cost is unavailable')
         return Unavailable(reason) if reason else Available()
+    except ledger.SpendingInputsChanged as error:
+        return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
         return Unavailable('The local AWS gate evidence is unavailable')
 
@@ -292,6 +295,51 @@ def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob 
     """Append one launch event with the queue's job record."""
     with store.locked_append(directory / 'cloud-gate-launches.jsonl') as handle:
         store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
+
+
+class _GateAttemptCliTimings:
+    """Keep one attempt's completed CLI calls until its next launch record."""
+
+    def __init__(self, directory: Path, request: dict[str, object], clock: Callable[[], float]) -> None:
+        self.directory: Path = directory
+        self.gate_job: StepJob | GateJobNotRecorded = _saved_gate_job(request)
+        self.clock: Callable[[], float] = clock
+        self._pending: list[ledger.GateAwsCliCall] = []
+
+    def timed_api(self, api: AwsCli) -> AwsCli:
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool,
+                    timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            started_at = self.clock()
+            started = time.monotonic()
+            try:
+                if env is None:
+                    return api.execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check)
+                return api.execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+            finally:
+                if len(arguments) >= 7 and arguments[0] == 'aws' and arguments[1] == '--profile' and arguments[3] == '--region':
+                    ended_at = started_at + (time.monotonic() - started)
+                    # CPython list append is atomic across the parallel price readers.
+                    self._pending.append(ledger.GateAwsCliCall(arguments[5], arguments[6], started_at, ended_at))
+
+        timed = copy(api)
+        timed.execute = execute
+        return timed
+
+    def append(self, row: dict[str, object]) -> None:
+        # Only the worker removes calls. Keep calls that complete during this append.
+        calls = self._pending[:]
+        if calls:
+            row[ledger.GATE_CLI_CALLS_FIELD] = [
+                {'service': call.service, 'operation': call.operation,
+                 'started_at': call.started_at, 'ended_at': call.ended_at}
+                for call in sorted(calls, key=lambda call: call.started_at)]
+        append_launch(self.directory, row, gate_job=self.gate_job)
+        del self._pending[:len(calls)]
+
+
+@dataclass(frozen=True)
+class _NoGateCliTiming:
+    """This worker has no active execution to record."""
 
 
 def capacity_error(reason: str) -> bool:
@@ -621,18 +669,18 @@ def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> fl
     """Measure the median time from a launch reply to the start of tests."""
     from scripts.buildlog import index
 
-    launched: dict[str, float] = {}
-    for row in run_cost.gate_launch_history(directory, now, window_seconds):
-        if row.get('result') == 'launched' and isinstance(attempt := row.get('attempt'), str) and attempt:
-            _ = launched.setdefault('gate-' + attempt, float(str(row['time'])))
-    if not launched:
-        return GateStartupUnmeasured()
     try:
+        launched: dict[str, float] = {}
+        for at, row in ledger.GateSpendingReader(directory).startup_launches(now - window_seconds, now):
+            if row.get('result') == 'launched' and isinstance(attempt := row.get('attempt'), str) and attempt:
+                _ = launched.setdefault('gate-' + attempt, at)
+        if not launched:
+            return GateStartupUnmeasured()
         with closing(sqlite3.connect(index.read_only_path_uri(index.index_path()), uri=True)) as connection:
             starts = cast(list[tuple[str, object]], connection.execute(
                 'SELECT id, started_at FROM gate_runs WHERE id IN (SELECT value FROM json_each(?))',
                 (json.dumps(list(launched)),)).fetchall())
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, ledger.LedgerUnavailable, UnicodeError):
         return GateStartupUnmeasured()
     seconds: list[float] = []
     for run, started_at in starts:
@@ -645,6 +693,18 @@ def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> fl
         except (ValueError, OverflowError):
             continue
     return median(seconds) if seconds else GateStartupUnmeasured()
+
+
+def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
+    """Read each module's median wall time from earlier AWS gate runs, so the box starts the slowest module first.
+
+    No readable record gives an empty map, and the box then starts the modules in name order.
+    """
+    try:
+        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+            return gate_record.module_seconds(connection, modules, store.CLOUD_GATE_PLACE)
+    except (OSError, sqlite3.Error):
+        return {}
 
 
 @final
@@ -665,6 +725,7 @@ class GateWorker:
         self.dispatch = dispatch
         self.size_vcpus: int = 0
         self.price_read_evidence: tuple[dict[str, object], ...] = ()
+        self._cli_timing: _GateAttemptCliTimings | _NoGateCliTiming = _NoGateCliTiming()
 
     def regional_api(self, region: str) -> AwsCli:
         if region not in self.apis:
@@ -868,7 +929,7 @@ class GateWorker:
         _ = cleanup_attempts(attempts, self)
 
     def record_launch(self, request: dict[str, object], size: str, zone: str,
-                      result: Literal['launched', 'refused', 'finished'], reason: str = '', *, gate_s: float = 0) -> None:
+                      result: Literal['launched', 'refused', 'finished', 'expired'], reason: str = '', *, gate_s: float = 0) -> None:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
@@ -879,7 +940,10 @@ class GateWorker:
             row['gate_s'] = gate_s
         else:
             row.update({'availability_zone': zone, 'error_code': error_code, 'reason': reason})
-        append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
+        if isinstance(self._cli_timing, _GateAttemptCliTimings):
+            self._cli_timing.append(row)
+        else:
+            append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
         if result == 'refused':
             if error_code in run_cost.QUOTA_REFUSALS:
                 pool = ledger.SpotQuotaPool(self.box_region, ledger.spot_quota_class(size))
@@ -901,6 +965,7 @@ class GateWorker:
         deadline = started + values.number('spot_price_live_read_timeout_s')
         read_at = int(self.clock())
         call_started: dict[str, float] = {}
+        api = self.api
 
         def fetch(region: str) -> RegionalLiveSpotRead:
             begin = time.monotonic()
@@ -909,9 +974,9 @@ class GateWorker:
                 remaining = deadline - begin
                 if remaining <= 0:
                     return RegionalLiveSpotRead(region, 0, False)
-                reply = self.api.in_region(region).call('describe-spot-price-history', '--instance-types', *sizes,
+                reply = api.in_region(region).call('describe-spot-price-history', '--instance-types', *sizes,
                     '--product-descriptions', 'Linux/UNIX', '--start-time', datetime.fromtimestamp(read_at, UTC).isoformat(),
-                    '--no-paginate', '--max-results', '1000', timeout_s=min(self.api.timeout_s, remaining))
+                    '--no-paginate', '--max-results', '1000', timeout_s=min(api.timeout_s, remaining))
                 prices = tuple(row for row in ledger.regional_spot_prices(region, reply, sizes, read_at)
                                if (row.region, row.instance_type, row.zone) in deployed)
                 ended = time.monotonic()
@@ -936,7 +1001,7 @@ class GateWorker:
                       live_prices: Sequence[ledger.RegionalSpotPrice] = ()) -> list[GateLaunchVariant]:
         """Prefer available capacity, then the lowest expected USD per run, then the configured type order.
 
-        A type and region whose median box time is above max_gate_minutes is not tried."""
+        Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
         types = values.words('instance_types')
         def type_rank(variant: GateLaunchVariant) -> int:
@@ -946,9 +1011,12 @@ class GateWorker:
         max_age = policy.whole('price_max_age_seconds')
         cooldown = values.whole('capacity_cooldown_seconds')
         history = run_cost.read_placement_run_history(self.book.directory, now, values, policy, self.api.region)
-        zones = cooling_zones(history.launch_rows, now, cooldown)
+        zones = history.cooling_zones
         cap = values.whole('max_gate_minutes')
-        eligibility = run_cost.gate_variant_eligibility(variants, history.evidence, mode, max_gate_minutes=cap)
+        evidence = history.run_history.evidence
+        eligibility = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=cap)
+        for size, region in sorted(eligibility.expired_types):
+            print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
         for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
             print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
                   + f'is above max_gate_minutes={cap}.', flush=True)
@@ -967,7 +1035,7 @@ class GateWorker:
         prices = run_cost.deployed_gate_prices(eligibility.variants, zone_prices)
         if not prices:
             return sorted(eligibility.variants, key=capacity_order)
-        pricing = run_cost.GateRunPricing.from_config(values, history.evidence, self.api.region, (mode,))
+        pricing = run_cost.GateRunPricing.from_config(values, evidence, self.api.region, (mode,))
         def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool], bool, Decimal, int, int]:
             position, variant = item
             price = prices.get(variant)
@@ -1057,7 +1125,7 @@ class GateWorker:
                 variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices)
                 if not variants:
                     self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-                    return CloudDeclined('Every gate type and region has a median gate time above max_gate_minutes')
+                    return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
                 launch = {'variant': 0, 'variants': [asdict(row) for row in variants],
                     'spot_price_reads': [dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings]}
             save(path, launch)
@@ -1152,6 +1220,8 @@ class GateWorker:
                 links['source'] = url('GET', ledger.text(request, 'source_key'))
             if request.get('task') == 'paired':
                 links['paired'] = 'true'
+            if (folder / 'module_seconds.json').is_file():
+                links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
             policy = read_settings(self.settings_path)
             tags = [{'Key': 'GateDeployment', 'Value': ledger.text(deployment, 'deployment_id')},
                     {'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'Name', 'Value': 'cloud-claude-gate'}, {'Key': 'GateAttempt', 'Value': ledger.text(request, 'attempt')},
@@ -1303,9 +1373,25 @@ class GateWorker:
                     self.upload(bucket, ledger.text(request, 'source_key'), folder / 'source.bundle')
                 self.upload(bucket, 'requests/' + attempt + '.json', folder / 'request.json')
                 self.upload(bucket, 'requests/' + attempt + '.guest.py', guest)
+                if seconds := recorded_module_seconds(cast(list[str], request['modules'])):
+                    timings = folder / 'module_seconds.json'
+                    _ = timings.write_text(json.dumps(seconds, sort_keys=True))
+                    self.upload(bucket, 'requests/' + attempt + '.module_seconds.json', timings)
         return self.launch(folder, request, deployment)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
+        timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)
+        api, apis = self.api, self.apis
+        self._cli_timing = timing
+        self.api = timing.timed_api(api)
+        self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
+        try:
+            return self._execute(folder, request, deployment)
+        finally:
+            self.api, self.apis = api, apis
+            self._cli_timing = _NoGateCliTiming()
+
+    def _execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         attempt = ledger.text(request, 'attempt')
         row: dict[str, object] = {}
         interruption_code = ''
@@ -1471,6 +1557,8 @@ class GateWorker:
                         break
                     self.pause(settings().number('result_poll_s'))
                 if not row:
+                    self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
+                                       'The instance expired without a final result')
                     raise ValueError('The instance expired without a final result')
             finally:
                 with cancellation.defer_cleanup_signals():

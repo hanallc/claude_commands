@@ -283,9 +283,41 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
     return Path.cwd()
 
 
-def showrunner_folder(document: Path) -> Path:
-    """Find the Git top level that contains the production document."""
+def showrunner_folder(document: Path, *, machine: str = "") -> Path:
+    """Find the Git top level on the machine that holds the document."""
     from scripts.production.production_doc import Refusal
+
+    target: remote.MachineAlias | None = None
+    location = str(document)
+    if machine and machine.casefold() != remote.local_machine().casefold():
+        location = f"{machine} {document}"
+        try:
+            route = remote.machine_alias(machine)
+            current = remote.machine_alias(remote.local_machine())
+        except (OSError, ValueError) as error:
+            raise Refusal(f"{location}: cannot route the Git checkout lookup: {error}") from error
+        if isinstance(route, remote.MachineNameRefused):
+            raise Refusal(f"{location}: {route.reason}")
+        if route != current:
+            target = route
+
+    if target:
+        command = ["git", "--no-optional-locks", "-C", str(document.parent), "rev-parse", "--show-toplevel"]
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)],
+                capture_output=True, text=True, check=False,
+                stdin=subprocess.DEVNULL, timeout=remote.STANDARD_TIME_LIMIT["seconds"],
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
+        if result.returncode:
+            detail = result.stderr.strip() or f"SSH exited {result.returncode}"
+            raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not Path(lines[0]).is_absolute():
+            raise Refusal(f"{location}: Git did not report exactly one absolute checkout path")
+        return Path(lines[0])
 
     parent = document.parent.resolve()
     try:
@@ -304,6 +336,44 @@ def showrunner_folder(document: Path) -> Path:
 def showrunner_git(document: Path) -> CheckoutGit:
     """Read the main checkout and current branch from the showrunner folder."""
     return _checkout_git(showrunner_folder(document))
+
+
+def showrunner_log_binding(
+        document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, *,
+        lines: list[str] | None = None,
+        default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
+) -> staff.ShowrunnerLog:
+    """Read the log path from staff or from a legacy production document."""
+    from scripts.production.production_doc import FieldPresent, Refusal, cell_value, optional_field
+
+    if isinstance(binding, staff.ShowrunnerLog):
+        return binding
+    # Remove this fallback when every showrunner row has showrunner_log.
+    if lines is None:
+        lines = document.read_text(encoding="utf-8").splitlines()
+    field = optional_field(lines, "Log")
+    value = cell_value(field.text) if isinstance(field, FieldPresent) else ""
+    if not value:
+        if isinstance(default, staff.ShowrunnerLog):
+            return default
+        raise Refusal(f"{document}: production doc lacks Log")
+    try:
+        return staff.ShowrunnerLog(Path(value))
+    except staff.StaffRefused as error:
+        raise Refusal(f"{document}: {error}") from error
+
+
+def showrunner_log(document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled,
+                   folder: Path, lines: list[str] | None = None,
+                   default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED) -> Path:
+    """Resolve the log in the Git checkout that contains the document."""
+    from scripts.production.production_doc import Refusal
+
+    binding = showrunner_log_binding(document, binding, lines=lines, default=default)
+    log = (folder / binding.path).resolve()
+    if not log.is_relative_to(folder) or log in (folder, document.resolve()) or log.is_dir():
+        raise Refusal(f"{document}: showrunner_log must name a separate file below {folder}")
+    return log
 
 
 def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
@@ -698,6 +768,32 @@ class RowResolver:
     def member_by_folder(self, machine: str, path: Path) -> MemberFound | NoSuchMember:
         row = self.record.by_worktree(machine, path)
         return MemberFound(row) if row is not None else NoSuchMember(FolderMember(machine, path))
+
+
+def fill_legacy_showrunner_logs(rows: list[staff.StaffRow]) -> tuple[list[str], list[str]]:
+    """Fill missing log paths while the staff writer holds its lock; return the filled and failed rows."""
+    from scripts.production.production_doc import Refusal
+
+    resolver = RowResolver(staff.StaffSnapshot(tuple(rows)))
+    machine = remote.local_machine()
+    filled: list[str] = []
+    failed: list[str] = []
+    for index, row in enumerate(rows):
+        if row.kind != "showrunner" or isinstance(row.showrunner_log, staff.ShowrunnerLog):
+            continue
+        try:
+            document = resolver.production_doc(row)
+            if not isinstance(document, ProductionDoc):
+                raise Refusal(document.reason)
+            binding = showrunner_log_binding(document.path, row.showrunner_log, lines=document.text.splitlines())
+            if document.machine == machine:
+                _ = showrunner_log(document.path, binding, showrunner_folder(document.path))
+        except (Refusal, OSError, RuntimeError, ValueError) as error:
+            failed.append(f"{row.name} {row.id}: {' '.join(str(error).splitlines())}")
+            continue
+        rows[index] = replace(row, showrunner_log=binding)
+        filled.append(f"{row.name} {row.id}: {binding.path.as_posix()}")
+    return filled, failed
 
 
 @dataclass(frozen=True)

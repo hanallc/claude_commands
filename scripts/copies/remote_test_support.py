@@ -199,7 +199,10 @@ def local_mirror_removal_transport(root: Path) -> Generator[None]:
     run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
     def run_local(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-        if not command or command[0] != "ssh" or shlex.split(command[-1])[2:3] != ["mirror-remove"]:
+        words = shlex.split(command[-1]) if command and command[0] == "ssh" else []
+        if words and words[0].startswith(copies.MIRROR_REMOVAL_DEADLINE_ENV + "="):
+            words = words[1:]
+        if words[2:3] != ["mirror-remove"]:
             return run(command, **options)
         guard = LauncherHangGuard("local mirror removal")
         try:
