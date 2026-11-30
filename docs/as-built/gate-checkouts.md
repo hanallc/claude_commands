@@ -127,10 +127,14 @@ Records are written atomically under the busy lock. Git's `info/exclude` ignores
 
 ## Commands and Python API
 
-Run targeted tests with the source worktree's uncommitted changes and a merge, in that order:
+In a Claude session, start targeted tests as a detached run.
+Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
+This example applies the source worktree's uncommitted changes before the merge.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate after merge" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
   --repo ~/worktrees/claude-build-followups-verify \
   --commit HEAD \
   --apply-uncommitted ~/worktrees/claude-build-followups-verify \
@@ -298,7 +302,7 @@ Supported syntax covers the tested forms, rather than every shell dialect.
 Aliases, sourced files, generated programs, and interprocedural analysis retain known limits.
 Above the choice limit, a tree word split across a literal and a dropped value can pass.
 An unset source or Git path inside interpreter text can also pass when its top-level command would refuse.
-[Pending verify work](../plans/natedev-verify-next.md) records these limits.
+[Pending verify work](../plans/verify.md) records these limits.
 `test_branch_arguments_require_linear_invocation_work` checks the branch-analysis work bound.
 
 | Allowed creator | Reason |
@@ -414,24 +418,24 @@ It accepts patch-equivalent commits, merge commits, and commits that change only
 It checks changed paths outside `docs/plans/` when HEAD is not an ancestor of the merge branch.
 Each path must match the merge branch or have a newer change on the merge branch.
 
-After a successful merge-branch push, `merge_checkpoint.py` calls `end_landed(repo, merge_branch)`.
-It reports `Ended` or `Kept` as a `worktrees` step.
+After the merge-branch push, `merge_checkpoint.py` reads the worktree records and reports present worktrees.
+After promotion, it reads the current records and checks the branches of all absent worktrees.
+If the production has no promotion, both scans follow the push.
+It reports `Ended` or `Kept` in the `worktrees` step.
 It keeps a staff-held tree, a dirty tree, a different checked-out branch, and work that has not landed.
-It ends an eligible tree whose branch HEAD is an ancestor of the merge branch.
-It keeps a tree whose origin branch has commits that the local branch lacks.
-It also keeps a branch whose only commits outside the merge branch are merges that brought it in.
-A kept tree does not fail the merge.
-An eligible tree ends through origin branch deletion, worktree removal, local branch deletion, then record deletion.
-The origin check returns the checked tip in `CheckedOriginTip` or reports `OriginBranchAbsent`.
-Origin deletion uses `--force-with-lease` with that checked tip.
-Local deletion uses `update-ref -d` with the checked local SHA.
-If the local branch changes during removal, deletion stops and keeps the branch without the folder.
-A retry keeps the record until the new commit satisfies the landing checks.
-After local branch deletion, Git removes its config section.
-If origin rejects deletion, the tree, local branch, and record remain for a retry.
-Missing paths or branches allow a retry to complete an interrupted end.
-Older partial records can lack the folder and local branch while origin's branch remains.
-Their origin tip must be an ancestor of the merge branch before deletion proceeds.
+For a present or registered worktree, it uses the integration branch to check eligibility for manual review.
+It keeps branches in use by Git worktrees and the saved branches of active units.
+For a remote unit, it reads the saved branch on the machine that holds the worktree.
+If the remote read fails, cleanup keeps the branch.
+For an absent worktree, `merged_branch.py` checks the local tip and the tip at each origin URL against main.
+Git must prove that each existing tip is an ancestor of main.
+If a tip fails the check, the report names the branch and the record stays for a retry.
+Origin deletion uses a lease on the checked tip at the push URL.
+The step checks remote branch use and deletes from origin outside the lock that `make` uses.
+It holds that lock while it checks local branch use and the record revision.
+It keeps the local branch and the record if the lock is held or a check fails.
+Under the same hold, it deletes the checked local tip with `update-ref -d`.
+It then removes the branch config and the worktree record.
 The main checkout is the first entry from `git worktree list`.
 
 `/worktree_delete` skips confirmation when `worktrees.py cleanup <path>` proves that deletion preserves all work.

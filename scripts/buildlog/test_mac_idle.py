@@ -75,7 +75,7 @@ class MacIdleTests(NotificationGuardedTestCase):
             "UNIT_RUN_DIR": str(self.root / "unit"),
         }))
         _ = write_config_fixture(self.root / "mac_test.conf",
-                                 "offload=on\nalert_seconds=180\nstale_seconds=300\n")
+                                 "alert_seconds=180\nstale_seconds=300\n")
         _ = write_config_fixture(self.root / "build_targets.conf")
         self.paths.proc.mkdir()
         self.paths.mac_state.mkdir()
@@ -1560,14 +1560,15 @@ test "$BUILDLOG_MEM_OUTCOME" = LeftQueue
             except subprocess.TimeoutExpired:
                 expired = True
             finally:
-                try:
-                    send_process_group(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    _ = process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self.fail("the marker test process did not stop within 3 seconds after SIGKILL")
+                if process.returncode is None:
+                    try:
+                        send_process_group(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        _ = process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.fail("The marker test process did not stop within 3 seconds after SIGKILL.")
             _ = output.seek(0)
             _ = errors.seek(0)
             diagnostics = output.read() + errors.read()

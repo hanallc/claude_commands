@@ -206,6 +206,27 @@ class EnsureTests(NixFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["impure", ["argument with spaces"], str(self.work)])
 
+        session_root = self.home / "session"
+        session_root.mkdir()
+        self.env["SESSION_TEMP_ROOT"] = str(session_root)
+        claude = self.bin / "claude-code"
+        self.script(claude, 'import json, os\nprint(json.dumps([os.environ["TMPDIR"], os.environ["CLAUDE_SESSION_FOLDER"]]))\n')
+        for options, name in (([str(claude)], self.work.name),
+                              (["--prepared", "--member", "member-id", "worker name", "--", str(claude)], "worker-name")):
+            with self.subTest(options=options):
+                result = self.cli("exec-claude", *options, "--session-id", "conversation-" + name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [str(session_root / name), name])
+
+        override = self.bin / "custom-claude"
+        self.script(override, 'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["TMPDIR"]]))\n')
+        result = self.cli("exec-claude", "--prepared", "--member", "member-id", "worker name", "--", "claude",
+                          "--session-id", "conversation-worker-name", "argument with spaces",
+                          extra={"CLAUDE_BIN": override.name})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         [["--session-id", "conversation-worker-name", "argument with spaces"], str(session_root / "worker-name")])
+
     def test_cli_exec_names_the_resolved_loaded_envrc(self) -> None:
         target = self.envrc(self.home / "rust/source")
         (self.work / ".envrc").symlink_to(target)
@@ -731,14 +752,11 @@ class NixConfigTests(NixFixture):
                                  nix_env.Refused(f"nix_env: {self.work}: direnv timed out after {timeout} s"))
                 self.assertEqual(run.call_args.kwargs["timeout"], timeout)
 
-    def test_shipped_config_supplies_the_settings_used_by_nix_and_heal(self) -> None:
+    def test_shipped_config_supplies_the_settings_used_by_nix_env(self) -> None:
         path = ROOT / "config/nix_env.conf"
         settings = conf.read(path)
         values = settings.values()
-        for key in ("trusted_home_folders", "trusted_home_prefix", "heal_state_directory", "session_directory_glob"):
+        for key in ("trusted_home_folders", "trusted_home_prefix"):
             with self.subTest(key=key):
                 self.assertEqual(settings.text(key), values[key])
-        for key in ("command_timeout_seconds", "restart_interval_seconds", "relaunch_launch_seconds",
-                    "relaunch_confirmation_seconds", "alert_timeout_seconds"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.number(key), float(values[key]))
+        self.assertEqual(settings.number("command_timeout_seconds"), float(values["command_timeout_seconds"]))

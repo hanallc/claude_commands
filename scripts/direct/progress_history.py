@@ -15,17 +15,19 @@ import itertools
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
-from contextlib import AbstractContextManager, contextmanager, redirect_stderr, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
@@ -41,10 +43,11 @@ from scripts.direct.pass_record import dispatch_delivery as dispatch_delivery, h
 from scripts.direct.pass_record import require_ordinary_review_run as require_ordinary_review_run
 from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
-from scripts.lib import file_lock, git_files, unit_runs
+from scripts.lib import conf, file_lock, git_files, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
+from scripts.direct.turn_wait import NoTurnWait, TurnWaitKind, declared_turn_wait, turn_wait_reason  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import session_staff, staff, unit_config, worker_admission  # noqa: E402
 # The name events carried before the rename: every history written before it, and a run still open.
@@ -339,23 +342,33 @@ def _protected_recorder(
 
 
 @contextmanager
-def _recorder_lock(
-    session_dir: Path, *, create_run: bool = False, director: str = "",
-    prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
-) -> Generator[TextIO]:
-    artifacts = _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner)
+def _recorder_lock_file(session_dir: Path, artifacts: RunArtifactWriter | OrdinaryRecorderRun, *,
+                        create_run: bool = False) -> Generator[TextIO]:
     if isinstance(artifacts, OrdinaryRecorderRun):
         if create_run:
             session_dir.mkdir(parents=True, exist_ok=True)
         with pass_recorder.recorder_lock_path(session_dir).open("a+", encoding="utf-8") as stream:
             yield stream
-        return
-    token = _recorder_artifacts.set(artifacts)
-    try:
-        with artifacts.append(session_dir / ".progress_history.lock") as stream:
+    else:
+        with artifacts.append(pass_recorder.recorder_lock_path(session_dir)) as stream:
             yield stream
-    finally:
-        _recorder_artifacts.reset(token)
+
+
+@contextmanager
+def _recorder_lock(
+    session_dir: Path, *, create_run: bool = False, director: str = "",
+    prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
+) -> Generator[TextIO]:
+    artifacts = _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner)
+    with _recorder_lock_file(session_dir, artifacts, create_run=create_run) as stream:
+        if isinstance(artifacts, OrdinaryRecorderRun):
+            yield stream
+            return
+        token = _recorder_artifacts.set(artifacts)
+        try:
+            yield stream
+        finally:
+            _recorder_artifacts.reset(token)
 
 
 def _write_run_artifact(path: Path, text: str) -> None:
@@ -765,7 +778,7 @@ def _ensure_project_timing(
 ) -> dict[str, object]:
     if pass_recorder.string(state.get("project_start_source")):
         return state
-    working_dir = Path(pass_recorder.string(state.get("working_dir"))).resolve()
+    working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     timing = _resolve_project_timing(
         working_dir,
         pass_recorder.string(state.get("branch")),
@@ -1203,7 +1216,7 @@ def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | No
 
 def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> dict[str, object]:
     """Point a reused run at the plan its start-run names; the same plan changes nothing."""
-    working_dir = Path(pass_recorder.string(state.get("working_dir"))).resolve()
+    working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     recorded = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
     wanted = plan_history.resolve_plan_path(working_dir, plan_doc)
     if recorded and plan_history.resolve_plan_path(working_dir, recorded) == wanted:
@@ -1327,6 +1340,8 @@ def _start_phase(args: argparse.Namespace) -> None:
     record = staff.initial_snapshot()
     state = _read_state(session_dir, record=record)
     if unit_runs.terminal_run(state):
+        if getattr(args, "require_open_run", False) is True:
+            raise SystemExit(f"{session_dir}: the run has ended")
         if isinstance(_run_pointer(session_dir, record), staff.StaffRow):
             raise SystemExit(f"{session_dir}: complete the pending run end before reopening it")
         owner = unit_runs.run_owner(state, record)
@@ -2407,6 +2422,8 @@ def stop_dispatch(run: Path, slot: str, instance_id: str, worker: staff.StaffRow
                 or state.get(unit_runs.OWNER_FIELD) != director
                 or isinstance(hook_completion(passed), HookCompletion)):
             return StopDispatchRefused.CHANGED
+        if status_file := pass_recorder.assignment_status_file(passed):
+            _write_run_artifact(Path(status_file), "error\n")
         notice = _stage_stopped_pass(state, passed, worker, director, run_id=run_id, reason=reason)
         _ = _close_slot_pass(run, state, slot, "canceled", pass_recorder.now_epoch())
         return notice
@@ -2440,7 +2457,79 @@ def mark_pass_refused(session_dir: Path, worker_name: str) -> None:
                 _append_event(state, pass_recorder.record_event(state, "pass_refused", pass_recorder.now_epoch(), passed))
 
 
-def cancel_worker_passes(session_dir: Path, worker_id: staff.StaffId) -> int:
+class AssignmentStatusWrite(Enum):
+    RUN_LOCAL = "use the local recorder for cancellation"
+
+
+@dataclass(frozen=True)
+class VerifyAssignmentStatusOwnership:
+    runs: tuple[Path, ...]
+    workers_with_detached_work: frozenset[staff.StaffId]
+
+
+def _recorded_passes(state: dict[str, object]) -> Iterable[dict[str, object]]:
+    return itertools.chain(pass_recorder.retained_passes(state).values(), pass_recorder.pass_slots(state).values())
+
+
+def _status_location(path: Path) -> Path:
+    return path.parent.resolve() / path.name
+
+
+def _another_assignment_owns_status(state: dict[str, object], source: dict[str, object], location: Path,
+                                    workers_with_detached_work: frozenset[staff.StaffId]) -> bool:
+    started = pass_recorder.number(source.get("started_at"), float("-inf"))
+    for passed in _recorded_passes(state):
+        if passed is source or not (saved := pass_recorder.assignment_status_file(passed)):
+            continue
+        if _status_location(Path(saved)) != location:
+            continue
+        worker = staff.StaffId(pass_recorder.string(passed.get("worker_id")))
+        if (passed.get("status") in ("active", "refused") or worker in workers_with_detached_work
+                or pass_recorder.number(passed.get("started_at"), float("-inf")) >= started):
+            return True
+    return False
+
+
+def _end_assignment_status(run: Path, state: dict[str, object], passed: dict[str, object], path: Path,
+                           ownership: VerifyAssignmentStatusOwnership | AssignmentStatusWrite) -> bool:
+    """Keep the status when another recorder can claim it."""
+    if isinstance(ownership, AssignmentStatusWrite):
+        _write_run_artifact(path, "error\n")
+        return True
+    detached = ownership.workers_with_detached_work
+    location = _status_location(path)
+    if (staff.StaffId(pass_recorder.string(passed.get("worker_id"))) in detached
+            or _another_assignment_owns_status(state, passed, location, detached)):
+        return False
+    source_run = run.resolve()
+    with ExitStack() as locks:
+        try:
+            for other in ownership.runs:
+                if other == source_run or not pass_recorder.state_path(other).is_file():
+                    continue
+                lock_path = pass_recorder.recorder_lock_path(other)
+                try:
+                    descriptor = os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    descriptor = locks.enter_context(_recorder_lock_file(other, _protected_recorder(other))).fileno()
+                else:
+                    _ = locks.callback(os.close, descriptor)
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        return False
+                # Other stops can hold an exclusive lock on a different recorder.
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                other_state = worker_lifecycle.read_json_object(pass_recorder.state_path(other))
+                if _another_assignment_owns_status(other_state, passed, location, detached):
+                    return False
+        except (OSError, ValueError, recorder_state.OldRecorderState):
+            return False
+        _write_run_artifact(path, "error\n")
+    return True
+
+
+def cancel_worker_passes(session_dir: Path, worker_id: staff.StaffId, *,
+                         status_ownership: VerifyAssignmentStatusOwnership | AssignmentStatusWrite =
+                         AssignmentStatusWrite.RUN_LOCAL) -> int:
     """End each open pass of a stopped worker as canceled. Return the number of passes ended."""
     if not pass_recorder.state_path(session_dir).is_file():
         return 0
@@ -2457,9 +2546,79 @@ def cancel_worker_passes(session_dir: Path, worker_id: staff.StaffId) -> int:
         for slot, passed in pass_recorder.open_passes(state).items():
             if passed.get("worker_id") != worker_id or isinstance(hook_completion(passed), HookCompletion):
                 continue
+            if status_file := pass_recorder.assignment_status_file(passed):
+                _ = _end_assignment_status(session_dir, state, passed, Path(status_file), status_ownership)
             _ = _stage_stopped_pass(state, passed, worker, owner.id, run_id="", reason="The worker was canceled.")
             ended += _close_slot_pass(session_dir, state, slot, "canceled", pass_recorder.now_epoch())
         return ended
+
+
+@dataclass(frozen=True)
+class CanceledPassesInRun:
+    run: Path
+    count: int
+
+
+def cancel_worker_passes_in_runs(runs: Iterable[Path], worker_id: staff.StaffId, *,
+                                 status_ownership: VerifyAssignmentStatusOwnership | AssignmentStatusWrite =
+                                 AssignmentStatusWrite.RUN_LOCAL) -> Generator[CanceledPassesInRun]:
+    """End open passes and yield each run with a cancellation. The caller holds the worker lock."""
+    for run in runs:
+        count = (cancel_worker_passes(run, worker_id) if isinstance(status_ownership, AssignmentStatusWrite)
+                 else cancel_worker_passes(run, worker_id, status_ownership=status_ownership))
+        if count:
+            yield CanceledPassesInRun(run, count)
+
+
+@dataclass(frozen=True)
+class StaleAssignmentStatus:
+    path: Path
+    passed: dict[str, object]
+
+
+def running_ended_assignment_statuses(
+    state: dict[str, object], worker_id: staff.StaffId,
+) -> Generator[StaleAssignmentStatus]:
+    """Find running status files whose latest local pass ended for this worker."""
+    latest: dict[Path, tuple[float, dict[str, object]]] = {}
+    open_statuses: set[Path] = set()
+    for passed in _recorded_passes(state):
+        if not (saved := pass_recorder.assignment_status_file(passed)):
+            continue
+        path = Path(saved)
+        if passed.get("status") in ("active", "refused"):
+            open_statuses.add(path)
+        started = pass_recorder.number(passed.get("started_at"), float("-inf"))
+        if path not in latest or started >= latest[path][0]:
+            latest[path] = (started, passed)
+    for path, (_, passed) in latest.items():
+        if (path in open_statuses or passed.get("worker_id") != worker_id
+                or passed.get("status") not in ("completed", "error", "interrupted")):
+            continue
+        try:
+            if _read_run_artifact(path).strip() == "running":
+                yield StaleAssignmentStatus(path, passed)
+        except FileNotFoundError:
+            continue
+
+
+def release_ended_assignment_statuses(run: Path, worker_id: staff.StaffId,
+                                      ownership: VerifyAssignmentStatusOwnership) -> int:
+    """Release stale status files for a stopped worker. The caller holds the worker lock."""
+    if not pass_recorder.state_path(run).is_file():
+        return 0
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        record = staff.initial_snapshot()
+        state = _read_state(run, resolve_staff=False)
+        worker = record.by_id(worker_id)
+        owner = pass_recorder.resolve_run_owner(run, state, record)
+        if worker is None or not isinstance(owner, staff.StaffRow) or not worker.reports_to(owner.id):
+            raise ValueError(f"{worker_id}: cannot resolve the stopped worker's run owner")
+        if any(passed.get("worker_id") == worker_id for passed in pass_recorder.open_passes(state).values()):
+            return 0
+        return sum(_end_assignment_status(run, state, status.passed, status.path, ownership)
+                   for status in running_ended_assignment_statuses(state, worker_id))
 
 
 def _resolve_worker_agent(task: str) -> pass_recorder.AgentIdentity:
@@ -2612,12 +2771,18 @@ def events_for_worktrees(worktrees: tuple[Path, ...], event_types: frozenset[str
     events = load_events(event_types)[0]
     record = staff.initial_snapshot() if any(not event.get("working_dir") for event in events) else None
     selected: list[dict[str, object]] = []
+
+    @cache
+    def current_directory(saved: str) -> str:
+        return str(plan_history.resolve_plan_path(Path(saved), "."))
+
     for event in events:
         if not event.get("working_dir") and record is not None:
             current = pass_recorder.staff_directory({key: value for key, value in event.items() if key != "event_type"}, record)
             event = {**event, **{key: current[key] for key in ("working_dir", "worktree") if key in current}}
-        if event.get("working_dir") in directories:
-            selected.append(event)
+        saved = event.get("working_dir")
+        if isinstance(saved, str) and saved and (directory := current_directory(saved)) in directories:
+            selected.append(event if saved == directory else {**event, "working_dir": directory})
     return sorted(selected, key=lambda event: pass_recorder.number(event.get("timestamp_epoch")))
 
 
@@ -3190,10 +3355,6 @@ SUMMARY_HEADERS: tuple[str, ...] = ("Scope", "%", "Elapsed", "ETA", "Unchanged")
 # so the alignment follows a column that moves. The two scope labels and the
 # phase tally read as words and stay left.
 RIGHT_ALIGNED_SUMMARY_COLUMNS = frozenset({"%", "Elapsed", "ETA", "ETA low", "ETA high"})
-# How much of a worker's last board line the note under the table carries. The
-# board caps a post far higher than a terminal line can hold, and a wrapped
-# narration costs the reader the three-line scan the note exists to give.
-BOARD_NOTE_CHARS = 72
 # assign.py prefixes its final `done` and `blocked` board lines with this text.
 LAUNCHER_PREFIX = "launcher:"
 # What a worker's own narration says when it is alive but not working: held up on
@@ -3800,8 +3961,12 @@ def _board_phrase(said: BoardActivity) -> str:
     message = re.sub(r"^\s*role=\S+\s*", "", message).strip()
     body = message if said["kind"] == "status" else f"{said['kind']}: {message}"
     body = body.strip() or said["kind"]
-    if len(body) > BOARD_NOTE_CHARS:
-        body = body[: BOARD_NOTE_CHARS - 1].rstrip() + "\u2026"
+    try:
+        note_chars = conf.read("direct").whole("board.max_note_chars")
+    except conf.Unusable:
+        return said["kind"]
+    if len(body) > note_chars:
+        body = body[: note_chars - 1].rstrip() + "\u2026"
     return body
 
 
@@ -4710,10 +4875,7 @@ def _eta_band_cells(
     Each cell carries its own distance from the ETA, so the swing reads off the
     row without subtracting two clock times by hand.
 
-    Neither end is allowed past double or half the reported progress, whatever
-    the spread says. A measured error wider than the percentage itself would
-    otherwise push the pessimistic end down to 1% and quote an arrival ninety-nine
-    times the elapsed clock — a number no reader can use and none should trust.
+    The configured rate factor limits each end of the range.
     """
     band = plan_history.eta_band_seconds(percent, elapsed, spread)
     if isinstance(band, plan_history.EtaProjectionUnavailable):
@@ -5869,7 +6031,7 @@ def resolve_production_unit(state: Mapping[str, object], *, resolver: session_st
             if plan and working_dir:
                 try:
                     # Read the artifact only to report a file failure.
-                    _ = (Path(working_dir).expanduser() / plan).read_text(encoding="utf-8")
+                    _ = plan_history.resolve_plan_path(Path(working_dir).expanduser(), plan).read_text(encoding="utf-8")
                 except (OSError, UnicodeError) as error:
                     return ProductionNotRecorded(f"phase plan cannot be read: {error}")
             return ProductionNotRecorded("the run has no matching unit staff row")
@@ -5927,7 +6089,7 @@ def _recorded_phase_metadata(value: object, reason: str) -> RecordedPhaseMetadat
 def _phase_repository(working_dir: str) -> RecordedPhaseMetadata | PhaseMetadataNotRecorded:
     if not working_dir:
         return PhaseMetadataNotRecorded("phase has no working directory")
-    worktree = Path(working_dir).expanduser()
+    worktree = plan_history.resolve_plan_path(Path(working_dir).expanduser(), ".")
     if not worktree.is_dir():
         return PhaseMetadataNotRecorded("phase working directory is unavailable")
     try:
@@ -6321,7 +6483,7 @@ def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
 ):
     """Match a full checkpoint, including finished instances, across durable runs."""
     events, ignored = load_events()
-    directory = working_dir.resolve()
+    directory = plan_history.resolve_plan_path(working_dir, ".")
     phases = [event for event in events if event.get("event_type") == "phase_started" and event.get("phase_id") == phase_id]
     matches = [event for event in events if event.get("event_type") == "checkpoint"
                and event.get("checkpoint_commit") == commit]
@@ -6332,7 +6494,7 @@ def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
     def in_worktree(event: dict[str, object]) -> bool:
         path = pass_recorder.string(event.get("working_dir"))
         try:
-            return bool(path) and Path(path).resolve() == directory
+            return bool(path) and plan_history.resolve_plan_path(Path(path), ".") == directory
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -6688,20 +6850,12 @@ def _turn_waits_for_marker(marker: dict[str, object], waits: dict[str, dict[str,
 
 def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) -> bool:
     """Start a director's declared user/supplier wait once, before the stop."""
-    if os.environ.get(PROBE_ENV) == "1":
+    declared = declared_turn_wait(final_message)
+    if isinstance(declared, NoTurnWait):
         return False
-    lines = final_message.strip().splitlines()
-    if not lines:
-        return False
-    reason = lines[-1].strip().removeprefix("— ")
+    kind: TurnWaitKind = declared
+    reason = turn_wait_reason(final_message)
     line = reason.lower()
-    if line.startswith(("decision:", "gate:")):
-        kind = "WaitingForUser"
-    elif line.startswith("blocked: waiting on ") or (line.startswith("blocked:") and re.search(r"\bpause[ds]?\b", line)):
-        # A block names its supplier or a pause; any other block is the director's own work and wakes it.
-        kind = "WaitingForSupplier"
-    else:
-        return False
     with _recorder_lock(session_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = _read_state(session_dir)
@@ -7346,11 +7500,18 @@ def _finish_run(args: argparse.Namespace) -> None:
         raise SystemExit(f"{session_dir}: run end remains pending. {result.reason}.")
 
 
+def _open_run_record() -> staff.StaffSnapshot:
+    """Read the retained record; a Mac tick then sends no staff read to natedev. end_run reads the authority."""
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.initial_snapshot()
+
+
 def _recover_run_ends(args: argparse.Namespace) -> None:
-    record = staff.initial_snapshot()
     root = pass_recorder.arg_string(args, "root")
-    runs = (unit_runs.run_folders(root) if root else
-            list(dict.fromkeys(row.run.path for row in record.rows if isinstance(row.run, staff.OpenRun))))
+    runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
+        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
     for run in runs:
         try:
             _ = end_run(run, RetryRunEnd.RECOVER)
@@ -7529,6 +7690,8 @@ def _aggregate(args: argparse.Namespace) -> None:
     print(json.dumps(output, indent=2, sort_keys=True))
 
 
+# main is the one caller and only reads the parser: an in-process test builds it one time, not at each call.
+@cache
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Record and aggregate durable unit progress events."
@@ -7553,6 +7716,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_phase.add_argument("--session-dir", required=True)
     _ = start_phase.add_argument("--phase-id", "--phase", required=True)
     _ = start_phase.add_argument("--phase-title", required=True)
+    _ = start_phase.add_argument("--require-open-run", action="store_true")
     _ = start_phase.add_argument("--work-order-file", default="")
     _ = start_phase.add_argument("--started-at", default="")
     start_phase.set_defaults(handler=_start_phase)

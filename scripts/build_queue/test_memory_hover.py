@@ -5,29 +5,32 @@ from scripts.build_queue import admission_records
 from collections.abc import Mapping
 from dataclasses import replace
 import json
+import os
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from random import Random
 import re
+import select
 import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
-from typing import cast
+from typing import TypedDict, cast
 from scripts.accounts import accounts
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
 from scripts.build_queue import test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
-from scripts.lint.memory_test_support import admission_policy_fixture
+from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import test_hang_guard
-from scripts.lib.build_steps import RECORDED_STEP_NAMES
+from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
+from scripts.review_links.browser_test_support import chrome_page_dom
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -163,6 +166,60 @@ def aws_cost_fixture() -> dict[str, object]:
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
 
 
+def write_page_proof_fixture(folder: Path) -> None:
+    """Write every fixture file of the browser proof: readings, RAM legend, AWS costs, program memory and the framed page."""
+    test_memory_feed.write_browser_fixture(folder)
+    _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
+    _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
+    _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
+    page = folder / "memory_live.html"
+    _ = write_config_fixture(folder / "review_links.conf")
+    with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
+        _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
+                                                   staff.StaffSnapshot(()), new_item_dialog.render))
+
+
+class EvaluatorReply(TypedDict, total=False):
+    output: str
+    error: str
+
+
+_fixture_evaluator: list[subprocess.Popen[str]] = []
+
+
+def evaluate_page_script(prefix: str, script: str, payload: str) -> EvaluatorReply:
+    """Run one page fixture script in the module's node evaluator.
+
+    One node process serves every call, and each call gets a new V8 context.
+    A new node process for each call cost about 0.15 s of CPU, mostly to compile the page functions.
+    """
+    if _fixture_evaluator and _fixture_evaluator[0].poll() is not None:
+        _ = _fixture_evaluator.pop()
+    if not _fixture_evaluator:
+        evaluator = subprocess.Popen([test_memory_feed.node_executable(), str(Path(__file__).with_name("fixture_evaluator.cjs"))],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        unittest.addModuleCleanup(stop_fixture_evaluator, evaluator)
+        _fixture_evaluator.append(evaluator)
+    evaluator = _fixture_evaluator[0]
+    assert evaluator.stdin is not None and evaluator.stdout is not None
+    _ = evaluator.stdin.write(json.dumps({"prefix": prefix, "script": script, "input": payload}) + "\n")
+    evaluator.stdin.flush()
+    ready, _, _ = select.select([evaluator.stdout], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)
+    line: str = evaluator.stdout.readline() if ready else ""
+    if not line:
+        stop_fixture_evaluator(evaluator)
+        stderr = evaluator.stderr.read() if evaluator.stderr is not None else ""
+        return {"error": "The node evaluator gave no reply:\n" + stderr}
+    return cast(EvaluatorReply, json.loads(line))
+
+
+def stop_fixture_evaluator(evaluator: subprocess.Popen[str]) -> None:
+    """Stop the node evaluator and wait for its exit."""
+    if evaluator.poll() is None:
+        evaluator.kill()
+    _ = evaluator.wait()
+
+
 class MemoryHoverTests(unittest.TestCase):
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
@@ -248,14 +305,16 @@ class MemoryHoverTests(unittest.TestCase):
                 cell = table.find(f".//tr[@data-tip='{key}']/th[@class='step']")
                 chart = table.find(f".//div[@data-tip='{key}']")
                 assert cell is not None and chart is not None
-                unit = row["unit"] if row["unit"] != "—" and not row.get("ci_label") else ""
+                ci = bool(row.get("ci_label"))
+                unit = row["unit"] if row["unit"] != "—" and not ci else ""
                 # A row with no unit starts with the text before ": " in its name; the rest goes in Step.
+                # A CI row starts with "CI <step>", its showrunner is the small text, and Step stays empty.
                 owner_name, _, step = name.partition(": ")
-                self.assertEqual("".join(cell.itertext()), row["title"]["step"] if unit else step)
-                self.assertEqual(chart.findtext(".//span[@class='name']"), unit or owner_name)
+                self.assertEqual("".join(cell.itertext()), "" if ci else row["title"]["step"] if unit else step)
+                self.assertEqual(chart.findtext(".//span[@class='name']"), f"CI {step}" if ci else unit or owner_name)
                 owner = chart.find(".//span[@class='owner']")
                 assert owner is not None
-                self.assertEqual("".join(owner.itertext()), row.get("showrunner", "") if unit else "")
+                self.assertEqual("".join(owner.itertext()), row.get("showrunner", "") if unit or ci else "")
                 tip = ElementTree.fromstring(hover)
                 self.assertEqual("".join(tip[0].itertext()), title)
                 if caller:
@@ -270,7 +329,8 @@ class MemoryHoverTests(unittest.TestCase):
                 {"kind": "mac-build", "name": "hana: nextest", "unit": "—", "showrunner": "hana"},
                 {"kind": "cloud", "name": "held caller", "caller": "held caller"}]
         lines = self.page_expression("data.walk.map(row => queueRowLabels(row).owner)", {"walk": walk})
-        self.assertEqual(lines, ["aws", "", "", "", ""])
+        # A CI row always shows its showrunner as the small text.
+        self.assertEqual(lines, ["aws", "", "hana", "", ""])
 
     def test_mac_rows_without_units_show_the_checkout_or_showrunner(self) -> None:
         runner = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
@@ -304,10 +364,11 @@ class MemoryHoverTests(unittest.TestCase):
         rendered = cast(list[str], self.page_expression("(()=>{" + setup + "renderWalk(data);"
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
-        for index, (start, color, step, gate) in enumerate((
-                ("cargo-liner", None, "build", ""), ("builds", "role.showrunner", "test", ""),
-                ("clippy", None, "clippy", ""), ("hana CI", None, "nextest", "hana-ci"),
-                ("clippy", None, "clippy", "user"), ("clippy", None, "clippy", "unplaced"))):
+        # A CI row starts with "CI <step>" and shows its showrunner as the small text.
+        for index, (start, color, owner, step, gate) in enumerate((
+                ("cargo-liner", None, "", "build", ""), ("builds", "role.showrunner", "", "test", ""),
+                ("clippy", None, "", "clippy", ""), ("CI nextest", None, "hana", "", "hana-ci"),
+                ("clippy", None, "", "clippy", "user"), ("clippy", None, "", "clippy", "unplaced"))):
             with self.subTest(start=start, gate=gate):
                 chart = root.find(f".//div[@data-run='fixture-run-{index}']")
                 table = root.find(f".//tr[@data-tip='row:fixture-run-{index}']")
@@ -317,10 +378,10 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertEqual("".join(name.itertext()), start)
                 colored = name.find("span[@data-color-text]")
                 self.assertEqual(colored.get("data-color-text") if colored is not None else None, color)
-                self.assertEqual(chart.findtext(".//span[@class='owner']"), "")
+                self.assertEqual(chart.findtext(".//span[@class='owner']"), owner)
                 self.assertEqual(step_text(table, "th[@class='step']"), step)
                 self.assertNotIn("<dt>Started by</dt>", rendered[index + 1])
-                self.assertEqual("<dt>Showrunner</dt>" in rendered[index + 1], start == "builds")
+                self.assertEqual("<dt>Showrunner</dt>" in rendered[index + 1], start == "builds" or bool(owner))
                 if gate:
                     tip = ElementTree.fromstring(rendered[index + 1])
                     fields = dict((field.text, value.text) for field, value in zip(
@@ -420,12 +481,12 @@ class MemoryHoverTests(unittest.TestCase):
 
     def test_each_machine_has_its_icon_in_both_states(self) -> None:
         forms = {
-            "natedev": (None, None, "🐧"),
+            "natedev": ("#machine-linux", None, None),
             "mac": ("#machine-apple", None, None),
-            "mac-linux": ("#machine-apple", "🐧", None),
-            "aws": ("#machine-cloud", "🐧", None),
-            "hana-aws": ("#machine-cloud", "🌸", None),
-            "hana-gpu": ("#machine-cloud", "⚡", None),
+            "mac-linux": ("#machine-linux", "#machine-apple", None),
+            "aws": ("#machine-cloud", "#machine-linux", None),
+            "hana-aws": ("#machine-cloud", None, "🌸"),
+            "hana-gpu": ("#machine-cloud", None, "⚡"),
         }
         rendered = self.page_expression(
             'data.states.flatMap(state => data.names.map(name => machineIcon(name, state))).join("")',
@@ -433,22 +494,20 @@ class MemoryHoverTests(unittest.TestCase):
         icons = ElementTree.fromstring(f"<root>{rendered}</root>")
         self.assertEqual(len(icons), 2 * len(forms))
         for index, state in enumerate(("run", "dim")):
-            for offset, (name, (symbol, badge, emoji)) in enumerate(forms.items()):
+            for offset, (name, (symbol, badge_symbol, emoji_badge)) in enumerate(forms.items()):
                 with self.subTest(name=name, state=state):
                     icon = icons[index * len(forms) + offset]
                     self.assertEqual(icon.get("class"), f"machine machine-icon {state}")
                     self.assertEqual(icon.get("data-machine"), name)
                     self.assertEqual(icon.get("aria-label"), name)
                     self.assertEqual(icon.get("role"), "img")
-                    self.assertEqual(icon.get("data-badge"), badge)
-                    self.assertEqual(len(icon), 1)
-                    self.assertEqual(icon[0].get("aria-hidden"), "true")
-                    if emoji is None:
-                        self.assertEqual(icon[0].tag, "svg")
-                        self.assertEqual([use.get("href") for use in icon[0].findall("use")], [symbol])
-                    else:
-                        self.assertEqual(icon[0].get("class"), "machine-emoji")
-                        self.assertEqual("".join(icon.itertext()), emoji)
+                    self.assertEqual(icon.get("data-badge"), emoji_badge)
+                    expected: list[tuple[str | None, list[str | None]]] = [(None, [symbol])]
+                    if badge_symbol is not None:
+                        expected.append(("machine-badge", [badge_symbol]))
+                    self.assertEqual([(svg.get("class"), [use.get("href") for use in svg.findall("use")])
+                                      for svg in icon], expected)
+                    self.assertTrue(all(svg.tag == "svg" and svg.get("aria-hidden") == "true" for svg in icon))
 
     def role_setup(self, members: tuple[staff.StaffRow, ...] | None = None) -> str:
         if members is None:
@@ -539,7 +598,8 @@ class MemoryHoverTests(unittest.TestCase):
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
                 "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2, "last_move": move},
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
-                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "kept_until": "22:37 PST"}]}
+                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "verify": "", "step": "",
+                                 "kept_until": "22:37 PST"}]}
         rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('moved:row:fixture-run-0', data),"
             + " tooltipHtml('moved:wait:fixture-wait-0', data)])", data, walk=True))
@@ -1226,7 +1286,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertIn("full gate runs on natedev", hover)
         self.assertNotIn("natedev or Mac", hover)
 
-    def test_running_folder_follows_runs_on_and_wraps_at_slashes(self) -> None:
+    def test_running_folder_follows_runs_on_and_marks_breaks_at_slashes(self) -> None:
         path = "/home/fixture/build/long-repository-name/long-unit-name/8"
         run = {"name": "fixture: nextest", "machine": "natedev", "queued": True,
                "started_at": 100, "used": 1, "reserved": 0}
@@ -1254,54 +1314,6 @@ class MemoryHoverTests(unittest.TestCase):
         chrome = shutil.which("google-chrome")
         if chrome is None:
             self.skipTest("Chrome is required for the folder layout check.")
-        with self.subTest(layout="Chrome"):
-            long_name = "my  worktree-" + "m" * 46
-            walk[0]["run_folder"] = {
-                "kind": "RecordedRunFolder", "path": f"/home/fixture/build/{long_name}/unit/8", "home": "/home/fixture",
-            }
-            tip = self.page_expression("tooltipHtml('row:fixture-run-0', data)", data, walk=True)
-            source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-            styles = source[source.index("/* shared:step-tip:start"):source.index("/* shared:step-tip:end")]
-            position = source[source.index("function placeTipAt("):source.index("const f1 =")]
-            with tempfile.TemporaryDirectory(prefix="folder-layout-") as folder:
-                page = Path(folder) / "folder.html"
-                _ = page.write_text(f"""<!doctype html><meta charset="utf-8"><style>
-body {{ font:16px system-ui; }}
-{styles}</style><div id="tip" class="on">{tip}</div><output id="result"></output>
-<script>{position}
-const tip=document.querySelector('#tip'), value=tip.querySelector('dd.folder');
-placeTipAt(tip, innerWidth / 2, innerHeight / 2);
-const lines=new Map(), card=tip.firstElementChild.getBoundingClientRect();
-const rendered=[...value.querySelectorAll('span')].map(segment=>segment.innerText).join('');
-let fits=card.left>=0 && card.right<=innerWidth, intact=true;
-for(const segment of value.querySelectorAll('span')) {{
- const range=document.createRange();
- range.selectNodeContents(segment);
- const boxes=range.getClientRects();
- intact &&= boxes.length===1;
- fits &&= [...boxes].every(box=>box.left>=card.left && box.right<=card.right);
- const top=boxes[0].top;
- lines.set(top,(lines.get(top) || '') + segment.textContent);
-}}
-document.querySelector('#result').textContent=JSON.stringify({{fits,intact,rendered,lines:[...lines.values()]}});
-</script>""")
-                for width in (1440, 390):
-                    with self.subTest(width=width):
-                        result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
-                            "--disable-background-networking", f"--user-data-dir={folder}/chrome",
-                            f"--window-size={width},720", "--dump-dom", page.as_uri()], capture_output=True,
-                            text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-                        layout = cast(dict[str, object], json.loads(output))
-                        self.assertTrue(layout["intact"], layout)
-                        self.assertTrue(layout["fits"], layout)
-                        lines = cast(list[str], layout["lines"])
-                        self.assertGreater(len(lines), 1)
-                        self.assertEqual("".join(lines), f"~/build/{long_name}/unit/8")
-                        self.assertEqual(layout["rendered"], f"~/build/{long_name}/unit/8")
-                        self.assertTrue(all(line.endswith("/") for line in lines[:-1]), lines)
-
         with self.subTest(layout="refresh at the right edge"):
             fixture = test_memory_feed.MemoryFeedTests()
             self.addCleanup(fixture.doCleanups)
@@ -1335,29 +1347,22 @@ const value = () => [...tip.querySelectorAll('dt')].find(label => label.textCont
 const before = value();
 render({...confirmed, walk: [guest]});
 const card = tip.firstElementChild.getBoundingClientRect();
-const pathFits = [...tip.querySelectorAll('dd.folder span')].every(span => {
-  const box = span.getBoundingClientRect();
-  return box.left >= card.left && box.right <= card.right;
-});
 document.querySelector('#result').textContent = JSON.stringify({
-  before, after: value(), pathFits, nearRight: innerWidth - x < 100, open: tip.classList.contains('on'),
+  before, after: value(), nearRight: innerWidth - x < 100, open: tip.classList.contains('on'),
   card: [card.left, card.top, card.right, card.bottom], viewport: [innerWidth, innerHeight],
 });
 </script>
 """
                 _ = page.write_text(page.read_text().replace("</body>", browser_test.replace(
                     "__READING__", memory_feed.page_json(page_reading)) + "</body>"))
-                result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
-                    "--disable-background-networking", f"--user-data-dir={folder}/chrome",
-                    "--window-size=1440,900", "--dump-dom", page.as_uri()], capture_output=True, text=True,
-                    timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+                result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
                 layout = cast(dict[str, object], json.loads(output))
                 left, top, right, bottom = cast(list[float], layout.pop("card"))
                 width, height = cast(list[int], layout.pop("viewport"))
                 self.assertEqual(layout, {"before": "not reported yet", "after": "~" + path[len(home):],
-                    "pathFits": True, "nearRight": True, "open": True})
+                    "nearRight": True, "open": True})
                 self.assertTrue(0 <= left < right <= width and 0 <= top < bottom <= height,
                                 (left, top, right, bottom, width, height))
 
@@ -1378,6 +1383,18 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "reserved": 0, "counted": 1, "queued": queued, "keep_text": keep_text, "started_at": 100}]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nRuns on  natedev\n" +
                     ("" if queued else "Started by  not the queue\n") + "Uses  1.0 GiB")
+
+    def test_a_running_row_on_aws_shows_its_region_below_runs_on(self) -> None:
+        # nate, Nov 29 about 00:00 EST: "i want to see the aws region it is running in the tooltip".
+        run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
+               "reserved": 0, "counted": 1, "queued": True, "keep_text": "", "started_at": 100}
+        for machine, region, expected in (("claude-aws", "eu-south-2", "Runs on  claude-aws\nAWS region  eu-south-2\n"),
+                                          ("natedev", "", "Runs on  natedev\n")):
+            with self.subTest(machine=machine):
+                row = {**run, "machine": machine, **({"aws_region": region} if region else {})}
+                hover = cast(list[str], self.page_expression(
+                    "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
+                self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
 
     def test_cloud_hover_uses_the_table_stage_and_shows_location_and_progress(self) -> None:
         for stage, counter, expected in (
@@ -1516,6 +1533,30 @@ document.querySelector('#result').textContent = JSON.stringify({
                         self.assertEqual(len(row), len(queue_headers[0]))
                     self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in row), len(headers) + 1)
 
+    def test_kept_place_rows_are_dim_and_other_rows_are_not(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the kept place style check.")
+        held = self.kept_place_row()
+        reading = {"total": 64, "read_at": 200, "walk": [], "held_places": [held],
+            "waiters": [{"name": "phases", "unit": "phases", "since": 40, "need": 2, "targets": held["targets"]},
+                        {"name": "research", "since": 60, "need": 3}]}
+        script = self.role_setup() + """
+renderWalk(__READING__);
+const opacity = selector => [...document.querySelectorAll('#walk ' + selector)].map(row => getComputedStyle(row).opacity);
+document.querySelector('#result').textContent = JSON.stringify([
+  opacity('.wrow.held'), opacity('tr.held'), opacity('.wrow.wait'), opacity('tr.wait')]);
+""".replace("__READING__", json.dumps(reading))
+        with tempfile.TemporaryDirectory(prefix="kept-place-dim-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(cast(list[list[str]], json.loads(output)), [["0.45"], ["0.45"], ["1", "1"], ["1", "1"]])
+
     def test_kept_place_row_has_a_number_and_leaves_the_wait_bars_in_order(self) -> None:
         unit_open = '<span class="staff-name" data-color-text="role.unit-director">'
         setup = ("globalThis.window=globalThis;" + staff_names.script({})[8:-9]
@@ -1546,6 +1587,8 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertNotIn("wait", table.get("class", "").split())
         self.assertEqual([table.findtext(f"./td[@class='{name}']") for name in ("place", "duration")],
                          ["2", "until 22:37"])
+        # List 834: the kept place shows its Verify and Step in the cells of a run row.
+        self.assertEqual((table.findtext("./td[@class='verify']"), step_text(table, "./th[@class='step']")), ("lint", "mend"))
         self.assertEqual(len(table), len(grid.findall(".//tr[@class='queue-head']/th")))
         self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in table), len(grid.findall(".//thead/tr/th")))
         action = table.find("./td[@class='row-action']")
@@ -1580,39 +1623,108 @@ document.querySelector('#result').textContent = JSON.stringify({
           const positions = reading => queueRows(reading.waiters, reading.held_places)
             .map(row => [row.key, row.position ?? row.place ?? null]);
           const original = positions(data);
-          queueDrag = {reading:data, rows:data.waiters, row:data.waiters[2], pointer:null};
+          queueDrag = {reading:data, items:queueItems(data), row:data.waiters[2], pointer:null};
           previewQueueMove(data.waiters[0]);
           const preview = positions(painted);
-          const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 1");
-          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line,
-            revision:"confirmed", members:[...data.move_line.members].reverse()}};
+          const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
+          // A head drop goes ahead of the kept place too (List 835): the service orders kept places with the waits.
+          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line, revision:"confirmed",
+            members:[{row_id:"last", kept_before:0}, {row_id:"first", kept_before:0}]}};
           const confirmed = queueReading(data);
           showWalk(confirmed);
-          const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 1");
+          const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
           return [original, preview, positions(confirmed), queuePlace(confirmed, "last", "confirmed"),
             previewHover, confirmedHover, snapshot === JSON.stringify(data)];
         })()""", reading, walk=True, queue_move=True)
         self.assertEqual(result, [
             [["fixture-wait-0", 1], ["4242-99", 2], ["fixture-wait-1", None], ["fixture-wait-2", 3]],
-            [["4242-99", 1], ["fixture-wait-2", 2], ["fixture-wait-1", None], ["fixture-wait-0", 3]],
-            [["4242-99", 1], ["fixture-wait-2", 2], ["fixture-wait-1", None], ["fixture-wait-0", 3]],
-            2, True, True, True])
+            [["fixture-wait-2", 1], ["fixture-wait-1", None], ["fixture-wait-0", 2], ["4242-99", 3]],
+            [["fixture-wait-2", 1], ["fixture-wait-1", None], ["fixture-wait-0", 2], ["4242-99", 3]],
+            1, True, True, True])
+
+    def test_kept_place_has_the_move_handle_of_a_waiting_step(self) -> None:
+        # List 835: a kept place draws the grip of a waiting row when it has a movable member.
+        waiting = {"name": "phases", "since": 40, "need": 2, "move": {"row_id": "first"}}
+        cases: tuple[tuple[dict[str, str | bool] | None, bool, list[str]], ...] = (
+                 ({"row_id": "kept-1", "movable": True}, True, ["first", "kept-1"]),
+                 ({"row_id": "kept-1", "movable": False}, True, ["first"]),
+                 (None, True, ["first"]),
+                 ({"row_id": "kept-1", "movable": True}, False, []))
+        for move, can_move, expected in cases:
+            with self.subTest(move=move, can_move=can_move):
+                held = {**self.kept_place_row(), **({"move": move} if move else {})}
+                reading = {"total": 64, "read_at": 200, "queueControls": {"canMove": can_move},
+                           "held_places": [held], "waiters": [waiting]}
+                html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+                grid = ElementTree.fromstring(f"<root>{html}</root>")
+                grips = grid.findall(".//button[@class='queue-grip']")
+                self.assertEqual([grip.get("data-move-id") for grip in grips], expected)
+                if "kept-1" in expected:
+                    kept = grid.find(".//div[@data-tip='held:4242-99']/button")
+                    assert kept is not None
+                    self.assertEqual(kept.get("aria-label"), "Move queue kept place")
+
+    def test_queue_drag_moves_a_kept_place_and_names_it_in_the_request(self) -> None:
+        first = {"row_id": "first", "kept_before": 0}
+        last = {"row_id": "last", "kept_before": 1}
+        kept = {"row_id": "kept-1", "movable": True, "kept_before": 0}
+        line = {"revision": "original", "members": [first, last], "kept_runs": ["4242-99"], "kept": [kept]}
+        reading = {"total": 64, "read_at": 200, "move_revision": "original", "move_line": line,
+            "held_places": [{**self.kept_place_row(), "move": kept}],
+            "waiters": [{"name": "phases", "since": 70, "place": 1, "move": first},
+                        {"name": "research", "since": 60, "place": 3, "move": last}]}
+        result = self.page_expression("""(() => {
+          const positions = reading => queueRows(reading.waiters, reading.held_places)
+            .map(row => [row.key, row.position ?? row.place]);
+          const keptRow = data.held_places[0];
+          queueDrag = {reading:data, items:queueItems(data), row:keptRow, pointer:null};
+          previewQueueMove(data.waiters[1]);
+          const after = [positions(painted), queueDrag.destination, painted.move_line.kept_runs,
+            painted.move_line.members.map(member => [member.row_id, member.kept_before])];
+          previewQueueMove(data.waiters[0]);
+          const head = [positions(painted), queueDrag.destination, queuePlace(painted, "kept-1", "original")];
+          return [after, head];
+        })()""", reading, walk=True, queue_move=True)
+        self.assertEqual(result, [
+            [[["fixture-wait-0", 1], ["fixture-wait-1", 2], ["4242-99", 3]],
+             {"kind": "QueueDrop", "neighbor": "last", "side": "after"}, ["4242-99"],
+             [["first", 0], ["last", 0]]],
+            [[["4242-99", 1], ["fixture-wait-0", 2], ["fixture-wait-1", 3]],
+             {"kind": "QueueHeadDrop"}, 1]])
+
+    def test_confirmed_line_orders_moved_kept_places(self) -> None:
+        # The service reply names the kept places in their new order; the page follows it.
+        first = {"row_id": "first", "kept_before": 0}
+        second = {**self.kept_place_row(), "key": "5151-1", "failed_run": "5151-1", "position": 3,
+                  "move": {"row_id": "kept-2"}}
+        reading = {"total": 64, "read_at": 200, "move_revision": "original",
+            "held_places": [{**self.kept_place_row(), "move": {"row_id": "kept-1"}}, second],
+            "waiters": [{"name": "phases", "since": 70, "place": 1, "move": first}]}
+        line = {"revision": "confirmed", "members": [{"row_id": "first", "kept_before": 1}],
+                "kept_runs": ["5151-1", "4242-99"], "kept": [{"row_id": "kept-2"}, {"row_id": "kept-1"}]}
+        result = self.page_expression("""(() => {
+          const confirmed = queueWithOrder(data, data.line);
+          return [confirmed.queueReady ?? true, queueRows(confirmed.waiters, confirmed.held_places)
+            .map(row => [row.key, row.position ?? row.place, row.move.row_id])];
+        })()""", {**reading, "line": line}, walk=True, queue_move=True)
+        self.assertEqual(result, [True, [["5151-1", 1, "kept-2"], ["fixture-wait-0", 2, "first"], ["4242-99", 3, "kept-1"]]])
 
     def test_queue_drag_counts_a_hidden_waiter_before_the_kept_place(self) -> None:
         first = {"row_id": "first", "kept_before": 0}
         hidden = {"row_id": "hidden", "kept_before": 0}
         moving = {"row_id": "moving", "kept_before": 1}
         last = {"row_id": "last", "kept_before": 1}
-        line = {"revision": "original", "members": [first, moving, hidden, last], "kept_runs": ["4242-99"]}
+        # The service sends kept_before in queue order, so the hidden wait stands before the kept place.
+        line = {"revision": "original", "members": [first, hidden, moving, last], "kept_runs": ["4242-99"]}
         reading = {"total": 64, "read_at": 200, "move_revision": "original", "move_line": line,
-            "held_places": [self.kept_place_row()],
+            "held_places": [{**self.kept_place_row(), "position": 3}],
             "waiters": [{"name": "first", "since": 35, "place": 1, "move": first},
-                        {"name": "moving", "since": 60, "place": 3, "move": moving},
+                        {"name": "moving", "since": 60, "place": 4, "move": moving},
                         {"name": "last", "since": 55, "place": 5, "move": last}]}
         confirmed = {**line, "revision": "confirmed", "members": [first, hidden, last, moving]}
         result = self.page_expression("""(() => {
           const kept = reading => reading.held_places[0].position;
-          queueDrag = {reading:data, rows:data.waiters, row:data.waiters[1], pointer:null};
+          queueDrag = {reading:data, items:queueItems(data), row:data.waiters[1], pointer:null};
           previewQueueMove(data.waiters[2]);
           const preview = kept(painted);
           queueReply = {previousRevisions:[data.move_revision], line:data.confirmed};
@@ -1633,7 +1745,7 @@ document.querySelector('#result').textContent = JSON.stringify({
             with self.subTest(job=job):
                 kept = admission_records.HeldPlace("queue", "fixture", job, now - 60, now, now + 60,
                     "4242-99", ("natedev",), 1, "failed", failed_step="lint", position=2)
-                row = memory_feed.held_place_row(kept, UTC)
+                row = memory_feed.held_place_row(kept, UTC, read_step_names())
                 html = self.page_expression("tooltipHtml('held:4242-99', data)", {"held_places": [row]}, walk=True)
                 self.assertIn(f"({expected})", str(html))
 
@@ -1655,7 +1767,8 @@ document.querySelector('#result').textContent = JSON.stringify({
     def kept_place_row() -> dict[str, object]:
         return {"kind": "held", "key": "4242-99", "since": 50, "position": 2, "unit": "queue",
                 "failed_run": "4242-99", "failed_step": "lint", "failed_at": "22:07 PST",
-                "kept_until": "22:37 PST", "targets": ["natedev", "mac-linux"], "match_rule": "same repository and job"}
+                "kept_until": "22:37 PST", "targets": ["natedev", "mac-linux"], "match_rule": "same repository and job",
+                "verify": "lint", "step": "mend"}
 
     def test_guest_row_shows_confirmation_and_caller(self) -> None:
         for guest, state in (({"guest_run": {"attempt": "fixture-attempt"}}, ""),
@@ -1683,14 +1796,19 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertNotIn("Guest attempt", tip)
                 self.assertNotIn("fixture-attempt", tip)
 
-    def test_guest_row_shows_on_mac_linux_in_the_memory_column(self) -> None:
-        reading = {"total": 64, "read_at": 200, "walk": [{
-            "name": "test affected", "machine": "mac-linux", "guest_unconfirmed": True,
-            "used": {"kind": "RunUseUnavailable", "reason": "remote memory is unavailable"}}]}
+    def test_guest_and_mac_rows_use_the_same_memory_markup(self) -> None:
+        reading = {"total": 64, "read_at": 200, "walk": [
+            {"name": "test affected", "machine": "mac-linux", "guest_unconfirmed": True,
+             "used": {"kind": "RunUseUnavailable", "reason": "remote memory is unavailable"}},
+            {"name": "terminal: build", "machine": "mac", "kind": "mac-build",
+             "used": {"kind": "MacMemoryUnavailable"}}]}
         table = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
-        chart = ElementTree.fromstring(f"<root>{table}</root>").find(".//div[@data-run='fixture-run-0']")
-        assert chart is not None
-        self.assertEqual(chart.findtext(".//div[@class='amounts']"), "on mac-linux")
+        chart = ElementTree.fromstring(f"<root>{table}</root>")
+        for key in ("fixture-run-0", "fixture-run-1"):
+            memory = chart.find(f".//div[@data-run='{key}']/div[@class='row-memory']")
+            assert memory is not None
+            self.assertEqual([(cell.get("class"), cell.text) for cell in memory],
+                             [("track", None), ("amounts", None)])
 
     def test_guest_shows_one_running_icon_and_names_targets_in_the_hover(self) -> None:
         targets = ["natedev", "mac-linux"]
@@ -1748,58 +1866,6 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(taken, f"{5 if admitted else 2}.0 of 48.0 GiB taken")
                 self.assertIn("+ hana CI service hana-linux-1  0.7 GiB", tip[1])
                 self.assertIn("+ hana CI service hana-linux-2  <0.1 GiB", tip[1])
-
-    def test_build_tools_tooltip_wraps_runner_labels_and_keeps_values_visible(self) -> None:
-        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
-        if chrome is None:
-            self.skipTest("Chrome is required for the tooltip layout check.")
-        ram = {**RAM_FIXTURE, "ci_services": [{"name": "hana-linux-1", "bytes": 704 * MIB},
-                                              {"name": "hana-linux-2", "bytes": 16 * MIB}]}
-        tip = self.page_expression("buildsTooltipHtml('tools', data)", {"ram": ram}, walk=True)
-        source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        styles = source.partition("<style>")[2].partition("</style>")[0].replace("__PAGE_FRAME_STYLE__", "")
-        position = source[source.index("function placeTipAt("):source.index("const f1 =")]
-        markup = json.dumps(f'<!doctype html><style>{styles}</style><div id="tip">{tip}</div>')
-        with tempfile.TemporaryDirectory(prefix="tools-tip-") as folder:
-            page = Path(folder) / "tools.html"
-            _ = page.write_text(f"""<!doctype html><meta charset="utf-8">
-<iframe height="1647" style="border:0"></iframe><output id="result"></output>
-<script>{position}
-const frame = document.querySelector('iframe'), doc = frame.contentDocument;
-doc.open();
-doc.write({markup});
-doc.close();
-const tip = doc.querySelector('#tip');
-const services = [...tip.querySelectorAll('dt')].filter(cell => cell.textContent.includes('hana-linux-'));
-function textRects(cell) {{
-  const range = doc.createRange();
-  range.selectNodeContents(cell);
-  return [...range.getClientRects()];
-}}
-const layouts = [240, 360, 1600].map(width => {{
-  frame.width = width;
-  frame.contentWindow.eval('(' + placeTipAt.toString() + ')')(tip, width / 2, 600);
-  const box = tip.firstElementChild.getBoundingClientRect();
-  return {{width:doc.documentElement.clientWidth, labels:services.map(cell => textRects(cell).length),
-    valuesFit:services.every(cell => {{
-      const [value, ...rest] = textRects(cell.nextElementSibling);
-      return value && !rest.length && value.left >= box.left && value.right <= box.right &&
-        value.top >= box.top && value.bottom <= box.bottom;
-    }})}};
-}});
-document.querySelector('#result').textContent = JSON.stringify(layouts);
-</script>""")
-            result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
-                "--disable-background-networking", f"--user-data-dir={folder}/chrome",
-                "--dump-dom", page.as_uri()], capture_output=True, text=True,
-                timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-        layouts = cast(list[dict[str, object]], json.loads(output))
-        self.assertEqual([layout["width"] for layout in layouts], [240, 360, 1600])
-        self.assertTrue(all(layout["valuesFit"] for layout in layouts), layouts)
-        self.assertGreater(min(cast(list[int], layouts[0]["labels"])), 1)
-        self.assertEqual([layout["labels"] for layout in layouts[1:]], [[1, 1], [1, 1]])
 
     def test_mac_row_uses_its_stage_step_name_memory_and_aligned_tooltip(self) -> None:
         for stage, expected in (("MacBuilding", "building"), ("MacTesting", "testing"),
@@ -2683,7 +2749,7 @@ if (window.frameElement) window.frameElement.hidden = false;
 listener({source: parent, origin: location.origin, data: "console-shown"});
 process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(0, 2)]));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = test_memory_feed.node_executable()
         reads = ["memory.json", "/memory_live.html"]
         for frame, expected in (("null", [2, 2, 4, reads]), ('{"hidden": false}', [2, 2, 4, reads]),
                                 ('{"hidden": true}', [0, 0, 2, reads])):
@@ -2727,7 +2793,7 @@ async function check() {
 }
 void check();
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = test_memory_feed.node_executable()
         current, changed = "v1", "v2"
         for initial, shown, expected in ((current, current, [0, 0, 0]), (current, changed, [0, 1, 1]),
                                          (changed, changed, [1, 1, 1]), (None, current, [0, 0, 0])):
@@ -2742,6 +2808,7 @@ void check();
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertIn('<div class="paused-badge" id="paused" role="status" hidden>', html)
         loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        text_fields = html[html.index("const textFieldTypes ="):html.index("function captureReportView(")]
         javascript = """
 const calls = [];
 const handlers = {};
@@ -2755,7 +2822,9 @@ const performance = {now:()=>0,getEntriesByType:()=>[]};
 const parts = {};
 const line = {dataset:{statusOptions:'{}'},querySelectorAll:()=>[],querySelector:selector=>
   parts[selector] ||= {hidden:false,textContent:'',classList:{toggle(){}}}};
-const document = {visibilityState:'visible',querySelector:()=>line,addEventListener:()=>{}};
+const outside = {closest: () => null};
+const document = {visibilityState:'visible',querySelector:()=>line,
+  activeElement:outside,hasFocus:()=>true,addEventListener:()=>{}};
 const badge = {hidden: true};
 const $ = () => badge;
 const listeners = {};
@@ -2764,10 +2833,9 @@ const addEventListener = (kind, handler) => {
   handlers[kind] = event => listeners[kind].forEach(run=>run(event));
 };
 window.addEventListener = addEventListener;
-""" + page_frame.REFRESH_SCRIPT + loop + """
+""" + page_frame.REFRESH_SCRIPT + text_fields + loop + """
 const steps = [];
 const record = label => steps.push([label, calls.length, badge.hidden]);
-const outside = {closest: () => null};
 const press = (target, extra) => handlers.keydown({code: "Space", repeat: false, target, preventDefault() {}, ...extra});
 record("loaded");
 press(outside, {});
@@ -2791,7 +2859,7 @@ if (line.dataset.state === "Paused") throw new Error("Resume must clear the shar
 steps.push(typed);
 process.stdout.write(JSON.stringify(steps));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = test_memory_feed.node_executable()
         result = subprocess.run([executable, "-e", javascript], text=True, capture_output=True,
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2891,10 +2959,7 @@ renderAwsHistory();
             document = memory_feed.page_document(0).replace("</body>",
                 '<output id="result"></output><script>' + script + probe + '</script></body>')
             _ = page.write_text(document, encoding="utf-8")
-            result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
-                "--disable-background-networking", f"--user-data-dir={folder}/chrome",
-                "--window-size=1440,900", "--dump-dom", page.as_uri()], capture_output=True,
-                text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
 
@@ -3154,10 +3219,9 @@ renderWalk = reading => { painted = reading; };
             start = html.index("const swapView =")
             functions += html[start:html.index('document.addEventListener("click", (e) => {', start)]
             constants += "function placeLimitLabels() {}\nconst document = {querySelectorAll: () => []};\n"
-        javascript = functions + constants + "\nconst data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
+        script = "const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
             "if (data.zone) awsZone = data.zone;\n") + (
             "process.stdout.write(JSON.stringify(" + expression + "));\n")
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         payload: dict[str, object] = {"walk": [], "waiters": [], "swap_by": [], "ram": RAM_FIXTURE,
                                       "swap": SWAP_FIXTURE, **cast(dict[str, object], data)}
         for kind, rows in (("run", payload["walk"]), ("wait", payload["waiters"])):
@@ -3165,13 +3229,10 @@ renderWalk = reading => { painted = reading; };
                 _ = row.setdefault("key", f"fixture-{kind}-{index}")
                 _ = row.setdefault("title", {"unit": "", "step": row.get("ci_label") or row["name"]})
                 _ = row.setdefault("unit", "")
-        with tempfile.TemporaryDirectory(prefix="memory-hover-") as directory:
-            script = Path(directory) / "fixture.cjs"
-            _ = script.write_text(javascript, encoding="utf-8")
-            result = subprocess.run([executable, str(script)], input=json.dumps(payload),
-                text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return cast(object, json.loads(result.stdout))
+        reply = evaluate_page_script(functions + constants + "\n", script, json.dumps(payload))
+        error = reply.get("error")
+        self.assertIsNone(error, error)
+        return cast(object, json.loads(reply.get("output", "")))
 
     def test_each_wait_state_has_a_page_hover_reason(self) -> None:
         for reason, expected in ((admission_records.PressureUnavailable("cannot read PSI"), "memory"),

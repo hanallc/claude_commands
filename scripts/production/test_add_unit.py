@@ -23,6 +23,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Callable, cast, final, override
+from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
@@ -36,7 +37,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.worktree import worktree_records, worktrees
 
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SCRIPT, SHARED, RemoteControlDeadlineClock
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SCRIPT, SHARED, RemoteControlDeadlineClock, fixture_claude_pane_launch
 
 
 LAUNCHED_AT = datetime(2026, 10, 6, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
@@ -62,16 +63,15 @@ class NativeClaudeUnitTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        registry = write_registry(Path.home() / ".claude/config/models.conf")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
-        })))
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})))
 
     def pending_opening_fixture(self) -> tuple[add_unit.UnitLaunch, add_unit.LabeledSessionFound, Path, str, str]:
         native = fixture_runtime_id("pending-opening-rerun")
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         production = read_production("demo")
         request = add_unit.UnitLaunch(production=production, branch="demo-alpha", worktree=self.root,
             plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
@@ -205,7 +205,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     def test_resume_uses_the_renamed_native_owner_for_arguments_and_tab(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         owner = fixture_member("unit", name="saved-name", parent=runner.id)
         current = staff.native_id(fixture_runtime_id("renamed-unit-current"))
@@ -251,7 +251,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         production = read_production(runner.name)
         folder = self.root / "fresh"
@@ -291,7 +291,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
             self.assertEqual(row.unit_type, staff.UnitDetails("style"))
         before_calls = self.herdr_calls()
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assertFalse(any(row[2:4] in (["agent", "start"], ["agent", "prompt"])
+        self.assertFalse(any(fixture_claude_pane_launch(row) or row[2:4] == ["agent", "prompt"]
                              for row in self.herdr_calls()[len(before_calls):]))
         result = self.cli("alpha", "--unit-type", "merge", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -376,16 +376,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
         self.assertEqual(stub.read_bytes(), source)
 
-    def test_name_only_uses_the_recorded_plan_and_explicit_plan_wins(self) -> None:
-        write_text_atomic(self.doc, self.doc.read_text() +
-                          "\n## Units\n\n| Unit | Plan |\n| --- | --- |\n| alpha | docs/plans/given.md |\n")
-        _ = self.git("add", str(self.doc))
-        _ = self.git("commit", "-m", "record unit plan")
-        for flags in ((), ("--plan", "docs/plans/given.md")):
-            with self.subTest(flags=flags):
-                result = self.cli("alpha", "--check", *flags)
-                self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.servers_started(), [])
+    def test_name_only_uses_the_plan_in_unit_config(self) -> None:
+        worktree = self.unit_tree("alpha")
+        _ = self.git("worktree", "add", "-b", "alpha-worktree", str(worktree), "build-followups")
+        _ = unit_config.write(worktree, unit_config.UnitConfig(
+            unit_config.PlanFile(Path("docs/plans/given.md")), unit_config.NoAppPort(), ()))
+        _ = self.successful("alpha")
+        self.assertIn("/unit:direct docs/plans/given.md", self.opening_prompt())
 
     def test_hana_unit_without_a_port_gets_an_unused_port(self) -> None:
         write_text_atomic(self.checkout / "crates/hana/Cargo.toml", '[package]\nname = "hana"\n')
@@ -422,11 +419,11 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertLessEqual(saved.port.number, settings.whole("unit_port_last"))
 
     def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
-        result = self.cli("alpha", "--check")
+        result = self.cli("alpha")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertIn("plan", result.stderr)
-        self.assertIn(str(self.doc), result.stderr)
+        self.assertIn(str(self.unit_tree("alpha") / ".unit.toml"), result.stderr)
         self.assertEqual(self.servers_started(), [])
 
     def test_adopting_an_existing_config_without_a_port_flag_keeps_its_recorded_port(self) -> None:
@@ -452,7 +449,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_adopted_unit_home_can_acquire_a_phase_reservation(self) -> None:
         main = Path(self.env["HOME"]) / "rust/origin"
-        main.parent.mkdir()
         _ = self.checkout.rename(main)
         self.checkout.symlink_to(main, target_is_directory=True)
         with patch.dict(os.environ, self.env):
@@ -527,7 +523,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn(f"{layout.output}: expected a real output folder", failed.stderr)
         self.assertEqual(layout.output.read_text(), "conflicting output\n")
         self.assertFalse(record_file.exists())
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(command) for command in self.herdr_calls()))
 
         layout.output.unlink()
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
@@ -571,7 +567,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("port", result.stdout + result.stderr)
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns,
                           self.staff.staff_file.read_bytes(), self.doc.read_bytes()), before)
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(command) for command in self.herdr_calls()))
 
     def test_exclude_refusal_stops_config_publication_and_worker_launch(self) -> None:
         from scripts.lib import git_exclude
@@ -584,7 +580,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("fixture exclude refusal", result.stdout + result.stderr)
         exclude.assert_called_once_with(worktree, "/target")
         self.assertFalse((worktree / ".unit.toml").exists())
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(command) for command in self.herdr_calls()))
 
     def test_plan_launch_admits_its_real_worktree_and_writes_port_and_repeatable_responsibilities(self) -> None:
         _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--port", "8123",
@@ -606,9 +602,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertNotIn("STAFF_ID", self.pane_environment())
         self.assert_observed_identity(row)
 
-    def test_explicit_paths_and_named_responsibilities_ignore_document_owns(self) -> None:
-        _ = self.doc.write_text(self.doc.read_text() +
-                               "## Units\n\n| Unit | Owns |\n| --- | --- |\n| alpha | ignored/path |\n")
+    def test_saves_explicit_paths_and_named_responsibilities_in_unit_config(self) -> None:
         _ = self.successful("alpha", "--standby", "--responsibility", "nightly-review",
                             "--responsibility", "scripts/production/add_unit.py",
                             "--responsibility", "scripts/production/unit_config.py",
@@ -631,7 +625,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertFalse((self.checkout / "docs/plans/build-followups-alpha.md").exists())
                 self.assertFalse(self.log.exists())
 
-    def test_missing_units_table_allows_admission_without_responsibilities(self) -> None:
+    def test_standby_admission_leaves_the_production_document_unchanged(self) -> None:
         before = self.doc.read_bytes()
         result = self.cli("alpha", "--standby")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -719,7 +713,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
             requests.append(request)
             pending.append(result)
             self.assertEqual(staff.find(kind="unit"), [])
-            self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
+            self.assertFalse(any(fixture_claude_pane_launch(command) for command in self.herdr_calls()))
             return result
 
         with patch.object(add_unit, "admit_unit", side_effect=observe):
@@ -754,13 +748,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertEqual(self.staff.staff_file.read_bytes(), before)
                 self.assertEqual(staff.find(kind="unit"), [])
             self.assertNotIn("STAFF_ID", self.pane_environment())
-        starts = sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls())
+        starts = sum(fixture_claude_pane_launch(command) for command in self.herdr_calls())
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         record = staff.snapshot()
         units = record.find(kind="unit")
         self.assertEqual(len(units), 1)
         self.assertEqual((units[0].name, units[0].id), ("alpha", self.env["FAKE_CLAUDE_SESSION_ID"]))
-        self.assertEqual(sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls()), starts)
+        self.assertEqual(sum(fixture_claude_pane_launch(command) for command in self.herdr_calls()), starts)
         document, data, head = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.git("rev-parse", "HEAD")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual((self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.git("rev-parse", "HEAD")),
@@ -823,7 +817,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                     self.assertEqual({path: path.read_bytes() for path in self.plan.parent.iterdir()
                                       if path.is_file()}, plans)
                     self.assertFalse((self.unit_tree("alpha")).exists())
-                    self.assertEqual(self.git("branch", "--list", "alpha-worktree"), "")
+                    self.assertEqual(self.git("branch", "--list", "alpha", "alpha-worktree"), "")
                     self.assertFalse((Path(self.env["HOME"]) / ".local/state/unit-launch").exists())
                     self.assertFalse(self.log.exists())
                     self.assertFalse(self.config.exists())
@@ -859,14 +853,15 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_unit_start_not_ready_prints_screen_and_sends_no_prompt_or_key(self) -> None:
         screen = "Do you trust this folder?"
-        self.herdr_overrides["agent start"] = CommandResponse(
+        self.herdr_overrides["--session agents agent get w1:p1"] = CommandResponse(
             code=1, stdout=json.dumps({"error": {"code": "agent_not_ready", "message": "dialog"}}))
         self.herdr_overrides[f"--session {SHARED} pane read w1:p1 --source visible"] = CommandResponse(code=0, stdout=screen)
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("opening prompt not submitted:", result.stderr)
         self.assertIn(screen, result.stderr)
-        self.assertFalse(any(row[2:4] == ["server", "stop"] for row in self.herdr_calls()))
+        self.assertFalse(any(row[2:4] in (["server", "stop"], ["pane", "close"], ["tab", "close"])
+                             for row in self.herdr_calls()))
         self.assertFalse(any(row[2:4] in (["agent", "prompt"], ["pane", "send-keys"], ["pane", "send-text"])
                              for row in self.herdr_calls()))
 
@@ -895,8 +890,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         calls = self.herdr_calls()
         self.assertIn(["--session", SHARED, "tab", "rename", "w1:t1", "alpha"], calls)
         self.assertIn(["--session", SHARED, "pane", "rename", "w1:p1", "alpha"], calls)
-        start = next(row for row in calls if row[2:4] == ["agent", "start"])
-        arguments = start[start.index("--") + 1:]
+        arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("-n") + 1], "alpha")
         self.assertIn("tab alpha", result.stdout)
         self.assertNotIn("tab build-followups ·", result.stdout)
@@ -911,7 +905,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         assert isinstance(opening, herdr.OpeningPrompt)
         self.assertEqual(opening.text, "/unit:direct docs/plans/given.md")
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
-        self.assertEqual(self.git("rev-parse", "alpha-worktree"),
+        self.assertEqual(self.git("rev-parse", "alpha"),
                          self.git("rev-parse", "build-followups"))
         self.assertEqual((self.unit_tree("alpha") / "docs/plans/given.md").read_bytes(), self.plan.read_bytes())
 
@@ -954,15 +948,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
         config = recorded / ".unit.toml"
         config.unlink()
         before = self.repository_state(), self.staff.staff_file.read_bytes()
-        for flags in ((), ("--check",)):
-            with self.subTest(flags=flags):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", *flags)
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertEqual(result.stderr, f"add_unit: {config}: configuration is missing\n")
-                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes()), before)
-                self.assertFalse(self.unit_tree("alpha").exists())
-                self.assertFalse(config.exists())
-                self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, f"add_unit: {config}: configuration is missing\n")
+        self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes()), before)
+        self.assertFalse(self.unit_tree("alpha").exists())
+        self.assertFalse(config.exists())
+        self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
 
     def test_new_work_refuses_recorded_production_checkouts(self) -> None:
         merge_checkout = self.root / "merge-checkout"
@@ -979,7 +971,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertEqual(result.stderr, f"add_unit: {recorded}: a unit cannot use {reason}\n")
                 self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), config.read_bytes()), before)
                 self.assertFalse(self.unit_tree("alpha").exists())
-                self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+                self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
 
     def test_standby_launch_records_state_without_writing_a_plan(self) -> None:
         self.pin_launch_clock()
@@ -999,7 +991,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                   "~/.claude/scripts/production/showrunners.py address build-followups` prints (look it up "
                   "before each message: it changes when the showrunner restarts), on standby. "
                   f"Work only in your worktree {worktree}, "
-                  "branch alpha-worktree. Do nothing until the showrunner sends you work.")
+                  "branch alpha. Do nothing until the showrunner sends you work.")
         self.assertIn(prompt, command)
         self.assert_director_flags("opus", "xhigh")
         self.assertRegex(self.log.read_text(),
@@ -1013,7 +1005,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_the_nightly_review_unit_runs_from_rust_under_the_review_settings(self) -> None:
         folder = Path(self.env["HOME"]) / "rust"
-        folder.mkdir()
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
         _ = config.write_text(json.dumps({
             "oauthAccount": {"emailAddress": "owner@example.com"},
@@ -1061,10 +1052,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(self.git("--git-dir", str(self.origin), "for-each-ref", "--format=%(refname)", "refs/heads"),
                          "refs/heads/build-followups")
         self.assertEqual(self.git("for-each-ref", "--format=%(refname) upstream=%(upstream)",
-                                  "refs/heads/alpha-worktree"),
-                         "refs/heads/alpha-worktree upstream=")
+                                  "refs/heads/alpha"),
+                         "refs/heads/alpha upstream=")
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree),
-                         "alpha-worktree")
+                         "alpha")
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree),
                          self.git("rev-parse", "build-followups"))
         self.assertEqual(self.servers_started(), [["--user", "start", "herdr-agents.service"]])
@@ -1079,10 +1070,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
             "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
             "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         arguments = self.agent_arguments()
-        self.assertNotIn("--session-id", arguments)
+        self.assertEqual(UUID(arguments[1]).version, 4)
         self.assertNotIn("--resume", arguments)
         self.assertEqual(arguments,
-            ["--model", "opus", "--effort", "xhigh", "--remote-control", "alpha", "-n", "alpha", "--settings", '{"disableAgentView": true}'])
+            ["--session-id", arguments[1], "--model", "opus", "--effort", "xhigh", "--remote-control", "alpha", "-n", "alpha", "--settings", '{"disableAgentView": true}'])
         self.assertEqual(self.opening_prompt(), "/unit:direct docs/plans/given.md")
         self.assertEqual(len([row for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]]), 1)
         # Adding a unit registers nothing: the showrunner's update timer already names the doc.
@@ -1103,7 +1094,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
             "result": {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "label": "renamed"}]}}))
         result = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(len(self.servers_started()), 1)
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), 1)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
 
@@ -1118,7 +1109,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         head = self.git("rev-parse", "HEAD")
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-        self.assertIn("Branch is 'other-branch'; expected 'alpha-worktree'", result.stderr)
+        self.assertIn("Branch is 'other-branch'; expected 'alpha'", result.stderr)
         self.assertEqual((self.doc.read_text(), self.git("rev-parse", "HEAD"), self.servers_started()), (document, head, []))
 
     def test_an_existing_standby_config_uses_standby_mode(self) -> None:
@@ -1137,11 +1128,11 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("already used by beta", result.stderr)
         self.assertEqual((self.doc.read_text(), self.git("rev-parse", "HEAD"), self.servers_started()), (document, head, []))
 
-    def test_check_refuses_invalid_session_name_without_any_change(self) -> None:
+    def test_refuses_invalid_session_name_without_any_change(self) -> None:
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         result = self.cli("new director", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-                          "--cwd", str(self.root / "prior-session"), "--check", "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
+                          "--cwd", str(self.root / "prior-session"), "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(len(result.stderr.strip().splitlines()), 1)
         self.assertIn("name must contain only letters", result.stderr)
@@ -1156,7 +1147,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         _ = berth.parent.mkdir(parents=True)
         _ = berth.write_text("", encoding="utf-8")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assertEqual(self.git("config", "branch.alpha-worktree.cargoBerthTarget"),
+        self.assertEqual(self.git("config", "branch.alpha.cargoBerthTarget"),
                          "build-followups")
 
     def test_brief_commits_stub_with_verbatim_words_and_approval_prompt(self) -> None:
@@ -1189,12 +1180,14 @@ class AddUnitLaunchTests(AddUnitTestCase):
         _ = self.git("commit", "-m", "production under another merge branch")
         self.production_name = "hana"
         _ = self.staff.record_production(self.production_name, self.doc)
-        _ = self.successful("lfo", "--brief", "Add the LFO tool")
-        worktree = self.unit_tree("lfo")
-        self.assert_staff_folder("lfo", worktree)
-        self.assert_unit_config(worktree, unit_config.PlanFile(Path("docs/hana/hana-lfo.md")))
-        self.assertEqual(self.git("branch", "--show-current", cwd=worktree), "lfo-worktree")
-        self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"), "docs/hana/hana-lfo.md")
+        for unit, plan in (("lfo", "docs/hana/hana-lfo.md"), ("pulse_shape", "docs/hana/hana-pulse-shape.md")):
+            with self.subTest(unit=unit):
+                _ = self.successful(unit, "--brief", "Add the tool")
+                worktree = self.unit_tree(unit)
+                self.assert_staff_folder(unit, worktree)
+                self.assert_unit_config(worktree, unit_config.PlanFile(Path(plan)))
+                self.assertEqual(self.git("branch", "--show-current", cwd=worktree), unit)
+                self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"), plan)
         self.assertFalse((self.checkout / "docs/plans/init").exists())
         self.assertEqual(self.git("branch", "--list", "init/catalyst-lfo"), "")
 
@@ -1255,13 +1248,12 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
 
     def test_refuses_checkout_off_merge_branch(self) -> None:
-        _ = self.git("checkout", "-b", "wrong-branch")
-        for flags in (("--check",), ()):
-            with self.subTest(flags=flags):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", *flags)
-                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                self.assertFalse((self.unit_tree("alpha")).exists())
-                self.assert_staff_units()
+        _ = self.git("checkout", "--detach")
+        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertIn("detached HEAD", result.stderr)
+        self.assertFalse((self.unit_tree("alpha")).exists())
+        self.assert_staff_units()
 
     def test_new_work_records_no_scheduled_prompt(self) -> None:
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
@@ -1451,7 +1443,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_existing_local_or_origin_branch_refuses_before_any_write(self) -> None:
         for location in ("local", "origin"):
             with self.subTest(location=location):
-                branch = "alpha-worktree"
+                branch = "alpha"
                 if location == "local":
                     _ = self.git("branch", branch)
                 else:
@@ -1481,7 +1473,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_unrelated_repository_on_expected_branch_refuses_before_commit(self) -> None:
         occupied = self.unit_tree("alpha")
         occupied.mkdir(parents=True)
-        _ = self.git("init", "-b", "alpha-worktree", cwd=occupied)
+        _ = self.git("init", "-b", "alpha", cwd=occupied)
         original = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
@@ -1550,6 +1542,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                         self.assertEqual(errors.getvalue(), "anomaly: alpha: registry has no remote-control evidence\n")
 
     def test_underscore_name_and_checkout_without_trunk_suffix(self) -> None:
+        document_before = self.doc.read_bytes()
         renamed = self.root / "project"
         _ = self.checkout.rename(renamed)
         self.checkout = renamed
@@ -1558,15 +1551,12 @@ class AddUnitLaunchTests(AddUnitTestCase):
         _ = (Path(self.env["HOME"]) / ".claude2/.claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": "owner@example.com"},
             "projects": self.trusted_projects()}), encoding="utf-8")
-        _ = self.doc.write_text(self.production_doc(), encoding="utf-8")
-        _ = self.git("add", "docs/plans/build-followups-production.md")
-        _ = self.git("commit", "-m", "move checkout")
-        _ = self.git("push", "origin", "build-followups")
         _ = self.staff.record_production("build-followups", self.doc)
         _ = self.successful("mul_add", "--plan", "docs/plans/given.md")
+        self.assertEqual(self.doc.read_bytes(), document_before)
         self.assert_staff_folder("mul_add", self.unit_tree("mul_add"))
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD",
-                                  cwd=self.unit_tree("mul_add")), "mul_add-worktree")
+                                  cwd=self.unit_tree("mul_add")), "mul_add")
 
 
 if __name__ == "__main__":

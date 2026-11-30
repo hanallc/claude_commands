@@ -21,7 +21,7 @@ from unittest import mock
 from scripts.herdr import fake_herdr
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.rename_test_support import bind_staff_fixture
+from scripts.production.bind_staff_test_support import bind_staff_fixture
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, StaffTestCase
 from scripts.production import staff, unit_config, fake_unit_host
 from scripts.lib.atomic_file import write_text_atomic
@@ -107,7 +107,6 @@ class UnitRenameFixture(StaffTestCase):
             "RENAME_UNIT_STOP_WAIT": "0", "RENAME_UNIT_LIVE_WAIT": "0",
             "DESIGN_ROLES_STATE": str(self.root / "state/astra/design-roles"),
             "DESIGN_OWNERSHIP_STATE": str(self.root / "state/astra/design-ownership"),
-            "SHOWRUNNERS_CONFIG": str(config / "showrunners.json"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
             "PHASE_TABLE_VAULT": str(self.root / "vault/showrunners"),
@@ -157,7 +156,7 @@ class UnitRenameFixture(StaffTestCase):
     def production_doc(self) -> str:
         return "\n".join([
             "# Production — demo", "", "## Production Context", "", "- **Merge branch:** `demo`",
-            f"- **Showrunner checkout:** `{self.checkout}`", "- **Log:** `production.log`",
+            "- **Log:** `production.log`",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
             "## Hub files", "", "| File | Owner unit | Other units that touch it |", "| --- | --- | --- |",
             "| `docs/alpha-unit.md` | alpha | beta (after alpha Phase 2) |",
@@ -311,8 +310,8 @@ def copy_folder_repositories(seed: Path, root: Path, old_name: str) -> None:
 
     The origin URL keeps root as given; Git writes the worktree links with the resolved path.
     """
-    for copied, destination in zip(folder_repositories(seed, old_name), folder_repositories(root, old_name)):
-        _ = shutil.copytree(copied, destination, symlinks=True)
+    _ = subprocess.run(["cp", "-a", f"{seed}/.", str(root)], check=True,
+                       capture_output=True, timeout=TEST_HANG_GUARD_SECS)
     checkout, _, source = folder_repositories(root, old_name)
     for path, location in ((checkout / ".git/config", root),
                            (checkout / ".git/worktrees" / source.name / "gitdir", root.resolve()),
@@ -345,6 +344,7 @@ class FolderRenameFixture(StaffTestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.git_seed = Path(directory.name).resolve()
         build_folder_repositories(cls.git_seed, cls.old_name)
+        _ = config_environment(cls.git_seed)
 
     @property
     def owner(self) -> staff.StaffRow:
@@ -365,6 +365,7 @@ class FolderRenameFixture(StaffTestCase):
         self.destination = self.source.with_name(f"cargo-liner-{self.new_name}")
         self.records = self.root / "launches"
         self.configuration = self.root / "production.conf"
+        copy_folder_repositories(self.git_seed, self.root, self.old_name)
         self.env = {
             **config_environment(self.root),
             "HOME": str(self.home), "HERDR_BIN": MISSING_HERDR_BIN,
@@ -376,17 +377,13 @@ class FolderRenameFixture(StaffTestCase):
         }
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, self.env)))
         _ = self.enterContext(fake_unit_host.private_process_registry())
-        self.home.mkdir(exist_ok=True)
         (self.root / "proc").mkdir()
-        self.source.parent.mkdir(parents=True)
         self.records.mkdir()
-        copy_folder_repositories(self.git_seed, self.root, self.old_name)
         document = self.checkout / "production.md"
         _ = document.write_text(
             "# Folder production\n"
             + f"- **Repository:** `{self.checkout}`\n"
             + "- **Merge branch:** `main`\n"
-            + f"- **Showrunner checkout:** `{self.checkout}`\n"
             + "- **Log:** `production.log`\n")
         with (self.checkout / ".git/info/exclude").open("a") as excludes:
             _ = excludes.write("\n/production.md\n")

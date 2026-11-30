@@ -28,7 +28,7 @@ def hold_applies() -> str:
         if isinstance(state, StateUnreadable):
             raise HoldStateReadError(state.reason)
         directory = build_hold.holder_directory()
-        holds = build_hold.natedev_holds(directory)
+        holds = build_hold.home_holds(directory)
         if not build_targets.caller_waits_on_hold(holds, directory):
             return ""
         if not isinstance(state, Held):

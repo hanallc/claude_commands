@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 
@@ -33,7 +35,8 @@ COPY_HOOK = '''arguments = sys.argv[1:]
 if "--manifest-path" in arguments:
     manifest = Path(arguments[arguments.index("--manifest-path") + 1])
     with Path(os.environ["TEST_CARGO_EVENTS"]).with_name("copy-calls.jsonl").open("a", encoding="utf-8") as output:
-        output.write(json.dumps({"args": arguments, "target": os.environ.get("CARGO_TARGET_DIR", "")}) + "\\n")
+        output.write(json.dumps({"args": arguments, "target": os.environ.get("CARGO_TARGET_DIR", ""),
+                                 "script_commit": os.environ.get("VERIFY_SCRIPT_COMMIT", "")}) + "\\n")
     if arguments[:1] == ["mend"] and "--fix" in arguments:
         for relative, text in json.loads(os.environ.get("TEST_MEND_FIXES", "{}")).items():
             (manifest.parent / relative).write_text(text, encoding="utf-8")
@@ -71,7 +74,7 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
     def setUp(self) -> None:
         super().setUp()
         for key in tuple(self.environment):
-            if key.startswith("GIT_") or key in ("BASH_ENV", "STAFF_CONFIG"):
+            if key.startswith("GIT_") or key == "BASH_ENV":
                 _ = self.environment.pop(key)
         self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
         _ = caller_admission(self, self.root, self.environment)
@@ -82,7 +85,8 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         self.run_git("-c", "user.name=Lint fixture", "-c", "user.email=lint@example.invalid",
                      "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "neighbors")
         self.write_executable(self.root / "bin" / "cargo-berth", BERTH_STUB)
-        cargo = self.root / "bin" / "cargo"
+        # The copy hook goes into the Python stub; the shell front sends each copy call to it.
+        cargo = self.root / "bin" / "cargo-stub"
         _ = cargo.write_text(cargo.read_text(encoding="utf-8").replace("arguments = sys.argv[1:]\n", COPY_HOOK, 1),
                              encoding="utf-8")
         metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))
@@ -179,11 +183,15 @@ done
             self.assertEqual(manifest, str(self.root / "target/package/verify-lint-copy/tree/Cargo.toml"))
         self.assert_copy_removed(output)
 
-    def test_foreign_fix_is_reported_and_not_written(self) -> None:
+    def test_foreign_fix_fails_lint_and_names_its_findings(self) -> None:
         status, output = self.lint({"src/foreign.rs": "pub(crate) fn foreign() {}\n"})
-        self.assertEqual(status, 0, output)
+        self.assertEqual(status, 1, output)
         self.assertEqual(self.text("src/foreign.rs"), "fn foreign() {}\n")
-        self.assertIn("not written: src/foreign.rs is held by reservation other-2 (refs/heads/theirs)", output)
+        self.assertIn("verify.sh: not written: src/foreign.rs is held by reservation other-2 (refs/heads/theirs).\n"
+                      + "  --- worktree/src/foreign.rs\n  +++ fixed/src/foreign.rs\n  @@ -1 +1 @@\n"
+                      + "  -fn foreign() {}\n  +pub(crate) fn foreign() {}\n"
+                      + "verify.sh: lint fails: the worktree keeps the findings above in 1 file.\n", output)
+        self.assertFalse(any("clippy" in cast(list[str], call["args"]) for call in self.copy_calls()))
         self.assert_copy_removed(output)
 
     def test_free_fix_fails_lint_and_is_not_written(self) -> None:
@@ -194,6 +202,30 @@ done
         self.assertEqual(self.text("src/lib.rs"), "pub(crate) fn value() -> u8 { 1 }\n")
         self.assertIn("run `cargo-berth check src/free.rs`, then run lint again", output)
         self.assertFalse(any("clippy" in cast(list[str], call["args"]) for call in self.copy_calls()))
+        self.assert_copy_removed(output)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Verify pins scripts on Linux.")
+    def test_future_script_archive_timestamps_do_not_keep_the_lint_copy(self) -> None:
+        installed = Path(self.environment["HOME"]) / ".claude"
+        self.run_git("-C", str(installed), "init", "--quiet")
+        self.run_git("-C", str(installed), "add", "--force", "--", "scripts")
+        future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        self.environment["GIT_COMMITTER_DATE"] = future
+        self.run_git("-C", str(installed), "-c", "user.name=Lint fixture",
+                     "-c", "user.email=lint@example.invalid", "-c", "commit.gpgsign=false",
+                     "commit", "--quiet", "--date", future, "-m", "Future Verify scripts")
+        del self.environment["GIT_COMMITTER_DATE"]
+
+        self.environment["TEST_MEND_FIXES"] = json.dumps({"src/free.rs": "pub(crate) fn free() {}\n"})
+        result = subprocess.run(
+            ["bash", str(installed / "scripts/direct/verify.sh"), "lint", "--no-cache"],
+            cwd=self.root, env=self.environment, capture_output=True, text=True, check=False,
+            timeout=TEST_HANG_GUARD_SECS,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("not written: no reservation holds src/free.rs", output)
+        self.assertTrue(any(call["script_commit"] for call in self.copy_calls()), output)
         self.assert_copy_removed(output)
 
     def test_unheld_fix_failure_is_not_replayed_after_claim(self) -> None:

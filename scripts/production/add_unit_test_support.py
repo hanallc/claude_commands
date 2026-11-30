@@ -9,7 +9,7 @@ from pathlib import Path
 
 from scripts.lib.test_models_registry import write_registry
 
-from scripts.lib import names
+from scripts.lib import names, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_names import fixture_names
@@ -51,7 +51,8 @@ from scripts.production.production_doc import Refusal, read_production
 from scripts.accounts import accounts
 from scripts.whoami.note_file import NumberedAccountLabel, note_name, parse_account_label
 from scripts.herdr import herdr
-from scripts.herdr.fake_herdr import CommandResponse
+from scripts.herdr.fake_herdr import CommandResponse, pane_list
+from scripts.production.add_unit_fake_foreground import FAKE_CLAUDE_PID as FAKE_CLAUDE_PID, fixture_foreground as fixture_foreground
 from scripts.production.fake_unit_host import confirm_tab_close, process as write_process, private_process_registry
 from scripts.whoami.account_test_support import stored_room
 from scripts.agents.test_support import registry_confirmation, ShutdownTestCase
@@ -61,7 +62,6 @@ from scripts.agents.test_support import registry_confirmation, ShutdownTestCase
 SCRIPT = Path(__file__).with_name("add_unit.py")
 REAL_HERDR_RUN_PROGRAM = herdr.run_program
 REAL_KILL = os.kill
-FAKE_CLAUDE_PID = 991003
 ATTACH_SOURCE_PID = 991004
 MARKED_HERDR_PLACE = HerdrPlace("marked-herdr", "w7:p1")
 SHARED = herdr.SHARED_SESSION
@@ -103,26 +103,62 @@ def fixture_process_probe(pid: int, number: int, *, allow_host: bool = True) -> 
         raise ProcessLookupError(pid)
 
 
-def fixture_foreground(shell: int) -> CommandResponse:
-    """Report the shell until the private agent starts."""
-    pane_shell = Path(os.environ["STUB_STATE"]) / "pane-shell"
-    if pane_shell.exists():
-        shell = int(pane_shell.read_text())
-    agent_stat = Path(os.environ["HERDR_PROC"]) / str(FAKE_CLAUDE_PID) / "stat"
-    running = agent_stat.exists() and int(agent_stat.read_text().rsplit(")", 1)[1].split()[1]) == shell
-    pid = FAKE_CLAUDE_PID if running else shell
-    command = "claude" if running else "zsh"
-    return CommandResponse(code=0, stdout=json.dumps({"result": {"process_info": {
-        "shell_pid": shell, "foreground_process_group_id": pid,
-        "foreground_processes": [{"pid": pid, "name": command, "argv": [command]}]}}}))
+def fixture_claude_pane_launch(command: list[str]) -> bool:
+    return len(command) == 6 and command[2:4] == ["pane", "run"] and " exec-claude --prepared " in command[5]
 
 
-def fixture_agent_started(arguments: list[str]) -> None:
+def record_fixture_claude_arguments(command: list[str]) -> list[str]:
+    """Record the backend arguments the helper prepares from the pane command."""
+    line, separator, _ = command[5].rpartition("; then :; fi; printf ")
+    words = shlex.split(line)
+    assert separator and words[0] == "if" and Path(words[1]).name == "nix_env.py"
+    assert words[2:4] == ["exec-claude", "--prepared"]
+    program = words.index("--", 4) + 1
+    assert words[program] == "claude"
+    arguments = session_folder.claude_launch(words[program + 1:]).arguments
+    with (Path(os.environ["STUB_STATE"]) / "claude-arguments.jsonl").open("a") as output:
+        _ = output.write(json.dumps(arguments) + "\n")
+    return arguments
+
+
+def fixture_claude_ready(responses: dict[str, CommandResponse | list[CommandResponse]],
+                         session: str, pane: str, identity: str) -> None:
+    """Report the native conversation and the terminal the helper runs in."""
+    prefix = f"--session {session}"
+    pane_reply = responses[f"{prefix} pane list"]
+    assert not isinstance(pane_reply, list)
+    report = pane_list(pane_reply["stdout"], ["--session", session], [])
+    panes = herdr.json_object(herdr.decode_object(report, "fixture panes")["result"], "fixture panes")
+    rows = [herdr.json_object(item, "fixture pane") for item in herdr.json_items(panes["panes"], "fixture panes")]
+    row = next(row for row in rows if row["pane_id"] == pane)
+    row["agent_session"] = {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": identity}
+    responses[f"{prefix} pane list"] = CommandResponse(code=0, stdout=json.dumps({"result": panes}))
+    key = f"{prefix} agent get {pane}"
+    ready = {"agent": "claude", "agent_status": "idle", "terminal_id": row["terminal_id"]}
+    if key not in responses:
+        responses[key] = CommandResponse(code=0, stdout=json.dumps({"result": {"agent": ready}}))
+    elif isinstance(reply := responses[key], dict) and reply["code"] == 0:
+        report = herdr.json_object(herdr.decode_object(reply["stdout"], "fixture agent")["result"], "fixture agent")
+        agent = herdr.json_object(report["agent"], "fixture agent")
+        responses[key] = {**reply, "stdout": json.dumps({"result": {**report, "agent": {**ready, **agent}}})}
+
+
+def fixture_claude_name_lookup(source: str) -> str:
+    """Report an unused agent name unless a test supplies its own response."""
+    return source.replace('    response = responses.get(', '''    if (len(argv) == 5 and argv[2:4] == ["agent", "get"] and ":" not in argv[4]
+            and " ".join(argv) not in responses):
+        return {"stdout": "", "code": 1, "stderr": json.dumps({
+            "error": {"code": "agent_not_found", "message": "agent is absent"}})}
+    response = responses.get(''', 1)
+
+
+def fixture_agent_started(command: list[str]) -> None:
     """Publish the private agent after its start command succeeds."""
     from scripts.production.staff_test_support import record_fixture_claude_start
 
-    session = arguments[1]
-    pane = arguments[arguments.index("--pane") + 1]
+    session = command[1]
+    pane = command[4]
+    arguments = record_fixture_claude_arguments(command)
     shell = int((Path(os.environ["STUB_STATE"]) / "pane-shell").read_text())
     marks = {"HERDR_SESSION": session, "HERDR_PANE_ID": pane}
     directory = Path(os.environ["HERDR_PROC"]) / str(shell) / "cwd"
@@ -139,14 +175,7 @@ def fixture_agent_started(arguments: list[str]) -> None:
     write_process(os.environ, FAKE_CLAUDE_PID, shell, ["claude"], marks, cwd=directory.resolve())
     path = Path(os.environ["FAKE_HERDR_RESPONSES"])
     responses = cast(dict[str, CommandResponse | list[CommandResponse]], json.loads(path.read_text()))
-    pane_reply = responses[f"--session {session} pane list"]
-    assert not isinstance(pane_reply, list)
-    panes = herdr.json_object(herdr.decode_object(pane_reply["stdout"], "fixture panes")["result"], "fixture panes")
-    for item in herdr.json_items(panes["panes"], "fixture panes"):
-        row = herdr.json_object(item, "fixture pane")
-        if row["pane_id"] == pane:
-            row["agent_session"] = {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": identity}
-    responses[f"--session {session} pane list"] = CommandResponse(code=0, stdout=json.dumps({"result": panes}))
+    fixture_claude_ready(responses, session, pane, identity)
     responses[f"--session {session} pane process-info --pane {pane}"] = fixture_foreground(shell)
     write_text_atomic(path, json.dumps(responses))
 
@@ -280,6 +309,8 @@ class AddUnitTestCase(ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(patch.object(os, "fsync", return_value=None))
         self.staff = StaffTestCase()
         self.addCleanup(self.staff.doCleanups)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -322,6 +353,8 @@ class AddUnitTestCase(ShutdownTestCase):
         self.prompt = self.root / "home/.local/state/showrunner/build-followups/prompt.txt"
         home = self.root / "home"
         (home / ".claude/config").mkdir(parents=True)
+        # The nightly-review unit starts in ~/rust; a launch refuses a missing folder.
+        (home / "rust").mkdir()
         config_root = self.root / "config"
         configuration = config_environment(config_root)
         _ = write_config_fixture(config_root / "build_folders.conf",
@@ -342,8 +375,6 @@ class AddUnitTestCase(ShutdownTestCase):
         )
         registry = home / ".claude/sessions"
         registry.mkdir()
-        listener = self.enterContext(socket.socket(socket.AF_UNIX))
-        listener.bind(str(self.root / "claude.sock"))
         self.state = self.root / "stub-state"
         _ = self.state.mkdir()
         _ = (self.state / "ready").touch()
@@ -353,7 +384,7 @@ class AddUnitTestCase(ShutdownTestCase):
             command = self.bin / name
             _ = command.write_text(STUB, encoding="utf-8")
             _ = command.chmod(0o755)
-        self.agent_config = self.root / "models.conf"
+        self.agent_config = config_root / "models.conf"
         self.pause_state = self.root / "conversation-pause"
         codex_config = self.root / "codex.toml"
         codex_cache = self.root / "models.json"
@@ -362,17 +393,14 @@ class AddUnitTestCase(ShutdownTestCase):
         _ = sync_state.touch()
         self.env = {**os.environ, **configuration, "HOME": str(home),
                     "HERDR_PLATFORM": "linux",
-                    "COPIES_CONFIG": str(copies_config),
                     "TOKIO_WORKER_THREADS": "1",
                     "NOTIFIER_SESSIONS_DIR": str(registry),
-                    "FAKE_CLAUDE_SOCKET": str(self.root / "claude.sock"),
                     "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
                     "STUB_STATE": str(self.state),
-                    "SHOWRUNNERS_CONFIG": str(self.config), "CLAUDE_TEST_SECRET": "must-not-leak",
+                    "CLAUDE_TEST_SECRET": "must-not-leak",
                     "CONVERSATION_PAUSE_STATE_DIR": str(self.pause_state),
                     "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
                     "AGENT_NOTES_DIR": str(notes),
-                    "MODELS_CONFIG_FILE": str(self.agent_config),
                     "CODEX_CONFIG_FILE": str(codex_config),
                     "CODEX_MODELS_CACHE_FILE": str(codex_cache),
                     "CODEX_CATALOG_SYNC_STATE_FILE": str(sync_state)}
@@ -386,7 +414,7 @@ class AddUnitTestCase(ShutdownTestCase):
         _ = self.staff.record_production("build-followups", self.doc)
         self.herdr_overrides = {}
         fake_path = self.bin / "fake-herdr"
-        source = (SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text()
+        source = fixture_claude_name_lookup((SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text())
         # Match a command verb when its trailing generated session id is unknown.
         source = source.replace('responses.get("default", {"stdout": "", "code": 0})',
             'responses.get(" ".join(argv[2:4]), responses.get("default", {"stdout": "", "code": 0}))')
@@ -413,7 +441,7 @@ def submit_command(argv):
         responses["--session " + argv[1] + " pane list"] = {"code": 0, "stdout": json.dumps(inventory)}
         write_text_atomic(path, json.dumps(responses))
     if argv[2:4] == ["pane", "process-info"] and "FAKE_SHELL_PID" in os.environ:
-        from scripts.production.add_unit_test_support import fixture_foreground
+        from scripts.production.add_unit_fake_foreground import fixture_foreground
         from scripts.lib.atomic_file import write_text_atomic
         path = Path(os.environ["FAKE_HERDR_RESPONSES"])
         responses = json.loads(path.read_text())
@@ -431,13 +459,12 @@ def submit_command(argv):
                 {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": "w1:p2" if argv[2] == "tab" else "w1:p1"},
                 cwd=(original / "cwd").resolve())
         write_text_atomic(Path(os.environ["STUB_STATE"]) / "pane-shell", str(shell))
-    if result == 0 and argv[2:4] == ["agent", "start"]:
+    if result == 0 and argv[2:4] == ["pane", "run"] and " exec-claude --prepared " in argv[5]:
         from scripts.production.add_unit_test_support import fixture_agent_started
         fixture_agent_started(argv)
     if result == 0 and argv[2:4] == ["agent", "prompt"]:
         from datetime import datetime, timezone
         calls = [json.loads(line) for line in Path(os.environ["FAKE_HERDR_LOG"]).read_text().splitlines()]
-        start = next(row for row in reversed(calls) if row[:2] == argv[:2] and row[2:4] == ["agent", "start"])
         registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / (os.environ["FAKE_CLAUDE_PID"] + ".json")
         session_id = json.loads(registry.read_text())["sessionId"]
         config = next((value.split("=", 1)[1] for row in reversed(calls) for value in row
@@ -448,7 +475,7 @@ def submit_command(argv):
         path.write_text(json.dumps({"type": "user", "timestamp": datetime.now(timezone.utc).isoformat(),
                                    "message": {"role": "user", "content": argv[-1]}}) + "\n")
         if argv[4] == "w1:p2":
-            from scripts.production.add_unit_test_support import fixture_foreground
+            from scripts.production.add_unit_fake_foreground import fixture_foreground
             from scripts.lib.atomic_file import write_text_atomic
             responses_path = Path(os.environ["FAKE_HERDR_RESPONSES"])
             responses = json.loads(responses_path.read_text())
@@ -592,7 +619,6 @@ def submit_command(argv):
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"
                 f"- **Merge branch:** `{merge_branch}` — unit checkpoints merge here\n"
-                f"- **Showrunner checkout:** `{self.checkout}`\n"
                 "- **Log:** `docs/plans/build-followups-log.md` — git-excluded\n"
                 "- **User zone:** America/Los_Angeles — reports use PDT\n")
 
@@ -644,7 +670,6 @@ def submit_command(argv):
                 else fixture_runtime_id("unit:" + parent + ":" + request.identity.session))
             name = SHARED
             title = request.identity.session
-            responses[f"--session {name} agent get w1:p1"] = CommandResponse(code=0, stdout=json.dumps({"result": {"agent": {"agent_status": "idle"}}}))
             responses[f"--session {name} status server"] = [
                 CommandResponse(code=0, stdout="status: stopped\n"),
                 CommandResponse(code=0, stdout="status: running\n")]
@@ -702,7 +727,6 @@ def submit_command(argv):
         _ = parser.add_argument("--standby", action="store_true")
         _ = parser.add_argument("--permanent", action="store_true")
         _ = parser.add_argument("--responsibility", action="append", default=[])
-        _ = parser.add_argument("--check", action="store_true")
         _ = parser.add_argument("--probe", action="store_true")
         _ = parser.add_argument("--source-fallback", action="store_true")
         _ = parser.add_argument("--timeout", type=float, default=90)
@@ -747,8 +771,7 @@ def submit_command(argv):
         return [cast(list[str], json.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []
 
     def agent_arguments(self) -> list[str]:
-        row = next(row for row in self.herdr_calls() if row[2:4] == ["agent", "start"])
-        return row[row.index("--") + 1:]
+        return cast(list[str], json.loads((self.state / "claude-arguments.jsonl").read_text().splitlines()[0]))
 
     def opening_prompt(self) -> str:
         return next(row[-1] for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"])
@@ -950,7 +973,7 @@ def submit_command(argv):
             nonlocal stopped
             self.assertEqual(identity, "62ccbd64-f22e-5647-b20e-7899aa39d766")
             self.assert_no_launch_change(document, head)
-            self.assertEqual([row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]], [])
+            self.assertEqual([row for row in self.herdr_calls() if fixture_claude_pane_launch(row)], [])
             trace.append("stop")
             if timeout:
                 return stop_resume.StopFailed(identity, "fixture stop failed")
