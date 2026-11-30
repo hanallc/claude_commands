@@ -2675,7 +2675,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     linked = _linked_change.get()
 
     def file_work(current: dict[str, str]) -> investigation.ListDestination | investigation.NoListDestination:
-        if linked is not None or outcome not in ("validate", "feedback", "not works"):
+        if outcome != "validate" and (linked is not None or outcome not in ("feedback", "not works")):
             return investigation.NoListDestination.ABSENT
         return filing(page, current, assignment, outcome, feedback)
 
@@ -2720,11 +2720,13 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if during_validation and sender is None:
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
-            destination = file_work(current)
             if linked is not None and outcome in ("question", "validate"):
                 if reviewed_fault:
                     change_review.reopen_linked_fault(page.review_list, current, message_page.production)
                 retain_linked_exchange(status, page, current, slots, message_page.production)
+                if outcome == "validate":
+                    current = answer_row(page, row_id)
+            destination = file_work(current)
             if outcome == "validate":
                 _ = next_item.move_to_end(next_item.CHANGE, page.production, key=queue_key(page, row_id), prepared=prepared)
                 change_review.record_review_log(page.review_list, row_id,

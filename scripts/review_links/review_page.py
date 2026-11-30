@@ -1546,9 +1546,11 @@ def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange) -
 
 def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, inputs: ReviewBodyInputs) -> str:
     question = source.slots.question
+    feedback = question if isinstance(question, change_page.CompletedFeedback) else None
     if isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback)):
         question = change_page.NoQuestion()
     log = review_items.dated_review_log(source.row.get('Review log', ''), inputs.zone)
+    feedback_reply = change_page.logged_linked_reply(log, feedback) if feedback is not None else None
     questions: list[tuple[str, datetime | None]] = []
     question_ids: dict[str, int] = {}
     legacy_questions: dict[str, int] = {}
@@ -1578,7 +1580,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
         current = None
 
     # Match saved IDs before using log order for older entries.
-    recorded_answers = linked_change_answers(source, log)
+    recorded_answers = [entry for entry in linked_change_answers(source, log) if entry != feedback_reply]
     answers = {question_ids[identity]: entry for entry in recorded_answers
                if (identity := change_page.linked_reply_id(entry)) in question_ids}
     if current is not None and isinstance(question, change_page.AnsweredQuestion):
@@ -1597,10 +1599,12 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
             return ''
         return f'<time datetime="{stamp.isoformat()}">{stamp.astimezone(inputs.zone):%b %d %H:%M %Z}</time>'
 
-    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId) -> str:
+    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId, *,
+                    show_unread: bool = True) -> str:
         answerer = author or item.owner
         who = inputs.names.html(answerer, review_items.name(answerer, inputs.members))
-        marker = ' <span class="question-unread">Unread</span>' if question_path.has_unread_answer(stamp, log) else ''
+        unread = show_unread and question_path.has_unread_answer(stamp, log)
+        marker = ' <span class="question-unread">Unread</span>' if unread else ''
         return f'<h3>Answer from {who}{marker}</h3>' + time(stamp) + change_browser.answer_html(text)
 
     body: list[str] = []
@@ -1615,6 +1619,13 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
                                     staff.StaffId(answer.who)))
         elif isinstance(question, change_page.AnsweredQuestion) and index == current:
             body.append(answer_html(question.answer, source.answered_at, source.answered_by))
+    if feedback is not None:
+        body.append('<h3>Feedback from nate</h3>' + time(source.handed_at) + change_browser.answer_html(feedback.text))
+        if feedback_reply is not None:
+            body.append(answer_html(feedback_reply.words.removeprefix('Answer: '), feedback_reply.time,
+                                    staff.StaffId(feedback_reply.who), show_unread=False))
+        else:
+            body.append(answer_html(feedback.answer, source.answered_at, source.answered_by, show_unread=False))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
@@ -1893,9 +1904,9 @@ def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrows
                   linked: change_page.LinkedChange | None = None) -> ReviewActionSave:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    filing = (change_page.linked_change_actions(linked) if linked is not None else
-              change_page.file_change_actions(review_actions.file_change_work))
-    with change_review.checked_review_write(source.path, root, check) as current, filing:
+    target = change_page.linked_change_actions(linked) if linked is not None else nullcontext()
+    with (change_review.checked_review_write(source.path, root, check) as current, target,
+          change_page.file_change_actions(review_actions.file_change_work)):
         action = (change_page.VALIDATION_QUESTION
                   if current.state == ReviewState.VALIDATING and outcome == 'question' else outcome)
         delivery = change_browser.submit_review_change(current, browser, action, words, status)

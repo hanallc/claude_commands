@@ -4366,10 +4366,18 @@ function clearItemPriorityDisplay(item,keeper){
 function listOverlayBlocksRefresh(){
  return activeListCard && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
 }
+const overlayParkRefreshes=new WeakSet();
+function refreshAfterOverlayPark(){
+ const item=activeListCard?.item;
+ if(saving || !item || !overlayParkRefreshes.has(item) || dateTimePickerOpen(recordDetails(item))) return;
+ overlayParkRefreshes.delete(item);
+ void pageRefresh.refresh(true);
+}
 function refreshAfterListSave(needed){
  publishVersionCardIdle();
  refreshNeeded ||= needed;
- if(saving || listOverlayBlocksRefresh()) return;
+ if(saving) return;
+ if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
@@ -4727,6 +4735,12 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
   if(!answersChanged && !changesChanged) return;
+  const deferForPark=()=>{
+   if(!dateTimePickerOpen(shown)) return false;
+   overlayParkRefreshes.add(item);
+   return true;
+  };
+  if(deferForPark()) return;
   if(next){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
@@ -4735,10 +4749,8 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
      card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(item,card);
     }));
   }
-  if(!current() || !view.currentItemRequest(request)) return;
-  // Keep the Park form while its picker is open.
-  const replaceDetails=answersChanged && !dateTimePickerOpen(shown);
-  if(!replaceDetails && !changesChanged) return;
+  if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
+  const replaceDetails=answersChanged;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
   const restoreFocus=(replaceDetails ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
@@ -5380,7 +5392,7 @@ function trackParkMenu(menu,onClose=()=>{}){
  });
  observer.observe(menu,{attributes:true,attributeFilter:['hidden']});
 }
-function bindScheduleFields(form,until,zone,draft,edit){
+function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const panel=form.querySelector('[data-schedule-template]').content.firstElementChild.cloneNode(true);
  const words=panel.querySelector('[data-schedule-words]'),select=panel.querySelector('[data-repeat]');
  const menu=form.querySelector('[data-later-menu]'),status=panel.querySelector('[data-schedule-status]');
@@ -5388,7 +5400,7 @@ function bindScheduleFields(form,until,zone,draft,edit){
  const calendar=document.createElement('div');
  calendar.append(...[...picker.children].filter(child=>child!==save));
  picker.prepend(calendar);
- trackParkMenu(menu,()=>panel.remove());
+ trackParkMenu(menu,()=>{panel.remove();onParkClose?.();});
  const custom=panel.querySelector('[data-edit-custom]');
  const label=panel.querySelector('[data-repeat-field]');
  const {start='',rule='',repeatStart,repeatText,repeatZone,repeatOffset,revision}=panel.dataset;
@@ -5692,7 +5704,9 @@ function bindFeedbackForm(form,view=tableView){
    draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
    retain();persistDraft();
   };
-  const scheduleEditor=form.querySelector('[data-schedule-template]') ? bindScheduleFields(form,until,zone,draft?.schedule,edit) : null;
+  const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
+  const scheduleEditor=form.querySelector('[data-schedule-template]')
+   ? bindScheduleFields(form,until,zone,draft?.schedule,edit,onParkClose) : null;
   const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
@@ -5769,7 +5783,7 @@ function bindFeedbackForm(form,view=tableView){
     [...unconfirmed].findLast(attempt=>attempt.action==='schedule' && attempt.until===until.value &&
       JSON.parse(attempt.scheduleKey).words===scheduleEditor.words()) : matching('park'))?.parkingTime ?? '')});
   else if(parkToggle){
-   trackParkMenu(form.querySelector('[data-later-menu]'));
+   trackParkMenu(form.querySelector('[data-later-menu]'),onParkClose);
    bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'Parks until ',
     formatSummary:formatParkingTime,retryTime:()=>Date.parse(matching('park')?.parkingTime ?? '')});
   }
