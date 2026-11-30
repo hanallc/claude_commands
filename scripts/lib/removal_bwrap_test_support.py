@@ -70,6 +70,7 @@ class RemovalSandbox:
     bind_target: Path | None = None
     git_program: Path | None = None
     open_fixture_parent: bool = False
+    timeout: int = 90
 
     @property
     def checkout(self) -> Path:
@@ -214,7 +215,7 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
             env["PATH"] = f"{self.fixture / 'bin'}:{env['PATH']}"
             env["REMOVAL_PROOF_CALLER_ARGS"] = " ".join(arguments)
             return run_mac_fixture_command([str(MAC_BACKEND), "-f", str(profile), *arguments],
-                                           cwd=self.fixture, env=env, timeout=90)
+                                           cwd=self.fixture, env=env, timeout=self.timeout)
         if sys.platform != "linux":
             raise AssertionError(f"removal proof has no sandbox backend for {sys.platform}")
         bubblewrap = shutil.which("bwrap")
@@ -239,4 +240,4 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         command.extend(("--ro-bind", str(self.checkout), str(LINUX_CHECKOUT), "--chdir", str(self.home)))
         for key, value in env.items():
             command.extend(("--setenv", key, value))
-        return subprocess.run([*command, *arguments], text=True, capture_output=True, timeout=90, check=False)
+        return subprocess.run([*command, *arguments], text=True, capture_output=True, timeout=self.timeout, check=False)
