@@ -26,7 +26,7 @@ from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
 
 
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_LINES, stall_timeout_lines, write_config_fixture
 
 from scripts.mac_test import eligibility, offload, mac_test
 from scripts.buildlog import treekey
@@ -51,13 +51,14 @@ FILTER = "package(hana) & (test(a) | test(b))"
 WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 
 
-def write_mac_target_registry(directory: Path, settings_name: str) -> None:
+def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
     _ = (directory / "build_targets.conf").write_text(
         "targets=mac\n"
         + "kind.mac=ssh\n"
         + "platform.mac=macos\n"
         + f"settings.mac={settings_name}\n"
-        + UNREACHABLE_WAIT_FIXTURE,
+        + UNREACHABLE_WAIT_LINES
+        + stall_timeout_lines(stall_timeout_seconds),
         encoding="utf-8",
     )
 

@@ -1942,7 +1942,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         holder = placement.ClaimHolderIdentity('host', 1, '1')
         journal.begin(binding, holder)
         journal.register(claim, holder, self.folder)
-        _ = registry.write_text('targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n')
+        _ = registry.write_text('targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
+                                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         execute = mock.Mock(side_effect=AssertionError('An absent scaler must make no AWS call'))
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=execute),
             self.book, self.settings, self.folder / 'progress', dispatch=journal.read())

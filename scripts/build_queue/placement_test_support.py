@@ -109,7 +109,8 @@ def mac_linux_fixture(fixture: AdmissionFixture, *, enabled: str = "on", registe
     _ = (fixture.root / "build_targets.conf").write_text(
         f"targets={names}\nkind.natedev=local\nplatform.natedev=linux\n"
         + "kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n"
-        + f"enabled.mac-linux={enabled}\nunreachable_wait_seconds=600\n")
+        + f"enabled.mac-linux={enabled}\nunreachable_wait_seconds=600\n"
+        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
     _ = (fixture.root / "mac_linux.conf").write_text(
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\ntest.jobs=8\n"
         + "run.time_limit_seconds=7200\n\n# whole: 1..\nssh.connect_attempts=3\n")
@@ -272,7 +273,8 @@ def hana_policy_request(fixture: PlacementFixture) -> tuple[wire.PlacementReques
     settings = fixture.root / "hana_aws.conf"
     _ = write_config_fixture(settings, f"enabled=on\nrepository_identity={HANA_REPOSITORY}\n")
     _ = (fixture.root / "build_targets.conf").write_text(
-        "targets=hana-aws\nkind.hana-aws=ssh\nplatform.hana-aws=linux\nsettings.hana-aws=hana_aws.conf\n")
+        "targets=hana-aws\nkind.hana-aws=ssh\nplatform.hana-aws=linux\nsettings.hana-aws=hana_aws.conf\n"
+        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
     scope = RepositoryScope("hana", HANA_REPOSITORY)
     destination = placement.PlacementDestination("ssh", "hana-aws", "aws-hana", scope, 1)
     request = placement_request(fixture)
