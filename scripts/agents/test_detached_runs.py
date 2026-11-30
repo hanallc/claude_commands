@@ -2102,7 +2102,7 @@ sys.exit(1)
               patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
               contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(self.supervise(record)["status"], "finished")
-            systemctl.assert_called_once_with(stop, capture_output=True, text=True, check=False)
+            systemctl.assert_called_once_with(stop, capture_output=True, text=True, check=False, env=ANY)
             self.assertIn("fixture manager unavailable", errors.getvalue())
             self.assertTrue(index.is_file(), "the failed stop must survive outside the run folder")
             self.assertEqual(cast(object, json.loads(index.read_text())), [identity])
@@ -2110,7 +2110,7 @@ sys.exit(1)
             _ = record.parent.rename(self.root / "old-run-files")
             supervisor, _ = self.start(["next command"])
             supervisor.assert_called_once()
-            self.assertEqual(systemctl.call_args_list, [call(stop, capture_output=True, text=True, check=False)] * 2)
+            self.assertEqual(systemctl.call_args_list, [call(stop, capture_output=True, text=True, check=False, env=ANY)] * 2)
             self.assertEqual(cast(object, json.loads(index.read_text())), [])
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
