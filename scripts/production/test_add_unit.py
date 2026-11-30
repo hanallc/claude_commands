@@ -63,10 +63,8 @@ class NativeClaudeUnitTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         _ = self.fixture_git(self.root, "init", "-qb", "main")
-        registry = write_registry(Path.home() / ".claude/config/models.conf")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
-        })))
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})))
 
     def pending_opening_fixture(self) -> tuple[add_unit.UnitLaunch, add_unit.LabeledSessionFound, Path, str, str]:
         native = fixture_runtime_id("pending-opening-rerun")
@@ -1544,6 +1542,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                         self.assertEqual(errors.getvalue(), "anomaly: alpha: registry has no remote-control evidence\n")
 
     def test_underscore_name_and_checkout_without_trunk_suffix(self) -> None:
+        document_before = self.doc.read_bytes()
         renamed = self.root / "project"
         _ = self.checkout.rename(renamed)
         self.checkout = renamed
@@ -1552,12 +1551,9 @@ class AddUnitLaunchTests(AddUnitTestCase):
         _ = (Path(self.env["HOME"]) / ".claude2/.claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": "owner@example.com"},
             "projects": self.trusted_projects()}), encoding="utf-8")
-        _ = self.doc.write_text(self.production_doc(), encoding="utf-8")
-        _ = self.git("add", "docs/plans/build-followups-production.md")
-        _ = self.git("commit", "-m", "move checkout")
-        _ = self.git("push", "origin", "build-followups")
         _ = self.staff.record_production("build-followups", self.doc)
         _ = self.successful("mul_add", "--plan", "docs/plans/given.md")
+        self.assertEqual(self.doc.read_bytes(), document_before)
         self.assert_staff_folder("mul_add", self.unit_tree("mul_add"))
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD",
                                   cwd=self.unit_tree("mul_add")), "mul_add-worktree")

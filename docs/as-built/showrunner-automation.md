@@ -70,6 +70,11 @@ Resume restores the folder from the merge branch and resumes `current_session`.
   Registration and the log and question commands call it before their work.
   Scheduled prompt delivery reads the current owner and document schedule without adopting state.
 
+### Showrunner write guard
+
+`max_shell_target_scopes` in `config/showrunner_write_guard.conf` defaults to 32.
+The guard merges alternative shell states when their count exceeds this limit.
+
 ### Unit start: `add_unit.py` and `/showrunner:add_unit`
 
 `add_unit.py` runs through `scripts/lib/py`.
