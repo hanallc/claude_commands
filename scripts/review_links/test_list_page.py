@@ -14484,9 +14484,12 @@ window.fetch=async(_url,options)=>{
   throw new Error('Both lost responses must refer to the same hold.');
  button.click();
  await settled();
+ const stored=()=>Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
+ // A pending read during a slow release shows the saved repair, and the page ends the delivery in the background.
+ const deadline=performance.now()+WAIT_SECONDS*1000;
+ while((!result || stored()) && performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
  const current=document.querySelector('[data-number="ITEM_NUMBER"]');
- const stored=Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
- return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored};
+ return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored:stored()};
 })()
 """.replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
         script = script.replace("WAIT_SECONDS", str(wait_seconds))
@@ -14502,8 +14505,9 @@ window.fetch=async(_url,options)=>{
             chrome = self.chrome()
             try:
                 chrome.navigate(f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}")
+                # The script has three waits of up to wait_seconds; each one fails with its own words first.
                 reply = chrome.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
-                                       "returnByValue": True}, chrome.session)
+                                       "returnByValue": True}, chrome.session, timeout=3 * wait_seconds + 5)
                 self.assertNotIn("exceptionDetails", reply)
                 self.assertEqual(cast(dict[str, object], reply["result"])["value"],
                                  {"posts": 2, "receipt": "delivered", "state": "Working", "stored": False})
