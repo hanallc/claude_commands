@@ -1247,11 +1247,10 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
 
     def test_configured_scratch_root_reads_a_changed_file_at_use(self) -> None:
         settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-        lines = [line for line in settings.read_text(encoding="utf-8").splitlines()
-                 if not line.startswith("roots.scratch")]
+        lines = settings.read_text(encoding="utf-8").splitlines()
 
         def configure(root: Path) -> None:
-            text = "\n".join(f"{line}\nroots.scratch={root}" if line == "[roots]" else line for line in lines)
+            text = "\n".join(f"roots.scratch={root}" if line.startswith("roots.scratch=") else line for line in lines)
             _ = settings.write_text(text + "\n", encoding="utf-8")
 
         with mock.patch.dict(os.environ):

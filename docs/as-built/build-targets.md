@@ -190,6 +190,7 @@ The default order is Mac, then natedev.
 A pin keeps admission, spending, and version checks.
 Remote steps take no natedev grant or cargo token.
 A remote refusal never sends a pinned movable step to natedev.
+A `busy` decline after a Mac assignment does not end a pinned step: the step waits in its queue episode for its next assignment.
 Lint repairs run on natedev, including under `lint --mac`. The one exception is the Mac fix pass after a held Mac `mend-check` finding.
 
 | Step | Remote verb | Kind |

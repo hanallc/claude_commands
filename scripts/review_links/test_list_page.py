@@ -1786,10 +1786,12 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
         item = self.add("Review Studio labels", number=1)
         revised = "Save Studio labels"
         with self.studio_title_browser() as browser:
-            _ = self.title_eval(browser, """
+            _ = self.title_eval(browser, f"""
+ document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:{MORTY.id}"]').click();
  titleRow(1).querySelector('.list-toggle').click();
  titleRow(1).querySelector('[data-edit-title]').click();
  titleRow(1).querySelector('[name="title"]').value='';
@@ -1798,11 +1800,34 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             self.assertEqual(self.title_eval(browser,
                 "titleRow(1).querySelector('[data-title-error]:not([hidden])')?.textContent"), "Enter a title.")
             self.assertEqual(the_list.load(MORTY.id, item.id), item)
+            self.title_key(browser, "Escape")
             undo = "document.querySelector('[aria-label=\"Undo title change\"]')"
-            for submit in ("Enter", "Save"):
-                with self.subTest(submit=submit):
-                    if submit == "Save":
-                        _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            for submit, action, label in (
+                ("Enter", "top", "Clear top priority"),
+                ("Save", "clear-top", "Make top priority"),
+            ):
+                with self.subTest(submit=submit, action=action):
+                    self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const row=titleRow(1),toggle=row.querySelector('.list-toggle');
+ const button=row.querySelector('[data-feedback-form] button[value="{action}"]');
+ window.priorityPage=document.querySelector('[data-list]');
+ button.click();
+ const band=priorityPage.querySelector('[data-top-band="staff:{MORTY.id}"] .list-top-link');
+ const visibleBand=band ?? priorityPage.querySelector('[data-top-band="none"]');
+ const preview=[Boolean(row.querySelector('.list-top-mark')),button.textContent,
+  Boolean(visibleBand.getClientRects().length),band?.textContent ?? ''];
+ toggle.click();
+ preview.push(Boolean(row.querySelector('.list-top-mark')));
+ toggle.click();
+ return preview;
+}})()
+"""), [action == "top", label, True, f"#1 {item.title}" if action == "top" else "", action == "top"])
+                    _ = self.title_eval(browser, """
+ titleWait(()=>!priorityPage.isConnected && recordIsOpen(titleRow(1)) &&
+               titleRow(1).querySelector('[data-edit-title]'))
+""")
+                    _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
                     _ = browser.command("Input.insertText", {"text": revised}, browser.session)
                     _ = self.title_eval(browser, """
 (() => {
@@ -2233,12 +2258,13 @@ window.fetch=()=>new Promise(resolve=>{
                       dwight)
         self.assertIn("Read the result and check the page.", dwight)
         self.assertIn('<span class="list-state accent">Working</span><small>ETA ', dwight)
-        self.assertNotIn(f'data-top-band="staff:{MORTY.id}"', bands)
+        self.assertNotIn(f'<section class="list-top-band" data-top-band="staff:{MORTY.id}"', bands)
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',
                       bands)
         self.assertIn(':not([data-filter-value="all"])) [data-top-band="none"]{display:flex}', bands)
-        self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) [data-top-band="none"]' + '{display:none}', dwight)
+        self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) .list-top-bands:has(>[data-top-band="staff:{DWIGHT.id}"])'
+                      + '>[data-top-band="none"]{display:none}', bands)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
         retired = list_page.render(self.root / "reviews").decode()
@@ -2328,6 +2354,52 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_previews_make_and_clear_and_restores_priority_on_refusal(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        first = self.add("First item", number=1)
+        second = self.add("Second item", number=2)
+        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number,)}, source="morty")
+        for action, original, preview in (("top", 0, first.number),
+                                          ("top", second.number, first.number),
+                                          ("clear-top", first.number, 0)):
+            with self.subTest(action=action, original=original):
+                if original:
+                    _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(original))
+                markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+                if not original:
+                    self.assertNotIn('class="list-top-link"', markup)
+                    self.assertNotIn('class="list-top-mark"', markup)
+                steps = r'''
+ const producer=row.dataset.producer,studio=document.querySelector('[data-list]');
+ studio.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+producer+'"]').click();
+ const band=()=>studio.querySelector('[data-top-band="staff:'+producer+'"] .list-top-link');
+ const number=()=>Number(band()?.textContent.match(/^#(\d+)/)?.[1] ?? 0);
+ const flags=()=>[...studio.querySelectorAll('[data-list-item]')].filter(item=>item.querySelector('.list-top-mark'))
+  .map(item=>Number(item.dataset.number)).join(',');
+ const button=form.querySelector('[value="'+ACTION+'"]');
+ const originalLabel=button.textContent;
+ const other=recordDetails(studio.querySelector('[data-number="2"]'));
+ const otherButton=other.querySelector('button:is([value="top"],[value="clear-top"])');
+ const otherLabel=otherButton.textContent;
+ submit(ACTION);
+ check(number()===PREVIEW && flags()===(PREVIEW ? String(PREVIEW) : ''),
+  'The band and both row flags change before the reply.');
+ check(PREVIEW || studio.querySelector('[data-top-band="none"]').getClientRects().length,
+  'The empty band appears before the Clear reply.');
+ check(button.textContent===(ACTION==='top' ? 'Clear top priority' : 'Make top priority') && button.disabled,
+  'The open button changes before the reply and stays disabled during the save.');
+ check(otherButton.textContent==='Make top priority','The other row offers Make top priority.');
+ check(pageReads===0 && studio.isConnected,'The preview uses the current page.');
+ finishPost({reason:'The priority save was refused.'});
+ for(let tries=0;tries<200 && number()!==ORIGINAL;tries++) await flush();
+ check(number()===ORIGINAL && flags()===(ORIGINAL ? String(ORIGINAL) : ''),
+  'Refusal restores the band and both row flags.');
+ check(button.textContent===originalLabel && otherButton.textContent===otherLabel,'Refusal restores both buttons.');
+ check(studio.textContent.includes('The priority save was refused.'),'The refusal shows the save error.');
+'''.replace("ACTION", json.dumps(action)).replace("ORIGINAL", str(original)).replace("PREVIEW", str(preview))
+                self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_make_top_priority_saves_and_shows_its_band_at_once_while_a_send_of_the_card_is_held(self) -> None:
         _ = self.studio_avatars(MORTY.id)
         first = self.add("First item", number=1)
@@ -2336,8 +2408,10 @@ window.fetch=()=>new Promise(resolve=>{
         initial = list_page.render(root, include_counts=False).decode()
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(first.number))
         fresh = list_page.render(root, include_counts=False).decode()
-        bands = fresh.split('<div class="list-top-bands">', 1)[1].split('<p data-missing-item', 1)[0]
-        bands = '<div class="list-top-bands">' + bands
+        saved = list_page.action_state(MORTY.id, first, status=change_page.DeliveryStatus(root),
+                                       top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
+        band = saved.get("top_band_html", "")
+        self.assertTrue(band)
         steps = r'''
  const shown=()=>[...document.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display!=='none');
  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+MORTY+'"]').click();
@@ -2349,23 +2423,28 @@ window.fetch=()=>new Promise(resolve=>{
  const top=form.querySelector('[value="top"]');
  check(top && !top.disabled,'Make top priority stays usable while the send of its card is held.');
  top.click();
+ check(shown().length===1 && shown()[0].textContent.includes('#1 First item'),'The band changes before the reply.');
+ check(row.querySelector('.list-top-mark') && top.value==='clear-top' && top.disabled,
+  'The flag and the disabled Clear button appear before the reply.');
  const request=requests.at(-1);
  check(requests.length===2 && request.get('action')==='top','The press posts the top action at once.');
  check(request.get('request')!==tell.id && request.get('words')==='','The press uses a new request and does not send the held words.');
  if(requests.length!==2) throw new Error('The priority request did not start.');
  top.click();
  check(requests.length===2,'A second click cannot post while the priority save is pending.');
- finishPost({state:'saved',top_bands_html:BANDS});
- for(let tries=0;tries<200 && !shown()[0]?.textContent.includes('#1 First item');tries++) await flush();
+ const preview=shown()[0];
+ finishPost({state:'saved',top_band_html:BAND});
+ for(let tries=0;tries<200 && preview.isConnected;tries++) await flush();
+ check(!preview.isConnected,'The reply confirms the band.');
  check(shown().length===1 && shown()[0].textContent.includes('#1 First item'),'The band shows the new top item at once.');
  check(pageReads===0 && studio.isConnected,'The band changes with no page refresh.');
- check(!form.querySelector('[value="top"]'),'The pressed button leaves the card.');
+ check(top.value==='clear-top' && top.disabled,'Clear waits for a signed form.');
  check(form.elements.words.value==='A held send','The priority save keeps the words for the held send.');
  finishTell({state:'sent'});
  for(let tries=0;tries<200 && studio.isConnected;tries++) await flush();
  check(!studio.isConnected && pageReads===1,'Studio refreshes when the held send ends.');
  check(document.querySelector('[data-number="1"] .list-top-mark'),'The refresh marks item 1 as top priority.');
-'''.replace('MORTY', json.dumps(MORTY.id)).replace('BANDS', json.dumps(bands).replace('</', '<\\/'))
+'''.replace('MORTY', json.dumps(MORTY.id)).replace('BAND', json.dumps(band).replace('</', '<\\/'))
         steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
@@ -3075,7 +3154,7 @@ window.fetch=()=>new Promise(resolve=>{
    if(lost && (posts.length===1 || testCase==='lost-twice'))
     return Promise.reject(new Error('The Clear reply was lost.'));
    if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
-   return Promise.resolve(saved ? Response.json(SAVED_STATE) :
+   return Promise.resolve(saved ? Response.json({state:'saved',...SAVED_STATE}) :
     Response.json({reason:'The top priority changed.'},{status:400}));
   }
   if(new URL(url,location.href).searchParams.has('item-state')){
@@ -3236,7 +3315,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
         result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN,
-                                        include_top_bands=True)
+                                        include_top_band=True)
         fresh = list_page.render(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
@@ -3258,7 +3337,7 @@ window.fetch=()=>new Promise(resolve=>{
   if(options?.method==='POST'){
    if(lost) return Promise.reject(new Error('The Make reply was lost.'));
    replyAt=performance.now();
-   return Promise.resolve(Response.json(SAVED_STATE));
+   return Promise.resolve(Response.json({state:'saved',...SAVED_STATE}));
   }
   if(url.searchParams.has('item-state')) return Promise.resolve(Response.json({}));
   if(lost && !confirmed) return Promise.resolve(new Response(OLD_PAGE));
@@ -13627,7 +13706,7 @@ window.fetch=async(_url,options)=>{
         items = {state: self.add(f"Check {state.value}", state)
                  for state in (states.WORKING, states.WAITING_FOR_NATE, states.DELIVERED, states.BLOCKED)}
         items[states.REPAIRED] = repaired
-        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "working",
+        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "needs-me",
                       states.REPAIRED: "needs-me", states.DELIVERED: "needs-me", states.BLOCKED: "blocked"}
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               patch.object(change_page, "send_to_staff", return_value=None),
@@ -13646,6 +13725,8 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(waiting)
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
 
+                    if state is states.WAITING_FOR_NATE:
+                        _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
                     self.answer_studio_question(item)
                     _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                     answers = 'document.querySelector("#filter-show-answers")'
@@ -13660,8 +13741,10 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(f'document.querySelector("#filter-show-{after_read[state]}")')
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                     saved = the_list.load(MORTY.id, item.id)
-                    self.assertIs(saved.state, states.WORKING if state is states.WAITING_FOR_NATE else state)
+                    self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
+                    if state is states.WAITING_FOR_NATE:
+                        self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
