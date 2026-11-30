@@ -3854,26 +3854,6 @@ def _linux_codex_thread_rows(codex: Sequence[tuple[dict[str, object], list[str]]
     return threads
 
 
-def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str]]]) -> set[int]:
-    root = proc_root()
-    arguments_by_pid = {_foreground_pid(process): arguments for process, arguments in codex}
-    children: set[int] = set()
-    for pid, arguments in arguments_by_pid.items():
-        try:
-            state = _linux_process_state(pid, fresh=True)
-            if state.exited or state.parent == pid or arguments_by_pid.get(state.parent) != arguments:
-                continue
-            child = root / str(pid)
-            parent = root / str(state.parent)
-            command = b"\0".join(os.fsencode(argument) for argument in arguments) + b"\0"
-            if ((child / "exe").samefile(parent / "exe")
-                    and all((process / "cmdline").read_bytes() == command for process in (child, parent))):
-                children.add(pid)
-        except (OSError, ValueError, IndexError):
-            continue
-    return children
-
-
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
                       arguments: list[str], *, for_input: bool) -> ProvedCodexForeground:
     pid = _foreground_pid(process)
@@ -3972,9 +3952,6 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
                 threads = _linux_codex_thread_rows(codex)
                 codex = [(process, args) for process, args in codex if process not in threads]
                 foreground = [process for process in foreground if process not in threads]
-                if len(codex) > 1:
-                    fork_children = _linux_codex_fork_children(codex)
-                    codex = [(process, args) for process, args in codex if _foreground_pid(process) not in fork_children]
             if len(codex) != 1:
                 raise HerdrFailure(f"expected one foreground codex process, found {len(codex)}")
             process, arguments = codex[0]
