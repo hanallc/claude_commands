@@ -1639,6 +1639,32 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_title_box_fills_the_space_to_its_left(self) -> None:
+        _ = self.add("Review the Studio title box width", number=1)
+        reach = """
+(() => {
+ const row=titleRow(1),cell=row.querySelector('[data-label="Item"]'),owner=row.querySelector('[data-label="#"]').nextElementSibling;
+ const input=cell.querySelector('[data-title-editor] input').getBoundingClientRect(),box=cell.getBoundingClientRect();
+ const pad=parseFloat(getComputedStyle(cell).paddingLeft),end=box.right-parseFloat(getComputedStyle(cell).paddingRight);
+ return {fromOwner:Math.round(input.left-(owner.getBoundingClientRect().left+pad)),toEnd:Math.round(end-input.right),
+         inCell:input.left>=box.left && input.right<=box.right};
+})()
+"""
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            wide = cast(dict[str, object], self.title_eval(browser, reach))
+            self.assertEqual((wide["fromOwner"], wide["toEnd"], wide["inCell"]), (0, 0, False), wide)
+            _ = browser.command("Emulation.setDeviceMetricsOverride", {
+                "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
+            }, browser.session)
+            self.assertIs(self.title_eval(browser, """
+new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))
+"""), True)
+            narrow = cast(dict[str, object], self.title_eval(browser, reach))
+            self.assertIs(narrow["inCell"], True, narrow)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         _ = self.studio_avatars(MORTY.id)
         item = self.add("Review Studio labels", number=1)

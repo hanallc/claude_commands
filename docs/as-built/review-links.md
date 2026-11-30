@@ -2605,6 +2605,8 @@ A render failure gives a 503 page with **The Studio page is not available.** and
 
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title.
+While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
+On a phone the cells stack, and the box keeps its cell width.
 Press Enter or select **Save** to save it.
 Press Escape or select **Cancel** to discard the edit.
 Save updates the row and shows the shared fading **Undo** notice.
