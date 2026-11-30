@@ -6391,14 +6391,20 @@ class HerdrTests(unittest.TestCase):
 
     def test_promptless_start_never_sends_input(self) -> None:
         pane = "pane-1"
-        self.configure_claude_start(pane, "worker")
-        outcome = self.herdr.start_agent("worker", pane, "claude", ["-n", "solo"], herdr.NoOpeningPrompt(), 90_000)
-        self.assertEqual(outcome, herdr.PromptSubmissionNotRequired())
-        invocation, = self.claude_start_invocations(pane)
-        self.assertEqual(invocation, [str(Path(herdr.nix_env.__file__).resolve()), "exec-claude",
-                                    "--prepared", "--", "claude", "-n", "solo"])
-        self.assertIn(["--session", "fixture", "agent", "rename", pane, "worker"], self.commands())
-        self.assertFalse(any(command[2:4] in (["agent", "prompt"], ["pane", "send-keys"]) for command in self.commands()))
+        for terminal in ({"terminal_id": "terminal-one"}, {}):
+            with self.subTest(agent_terminal=terminal):
+                self.log.unlink(missing_ok=True)
+                self.configure_claude_start(pane, "worker")
+                self.configure_herdr(["agent", "get", pane], json.dumps({"result": {"agent": {
+                    "agent": "claude", "agent_status": "idle", **terminal}}}))
+                outcome = self.herdr.start_agent("worker", pane, "claude", ["-n", "solo"], herdr.NoOpeningPrompt(), 90_000)
+                self.assertEqual(outcome, herdr.PromptSubmissionNotRequired())
+                invocation, = self.claude_start_invocations(pane)
+                self.assertEqual(invocation, [str(Path(herdr.nix_env.__file__).resolve()), "exec-claude",
+                                            "--prepared", "--", "claude", "-n", "solo"])
+                self.assertIn(["--session", "fixture", "agent", "rename", pane, "worker"], self.commands())
+                self.assertFalse(any(command[2:4] in (["agent", "prompt"], ["pane", "send-keys"])
+                                     for command in self.commands()))
 
     def test_valid_name_starts_and_stops_its_exact_unit(self) -> None:
         self.configure(["--session", "a-b", "status", "server"], "status: stopped")

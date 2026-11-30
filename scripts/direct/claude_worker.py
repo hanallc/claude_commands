@@ -203,7 +203,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                     settings[name] = start_env[name]
                 elif session_folder.FOLDER_ENV in loaded.env:
                     _ = settings.pop(name, None)
-            arguments = [binary, *conversation.arguments, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
+            arguments = [binary, "--bg", *conversation.arguments, "--name", turn.name, "--dangerously-skip-permissions", "--settings",
                          json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
             if prepared.model:
                 arguments += ["--model", prepared.model]

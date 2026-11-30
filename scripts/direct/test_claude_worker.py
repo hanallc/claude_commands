@@ -17,6 +17,7 @@ import tempfile
 import time
 from typing import cast, override
 import unittest
+from uuid import UUID
 from unittest.mock import patch
 
 from scripts.accounts.nix_env_fake import installed_program
@@ -437,7 +438,9 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 calls = self.backend_calls()
                 self.assertEqual(len(calls), count)
                 arguments = cast(list[str], calls[-1]["arguments"])
-                self.assertNotIn("--session-id", arguments)
+                self.assertEqual(arguments[:2], ["--bg", "--session-id"])
+                self.assertEqual(UUID(arguments[2]).version, 4)
+                self.assertEqual(arguments.count("--session-id"), 1)
                 self.assertEqual(arguments.count("--autocompact"), 1)
                 self.assertEqual(arguments[arguments.index("--autocompact") + 1], "200k")
                 self.assertEqual(calls[-1]["STAFF_ID"], "")

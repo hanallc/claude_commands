@@ -54,7 +54,9 @@ class SessionFolderTests(unittest.TestCase):
                 root = self.root / case
                 cwd = self.root / "checkout"
                 environment = {session_folder.ROOT_ENV: str(root), "KEEP": "yes"}
-                if case != "no root":
+                if case == "no root":
+                    environment["TMPDIR"] = str(self.root / "caller-tmp")
+                else:
                     root.mkdir(parents=True)
                 member = Member("m1", "verify") if case in ("member", "same member") else session_folder.FolderOwner.UNSTAFFED
                 launch = session_folder.claude_launch(["--session-id", "next"])
@@ -104,7 +106,8 @@ class SessionFolderTests(unittest.TestCase):
                                          {"owner": "replacement", "session_id": "replacement"})
                 else:
                     self.assertEqual(prepared, environment)
-                    self.assertEqual(len(diagnostic.getvalue().splitlines()), 1)
+                    self.assertEqual(prepared.pass_fds, ())
+                    self.assertEqual(len(diagnostic.getvalue().splitlines()), 0 if case == "no root" else 1)
                     if case == "root locked":
                         self.assertIn("timed out waiting for the session root lock", diagnostic.getvalue())
 

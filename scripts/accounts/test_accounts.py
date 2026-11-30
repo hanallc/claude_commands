@@ -2009,7 +2009,10 @@ class AccountsTests(unittest.TestCase):
             with patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", "claude2", "--probe"), (0, "", ""))
         launch.assert_called_once()
-        self.assertEqual(launch.call_args.args[:2], (str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--probe"]))
+        program, arguments, _ = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+        self.assertEqual(program, str(self.home / ".local/bin/claude"))
+        self.assertEqual(UUID(arguments[2]).version, 4)
+        self.assertEqual(arguments, [program, "--session-id", arguments[2], "--probe"])
         self.assertNotIn("CLAUDE_PROBE_SESSION", cast(dict[str, str], launch.call_args.args[2]))
 
     def test_legacy_exec_alias_selects_the_numbered_configuration(self) -> None:
@@ -2125,6 +2128,8 @@ class AccountsTests(unittest.TestCase):
             expected = dict(os.environ)
             expected.update(named_environment(accounts.account_dir("claude2")))
             del expected["CLAUDE_CODE_OAUTH_TOKEN"]
+            folder = self.root / "session" / Path.cwd().name
+            expected.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
             self.assertEqual(self.run_cli("exec", "claude2", "--resume", "same-id"), (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "same-id"], expected)
 

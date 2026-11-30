@@ -410,6 +410,13 @@ class AgentNotStarted(PromptNotSubmitted):
 
 
 @dataclass(frozen=True)
+class ClaudeStartupUnconfirmed(PromptNotSubmitted):
+    """Claude startup is unconfirmed. Keep the pane for inspection."""
+
+    state: Literal["not_sent", "unknown"] = "not_sent"
+
+
+@dataclass(frozen=True)
 class ClaudeTrustNotWritten(AgentNotStarted):
     """The launch cannot start because the target account trust write failed."""
 
@@ -2975,7 +2982,8 @@ class Herdr:
                 if error.code != "agent_not_found":
                     raise
             else:
-                if agent.get("terminal_id") != terminal:
+                agent_terminal = agent.get("terminal_id")
+                if (agent.get("pane_id") != pane if agent_terminal is None else agent_terminal != terminal):
                     raise HerdrFailure(f"{agent_name}: agent name is taken", "agent_name_taken")
             member_args = ["--member", member.id, member.name] if isinstance(member, session_folder.Member) else []
             helper = str(Path(nix_env.__file__).resolve())
@@ -2990,8 +2998,11 @@ class Herdr:
                         raise AgentExited(self.session, pane)
                     with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                         agent = json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
-                    if agent.get("terminal_id") != terminal:
-                        raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
+                        forget_pane_evidence(self.session, pane)
+                        row = self.pane_row(pane)
+                        if (isinstance(row, NoPane) or row.get("terminal_id") != terminal
+                                or agent.get("terminal_id", terminal) != terminal):
+                            raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
                     if agent.get("agent") == "claude":
                         status = AgentStatus.decode(agent.get("agent_status"))
                         if status == AgentStatus.BLOCKED:
@@ -3050,7 +3061,7 @@ class Herdr:
             screen = ""
             if error.code == "agent_not_ready":
                 try:
-                    with operation_deadline.within(deadline):
+                    with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                         screen = self.run("pane", "read", pane, "--source", "visible")
                 except (HerdrFailure, OSError, subprocess.SubprocessError) as screen_error:
                     screen = f"visible screen is unavailable: {screen_error}"
@@ -3058,7 +3069,9 @@ class Herdr:
                 print(f"herdr {name}:{pane}: {error}; session retained", file=sys.stderr)
             if screen:
                 print(screen, file=sys.stderr)
-            return _without_prompt_transport(opening, launched_at, AgentNotStarted(str(error)))
+            failure = (ClaudeStartupUnconfirmed(str(error)) if kind == "claude"
+                       and error.code in {"agent_not_ready", "wrong_target"} else AgentNotStarted(str(error)))
+            return _without_prompt_transport(opening, launched_at, failure)
         if kind == "codex" and publication is LaunchPublicationTiming.ON_START:
             try:
                 entry = self.codex_launch(pane, agent_arguments)
@@ -7351,7 +7364,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
         if isinstance(destination, ForkTab):
             reason = "start timed out" if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)) else str(error)
-            failure = AgentNotStarted(reason)
+            failure = (ClaudeStartupUnconfirmed(reason) if kind == "claude"
+                       and isinstance(error, HerdrFailure) and error.code == "wrong_target" else AgentNotStarted(reason))
         else:
             if isinstance(error, HerdrFailure) and error.code == "wrong_target" and not resuming_with_prompt:
                 raise
@@ -7359,7 +7373,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             failure = AgentNotStarted(str(error)) if isinstance(error, AgentExited) else PromptNotSubmitted(str(error))
         outcome = _without_prompt_transport(opening, launched_at, failure)
     if isinstance(destination, ForkTab):
-        if isinstance(outcome, PromptNotSubmitted):
+        if isinstance(outcome, PromptNotSubmitted) and not isinstance(outcome, ClaudeStartupUnconfirmed):
             if client.close_terminal_pane(pane, terminal):
                 print(f"herdr {name}:{pane}: fork pane closed after start failed ({outcome.reason})", file=sys.stderr)
             else:
@@ -7367,11 +7381,17 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         return ForkLaunched(pane, outcome, terminal)
     if (isinstance(outcome, AgentNotStarted) and outcome.state == "not_sent"
             and not isinstance(destination, ExistingPane)):
-        if isinstance(destination, NewTab):
-            close_agent(name, pane)
+        try:
+            if isinstance(destination, NewTab):
+                close_agent(name, pane)
+                closed = True
+            else:
+                closed = client.close_retained_pane(pane)
+        except HerdrFailure as error:
+            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; pane retained ({error})", file=sys.stderr)
         else:
-            _ = client.close_retained_pane(pane)
-        print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; pane closed", file=sys.stderr)
+            status = "pane closed" if closed else "pane retained"
+            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; {status}", file=sys.stderr)
     if (resuming_with_prompt and isinstance(outcome, PromptNotSubmitted)
             and (isinstance(destination, ExistingPane) or not isinstance(outcome, AgentNotStarted))):
         outcome = _resume_prompt_failure(outcome, pane)

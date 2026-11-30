@@ -362,7 +362,10 @@ class PaneWorld(herdr.Herdr):
 
         def start(session: str, pane: str, family: str, arguments: list[str],
                   prompt: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *,
-                  agent: str) -> herdr.PromptSubmitOutcome | herdr.PromptSubmissionNotRequired:
+                  agent: str,
+                  claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                  ) -> herdr.PromptSubmitOutcome | herdr.PromptSubmissionNotRequired:
+            del claude_pane
             launched = self.launch(session, destination, prepared, family, arguments, prompt, timeout,
                                    agent=agent, agent_name=agent_name)
             if launched.pane != pane:

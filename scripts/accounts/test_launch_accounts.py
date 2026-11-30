@@ -13,10 +13,11 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
+from uuid import UUID
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, nix_env_fake as fixtures
-from scripts.lib import models_registry
+from scripts.lib import models_registry, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 
 
@@ -185,9 +186,11 @@ class ExecLaunchShellTests(unittest.TestCase):
         self.folder = Path()
         self.home = Path()
         self.loader = fixtures.fake_nix_loader()
+        self.launch_id = UUID("a717b397-73c3-42ce-b896-42a984b8bc05")
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(patch.object(session_folder, "uuid4", return_value=self.launch_id))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.folder = self.root / "launch folder" / "nested"
         self.folder.mkdir(parents=True)
@@ -212,6 +215,9 @@ class ExecLaunchShellTests(unittest.TestCase):
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")))
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
 
+    def launch_arguments(self, tool: str, arguments: list[str]) -> list[str]:
+        return ["--session-id", str(self.launch_id), *arguments] if tool == "claude" else arguments
+
     def run_exec(self, label: str) -> tuple[int, str, str]:
         output, error = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(error):
@@ -221,10 +227,13 @@ class ExecLaunchShellTests(unittest.TestCase):
     def test_every_label_loads_the_launch_folder_before_exec_on_both_platforms(self) -> None:
         envrc = self.folder.parent / ".envrc"
         _ = envrc.write_text("use flake\n")
+        session_root = self.root / "sessions"
+        session_root.mkdir()
         # The helper owns allowing this file and returns the resulting shell.
         shell = {"HOME": str(self.home), "PATH": str(self.root / "shell-bin"), "KEEP": "base",
                  "IN_NIX_SHELL": "impure", "FROM_SHELL": "yes", "CLAUDE_CONFIG_DIR": "wrong",
-                 "CODEX_HOME": "wrong", "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token"}
+                 "CODEX_HOME": "wrong", "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token",
+                 "SESSION_TEMP_ROOT": str(session_root)}
         arguments = ["argument with spaces"]
         for platform in ("linux", "darwin"):
             for label in ("claude", "claude1", "claude2", "claude3", "claude4", "units", "showrunners",
@@ -237,7 +246,6 @@ class ExecLaunchShellTests(unittest.TestCase):
                     ensure.assert_called_once_with(self.folder, os.environ)
                     launch.assert_called_once()
                     program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                    self.assertEqual((program, argv), ("/fixture/agent", ["/fixture/agent", *arguments]))
                     self.assertEqual(environment["FROM_SHELL"], "yes")
                     self.assertNotIn("UNSET_BY_SHELL", environment)
                     if label.startswith("codex") or label == "workers":
@@ -250,7 +258,14 @@ class ExecLaunchShellTests(unittest.TestCase):
                             self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(self.home / ".claude4"))
                         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", environment)
                         tool = "claude"
-                    resolve.assert_called_once_with(tool, environment=environment)
+                    self.assertEqual((program, argv), ("/fixture/agent", ["/fixture/agent", *self.launch_arguments(tool, arguments)]))
+                    resolved_environment = environment.copy()
+                    if tool == "claude":
+                        temporary = Path(resolved_environment.pop("TMPDIR"))
+                        folder = resolved_environment.pop(session_folder.FOLDER_ENV)
+                        self.assertEqual(temporary, session_root / folder)
+                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
+                    resolve.assert_called_once_with(tool, environment=resolved_environment)
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)
 
@@ -307,7 +322,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")),
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
-                self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
     def test_exec_skips_nix_shell_wrappers_before_the_real_program(self) -> None:
         for label, tool in (("claude", "claude"), ("codex2", "codex")):
@@ -321,7 +336,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 ensure.assert_called_once_with(self.folder, os.environ)
-                self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
     def test_account_and_bare_exec_skip_launchers_and_start_the_installed_program(self) -> None:
         launchers = Path(accounts.__file__).resolve().parent / "bin"
@@ -336,7 +351,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                 self.assertEqual(accounts.main(["exec", *arguments, "argument with spaces"]), 0)
                 ensure.assert_called_once_with(self.folder, os.environ)
                 launch.assert_called_once()
-                self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
     def test_bare_exec_preserves_the_callers_account_and_codex_update_arguments(self) -> None:
         account = {"CLAUDE_CONFIG_DIR": str(self.home / ".claude7"), "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
@@ -350,7 +365,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(accounts.main(["exec", "--bare", tool, *arguments]), 0)
                 launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                self.assertEqual((launched, argv), (program, [program, *arguments]))
+                self.assertEqual((launched, argv), (program, [program, *self.launch_arguments(tool, arguments)]))
                 self.assertEqual({key: environment[key] for key in account}, account)
                 self.assertEqual(environment.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
@@ -373,7 +388,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(models_registry, "claude_model", return_value="changed"),
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(accounts.main(["exec", "--bare", "claude", *arguments]), 0)
-                self.assertEqual(launch.call_args.args[:2], (program, [program, *arguments]))
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments("claude", arguments)]))
 
     def test_bare_exec_rejects_probe_and_account_labels(self) -> None:
         for arguments, message in ((["--probe", "claude"], "--bare cannot be used with --probe"),

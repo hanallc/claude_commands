@@ -789,6 +789,7 @@ class StandaloneLaunchTests(unittest.TestCase):
     responses_path: Path = Path()
     responses: dict[str, CommandResponse | list[CommandResponse]] = {}
     attachments: list[tuple[str, list[str]]] = []
+    launches: list[list[str]] = []
 
     @override
     def setUp(self) -> None:
@@ -812,7 +813,17 @@ class StandaloneLaunchTests(unittest.TestCase):
             "MODELS_CONFIG_FILE": str(write_registry(self.root / "models.conf")),
         }, clear=True))
         _ = self.enterContext(fake_unit_host.private_process_registry())
-        _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
+        self.launches = []
+        _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane", side_effect=self.run_in_pane))
+        _ = self.enterContext(patch.object(herdr.Herdr, "command_terminal", return_value="fixture-terminal"))
+        original_result = herdr.Herdr.result
+
+        def result(client: herdr.Herdr, *arguments: str, **options: float) -> dict[str, object]:
+            if arguments[:2] == ("agent", "get") and arguments[2] != "w1:p1":
+                raise herdr_types.HerdrFailure("fixture agent is absent", "agent_not_found")
+            return original_result(client, *arguments, **options)
+
+        _ = self.enterContext(patch.object(herdr.Herdr, "result", autospec=True, side_effect=result))
         configuration = self.enterContext(scratch_accounts_config())
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/script_prompts.conf",
                                      configuration / "script_prompts.conf")
@@ -850,6 +861,10 @@ class StandaloneLaunchTests(unittest.TestCase):
             fixture_runtime_id("standalone-" + str(pane["label"])), str(self.root), {},
             ["claude", "-n", str(pane["label"])], kind="claude") for pane in before}
         pane_launch.save(pane_launch.record_directory() / f"{name}.json", entries, record=staff.StaffSnapshot(()))
+        self.responses["--session agents agent get w1:p1"] = CommandResponse(code=0, stdout=json.dumps({
+            "result": {"agent": {"terminal_id": "fixture-terminal", "agent": "claude", "agent_status": "idle"}}}))
+        self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
+            code=0, stdout="────────\n❯ \n────────")
         self.save()
         pid = len(list(self.proc.glob("[0-9]*"))) + 100
         process = self.proc / str(pid)
@@ -870,8 +885,16 @@ class StandaloneLaunchTests(unittest.TestCase):
     def commands(self) -> list[list[str]]:
         return [cast(list[str], json.loads(line)) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+        if exit_marker:
+            self.assertEqual((pane, terminal), ("w1:p1", "fixture-terminal"))
+            self.assertEqual(command[:3], [str(Path(herdr.nix_env.__file__).resolve()), "exec-claude", "--prepared"])
+            separator = command.index("--")
+            self.assertEqual(command[separator + 1], "claude")
+            self.launches.append(command[separator + 2:])
+
     def agent_starts(self) -> list[list[str]]:
-        return [command for command in self.commands() if command[2:4] == ["agent", "start"]]
+        return self.launches
 
     def tab_opened(self, title: str) -> None:
         """Open one tab in its named workspace within the shared session."""
@@ -932,8 +955,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.destination(tabs=("other",))
         self.assertEqual(self.call("start", "--name", "solo", "--cwd", str(self.root), "--", "--model", "opus"), (0, ""))
         start, = self.agent_starts()
-        self.assertEqual(start[:5], ["--session", "agents", "agent", "start", "solo"])
-        self.assertEqual(start[start.index("--") + 1:], ["--model", "opus", "-n", "solo"])
+        self.assertIn(["--session", "agents", "agent", "rename", "w1:p1", "solo"], self.commands())
+        self.assertEqual(start, ["--model", "opus", "-n", "solo"])
         self.tab_opened("solo")
         self.assertEqual(self.commands()[-2:], [["--session", "agents", "workspace", "focus", "w1"],
                                                 ["--session", "agents", "tab", "focus", "w1:t1"]])
@@ -974,7 +997,7 @@ class StandaloneLaunchTests(unittest.TestCase):
                     self.assertEqual(self.call(*arguments),
                         (1, f"herdr_sessions: would start a second copy of running session {member.current_session}\n"))
                 added = self.commands()[len(before):]
-                self.assertFalse(any(command[2:4] in (["workspace", "create"], ["tab", "create"], ["agent", "start"])
+                self.assertFalse(any(command[2:4] in (["workspace", "create"], ["tab", "create"], ["agent", "rename"])
                                      for command in added))
                 self.assertEqual(len(self.agent_starts()), starts_before + 1)
 
@@ -992,7 +1015,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         second = herdr.generated_session_name(self.root.name, "2")
         self.destination(tabs=(first,))
         self.assertEqual(self.call("start", "--cwd", str(self.root)), (0, ""))
-        self.assertEqual([command[4] for command in self.agent_starts()], [second])
+        self.assertEqual(self.agent_starts(), [["-n", second]])
         self.tab_opened(second)
 
     def test_resume_named_account_sends_multiline_file_once_and_preserves_arguments(self) -> None:
@@ -1015,8 +1038,6 @@ class StandaloneLaunchTests(unittest.TestCase):
             self.assertEqual((pid, kind), (101, "claude"))
             return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "fixture-start", {})
         _ = self.enterContext(patch.object(herdr, "native_process", side_effect=native_process))
-        self.responses["--session agents agent get w1:p1"] = CommandResponse(code=0, stdout=json.dumps({
-            "result": {"agent": {"agent_status": "idle"}}}))
         self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
             code=0, stdout="────────\n❯ \n────────")
         # This fixture turn is written by the fake command, after launch, not before it.
@@ -1044,7 +1065,7 @@ class StandaloneLaunchTests(unittest.TestCase):
             self.assertEqual(self.call(*arguments), (0, ""))
         self.assertEqual(reads.count(prompt), 1)
         start, = self.agent_starts()
-        self.assertEqual(start[start.index("--") + 1:], ["--model", "opus", "--remote-control", "kept name", "--settings", '{"x":true}', "--resume", "recorded-id", "-n", "solo"])
+        self.assertEqual(start, ["--model", "opus", "--remote-control", "kept name", "--settings", '{"x":true}', "--resume", "recorded-id", "-n", "solo"])
         prompts = [command for command in self.commands() if command[2:4] == ["agent", "prompt"]]
         self.assertEqual(prompts, [["--session", "agents", "agent", "prompt", "w1:p1", script_prompt("first line\nsecond line\n")]])
         self.tab_opened("solo")
@@ -1063,10 +1084,11 @@ class StandaloneLaunchTests(unittest.TestCase):
             with self.subTest(explicit=explicit), patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
                 self.destination()
                 self.log.unlink(missing_ok=True)
+                self.launches.clear()
                 self.assertEqual(self.call("resume", "producer", "--session-id", identity,
                                            "--cwd", str(self.root), "--", *explicit), (0, ""))
                 start, = self.agent_starts()
-                self.assertEqual(start[start.index("--") + 1:],
+                self.assertEqual(start,
                                  [*expected, "--resume", identity, "-n", "producer"])
 
     def test_resume_standalone_session_has_no_role_window(self) -> None:
@@ -1080,7 +1102,7 @@ class StandaloneLaunchTests(unittest.TestCase):
 
         self.assertEqual(code, 0, errors)
         start, = self.agent_starts()
-        self.assertEqual(start[start.index("--") + 1:], ["--resume", identity, "-n", "solo"])
+        self.assertEqual(start, ["--resume", identity, "-n", "solo"])
         self.assertEqual(errors, "")
 
     def test_resume_keeps_the_model_when_the_unit_window_is_unavailable(self) -> None:
@@ -1090,6 +1112,7 @@ class StandaloneLaunchTests(unittest.TestCase):
             with self.subTest(readable=readable):
                 self.destination()
                 self.log.unlink(missing_ok=True)
+                self.launches.clear()
                 if not readable:
                     registry.unlink()
                     registry.mkdir()
@@ -1097,7 +1120,7 @@ class StandaloneLaunchTests(unittest.TestCase):
                                          "--cwd", str(self.root), "--", "--model", "native-model")
                 self.assertEqual(code, 0, errors)
                 start, = self.agent_starts()
-                self.assertEqual(start[start.index("--") + 1:],
+                self.assertEqual(start,
                     ["--model", "native-model", "--resume", unit.current_session, "-n", "resume-window"])
                 if readable:
                     self.assertEqual(errors, "")
@@ -1121,7 +1144,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertTrue(anomaly.startswith("anomaly: cannot read the model registry:"))
         self.assertIn(str(registry), anomaly)
         start, = self.agent_starts()
-        self.assertEqual(start[start.index("--") + 1:],
+        self.assertEqual(start,
             ["--model", "native-model", "--autocompact", "300000", "--resume",
              unit.current_session, "-n", "resume-window"])
 
@@ -1154,7 +1177,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         load.assert_called_once()
         registry_read.assert_called_once_with(target_registry)
         start, = self.agent_starts()
-        self.assertEqual(start[start.index("--") + 1:],
+        self.assertEqual(start,
             ["--model=original-model", "--autocompact", "300000", "--resume",
              unit.current_session, "-n", "resume-window"])
         self.assertFalse(any("MODELS_LAUNCH_CONFIGURATION" in argument for argument in start))

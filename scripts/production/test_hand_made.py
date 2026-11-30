@@ -19,6 +19,7 @@ import tempfile
 import time
 from typing import BinaryIO, Literal, Unpack, cast, final, override
 import unittest
+from uuid import UUID
 from unittest import mock
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -277,7 +278,8 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(self.line.place.programs(), [[sys.executable, "check.py"]])
         self.assertEqual(self.line.closed, [("natedev", 0, "")])
         command = self.calls[0]
-        self.assertEqual(command[:2], [str(self.root / "claude"), "-p"])
+        self.assertEqual(command[:4], [str(self.root / "claude"), "--session-id", command[2], "-p"])
+        self.assertEqual(UUID(command[2]).version, 4)
         self.assertEqual(command[command.index("--model") + 1:command.index("--model") + 4],
                          ["opus", "--effort", "high"])
         self.assertEqual(command[command.index("--tools") + 1], "")

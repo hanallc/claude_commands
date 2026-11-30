@@ -49,7 +49,7 @@ from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_record, stop_resume, pane_record, worker_lifecycle
-from scripts.lib import conf, file_lock, models_registry, unit_runs, resume_message
+from scripts.lib import conf, file_lock, models_registry, session_folder, unit_runs, resume_message
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -899,7 +899,12 @@ class MixedRestartTests(ShutdownTestCase):
             if action == ["agent", "list"]:
                 return {"agents": [{"pane_id": pane, "agent_status": "idle", "agent": "fixture"} for pane in live]}
             if action == ["agent", "get"]:
-                return {"agent": {"agent_status": "idle", "interactive_ready": True}}
+                pane = arguments[2]
+                if pane not in live:
+                    return {"error": {"code": "agent_not_found", "message": "agent is absent"}}
+                kind = (proc / str(live[pane]) / "cmdline").read_text().split("\0", 1)[0]
+                return {"agent": {"agent": kind, "agent_status": "idle", "interactive_ready": True,
+                                  "terminal_id": panes[pane]["terminal_id"]}}
             if action == ["agent", "prompt"]:
                 pane, text = arguments[2:4]
                 identity = cast(dict[str, object], panes[pane]["agent_session"])["value"]
@@ -934,9 +939,20 @@ class MixedRestartTests(ShutdownTestCase):
             elif action == ["pane", "rename"]:
                 panes[arguments[2]]["label"] = arguments[3]
             elif action == ["pane", "run"]:
-                tokens = shlex.split(shlex.split(arguments[3])[1])
-                if "export" in tokens:
-                    shell_env[arguments[2]] = dict(value.split("=", 1) for value in tokens[tokens.index("export") + 1:])
+                pane, line = arguments[2:4]
+                tokens = shlex.split(line)
+                if tokens[2:4] == ["exec-claude", "--prepared"]:
+                    command, _, _ = line.rpartition("; then :; fi; printf ")
+                    launch = shlex.split(command)
+                    program = launch.index("--") + 1
+                    assert launch[program] == "claude"
+                    prepared = session_folder.claude_launch(launch[program + 1:])
+                    launches.append(pane)
+                    start(pane, ["claude", *prepared.arguments])
+                elif tokens[0] == "eval":
+                    exports = shlex.split(tokens[1])
+                    if "export" in exports:
+                        shell_env[pane] = dict(value.split("=", 1) for value in exports[exports.index("export") + 1:])
             elif action == ["agent", "start"]:
                 pane = arguments[arguments.index("--pane") + 1]
                 kind = arguments[arguments.index("--kind") + 1]
@@ -980,6 +996,7 @@ class MixedRestartTests(ShutdownTestCase):
             "import json, socket, sys\n" + f"with socket.socket(socket.AF_UNIX) as stream:\n    stream.connect({str(endpoint)!r})\n" +
             "    stream.sendall((json.dumps({'argv': sys.argv[1:]}) + '\\n').encode())\n" +
             "    response = stream.makefile().readline()\n" +
+            "    if error := json.loads(response)['result'].get('error'):\n        print(json.dumps({'error': error}), file=sys.stderr)\n        sys.exit(1)\n" +
             "    if sys.argv[3:5] == ['pane', 'read']:\n        response = json.loads(response)['result']['text']\n" +
             "    print('status: running' if sys.argv[-2:] == ['status', 'server'] else response, end='\\n')\n", new_file_mode=0o700)
         _ = cast(object, fixture.enter_context(patch.dict(os.environ, {"HERDR_BIN": str(cli)})))
@@ -992,6 +1009,8 @@ class MixedRestartTests(ShutdownTestCase):
                 return program(argv, timeout, environment=environment)
             with lock:
                 response = reply({"argv": argv[1:]})
+            if error := response.get("error"):
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": error}))
             if argv[3:5] == ["pane", "read"]:
                 output = str(response["text"])
             else:

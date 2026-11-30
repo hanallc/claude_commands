@@ -367,14 +367,11 @@ def _launch_candidates(root: Path, owner: Member | None, session_id: str, cwd: P
             yield folder
 
 
-def _prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
+def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
                     member: Member | FolderOwner, deadline: float) -> ClaudeLaunchEnvironment:
     session_id = launch.session_id
     if not SESSION_ID.fullmatch(session_id):
         raise ValueError("invalid session ID")
-    root = session_root(environment)
-    if root is None:
-        raise OSError("the session root is unavailable")
     owner = member_of(session_id) if member is FolderOwner.LOOK_UP_SESSION else member
     resolved_member = owner if isinstance(owner, Member) else None
     with root_lock(root, deadline=deadline):
@@ -404,13 +401,17 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
                    member: Member | FolderOwner = FolderOwner.LOOK_UP_SESSION,
                    deadline: float = math.inf) -> Generator[ClaudeLaunchEnvironment]:
     """Hold the folder across exec. Pass its descriptor to a subprocess when needed."""
+    if FOLDER_ENV in environment:
+        fallback = {key: value for key, value in environment.items() if key not in ("TMPDIR", FOLDER_ENV)}
+    else:
+        fallback = environment
+    prepared = ClaudeLaunchEnvironment(fallback)
     try:
-        prepared = _prepare_launch(launch, environment, cwd, member, deadline)
+        root = configured_root(environment)
+        if root.exists():
+            prepared = _prepare_launch(root, launch, environment, cwd, member, deadline)
     except (OSError, ValueError) as error:
         print(f"session folder: {error}", file=sys.stderr)
-        if FOLDER_ENV in environment:
-            environment = {key: value for key, value in environment.items() if key not in ("TMPDIR", FOLDER_ENV)}
-        prepared = ClaudeLaunchEnvironment(environment)
     try:
         yield prepared
     finally:
