@@ -341,6 +341,8 @@ class GuestDispatchPending(placement.DispatchPathPending):
 
 CARGO_CAPTURE_ROOT = Path("/tmp/cargo-tile")
 READING_ALERT_KEY = "build-admission-reading"
+# One row for each Mac grant: asked at, given at, destination and run (List 465).
+MAC_GRANTS_FILE = "mac_grants.jsonl"
 
 PlacementEvidenceKeys = dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey | placement.EvidenceNeeded]
 
@@ -6797,7 +6799,27 @@ done
                 self._depart_queue_id(place.move_id)
                 self.places[place_key] = replace(place, lost_launch_at=NoLostLaunch())
         self.current_assignments[request.episode] = key
+        if destination.provider == "mac":
+            self._record_mac_grant(assignment)
         return assignment
+
+    def _record_mac_grant(self, assignment: placement.PlacementAssignment) -> None:
+        """Save when the run asked for the Mac, when it got it, where, and which run (List 465)."""
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        destination = assignment.destination
+        scope = destination.scope
+        path = self.state_dir / MAC_GRANTS_FILE
+        try:
+            self.writes.require(path)
+            store.append_line(path, {
+                "asked_at": store.utc_iso(assignment.since), "given_at": store.utc_iso(self.clock.now()),
+                "destination": {"target": destination.target, "host": destination.host,
+                                "scope": scope.name if isinstance(scope, RepositoryScope) else "whole Mac"},
+                "run": {"episode": assignment.episode, "attempt": assignment.attempt, "host": assignment.owner.host,
+                        "pid": assignment.owner.pid, "start_time": assignment.owner.start_time}})
+        except OSError:
+            store.note_error(f"mac grant record: {path}")
 
     def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion | None:
         """Give the spending answer for the current AWS grants, or None while the check for them runs.
