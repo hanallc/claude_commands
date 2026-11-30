@@ -229,7 +229,7 @@ As built (commit 9b0213d940, stacked on `postmaster-nowatch`, on main as 80ccf64
 - A paid-credit push held by silence builds the /tune account list again from live config at release. A failed read uses the saved list and logs one warning.
 - Tests: `scripts/notify/test_push_texts.py`, `test_pushover.py`, `scripts/production/test_stall_watch.py`, the `scripts/whoami/test_quota_*` modules.
 
-### Phase 18 — The needs_go push names the List item to press Go on  · status: todo
+### Phase 18 — The needs_go push names the List item to press Go on  · status: gate running (tip 5cfda72bbd, linus merged in; Q718 void since behavior checks stopped 11-29)
 
 Item 325 and item 221: nate approved the session.needs_go before/after pair on the Images page (image b09de2d3d949, 11:23 PST Nov 24).
 
@@ -380,7 +380,7 @@ linus 05:33 EST Nov 30 (List 779): judge the 10 postmaster-costprobe commits and
 
 Tip postmaster-costprobe2 9a9cf39bac on origin/linus ad171b092b. Kept: 2be9541d98, d4cea4534c, e85a688f43, 8c4ca5bb6b. Dropped: 6f54b02b0e, 5bbc6a70ab, 2345d6ccff (linus has a newer form), 5cf39c18e3 (copies_config.py is gone), 7943139111 and 8b4038fc63 (each cancels the other).
 
-### Phase 34 — Messages to a showrunner wait while nate types in its tab (L773 follow-on)  · status: in merge run (tip 0dfcdb5d70, batch bugJ2, main about 15:55 EST)
+### Phase 34 — Messages to a showrunner wait while nate types in its tab (L773 follow-on)  · status: done — on main as ff3ab062b4 (main 5f6a22c1ca, 15:03 EST Nov 30)
 
 nate 13:21 EST Nov 30 on item 150, through morty: "whenever Nate interacts with a producer (it should be interacts with any producer or showrunner) that messages get stopped." morty 13:23 EST: a showrunner gets no fixed 15-minute group; its messages wait only while nate interacts, urgent overrides, and they arrive when the interaction timer ends.
 
