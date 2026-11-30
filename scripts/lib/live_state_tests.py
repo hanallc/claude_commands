@@ -245,9 +245,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the status of a child that the process group fixture started.", (
-        (334, "test_a_finished_command_returns_at_once_and_leaves_no_child",
+        (362, "test_a_finished_command_returns_at_once_and_leaves_no_child",
          'state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,'),
-        (334, "test_a_timeout_stops_the_command_and_its_child",
+        (362, "test_a_timeout_stops_the_command_and_its_child",
          'state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,'),
     )),
     *kept_sites("scripts/lib/test_testing_folders.py", Access.TEMPORARY, Effect.READ,
@@ -435,7 +435,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the caller's parent PID to check the signal refusal.", (
-        (305, "test_refuses_the_callers_parent",
+        (333, "test_refuses_the_callers_parent",
          'parent = os.getppid()'),
     )),
     *kept_sites("scripts/mac_test/test_failed_probe_mark.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
