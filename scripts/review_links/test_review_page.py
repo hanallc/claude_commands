@@ -11773,8 +11773,7 @@ window.fetch=async(_url,options={})=>{
   const laterResponse=holdPost();
   week.click();
   check(laterMenu.hidden && window.posts.length===laterPosts+1,'One click after midnight submits Later');
-  // The saved deadline is a fixed day, so the clock stays before it and moves at the real rate.
-  const laterOffset=Date.parse('2026-11-23T05:02:00Z')-chooserNow();Date.now=()=>chooserNow()+laterOffset;
+  Date.now=chooserNow;
   check(leavingNow(fresh),'Later starts the departure before the response');
   check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0' &&
     filterControl.ownerId(selectedOwner())===retained.owner,'Later updates the count and keeps the owner while the request runs');
