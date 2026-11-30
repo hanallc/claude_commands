@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
-from scripts.lib import conf, process_start
+from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
@@ -62,13 +62,14 @@ class CodexHardStopTests(unittest.TestCase):
             (41, b"CLAUDE_CODE_USE_BEDROCK=1"),
             (42, b"CLAUDE_CODE_USE_VERTEX=0"),
             (43, b"ANTHROPIC_BASE_URL="),
+            (44, b"CLAUDE_CODE_USE_FOUNDRY="),
         ):
             _ = write_process(root, pid, 1, b"/opt/claude", account + b"\0" + override)
         attempted: list[ProcessLifetime] = []
         report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
         self.assertEqual(attempted, [])
         self.assertEqual(report.killed, ())
-        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 42, 43])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 42, 43, 44])
 
     def test_live_claude_stop_rechecks_authentication_override_after_pinning(self) -> None:
         root = self.enterContext(isolated_hard_stop())
@@ -109,7 +110,14 @@ class CodexHardStopTests(unittest.TestCase):
                     argv: tuple[bytes, ...] = (b"claude", b"CLAUDE_CODE_USE_BEDROCK=1")) -> bytes:
             return len(argv).to_bytes(4, sys.byteorder) + b"\0".join((executable, b"", *argv, *env, b""))
 
-        node_args = (b"node", b"/opt/@anthropic-ai/claude-code/cli.js")
+        script = root / "installed/@anthropic-ai/claude-code/cli.js"
+        impostor = root / "other/@anthropic-ai/claude-code/cli.js"
+        for entry in (script, impostor):
+            entry.parent.mkdir(parents=True)
+            entry.touch()
+        alias = root / "claude"
+        alias.symlink_to(script)
+        node_args = (b"node", os.fsencode(alias))
         records = {
             12001: payload(b"/opt/claude", (account,)),
             12002: payload(b"/opt/claude", (account,)),
@@ -125,9 +133,10 @@ class CodexHardStopTests(unittest.TestCase):
             12012: payload(b"/opt/claude", (default, default)),
             12013: payload(b"/opt/claude", (default, b"CLAUDE_CONFIG_DIR=")),
             12014: payload(b"/bin/node", (default,), node_args),
-            12015: payload(b"/bin/node", (default,), (b"node", b"/opt/other.js")),
+            12015: payload(b"/bin/node", (default,), (b"node", os.fsencode(impostor))),
             12016: payload(b"/bin/node", (default,), node_args),
             12017: payload(b"/bin/node", (default,), node_args),
+            12018: payload(b"/opt/claude", (default, b"CLAUDE_CODE_USE_FOUNDRY=")),
         }
         targets: dict[int, codex_hard_stop.MacSignalTarget | process_start.Gone] = {
             pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture-start"), pid) for pid in records}
@@ -152,11 +161,14 @@ class CodexHardStopTests(unittest.TestCase):
 
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+              mock.patch.object(agent_program, "installed_claude_script",
+                                return_value=agent_program.InstalledClaudeScript(script.resolve())) as resolve,
               mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
             report = codex_hard_stop.stop_live(home, agent="claude", before_signal=before_signal)
+            resolve.assert_called_once_with()
             self.assertEqual(report.killed, (12001, 12008, 12009, 12013, 12014))
             self.assertEqual([failure.pid for failure in report.failures], [12002, 12011, 12017, 12009])
-            self.assertEqual([failure.pid for failure in report.unverified], [12005, 12006, 12007])
+            self.assertEqual([failure.pid for failure in report.unverified], [12005, 12006, 12007, 12018])
             self.assertEqual(report.awaiting_exit, (ProcessLifetime(12009, "fixture-start"),))
             self.assertEqual(codex_hard_stop.unconfirmed_exits(set(report.awaiting_exit)), report.awaiting_exit)
             targets[12009] = process_start.Gone()
@@ -185,6 +197,8 @@ class CodexHardStopTests(unittest.TestCase):
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
               mock.patch.object(conf, "read", return_value=conf.read(shutdown)),
+              mock.patch.object(agent_program, "installed_claude_script",
+                                return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
               mock.patch.object(codex_hard_stop, "time", clock)):
             report = codex_hard_stop.stop_live(home, agent="claude", mac_signal_deadline=deadline)
         kill.assert_called_once_with(targets[pids[0]])

@@ -20,15 +20,14 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast, final
 
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
-from scripts.lib import conf, process_start
+from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
-CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = (
-    b"ANTHROPIC_AUTH_TOKEN=", b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=",
-    b"CLAUDE_CODE_USE_BEDROCK=", b"CLAUDE_CODE_USE_VERTEX=", b"ANTHROPIC_BASE_URL=",
+CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = tuple(
+    os.fsencode(name) + b"=" for name in agent_program.CLAUDE_PROVIDER_OVERRIDES
 )
 
 
@@ -525,7 +524,9 @@ class MacClaudeProcesses:
 
 
 def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
-                      home: AccountDirectory) -> AccountStopProcess | ProcessNotEligible:
+                      home: AccountDirectory,
+                      installed_script: agent_program.InstalledClaudeScript | agent_program.ClaudeScriptUnavailable
+                      ) -> AccountStopProcess | ProcessNotEligible:
     from scripts.whoami.account import procargs2_parts
 
     override = False
@@ -533,7 +534,7 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
 
     def keep(name: str) -> bool:
         nonlocal override
-        if os.fsencode(name) + b"=" in CLAUDE_ACCOUNT_OVERRIDE_PREFIXES:
+        if name in agent_program.CLAUDE_PROVIDER_OVERRIDES:
             override = True
         if name not in {"HOME", "CLAUDE_CONFIG_DIR"}:
             return False
@@ -543,9 +544,12 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
         return True
 
     parts = procargs2_parts(payload, keep)
-    # For Node, runs_claude also checks the Claude Code script argument.
     process = AccountProcess(target.lifetime, executable, parts.arguments)
-    if not process.runs_claude():
+    if Path(executable).name in {"node", "nodejs"}:
+        if (not isinstance(installed_script, agent_program.InstalledClaudeScript)
+                or len(parts.arguments) < 2 or not installed_script.matches(parts.arguments[1])):
+            return ProcessNotEligible.NO_LIVE_MATCH
+    elif not process.runs_claude():
         return ProcessNotEligible.NO_LIVE_MATCH
     directory = parts.environment.get("CLAUDE_CONFIG_DIR", "")
     if directory and not os.path.isabs(directory):
@@ -569,6 +573,7 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     reader = MacClaudeProcesses()
+    installed_script = agent_program.installed_claude_script()
     checked: dict[AccountStopProcess, MacSignalTarget] = {}
     unverified: list[ProcessStopFailure] = []
     with closing(reader.exit_queue()) as queue:
@@ -580,7 +585,7 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
                 if not isinstance(target, MacSignalTarget):
                     continue
                 executable = reader.executable(pid)
-                match = _mac_claude_match(reader.arguments(pid), executable, target, account)
+                match = _mac_claude_match(reader.arguments(pid), executable, target, account, installed_script)
                 if isinstance(match, ProcessNotEligible):
                     if match is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
                         unverified.append(ProcessStopFailure(pid, match.value))
@@ -603,7 +608,7 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
             if executable != match.member.executable:
                 raise PermissionError("the macOS executable changed before the signal")
             try:
-                verified = _mac_claude_match(reader.arguments(target.lifetime.pid), executable, target, account)
+                verified = _mac_claude_match(reader.arguments(target.lifetime.pid), executable, target, account, installed_script)
             except ValueError as error:
                 raise PermissionError("the macOS process arguments changed before the signal") from error
             if isinstance(verified, ProcessNotEligible):

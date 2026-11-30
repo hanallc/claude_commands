@@ -59,6 +59,28 @@ class AgentProgramTests(unittest.TestCase):
         program.chmod(0o700)
         self.assertEqual(agent_program.resolve_program("claude", environment=environment, override="claude"), str(program))
 
+    def test_installed_claude_script_requires_the_launchers_real_path(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        launcher = root / "claude"
+        script = root / "installed/@anthropic-ai/claude-code/cli.js"
+        impostor = root / "other/@anthropic-ai/claude-code/cli.js"
+        for entry in (script, impostor):
+            entry.parent.mkdir(parents=True)
+            _ = entry.write_text("#!/usr/bin/env node\n")
+            entry.chmod(0o700)
+        launcher.symlink_to(script)
+        alias = root / "alias"
+        alias.symlink_to(script)
+        with patch.dict(os.environ, {"HOME": str(root), "PATH": str(root)}):
+            installed = agent_program.installed_claude_script()
+            self.assertIsInstance(installed, agent_program.InstalledClaudeScript)
+            assert isinstance(installed, agent_program.InstalledClaudeScript)
+            self.assertTrue(installed.matches(str(alias)))
+            self.assertFalse(installed.matches(str(impostor)))
+            self.assertFalse(installed.matches("installed/@anthropic-ai/claude-code/cli.js"))
+            launcher.unlink()
+            self.assertIs(agent_program.installed_claude_script(), agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT)
+
     def test_cli_prints_the_installed_path_and_reports_a_missing_program(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

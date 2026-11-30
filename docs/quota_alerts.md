@@ -61,11 +61,9 @@ A committed selection away from the exhausted account protects the Mac members o
 An active move claim also protects its members.
 The Mac checks the home and applies the stop. It returns a JSON report.
 If the Mac gives no confirmation, natedev records the stop as incomplete and retries on the next eligible pass.
-It skips processes with an authentication or provider override.
-It checks only whether these environment variables are present.
-
-- `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`
-- `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_BASE_URL`
+It skips processes with an authentication, provider, or network override.
+It uses the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
+It checks only whether each variable is present.
 
 natedev holds the group selection claims during the stop requests.
 If the SSH reply is lost, natedev holds the claims until the request expires.
@@ -76,7 +74,8 @@ Each machine checks the login before it sends signals.
 Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
 Linux pins the process with a pidfd.
 The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
-For Node-based Claude, the Mac also checks the Claude Code script argument.
+For Node-based Claude, the Mac resolves the script path in the process arguments.
+That path must match the installed Claude Code script from the Mac PATH.
 The Mac checks the start time and signals the verified PID version.
 The local pass records the process lifetimes before it sends SIGKILL.
 The Mac checks the request deadline before each signal.
