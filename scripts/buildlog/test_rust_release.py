@@ -19,6 +19,7 @@ from scripts.message import send_budget, session_send
 from unittest import mock
 
 from scripts.buildlog import rust_release
+from scripts.production import session_staff
 from scripts.lib import build_folders, cargo_output, scratch
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.build_copies_test_support import private_copy_config
@@ -119,6 +120,12 @@ class RustReleaseTests(unittest.TestCase):
         _ = subprocess.run(["git", "-C", str(source), "add", "."], check=True, capture_output=True)
         _ = subprocess.run(["git", "-C", str(source), "commit", "-qm", "trial source"], check=True, capture_output=True)
         _ = self.enterContext(mock.patch.object(rust_release, "HANA", source))
+        document = source / "hana-production.md"
+        _ = document.write_text("# Production\n")
+        _ = self.enterContext(mock.patch.object(session_staff, "local_showrunner_document",
+                                                return_value=document))
+        _ = subprocess.run(["git", "-C", str(source), "branch", "-m", "trial-source"],
+                           check=True, capture_output=True)
         _ = self.enterContext(fake_cargo_output_roots(
             cargo_output.CargoOutputRoots(source, source / "target", source / "target"), children=True))
 
@@ -703,8 +710,14 @@ class RustReleaseTests(unittest.TestCase):
         self.assertIsNone(state["pin"])
         self.assertEqual([], rust_release.report_line())
         result = subprocess.CompletedProcess(["git"], 0, '[toolchain]\nchannel = "nightly-2026-10-01"\n', "")
-        with mock.patch("scripts.buildlog.rust_release.subprocess.run", return_value=result):
+        location = session_staff.CheckoutGit(rust_release.HANA, rust_release.HANA, "trial-source")
+        with (mock.patch.object(session_staff, "showrunner_git", return_value=location),
+              mock.patch("scripts.buildlog.rust_release.subprocess.run", return_value=result) as git):
             self.assertIsNone(rust_release.pinned_version())
+            git.assert_called_once_with(
+                ["git", "-C", str(rust_release.HANA), "show", "refs/remotes/origin/trial-source:rust-toolchain.toml"],
+                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+            )
 
     def test_timed_out_process_kills_background_child(self) -> None:
         pid_file = self.scratch / "sleep.pid"

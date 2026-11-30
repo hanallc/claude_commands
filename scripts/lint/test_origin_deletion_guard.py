@@ -303,10 +303,12 @@ class OriginDeletionGuardTests(unittest.TestCase):
                             if scenario == "detached registration":
                                 _ = git(repository, "switch", "--detach", later)
                                 document = repository / document.name
-                                text = ""
-                            else:
-                                text = f"- **Merge branch:** {ref.removeprefix('refs/heads/')}\n" if scenario.startswith("registered") else ""
-                            _ = document.write_text(text)
+                            elif scenario == "registered after preview":
+                                checkout = root / "registered"
+                                _ = git(repository, "worktree", "add", "-qb", ref.removeprefix("refs/heads/"),
+                                        str(checkout), base)
+                                document = checkout / document.name
+                            _ = document.write_text("# Fixture production\n")
                             if scenario.startswith("remote"):
                                 machine = "fixture-remote"
                             row = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(machine, document))

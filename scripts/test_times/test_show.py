@@ -248,8 +248,9 @@ class TestTimesTests(unittest.TestCase):
                 mock.patch.object(socket, "gethostname", return_value=host):
             gate_record.write_gate_run(run, fixture_executions(run))
 
-    def report(self, *arguments: str) -> str:
-        status, output, errors = run(*arguments)
+    def report(self, *arguments: str, update_index: bool = True) -> str:
+        report = run if update_index else report_without_update
+        status, output, errors = report(*arguments)
         self.assertEqual(status, 0, output + errors)
         return output
 
@@ -1014,13 +1015,13 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(self.cell(suites, latest_run, "tests run"), "26")
         self.assertEqual(self.cell(suites, self.line(suites, "11-03 09:31"), "tests run"), "0")
         self.assertEqual(float(self.cell(suites, latest_run, "wall s")), 30.0)
-        suite = self.report("suite", "tools", "--days", "100000")
+        suite = self.report("suite", "tools", "--days", "100000", update_index=False)
         self.assertIn("aborted", self.line(suite, "11-03 09:32"))
         self.assertNotIn("11-03 09:31", suite)
         self.assertNotIn("11-03 09:33", suite)
         latest_suite = self.line(suite, "11-03 09:32")
         self.assertEqual(float(self.cell(suite, latest_suite, "wall s")), 111.0)
-        module = self.report("module", "tools/test_alpha.py", "--runs", "2")
+        module = self.report("module", "tools/test_alpha.py", "--runs", "2", update_index=False)
         self.assertEqual(module.count("aborted"), 2, module)
         self.assertIn("hold", module)
         self.assertNotIn("11-03 09:30", module)
@@ -1033,9 +1034,9 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
             self.assertEqual(float(self.cell(module, latest_module, header)), value, module)
         self.assertLess(latest_module.index("Case.test_slow"), latest_module.index("Case.test_middle"))
         self.assertLess(latest_module.index("Case.test_middle"), latest_module.index("Case.test_last"))
-        top = self.report("top", "--repo", str(self.repo))
+        top = self.report("top", "--repo", str(self.repo), update_index=False)
         self.assertEqual(self.cell(top, self.line(top, "tools/test_alpha.py"), "median s"), "8.000")
-        history = self.report("test", "test_slow", "--runs", "2")
+        history = self.report("test", "test_slow", "--runs", "2", update_index=False)
         self.assertIn("aborted", history)
         self.assertNotIn("other-host", history)
         latest_test = history.splitlines()[1]
