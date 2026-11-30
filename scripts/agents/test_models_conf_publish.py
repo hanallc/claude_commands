@@ -87,7 +87,6 @@ class RegistryFixture(unittest.TestCase):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
         _ = write_registry(self.registry, base_text=DEFAULTS)
         self.environment = {**os.environ, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home),
-                            "XDG_STATE_HOME": str(self.home / ".local/state"),
                             "CONF_DIR": str(self.registry.parent),
                             "MODELS_CONFIG_PUBLISH": "1" if publishing else "0",
                             "MODELS_CONFIG_TIER_ONLY": "1", "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
@@ -97,12 +96,8 @@ class RegistryFixture(unittest.TestCase):
                             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Registry Test",
                             "GIT_AUTHOR_EMAIL": "registry@example.invalid", "GIT_COMMITTER_NAME": "Registry Test",
                             "GIT_COMMITTER_EMAIL": "registry@example.invalid"}
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
-                    "MODELS_CONFIG_FILE", *models_registry.OPERATION_ENVIRONMENT):
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_COUNT"):
             _ = self.environment.pop(key, None)
-        self.environment.update(GIT_CONFIG_COUNT="2",
-                                GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
-                                GIT_CONFIG_KEY_1="core.fsync", GIT_CONFIG_VALUE_1="none")
 
     def command(self, *arguments: str, cwd: Path | None = None,
                 input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -860,9 +855,8 @@ os.execv(real, [real, *arguments])
         wrapper.chmod(0o755)
         # Only a push needs the race, so the other git calls start no Python process.
         stand_in = binaries / "git"
-        _ = stand_in.write_text('#!/bin/sh\nfor argument in "$@"; do\n'
-                                + f'  [ "$argument" = push ] && exec {shlex.quote(sys.executable)} -I -S '
-                                + f'{shlex.quote(str(wrapper))} "$@"\n'
+        _ = stand_in.write_text('#!/bin/bash\nfor argument in "$@"; do\n'
+                                + f'  [[ "$argument" == push ]] && exec python3 {shlex.quote(str(wrapper))} "$@"\n'
                                 + 'done\nexec "$TEST_REAL_GIT" "$@"\n')
         stand_in.chmod(0o755)
         self.environment.update(PATH=str(binaries) + os.pathsep + self.environment["PATH"],
