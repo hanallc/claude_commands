@@ -2114,7 +2114,8 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         arguments = [*arguments, "--worker-row"]
     timeout = _wait_seconds("remote_seconds")
     removes_retired_unit = arguments[0] == "remove-retired-unit"
-    command = ["ssh", "-o", "BatchMode=yes", machine,
+    # A snapshot reply is about 300 KB of JSON; compression sends about one sixth.
+    command = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", machine,
                "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
                + shlex.join([*arguments, "--json"])]
     try:
