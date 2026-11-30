@@ -11484,8 +11484,9 @@ addEventListener('DOMContentLoaded', async () => {
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
-        page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', page)
+        detail = list_page.render_item_detail(self.root, list_page.ListRecord(keeper.id, item),
+                                             status=change_page.DeliveryStatus(self.root), review_records={})
+        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', detail)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
@@ -11500,15 +11501,15 @@ addEventListener('DOMContentLoaded', async () => {
         item = the_list.update(keeper.id, item.id, {"producer": producer.id}, source="fixture")
         status = change_page.DeliveryStatus(self.root)
         with patch.object(the_list.ListQuestionRouting, "_available", return_value=True):
-            page = list_page.render(self.root, include_counts=False)
             entry = list_page.ListRecord(keeper.id, item)
+            detail = list_page.render_item_detail(self.root, entry, status=status, review_records={})
             secret = list_page.form_secret(self.root)
             route = the_list.ListQuestionRouting(staff.snapshot()).receiver(keeper.id, producer.id)
             ask, ask_token = list_page.signed_item_request(entry, secret, ask_signature=route.signature)
             tell, tell_token = list_page.signed_item_request(entry, secret)
-        self.assertIn(b'value="question" disabled>Ask layout-producer</button>', page)
-        self.assertIn(b'value="tell" disabled>Tell layout-owner</button>', page)
-        self.assertIn(b'aria-label="Your words"', page)
+        self.assertIn(b'value="question" disabled>Ask layout-producer</button>', detail)
+        self.assertIn(b'value="tell" disabled>Tell layout-owner</button>', detail)
+        self.assertIn(b'aria-label="Your words"', detail)
         common = {"keeper": keeper.id, "id": item.id, "until": ""}
         ask_body = urlencode({**common, "request": ask, "token": ask_token,
                               "action": "question", "words": "Which size fits?"})
@@ -11569,8 +11570,9 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(handoff, review_items.FiledReviewExchange)
         self.assertEqual(handoff.exchange_ids, {"followup:1"})
         self.assertEqual(len(handoff.answer_events), 1)
-        page = list_page.render(case.root, include_counts=False)
-        log_html = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, the_list.load(keeper.id, item.id)),
+                                             status=case.status, review_records={})
+        log_html = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertEqual(log_html.count(words.encode()), 1)
         card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
         self.assertIn(older.encode(), card)
@@ -11677,12 +11679,14 @@ addEventListener('DOMContentLoaded', async () => {
         page = list_page.render(case.root, include_counts=False, query="show=needs-me")
         self.assertRegex(page, rb'<tbody data-list-item[^>]*data-unread-answer="true"[^>]*><tr')
         self.assertIn(b'<small data-new-answer>New answer</small>', page)
-        log = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, first),
+                                             status=case.status, review_records={})
+        log = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
         self.assertEqual(log.count(words.encode()), 1)
-        questions = page.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
+        questions = detail.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
-        self.assertEqual(page.count(words.encode()), 2)
+        self.assertEqual(detail.count(words.encode()), 2)
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.load(keeper.id, item.id), first)

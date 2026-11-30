@@ -1022,7 +1022,7 @@ function keepOpenRow(){
  const children=[...recordDetails(next).childNodes],wasMissing=!detailMissing.hidden;
  next.replaceWith(item);
  detailMissing.hidden=true;
- presentNewDetail(item,children,wasMissing);
+ if(children.length || !options.retainEmptyDetail) presentNewDetail(item,children,wasMissing);
 }
 function mount(data){
  const key=data.key;

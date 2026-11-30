@@ -1618,9 +1618,13 @@ The render value's hover text shows the median of at most 10 successful renders.
 
 The Studio shows the numbered List records.
 
-Select a List row to expand its detail below the summary.
-A refresh applies the new data immediately.
-The open row keeps its element through a refresh and takes the new summary, data and detail.
+Select a List row to load and expand its detail below the summary.
+The Studio sends only summaries in the table HTML.
+The row expands with a loading line while the browser requests the detail.
+The row and the linked item overlay use the same single-item read.
+Close and open the row to retry a failed request.
+The open row keeps its element and detail when a refresh has the same detail revision.
+A refresh requests detail for an open item when its card revision changes.
 Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
@@ -2155,7 +2159,7 @@ A full snapshot replaces the links that an action response kept, even when the l
 A missing record shows `#N not found`.
 The titled link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
+The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
 A Closed item does not affect filter counts.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.

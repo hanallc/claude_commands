@@ -2930,9 +2930,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
-                if fields.get("version-card") == ["1"] and server.mode is not ServerMode.LIST_FIXTURE:
-                    self.version_list_document(query, fields.get("item", [""])[0], delivery)
-                    return
+                if fields.get("version-card") == ["1"]:
+                    detail_only = fields.get("detail") == ["1"]
+                    if detail_only or server.mode is not ServerMode.LIST_FIXTURE:
+                        self.version_list_document(query, fields.get("item", [""])[0], delivery,
+                                                   detail_only=detail_only)
+                        return
                 live = server.mode is ServerMode.LIVE
                 reviews = server.list_review_records()
                 content = list_page.render(server.root, include_counts=live, defer_counts=True,
@@ -2947,8 +2950,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.html_response(200, content, delivery_pending=delivery)
 
-    def version_list_document(self, query: str, key: str, delivery: bool) -> None:
-        """Serve one List row for the version notice overlay."""
+    def version_list_document(self, query: str, key: str, delivery: bool, *, detail_only: bool) -> None:
+        """Serve one List item or its detail."""
         if self.tailscale_refusal() or not self.same_origin():
             self.send_error(403)
             return
@@ -2963,9 +2966,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (FileNotFoundError, the_list.ListError):
             self.send_error(404)
             return
-        content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
-                                   query=query, review_records=server.list_review_records(),
-                                   version_item=entry)
+        reviews = server.list_review_records()
+        if detail_only:
+            content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
+                                                   review_records=reviews)
+        else:
+            content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
+                                       query=query, review_records=reviews, version_item=entry)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:

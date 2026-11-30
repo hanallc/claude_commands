@@ -20,6 +20,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, ClassVar, Literal, cast, final, override
@@ -84,6 +85,17 @@ LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",s
 
 def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
+
+
+AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
+ const observer=new MutationObserver(ready);
+ const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The item form did not load.'));},6000);
+ function ready(){
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
+  if(form){observer.disconnect();clearTimeout(timer);resolve(form);}
+ }
+ observer.observe(row,{childList:true,subtree:true});ready();
+}))"""
 
 
 REVIEW_CARD_CONFLICT_CHECK = r"""
@@ -454,6 +466,15 @@ class ListPageTests(unittest.TestCase):
             + "# range: 0.001..86400\nstatus.list.age_limit_seconds=45\n"
             + "# range: 0.001..86400\nstatus.review.age_limit_seconds=45\n")
 
+    def render_card_fixture(self, root: Path, *, include_counts: bool = True, defer_counts: bool = False,
+                            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
+                            review_records: list_page.ReviewRecords | list_page.LinkedReviewRead = list_page.LinkedReviewRead.FROM_DISK,
+                            query: str = "") -> bytes:
+        """Build row and card fixtures for the tests that supply their own responses."""
+        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+            return list_page.render(root, include_counts=include_counts, defer_counts=defer_counts,
+                                    status=status, review_records=review_records, query=query)
+
     def chrome(self) -> _Chrome:
         cls = type(self)
         browser = cls._chrome
@@ -530,7 +551,7 @@ class ListPageTests(unittest.TestCase):
 
     def test_list_ids_use_the_shared_no_wrap_cell(self) -> None:
         _ = self.add("Readable item number")
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         self.assertIn('<td class="record-id" data-label="#">', body)
         self.assertIn('.list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}', body)
         self.assertIn('.list-toggle{white-space:nowrap}', body)
@@ -553,7 +574,7 @@ class ListPageTests(unittest.TestCase):
             _ = the_list.update(MORTY.id, item.id, {"eta": eta}, source="morty")
             if number == 8:
                 _ = the_list.park(MORTY.id, item.id, datetime(2026, 11, 20, 14, tzinfo=UTC), source="nate")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r'''<script>
 const failures=[];
 const check=(condition,message)=>{if(!condition) failures.push(message);};
@@ -621,7 +642,7 @@ document.body.append(result);
     def test_delivery_park_omits_the_overdue_check(self) -> None:
         item = self.add("Publish the reviewed change", number=123, next_check=NOW - timedelta(hours=1))
         _ = the_list.park(MORTY.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = markup.split('data-number="123"', 1)[1].split("</tbody>", 1)[0]
         self.assertIn("Parked until delivered", row)
         self.assertNotIn("<small data-list-check>", row)
@@ -809,10 +830,10 @@ document.body.append(result);
     def test_browser_new_item_refreshes_without_opening_a_row(self) -> None:
         root = self.root / "reviews"
         _ = self.add("An existing List item")
-        initial = page_frame.with_owner(list_page.render(root, include_counts=False), "list", MORTY,
+        initial = page_frame.with_owner(self.render_card_fixture(root, include_counts=False), "list", MORTY,
                                         staff.StaffSnapshot((MORTY,)), new_item_dialog.render).decode()
         item = self.add("A new List item")
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         setup = r"""<script>
 const created=__KEY__,owner=__OWNER__,fresh=__FRESH__,requests=[];
 let finishRowSave,reads=0;
@@ -905,12 +926,12 @@ window.fetch=async (path,options={})=>{
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
         for number in range(25, 31):
             _ = self.add(f"Working item {number}", number=number)
-        markup = list_page.render(root, include_counts=False)
+        markup = self.render_card_fixture(root, include_counts=False)
         self.assertRegex(markup.decode(), r'data-filter-value="needs-me"[^>]*data-filter-count="24"')
         initial = page_frame.with_owner(markup, "list", MORTY, staff.StaffSnapshot((MORTY,)),
                                         new_item_dialog.render).decode()
         _ = self.add("A Working item after the send", number=31)
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         setup = r"""<script>
 const owner=__OWNER__,fresh=__FRESH__;
 let reads=0;
@@ -979,10 +1000,10 @@ window.fetch=async (path,options={})=>{
         root = self.root / "reviews"
         for number in range(1, 25):
             _ = self.add(f"List item {number}", number=number)
-        initial = page_frame.with_owner(list_page.render(root, include_counts=False), "list", MORTY,
+        initial = page_frame.with_owner(self.render_card_fixture(root, include_counts=False), "list", MORTY,
                                         staff.StaffSnapshot((MORTY,)), new_item_dialog.render).decode()
         item = self.add("The first Send")
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         setup = r"""<script>
 const savedKey=__KEY__,owner=__OWNER__,fresh=__FRESH__,sends=[];
 let pendingCapture=false;
@@ -1059,7 +1080,7 @@ window.fetch=async (path,options={})=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_owner_button_is_the_only_title_action_at_320_pixels(self) -> None:
         owner = replace(MORTY, name="cargo-liner")
-        markup = page_frame.with_owner(list_page.render(self.root / "reviews", include_counts=False),
+        markup = page_frame.with_owner(self.render_card_fixture(self.root / "reviews", include_counts=False),
                                        "list", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
         setup = LAYOUT_PROOF_FONT + f"<script>Date.now=()=>{int(NOW.timestamp() * 1000)};</script>"
         probe = """<script>
@@ -1146,6 +1167,15 @@ window.fetch=async (path,options={})=>{
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "?q=512#sort=%23&dir=asc")
             self.studio_review_check(r"""
+ const search=document.querySelector('#list-search');
+ const filter=words=>{search.value=words;search.dispatchEvent(new Event('input',{bubbles:true}));};
+ filter('406');
+ await until(()=>!row(406).hidden);
+ row(406).querySelector('.list-toggle').click();
+ await until(()=>recordDetails(row(406)).querySelector('form'));
+ row(406).querySelector('.list-toggle').click();
+ filter('512');
+ await until(()=>row(406).hidden && !row(512).hidden);
  const match=[...document.querySelectorAll('tbody tr')].find(row=>/512/.test(row.cells?.[0]?.innerText||''));
  check(match?.closest('[data-list-item]')===row(406) && row(406).hidden && match.hidden,
   'The text selector picks the hidden detail of item 406.');
@@ -1160,9 +1190,12 @@ window.fetch=async (path,options={})=>{
   button.click();
   check(clicks===0 && submits===0,'The hidden Remove click never reaches the button or submits.');
   button.form.requestSubmit(button);
-  check(submits===1 && cancelled,'The rendered form cancels submit before a List handler binds.');
+  check(submits===1 && cancelled,'The closed form cancels submission.');
  };
  checkRemove(match);
+ row(512).querySelector('.list-toggle').click();
+ await until(()=>recordDetails(row(512)).querySelector('form'));
+ row(512).querySelector('.list-toggle').click();
  const collapsed=row(512).querySelector('[data-detail]');
  check(!row(512).hidden && collapsed.hidden,'The matching item is visible with its detail closed.');
  checkRemove(collapsed);
@@ -1243,7 +1276,7 @@ if(example.filterOn){
         # The probe types "typed words", so every title matches it as a search.
         for number in range(30):
             _ = self.add(f"Check typed words {number}")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         self.assertEqual(markup.count(f'data-script-version="{list_page.SCRIPT_VERSION}"'), 1)
         newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve({ok:true,text:async()=>NEWER_PAGE}) : undefined"
         newer = newer.replace("NEWER_PAGE", json.dumps(markup.replace(list_page.SCRIPT_VERSION, "newer-script"))
@@ -1305,7 +1338,7 @@ if(example.filterOn){
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
         items = self.fixture_items()
         _ = self.studio_avatars(DWIGHT.id)
-        studio = list_page.render(self.root / "reviews").decode()
+        studio = self.render_card_fixture(self.root / "reviews").decode()
         row = '<div class="record-filter-row" role="group" aria-label="Producer" data-filter-row="producer">'
         self.assertEqual(studio.count(row), 1)
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
@@ -1325,7 +1358,7 @@ if(example.filterOn){
     def test_browser_studio_freezes_only_the_picture_tabs(self) -> None:
         for number in range(1, 25):
             _ = self.add(f"Check Studio item {number}", number=number)
-        markup = list_page.render(self.root / "reviews", include_counts=False)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False)
         page = page_frame.with_owner(markup, "studio", MORTY, staff.StaffSnapshot((MORTY,)), new_item_dialog.render)
         probe = b'''<script>
 (async()=>{
@@ -1386,7 +1419,7 @@ if(example.filterOn){
             member.to_json() for member in members.rows]}))
         for number in range(1, 9):
             _ = self.add(f"Check Studio item {number}")
-        markup = list_page.render(self.root / "reviews", include_counts=False)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False)
         page = page_frame.with_owner(markup, "studio", MORTY, members, new_item_dialog.render)
         probe = b'''<script>
 (async()=>{
@@ -1433,13 +1466,13 @@ if(example.filterOn){
         root = self.root / "reviews"
         for number in range(1, 13):
             _ = self.add(f"Check Studio item {number}")
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         identities = [staff.StaffId(str(uuid4())) for _ in range(13)]
         producers = [staff.StaffRow(identity, "producer", f"Team {number}", staff.StaffRoot(), current_session=identity)
                      for number, identity in enumerate(identities, start=1)]
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
             member.to_json() for member in (MORTY, DWIGHT, OWNER, OTHER, *producers)]}))
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         for offset in (2, -8):
             with self.subTest(offset=offset):
                 self.assert_studio_refresh_row_position(initial, fresh, offset, r'''
@@ -1450,7 +1483,7 @@ if(example.filterOn){
     def test_browser_studio_refresh_keeps_open_row_below_the_wrapped_status(self) -> None:
         for number in range(1, 13):
             _ = self.add(f"Check Studio item {number}")
-        page = list_page.render(self.root / "reviews", include_counts=False).decode()
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         initial = page.replace("<head>", f"<head><script>Date.now=()=>{NOW.timestamp() * 1000};</script>", 1)
         reason = "The reader cannot confirm the data time. " * 14
         fresh = page.replace("data-page-facts ", f'data-page-facts data-read-error="{reason}" ', 1)
@@ -1562,7 +1595,7 @@ if(example.filterOn){
         (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
         root = self.root / "reviews"
         with patch.object(list_page, "records", wraps=list_page.records) as read_records:
-            markup = list_page.render(root, include_counts=False).decode()
+            markup = self.render_card_fixture(root, include_counts=False).decode()
         read_records.assert_called_once()
         self.assertTrue(read_records.call_args.kwargs["include_closed"])
         self.assertEqual(markup.count(' data-linked-items>'), 1)
@@ -1603,16 +1636,16 @@ if(example.filterOn){
         _ = (separate / "L1.md").write_text((original / "L1.md").read_text().replace(first.title, "A separate item"))
 
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         alias_folder = the_list.folder(alias)
         alias_folder.parent.mkdir(parents=True)
         alias_folder.symlink_to(original, target_is_directory=True)
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
 
         def selected_rows(keeper: staff.StaffId) -> list[tuple[str, bool]]:
             query = urlencode([("item", f"{keeper}/{filtered.id}"), ("key", f"{keeper}/{first.id}"),
                                ("show", "working"), ("reveal", "1")])
-            markup = list_page.render(root, include_counts=False, query=query).decode()
+            markup = self.render_card_fixture(root, include_counts=False, query=query).decode()
             rows = r'<tbody data-list-item data-key="([^"]+)"([^>]+)>'
             return [(row[1], row[2].endswith(" hidden")) for row in re.finditer(rows, markup)]
 
@@ -1665,6 +1698,101 @@ if(example.filterOn){
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial, open_number=4)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
+        source = self.add("Check the first card", number=1)
+        target = self.add("Check the linked card", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        root = self.root / "reviews"
+        markup = list_page.render(root, include_counts=False)
+        self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
+        self.assertNotIn(b'<div class="list-panel">', markup)
+        script = r"""(async()=>{
+ const errors=[],check=(ok,message)=>{if(!ok) errors.push(message);};
+ const row=number=>document.querySelector('[data-number="'+number+'"]');
+ const detail=()=>recordDetails(row(1));
+ const toggle=()=>row(1).querySelector('.list-toggle').click();
+ const wait=test=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(done);
+  const timeout=setTimeout(()=>{observer.disconnect();reject(new Error('The card did not change.'));},6000);
+  function done(){if(test()){clearTimeout(timeout);observer.disconnect();resolve();}}
+  observer.observe(document.body,{subtree:true,childList:true,attributes:true});done();
+ });
+ let release,rejectFirst,reads=0;
+ const fetchPage=window.fetch;
+ window.fetch=(path,options)=>{
+  if(!new URL(path,location.href).searchParams.has('detail')) return fetchPage(path,options);
+  reads++;
+  if(reads===1) return new Promise(resolve=>{
+   release=()=>resolve(fetchPage(path,options));
+   rejectFirst=()=>resolve(new Response('',{status:503}));
+  });
+  return fetchPage(path,options);
+ };
+ check(!detail().children.length,'The closed row has an empty detail cell.');
+ toggle();
+ check(recordIsOpen(row(1)) && detail().querySelector('[role="status"]')?.textContent==='Loading the item…',
+  'Open expands the row with a loading line.');
+ toggle();toggle();
+ await Promise.resolve();
+ check(reads===1 && release,'Reopening shares the pending read.');
+ rejectFirst();
+ await wait(()=>detail().textContent.includes('try again'));
+ toggle();toggle();
+ await wait(()=>detail().querySelector('[data-feedback-form]'));
+ check(reads===2 && detail().querySelector('.list-field-done_when') &&
+  detail().querySelector('.list-log') && detail().querySelector('[data-tag-editor]'),
+  'Retry shows fields, log, tags and the form.');
+ const words=detail().querySelector('textarea[name="words"]');
+ words.focus();words.value='My unsent draft.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ const original=detail().firstElementChild;
+ const before=document.querySelector('[data-list]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await wait(()=>!before.isConnected);
+ check(detail().firstElementChild===original && words.value==='My unsent draft.' && reads===2,
+  'An unchanged refresh keeps the detail node and its draft without a new read.');
+ detail().querySelector('[data-linked-items] a').click();
+ const dialog=document.querySelector('[data-list-review-dialog]');
+ await wait(()=>dialog.querySelector('[data-feedback-form]'));
+ check(dialog.open && dialog.querySelector('[data-number="2"]') && reads===3,
+  'The overlay reads the linked item.');
+ dialog.querySelector('[data-close]').click();
+ location.hash='item='+encodeURIComponent(TARGET);
+ await wait(()=>recordDetails(row(2)).querySelector('[data-feedback-form]'));
+ check(recordIsOpen(row(2)) && reads===4,'The item fragment opens the linked row with its detail.');
+ window.verifyChangedDetail=async()=>{
+  const item=row(2),body=recordDetails(item);
+  const field=body.querySelector('textarea[name="words"]');
+  field.value='A second draft.';field.dispatchEvent(new Event('input',{bubbles:true}));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await wait(()=>body.textContent.includes('The card has a new next step.'));
+  return item===row(2) && reads===5 && body.querySelector('textarea[name="words"]').value==='A second draft.';
+ };
+ return errors;
+})()""".replace("TARGET", json.dumps(f"{MORTY.id}/{target.id}"))
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(list_page, "recover_pending"),
+              started_review_server(("127.0.0.1", 0), root) as server):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            browser = self.chrome()
+            try:
+                browser.navigate(f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}")
+                result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
+                                                               "returnByValue": True}, browser.session)
+                self.assertNotIn("exceptionDetails", result, result)
+                self.assertEqual(cast(dict[str, object], result["result"])["value"], [])
+                _ = the_list.update(MORTY.id, target.id, {"next_step": "The card has a new next step."}, source="morty")
+                changed = browser.command("Runtime.evaluate", {"expression": "verifyChangedDetail()",
+                    "awaitPromise": True, "returnByValue": True}, browser.session)
+                self.assertNotIn("exceptionDetails", changed, changed)
+                self.assertIs(cast(dict[str, object], changed["result"])["value"], True)
+            finally:
+                browser.navigate("about:blank")
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_items_open_and_refresh_with_the_page(self) -> None:
         closed = self.add("Close a linked item after the page shows the full title across several lines "
                           + "and keeps its state in the same column as every other linked item", number=210)
@@ -1675,9 +1803,9 @@ if(example.filterOn){
                             source="morty")
         _ = the_list.make_top_priority(MORTY.id, umbrella.id)
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const item=number=>document.querySelector('[data-number="'+number+'"]');
  const links=()=>recordDetails(item(494)).querySelector('[data-linked-items]');
@@ -1724,12 +1852,12 @@ if(example.filterOn){
         source = self.add("Check the links", number=2)
         source = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         source = the_list.update(MORTY.id, source.id, {"related_to": ()}, source="morty")
         _, action = list_page.save_action(root, urlencode(self.fields(source, "read")),
                                           include_detail=True, top_priority=list_page.TopPriority.SHOWN)
         assert action is not None
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const linked=()=>recordDetails(row).querySelector('[data-linked-items]');
  check(linked()?.textContent.includes('#1 Check the linked item'),'The first snapshot shows the link.');
@@ -1763,40 +1891,38 @@ if(example.filterOn){
         _ = the_list.update(MORTY.id, source.id, {"related_to": (middle.number,)}, source="morty")
         _ = the_list.close(MORTY.id, leaf.id, "The leaf log is complete.", source="morty")
         _ = the_list.close(MORTY.id, middle.id, "The middle log is complete.", source="morty")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
-        bodies = [list_page.saved_action_state(MORTY.id, item.id, include_detail=True) for item in (leaf, middle)]
-        steps = r'''
- const item=number=>document.querySelector('[data-number="'+number+'"]');
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
  const closedReads=[];
  const fetchPage=window.fetch;
  window.fetch=(path,options)=>{
-  const id=new URL(path,location.href).searchParams.get('item-state');
-  if(id) closedReads.push(id);
+  const query=new URL(path,location.href).searchParams;
+  if(query.get('detail')==='1') closedReads.push(query.get('item').split('/')[1]);
   return fetchPage(path,options);
  };
- const [leaf,middle]=[item(1),item(2)];
- const bodies=CLOSED_BODIES;
- itemSnapshots.set(leaf.dataset.key,bodies[0]);itemSnapshots.set(middle.dataset.key,bodies[1]);
+ const [leaf,middle,source]=[row(1),row(2),row(3)];
  check(!closedReads.length && !recordDetails(middle).querySelector('.list-log') &&
   !recordDetails(leaf).querySelector('.list-log'),'The snapshot keeps the Closed summaries without either log.');
- recordDetails(row).querySelector('[data-linked-items] a').click();
- await flush();
- const dialog=document.querySelector('[data-list-review-dialog]');
+ source.querySelector('.list-toggle').click();
+ await until(()=>recordDetails(source).querySelector('[data-linked-items] a'));
+ closedReads.length=0;
+ recordDetails(source).querySelector('[data-linked-items] a').click();
  const opened=()=>dialog.querySelector('[data-list-item]');
+ await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  const middleDetail=recordDetails(opened()),link=middleDetail.querySelector('[data-linked-items] a');
  check(closedReads.join()==='L2' && middleDetail.textContent.includes('The middle log is complete.') &&
   !middleDetail.querySelector('form'),'Opening the middle item reads only its read-only detail.');
  check(link?.textContent==='#1 Check the last result' &&
   link.nextElementSibling?.textContent==='Closed','The middle item shows the Closed target and its title.');
- const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(row).querySelector('[data-list-linked-card]'));
+ const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(source).querySelector('[data-list-linked-card]'));
  check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color && linkStyle.textDecorationLine==='underline',
   'The unfocused overlay link keeps the link color and underline.');
- link.click();await flush();
+ link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('form') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
- check(recordIsOpen(row) && leaf.hidden && middle.hidden,'The Studio keeps the original row open.');
-'''.replace('CLOSED_BODIES', json.dumps(bodies).replace('</', '<\\/'))
-        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=markup, open_number=3)
+ check(recordIsOpen(source) && leaf.hidden && middle.hidden,'The Studio keeps the original row open.');
+""")
 
     def linked_overlay_fixture(self) -> list_page.ListRecord:
         leaf = self.add("Publish the last result", number=1)
@@ -1817,7 +1943,7 @@ if(example.filterOn){
             self.open_studio_review_fixture(origin, "#" + urlencode({"show": "working", "q": "Studio result", "item": source.key}))
             self.studio_review_check(r"""
  const original=row(18),search=document.querySelector('#list-search');
- await until(()=>recordIsOpen(original));
+ await readyDetail(original);
  const link=recordDetails(original).querySelector('[data-list-linked-card]');
  link.scrollIntoView({block:'center',behavior:'instant'});
  await paint();
@@ -1825,18 +1951,26 @@ if(example.filterOn){
  const show=document.querySelector('[data-filter-row="show"] [aria-pressed="true"]');
  const openingForm=recordDetails(original).querySelector('[data-feedback-form]');
  const fetchPage=window.fetch;
- let reads=0;
- window.fetch=(...args)=>{reads++;return fetchPage(...args);};
+ const detailReads=[];
+ let snapshotReads=0;
+ window.fetch=(path,options)=>{
+  const query=new URL(path,location.href).searchParams;
+  if(query.get('detail')==='1') detailReads.push(query.get('item').split('/')[1]);
+  else if(!query.size) snapshotReads++;
+  return fetchPage(path,options);
+ };
  link.focus({preventScroll:true});link.click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  check(dialog.open && opened()?.dataset.number==='2','The link opens the item in the shared window.');
- check(reads===0 && row(2).hidden && !recordIsOpen(row(2)),'The overlay uses the snapshot outside the filter.');
+ check(row(2).hidden && !recordIsOpen(row(2)),'The overlay can open a row outside the filter.');
+ await readyDetail(opened());
  check(recordDetails(opened()).querySelector('[data-feedback-form]').elements.id.value==='L2',
   'The overlay has the same action form as the row.');
  recordDetails(opened()).querySelector('[data-list-linked-card]').click();
  check(document.querySelectorAll('dialog[open]').length===1 && opened()?.dataset.number==='1',
   'The second link replaces the item in the same window.');
- check(reads===0,'Neither open item needs another request.');
+ await readyDetail(opened());
+ check(snapshotReads===0 && detailReads.join()==='L2,L1','Each open reads only its own detail.');
  dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
  check(!dialog.open && !opened(),'Escape closes the window without a back step.');
  check(document.activeElement===link && recordIsOpen(original),'Escape returns focus to the first link.');
@@ -1854,10 +1988,11 @@ if(example.filterOn){
             self.open_studio_review_fixture(origin, "#" + urlencode({"item": source.key}))
             self.studio_review_check(r"""
  const original=row(18),words='Keep the draft while Clear saves.';
- await until(()=>recordIsOpen(original));
+ await readyDetail(original);
  recordDetails(original).querySelector('[data-list-linked-card]').click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  const form=()=>recordDetails(opened()).querySelector('[data-feedback-form]');
+ await until(form);
  const initial=form();
  initial.elements.words.value=words;
  initial.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -1875,9 +2010,10 @@ if(example.filterOn){
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- row(18).querySelector('.list-toggle').click();
- const link=recordDetails(row(18)).querySelector('[data-list-linked-card]');
+ const detail=await openRow(row(18));
+ const link=detail.querySelector('[data-list-linked-card]');
  link.click();
+ await until(()=>dialog.querySelector('[data-list-linked-card]'));
  dialog.querySelector('[data-list-linked-card]:last-of-type[href$="L99"]').click();
  check(dialog.open && dialog.querySelector('[data-list-linked-overlay] [role="status"]')?.textContent===
   'Item #99 is not on the List','An unavailable item shows the normal notice.');
@@ -1919,7 +2055,7 @@ if(example.filterOn){
         counts = (f'<template data-list-review-key="{key}" data-list-review-version="{list_page.review_version(target)}">'
                   '<span data-list-review-summary>1 change for you</span>'
                   '<div data-list-review-links><a href="/console/?page=review">sdlc/C1</a></div></template>')
-        markup = list_page.render(self.root / "reviews", defer_counts=True,
+        markup = self.render_card_fixture(self.root / "reviews", defer_counts=True,
                                   review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
         setup = """<script>
 let sendCounts;
@@ -1984,7 +2120,7 @@ window.fetch=()=>new Promise(resolve=>{
 
         def page(render_seconds: str) -> str:
             return re.sub(r'data-render-seconds="[^"]+"', f'data-render-seconds="{render_seconds}"',
-                          list_page.render(self.root / "reviews", include_counts=False).decode(), count=1)
+                          self.render_card_fixture(self.root / "reviews", include_counts=False).decode(), count=1)
 
         with patch.object(studio_page, "choice", side_effect=min):
             initial = page("0.20").replace("<head>", f"<head><script>Date.now=()=>{NOW.timestamp() * 1000};</script>", 1)
@@ -2035,7 +2171,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(status.number))
         # A Closed item reads as no top item.
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(removed.number))
-        studio = list_page.render(self.root / "reviews").decode()
+        studio = self.render_card_fixture(self.root / "reviews").decode()
         rows: dict[int, str] = {}
         for part in studio.split('<tbody data-list-item')[1:]:
             row = part.split('</tbody>', 1)[0]
@@ -2067,7 +2203,7 @@ window.fetch=()=>new Promise(resolve=>{
                       + '[data-top-band="none"]{display:none}', dwight)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
-        retired = list_page.render(self.root / "reviews").decode()
+        retired = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotRegex(retired, r'<tr class="list-row">[^\n]*?class="list-top-mark"')
 
     def test_studio_waiting_item_has_the_make_top_priority_button(self) -> None:
@@ -2080,7 +2216,7 @@ window.fetch=()=>new Promise(resolve=>{
                 self.fields(item, "question", words="Which check passed?")), status))
 
         def waiting_row() -> str:
-            studio = list_page.render(root, include_counts=False, status=status).decode()
+            studio = self.render_card_fixture(root, include_counts=False, status=status).decode()
             return studio.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
 
         waiting = waiting_row()
@@ -2100,7 +2236,7 @@ window.fetch=()=>new Promise(resolve=>{
         second = self.add("Second item", number=2)
 
         def page() -> str:
-            return list_page.render(self.root / "reviews", include_counts=False).decode()
+            return self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
 
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(second.number))
         initial = page()
@@ -2177,9 +2313,9 @@ window.fetch=()=>new Promise(resolve=>{
         first = self.add("First item", number=1)
         _ = self.add("Second item", number=2)
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(first.number))
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         bands = fresh.split('<div class="list-top-bands">', 1)[1].split('<p data-missing-item', 1)[0]
         bands = '<div class="list-top-bands">' + bands
         steps = r'''
@@ -2240,7 +2376,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.add("Check the other item", owner=OTHER.id, number=265)
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         page = self.root / "studio.html"
-        _ = page.write_bytes(list_page.render(self.root / "reviews", include_counts=False))
+        _ = page.write_bytes(self.render_card_fixture(self.root / "reviews", include_counts=False))
         browser = self.chrome()
         session = browser.session
         _ = browser.command("Emulation.setEmulatedMedia",
@@ -2577,7 +2713,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.add("Keep this item closed", number=2)
         tag = the_list.Tag('<em data-example="tag">tag text</em>')
         _ = the_list.add_tag(MORTY.id, first.id, tag, source="morty")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         self.assertEqual(markup.count("data-tag-editor>"), 1)
         self.assertNotIn("data-tag-token=", markup)
         probe = r"""
@@ -2666,7 +2802,7 @@ window.fetch=()=>new Promise(resolve=>{
         else:
             item = self.add("Check the figures")
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
@@ -2770,7 +2906,7 @@ window.fetch=()=>new Promise(resolve=>{
         root = self.root / "reviews"
         top = previous if case in ("focus", "stale") else item
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(top.number))
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         closed = the_list.close(MORTY.id, item.id, "Done", source="nate")
         status = change_page.DeliveryStatus(root)
         result = list_page.action_state(MORTY.id, closed, status=status, include_detail=True,
@@ -2780,7 +2916,7 @@ window.fetch=()=>new Promise(resolve=>{
         if case == "stale":
             _ = the_list.update(MORTY.id, previous.id, {"producer": DWIGHT.id}, source="nate")
             _ = the_list.close(MORTY.id, previous.id, "Done", source="nate")
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
@@ -2886,7 +3022,7 @@ window.fetch=()=>new Promise(resolve=>{
         item = self.add("Clear this priority", number=264)
         root = self.root / "reviews"
         named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         assert isinstance(named.top_item, staff.TopItem)
         if case == "reassign":
             item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="nate")
@@ -2899,7 +3035,7 @@ window.fetch=()=>new Promise(resolve=>{
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN)
         if case == "saved-failure":
             _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
-        fresh = markup if case == "retained" else list_page.render(root, include_counts=False).decode()
+        fresh = markup if case == "retained" else self.render_card_fixture(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],serverFetch=window.fetch.bind(window),testCase=TEST_CASE;
@@ -3015,11 +3151,11 @@ window.fetch=()=>new Promise(resolve=>{
         newer = self.add("New priority", number=264)
         root = self.root / "reviews"
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(older.number))
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(newer.number))
         result = list_page.action_state(MORTY.id, newer, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN)
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],serverFetch=window.fetch.bind(window),save=SAVE_FIRST;
@@ -3075,13 +3211,13 @@ window.fetch=()=>new Promise(resolve=>{
         item = self.add("New priority", number=264)
         root = self.root / "reviews"
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(previous.number))
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="nate")
         _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
         result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN,
                                         include_top_bands=True)
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],serverFetch=window.fetch.bind(window),lost=LOST_REPLY;
@@ -3203,7 +3339,7 @@ async function studioUntil(condition,message){
                                                    for question in waiting.questions))
         with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
-            markup = list_page.render(root, include_counts=False, status=status).decode()
+            markup = self.render_card_fixture(root, include_counts=False, status=status).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -3241,7 +3377,7 @@ async function studioUntil(condition,message){
                    for number in range(1, 321)]
         with (patch.object(list_page, "records", return_value=entries),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
-            markup = list_page.render(root, include_counts=False).decode()
+            markup = self.render_card_fixture(root, include_counts=False).decode()
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
         self.assertEqual(markup.count('name="token"'), 320)
         _ = staff.set_producer_top_item(waiting.producer, staff.TopItem(waiting.number))
@@ -3268,7 +3404,7 @@ async function studioUntil(condition,message){
  const row=()=>document.querySelector('[data-list-item][data-number="1"]');
  const summary=()=>row().querySelector('.list-row');
  const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
+ const input=()=>editor()?.querySelector('[data-tag-input]');
  const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
  const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
  const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
@@ -3280,6 +3416,7 @@ async function studioUntil(condition,message){
  });
  try{
   row().querySelector('.list-toggle').click();
+  await wait(()=>input());
   input().focus();
 ''' + steps + '''
  }catch(error){failures.push(String(error));}
@@ -3321,7 +3458,7 @@ async function studioUntil(condition,message){
 
     def browser_row_expansion(self, steps: str, *,
                               window_size: tuple[int, int] | None = None) -> None:
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -3354,7 +3491,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = the_list.link(MORTY.id, item.id, (change.key,), source="morty")
         with (patch.object(list_page, "read_linked_reviews", return_value=[change]),
               patch.object(list_page, "counts_strip", return_value="")):
-            markup = list_page.render(self.root / "reviews")
+            markup = self.render_card_fixture(self.root / "reviews")
         page = page_frame.with_owner(markup, "list", MORTY, staff.StaffSnapshot((MORTY,)), new_item_dialog.render)
         probe = r'''
 (async()=>{
@@ -3430,7 +3567,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(change_review, "lists_directory", return_value=self.root)):
             snapshot = review_page.build_snapshot(root)
-            page = list_page.render(root, include_counts=False, review_records=snapshot.records)
+            page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
             card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
         probe = br'''<script>
 (async()=>{
@@ -3505,7 +3642,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
-            page = list_page.render(root, include_counts=False, review_records=snapshot.records)
+            page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
             card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
         return page, card
 
@@ -4352,6 +4489,14 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   function ready(){if(predicate()){observer.disconnect();resolve();}}
   observer.observe(document.body,{subtree:true,childList:true,attributes:true});ready();
  });
+ async function openRow(item){
+  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
+  return readyDetail(item);
+ }
+ async function readyDetail(item){
+  await until(()=>recordDetails(item)?.querySelector('.list-panel'));
+  return recordDetails(item);
+ }
  async function open(link){
   link.click();
   const frame=dialog.querySelector('iframe');
@@ -4427,8 +4572,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  }
  const item=row(3);
  check(item.querySelector('[data-new-answer]'),'The answer is unread.');
- item.querySelector('.list-toggle').click();await paint();
- const form=recordDetails(item).querySelector('[data-question-read]'),words=form.elements.words;
+ const form=(await openRow(item)).querySelector('[data-question-read]'),words=form.elements.words;
  check(words.labels[0]?.textContent==='Your words','The words field has a visible label.');
  const submit=form.querySelector('[value="read"]');
  const ask=form.querySelector('[value="question"]');
@@ -4518,10 +4662,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
               patch.object(change_page, "send_to_staff", return_value="sent")):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- row(2).querySelector('.list-toggle').click();
- const link=recordDetails(row(2)).querySelector('[data-list-linked-card]');
+ const detail=await openRow(row(2));
+ const link=detail.querySelector('[data-list-linked-card]');
  link.click();
  const form=()=>dialog.querySelector('[data-list-linked-overlay] [data-question-read]');
+ await until(form);
  const status=()=>form().querySelector('[data-send-status]');
  const original=form(),words='I will use that width.';
  const realFetch=window.fetch.bind(window);
@@ -4546,6 +4691,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  original.querySelector('[value="read"]').click();
  await reportReady;await paint();
  close();link.click();
+ await until(form);
  const reopened=form();
  check(dialog.open && reopened!==original && !original.isConnected,'Open a new dialog for the same item.');
  check(status().textContent===reviewSaveUnknown && reopened.elements.words.value===words,
@@ -4572,15 +4718,14 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
    return new Promise(reply=>posts.push(reply));
   return realFetch(url,options);
  };
- const linked=()=>{
-  if(!recordIsOpen(row(2))) row(2).querySelector('.list-toggle').click();
-  recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
-  return dialog.querySelector('[data-list-linked-overlay] [data-question-read]');
+ const linked=async()=>{
+  const detail=await openRow(row(2));
+  detail.querySelector('[data-list-linked-card]').click();
+  const form=()=>dialog.querySelector('[data-list-linked-overlay] [data-question-read]');
+  await until(form);
+  return form();
  };
- const table=()=>{
-  if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
-  return recordDetails(row(1)).querySelector('[data-question-read]');
- };
+ const table=async()=> (await openRow(row(1))).querySelector('[data-question-read]');
  const status=form=>form.querySelector('[data-send-status]');
  const edit=(form,words)=>{
   form.elements.words.value=words;
@@ -4607,11 +4752,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_older_mark_read_receipt_keeps_a_newer_pending_or_refused_request(self) -> None:
         self.check_overlapping_mark_reads(r"""
- const first=linked();
+ const first=await linked();
  unknown(await send(first,'First words.'));
  await checkReports(1);
  close();
- const second=linked(),reply=await send(second,'Second words.');
+ const second=await linked(),reply=await send(second,'Second words.');
  check(second.dataset.sending && status(second).hidden,'The newer request is pending.');
  missing(reports[0].reply);
  await paint();
@@ -4622,12 +4767,12 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
- const third=linked();
+ const third=await linked();
  check(status(third).hidden && third.elements.words.value==='Second words.','A second close keeps the words and retires the old report.');
  unknown(await send(third,'Third words.'));
  await checkReports(2);
  close();
- const fourth=linked(),refuse=await send(fourth,'Fourth words.');
+ const fourth=await linked(),refuse=await send(fourth,'Fourth words.');
  refuse(Response.json({reason:'The fourth save was refused.'},{status:409}));
  await paint();
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
@@ -4639,11 +4784,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_older_mark_read_receipt_keeps_newer_undo_and_edited_words(self) -> None:
         self.check_overlapping_mark_reads(r"""
- const first=linked();
+ const first=await linked();
  unknown(await send(first,'First words.'));
  await checkReports(1);
  close();
- const reopened=linked();
+ const reopened=await linked();
  edit(reopened,'Edited without sending.');
  reports[0].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
@@ -4652,7 +4797,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  unknown(await send(reopened,'Another attempt.'));
  await checkReports(2);
  close();
- const newer=linked(),reply=await send(newer,'Undo these words.');
+ const newer=await linked(),reply=await send(newer,'Undo these words.');
  reply(Response.json({hold_state:reviewHeldUndone},{status:404}));
  await paint();
  const undone=status(newer).textContent;
@@ -4666,13 +4811,13 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_overlapping_mark_reads_keep_the_latest_report_between_table_and_dialog(self) -> None:
         self.check_overlapping_mark_reads(r"""
- const older=await send(linked(),'Dialog words.');
+ const older=await send(await linked(),'Dialog words.');
  close();
- unknown(await send(table(),'Table words.'));
+ unknown(await send(await table(),'Table words.'));
  await checkReports(1);
  saved(older);
  await paint();
- const inDialog=linked();
+ const inDialog=await linked();
  check(status(inDialog).textContent===reviewSaveUnknown,'Keep the newer report when it moves to the dialog.');
  missing(reports[0].reply);
  await paint();
@@ -4680,7 +4825,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(inDialog.elements.words.value==='Table words.','Keep the newer draft in the dialog.');
  const oldFailure=await send(inDialog,'Another dialog attempt.');
  close();
- const final=table();
+ const final=await table();
  saved(await send(final,'Latest table words.'));
  await paint();
  check(status(final).hidden && final.elements.words.value==='','The newer request saves its own words.');
@@ -4699,8 +4844,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);
- item.querySelector('.list-toggle').click();await paint();
- const form=recordDetails(item).querySelector('[data-question-read]');
+ const form=(await openRow(item)).querySelector('[data-question-read]');
  const words=form.elements.words,status=form.querySelector('[data-send-status]');
  const realFetch=window.fetch.bind(window);
  let report,sendToServer=false;
@@ -4805,7 +4949,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         with the_list.lock_exchange_source(key) as source:
             self.assertEqual(the_list.file_exchanges(source, (reply,), reply.question, linked=row,
                                                       owner=OWNER.id, members=members), row)
-        page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=answers").decode())
+        page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False, query="show=answers").decode())
         summary = re.search(r'<tbody data-list-item[^>]+data-number="1"[^>]*>', page)
         assert summary is not None
         self.assertNotIn(" hidden", summary[0])
@@ -4868,16 +5012,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self, scenario: Literal["refresh", "second update", "stale read", "two answers"]) -> None:
         item = self.studio_question_with_followup(two_followups=scenario == "two answers")
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         self.answer_studio_followup(item)
-        answered = list_page.render(root, include_counts=False).decode()
+        answered = self.render_card_fixture(root, include_counts=False).decode()
         latest = ""
         if scenario == "second update":
             _ = the_list.update(MORTY.id, item.id, {"latest_status": "The narrow layout also fits."}, source="morty")
         elif scenario == "two answers":
             self.answer_studio_followup(item, question_id="Q2", words="The narrow layout also fits.", minutes_ago=1)
         if scenario in ("second update", "two answers"):
-            latest = list_page.render(root, include_counts=False).decode()
+            latest = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const detail=()=>recordDetails(row);
  const field=()=>detail().querySelector('textarea[name="words"]');
@@ -4992,13 +5136,13 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         shown_item = the_list.load(destination.keeper, identity)
         self.assertEqual(shown_item.questions, ())
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         with the_list.lock_exchange_source(key) as source:
             incoming = first if scenario == "first answer" else second
             _ = the_list.file_exchanges(source, (incoming,), exchange.question, linked=destination,
                                         owner=OWNER.id, members=members)
         self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
-        updated = list_page.render(root, include_counts=False).decode()
+        updated = self.render_card_fixture(root, include_counts=False).decode()
         refusal = ""
         if scenario == "stale read":
             with self.assertRaises(the_list.ListError) as rejected:
@@ -5051,9 +5195,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
     def test_browser_studio_shows_the_update_before_asking_a_followup(self) -> None:
         item = self.studio_question_with_followup()
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         self.answer_studio_followup(item)
-        updated = list_page.render(root, include_counts=False).decode()
+        updated = self.render_card_fixture(root, include_counts=False).decode()
         with self.subTest(reply="fresh draft"):
             self.browser_studio_asks_after_update(initial, updated)
         with self.subTest(reply="lost reply"):
@@ -5097,8 +5241,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin, "#show=answers")
             self.studio_review_check(r"""
  const item=row(1);
- item.querySelector('.list-toggle').click();
- const form=recordDetails(item).querySelector('[data-question-read]');
+ const form=(await openRow(item)).querySelector('[data-question-read]');
  const post=window.fetch.bind(window);
  let lostReplies=2;
  window.followupPosts=[];
@@ -5160,9 +5303,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);
- item.querySelector('.list-toggle').click();
- await paint();
- const ask=recordDetails(item).querySelector('[data-question-read] [value="question"]');
+ const ask=(await openRow(item)).querySelector('[data-question-read] [value="question"]');
  check(sendReceiver(ask)==='dwight','Ask a follow-up names the item producer.');
 """)
 
@@ -5177,8 +5318,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const count=value=>show(value).dataset.filterCount;
  const item=row(1);
  check(count('answers')==='1' && count('producer-answering')==='0','Start with one answer.');
- item.querySelector('.list-toggle').click();
- const form=recordDetails(item).querySelector('[data-question-read]');
+ const form=(await openRow(item)).querySelector('[data-question-read]');
  const fetchPage=window.fetch.bind(window);
  window.fetch=(url,options)=>{
   if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
@@ -5209,9 +5349,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin, "#show=answers")
             self.studio_review_check(r"""
  const answer=row(2);
- answer.querySelector('.list-toggle').click();
- await paint();
- const followUp=recordDetails(answer).querySelector('[data-question-read] [value="question"]');
+ const followUp=(await openRow(answer)).querySelector('[data-question-read] [value="question"]');
  check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, morty',
   'The answered row names the follow-up button.');
  document.querySelector('[data-filter-row="show"] [data-filter-value="questions"]').click();
@@ -5233,9 +5371,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const answered=row(2);
- answered.querySelector('.list-toggle').click();
- await paint();
- const answeredLabel=recordDetails(answered).querySelector('[data-question-read]').elements.words.labels[0];
+ const answeredLabel=(await openRow(answered)).querySelector('[data-question-read]').elements.words.labels[0];
  const labelStyle=label=>{
   const style=getComputedStyle(label);
   return [style.color,style.fontSize,style.fontWeight,style.display,style.marginBottom].join('|');
@@ -5460,8 +5596,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const detail=await openRow(row(2));
+ detail.querySelector('[data-list-linked-card]').click();
  const overlay=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
  const form=()=>recordDetails(overlay).querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
@@ -5518,8 +5654,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  await paint();
  const item=row(1);
  check(!item.hidden && item.dataset.state==='Working','Answers shows the Working item.');
- item.querySelector('.list-toggle').click();
- const form=recordDetails(item).querySelector('[data-feedback-form]');
+ const form=(await openRow(item)).querySelector('[data-feedback-form]');
  check(form.querySelector('[value="read"]'),'The linked reply has a Mark read button.');
  form.querySelector('[data-later-toggle]').click();
  form.querySelector('[data-later-choose]').click();
@@ -5566,8 +5701,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  await paint();
  const item=row(1);
  check(!item.hidden && item.dataset.state==='Waiting for nate','Answers shows the Waiting item.');
- item.querySelector('.list-toggle').click();
- check(recordDetails(item).querySelector('[value="read"]'),'The Waiting item has Mark read.');
+ const detail=await openRow(item);
+ check(detail.querySelector('[value="read"]'),'The Waiting item has Mark read.');
 """)
             _ = file(replace(prompt, answer=answer), waiting)
             updated = the_list.load(waiting.keeper, f"L{waiting.number}")
@@ -5637,8 +5772,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- const item=row(1);item.querySelector('.list-toggle').click();
- const evidence=[...recordDetails(item).querySelectorAll('.item-links a')];
+ const detail=await openRow(row(1));
+ const evidence=[...detail.querySelectorAll('.item-links a')];
  check(evidence.length===4,'The item shows four Evidence links.');
  for(const link of evidence.slice(0,2)){
   const card=await open(link);
@@ -5740,7 +5875,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             elif entry.item.id == "L30":
                 records[index] = list_page.ListRecord(entry.keeper, replace(entry.item, unread_since=NOW))
         with patch.object(list_page, "records", return_value=records), patch.object(list_page, "counts_strip", return_value=""):
-            listing = list_page.render(self.root / "reviews")
+            listing = self.render_card_fixture(self.root / "reviews")
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
@@ -6033,7 +6168,7 @@ frame.addEventListener('load',async()=>{
     def test_staff_owner_and_producer_names_have_role_colors_but_nate_stays_plain(self) -> None:
         _ = self.add("Staff names")
         _ = self.add("User name", owner=the_list.UnassignedOwner.NATE)
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         self.assertRegex(body, r'data-color-text="role.showrunner"[^>]*>sdlc</span>')
         self.assertRegex(body, r'data-color-text="role.producer"[^>]*>morty</span>')
         self.assertIn('<td data-label="Owner"><span class="list-owner-name"><span>nate</span></span></td>', body)
@@ -6041,7 +6176,7 @@ frame.addEventListener('load',async()=>{
     def test_added_log_shows_staff_colors_local_eta_and_field_labels(self) -> None:
         item = self.add("Log labels")
         _ = the_list.update(MORTY.id, item.id, {"unit": "fixture-unit"}, source="morty")
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
         self.assertRegex(log, r'Owner</dt><dd><span[^>]*data-color-text="role.showrunner"[^>]*>sdlc</span>')
         self.assertRegex(log, r'<dt><span[^>]*data-color-text="role.producer" style="color:#90fe42">Producer</span></dt>'
@@ -6315,7 +6450,7 @@ frame.addEventListener('load',async()=>{
             "next_check": the_list.CheckCondition(url),
             "eta": the_list.EtaDescription(url),
         })
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = body.split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
         self.assertIn(f"<strong>See {url}</strong>", row)
         self.assertIn(f"<p>Read <strong>this</strong> {url}.</p>", row)
@@ -6332,7 +6467,7 @@ frame.addEventListener('load',async()=>{
             "blocked_by": (the_list.ItemDependency(211, "The check passes."),),
         })
         _ = the_list.close(MORTY.id, related.id, "The check is complete.", source="morty")
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split("</tbody>", 1)[0]
         self.assertEqual(row.count("<h3>Links</h3>"), 1)
         self.assertIn('<h3>Linked items · 1 of 1 closed</h3>', row)
@@ -6403,7 +6538,7 @@ frame.addEventListener('load',async()=>{
 
     def test_studio_producer_tabs_and_both_tables_label_the_producer(self) -> None:
         _ = self.add("Producer labels")
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         label = '<span class="staff-name" data-color-text="role.producer" style="color:#90fe42">Producer</span>'
         self.assertIn('aria-label="Producer" data-filter-row="producer"><span aria-hidden="true">Producer</span>', body)
         self.assertIn('<th scope="col" aria-sort="none" data-list-producer>'
@@ -6418,7 +6553,7 @@ frame.addEventListener('load',async()=>{
         item = self.add("Log an update")
         _ = the_list.update(MORTY.id, item.id, {
             "eta": NOW + timedelta(hours=3), "next_step": "Read the **new** result <first>."}, source="morty")
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         log = body.split('<ol class="list-log">', 1)[1].split("</li>", 1)[0]
         self.assertIn("Updated", log)
         eta = body.split('<span class="list-eta-text">', 1)[1].split("</span>", 1)[0]
@@ -6436,7 +6571,7 @@ frame.addEventListener('load',async()=>{
                                                 "latest_status": "The result is ready."}, source="morty")
         _ = the_list.update(MORTY.id, item.id, {"next_step": initial_step, "latest_status": "The result is ready."},
                             source="morty")
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         log = body.split('<ol class="list-log">', 1)[1]
         first, second, third = (log.split(f'<li data-log-index="{index}">', 1)[1].split('</li>', 1)[0]
                                 for index in (1, 2, 3))
@@ -6465,7 +6600,7 @@ frame.addEventListener('load',async()=>{
         _ = the_list.update(MORTY.id, item.id, {"evidence": added + appended}, source="morty")
         _ = the_list.update(MORTY.id, item.id, {"evidence": replacement}, source="morty")
         _ = the_list.update(MORTY.id, item.id, {"evidence": replacement, "next_step": "Read the result."}, source="morty")
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         log = body.split('<ol class="list-log">', 1)[1]
         added_html = ('Read <a class="item-url" href="https://example.invalid/proof?x=1&amp;y=2" '
                       'target="_blank" rel="noopener">https://example.invalid/proof?x=1&amp;y=2</a>.')
@@ -6482,7 +6617,7 @@ frame.addEventListener('load',async()=>{
         item = self.add("Clear the Evidence")
         _ = the_list.update(MORTY.id, item.id, {"evidence": ""}, source="morty")
         _ = the_list.update(MORTY.id, item.id, {"evidence": "", "next_step": "Check the log."}, source="morty")
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         log = body.split('<ol class="list-log">', 1)[1]
         cleared = log.split('<li data-log-index="1">', 1)[1].split('</li>', 1)[0]
         unchanged = log.split('<li data-log-index="2">', 1)[1].split('</li>', 1)[0]
@@ -6504,7 +6639,7 @@ frame.addEventListener('load',async()=>{
         self.assertIn('<div><strong>Question</strong> Q2 closed with the item', log)
 
     def test_list_and_review_emit_the_question_color_rule(self) -> None:
-        body = list_page.render(self.root / "reviews", include_counts=False).decode()
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         rule = '.question{--type-color:#b99aff}'
         self.assertIn(rule, review_page.STYLE)
         self.assertIn(rule, body)
@@ -6518,7 +6653,7 @@ frame.addEventListener('load',async()=>{
         expected = "Nov 16 13:20 EST"
         for read_at in (updated, updated + timedelta(days=1)):
             with self.subTest(read_at=read_at), patch.object(time, "time", return_value=read_at.timestamp()):
-                body = list_page.render(self.root / "reviews", include_counts=False).decode()
+                body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<h3>Latest status · <time datetime="{updated.isoformat()}">{expected}</time></h3>', body)
 
         read_at = NOW + timedelta(hours=11, minutes=5)
@@ -6526,7 +6661,7 @@ frame.addEventListener('load',async()=>{
               patch.object(time, "time", return_value=read_at.timestamp())):
             read = the_list.mark_read(MORTY.id, item.id, source="nate")
             self.assertEqual(read.updated, read_at)
-            body = list_page.render(self.root / "reviews", include_counts=False).decode()
+            body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
             self.assertIn(f'<h3>Latest status · <time datetime="{updated.isoformat()}">{expected}</time></h3>', body)
 
     def test_report_hides_latest_status_only_when_it_repeats_the_report_words(self) -> None:
@@ -6604,7 +6739,7 @@ frame.addEventListener('load',async()=>{
         _ = the_list.close(MORTY.id, item.id, "Keep this record.", source="morty")
         _ = the_list.reopen(MORTY.id, item.id, source="morty")
         self.assertEqual(the_list.load(MORTY.id, item.id).log[0], original.log[0])
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
         self.assertIn("Recorded &lt;old words&gt;", log)
         self.assertIn("Unparked because change sdlc/C1 is ready.", log)
@@ -6619,7 +6754,7 @@ frame.addEventListener('load',async()=>{
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         body, marker, _ = path.read_text().partition("## Log\n\n")
         _ = path.write_text(body + marker + "\n".join(lines) + "\n")
-        rendered = list_page.render(self.root / "reviews").decode()
+        rendered = self.render_card_fixture(self.root / "reviews").decode()
         return rendered.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
 
     def test_old_added_log_uses_the_field_renderer(self) -> None:
@@ -6677,7 +6812,7 @@ frame.addEventListener('load',async()=>{
         item = self.add("Park this item")
         _ = the_list.park(MORTY.id, item.id, the_list.time_value("2026-11-18T02:00:00+00:00"), source="nate")
         with self.subTest(view="table"):
-            body = list_page.render(root).decode()
+            body = self.render_card_fixture(root).decode()
             self.assertIn("Parked until Nov 17 21:00 EST</small>", body)
             self.assertIn("Parked until</dt><dd>Nov 17 21:00 EST</dd>", body)
         with self.subTest(view="response"):
@@ -6718,7 +6853,7 @@ frame.addEventListener('load',async()=>{
     def test_browser_list_log_scrolls_in_its_own_area(self) -> None:
         _ = self.long_log_item()
         self.set_log_max_height(9)
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         self.assertRegex(markup, r'\bstyle="(?:[^"]*;)?--list-log-max-height:9rem[;"]')
         probe = r'''<script>
 document.querySelector('.list-toggle').click();
@@ -6752,9 +6887,9 @@ document.body.append(result);
         item = self.long_log_item()
         _ = self.add("Another row", number=2)
         with patch.object(list_page, "counts_strip", return_value=""):
-            initial = list_page.render(self.root / "reviews").decode()
+            initial = self.render_card_fixture(self.root / "reviews").decode()
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
-            fresh = list_page.render(self.root / "reviews").decode()
+            fresh = self.render_card_fixture(self.root / "reviews").decode()
         steps = r"""
  const log=recordDetails(row).querySelector('.list-log-scroll');
  row.scrollIntoView({block:'start',behavior:'instant'});
@@ -6787,9 +6922,9 @@ document.body.append(result);
         item = self.long_log_item()
         _ = self.add("Another row", number=2)
         with patch.object(list_page, "counts_strip", return_value=""):
-            initial = list_page.render(self.root / "reviews").decode()
+            initial = self.render_card_fixture(self.root / "reviews").decode()
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
-            saved = list_page.render(self.root / "reviews").decode()
+            saved = self.render_card_fixture(self.root / "reviews").decode()
         setup = r"""
  const scrolledLog=()=>{
   const log=recordDetails(row).querySelector('.list-log-scroll');
@@ -6906,7 +7041,7 @@ document.body.append(result);
         root = self.root / "reviews"
         for moment, deadline in ((NOW, earlier), (earlier, later), (later, None)):
             with self.subTest(moment=moment), patch.object(time, "time", return_value=moment.timestamp()):
-                markup = list_page.render(root, include_counts=False, query="show=working").decode()
+                markup = self.render_card_fixture(root, include_counts=False, query="show=working").decode()
                 page = re.search(r'<div data-list [^>]*>', markup)
                 assert page is not None
                 if deadline is None:
@@ -6989,7 +7124,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                                 ("beta", 1, False), ("shared", 2, True), (smile, 1, True)],
                 }.get(server_query)
                 case = json.dumps((address, first_rows, loaded_rows, all_count, first_tags))
-                markup = list_page.render(self.root / "reviews", include_counts=False, query=server_query).decode()
+                markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query=server_query).decode()
                 page = markup.replace(script, before.replace("CASE", case) + script, 1)
                 page = page.replace("</body>", after + "</body>", 1)
                 self.assertEqual(self.firefox_probe(page.encode()), [[]])
@@ -7010,7 +7145,7 @@ const firstPaint=visible();
 </script>'''
 
         def check_query(query: str, after: str) -> None:
-            markup = list_page.render(self.root / "reviews", include_counts=False, query=query).decode()
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query=query).decode()
             script = "<script>" + list_page.SCRIPT
             start = before.replace('ADDRESS', json.dumps(f"?{query}"))
             page = markup.replace(script, start + script, 1).replace("</body>", after + "</body>", 1)
@@ -7068,7 +7203,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         items = self.fixture_items()
         _ = the_list.update(MORTY.id, items[0].id, {"related_to": (106,),
             "blocked_by": (the_list.ItemDependency(105, "The status page reaches main"),)}, source="morty")
-        markup = list_page.render(self.root / "reviews").decode()
+        markup = self.render_card_fixture(self.root / "reviews").decode()
         body = without_role_colors(markup)
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertEqual(body.count('<tbody data-list-item'), 5)
@@ -7109,17 +7244,17 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                          [item.number for item in sorted(the_list.records(MORTY.id), key=the_list.order)])
         parked = self.add("Check the delivery", the_list.ItemState.WAITING_FOR_NATE)
         _ = the_list.park(MORTY.id, parked.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
-        parked_markup = list_page.render(self.root / "reviews").decode()
+        parked_markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertEqual(re.findall(r'<tbody data-list-item [^>]*data-number="(\d+)"', parked_markup),
                          ["58", "105", "106", "63", "107", "41"])
         self.assertNotIn(f'data-key="{MORTY.id}/L54"', body)
         self.assertNotIn('<h3>Closing words</h3>', body)
         _ = the_list.reopen(MORTY.id, "L54", source="nate")
         with patch.dict(list_page.FIELD_LABELS, {"closing_words": "Recorded closing words"}):
-            renamed = list_page.render(self.root / "reviews").decode()
+            renamed = self.render_card_fixture(self.root / "reviews").decode()
         self.assertIn("<dt>Recorded closing words</dt>", renamed)
         _ = the_list.update(MORTY.id, "L106", {"title": "New title <script>", "latest_status": "New status"}, source="morty")
-        changed = list_page.render(self.root / "reviews").decode()
+        changed = self.render_card_fixture(self.root / "reviews").decode()
         self.assertIn('New title &lt;script&gt;', changed)
         self.assertNotIn('<script>New title', changed)
         self.assertIn('New status', changed)
@@ -7132,7 +7267,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         timed = the_list.add(MORTY.id, "Time ETA", owner=OWNER.id, source="nate", changes={"eta": timed_eta})
         path = the_list.folder(MORTY.id) / f"{dated.id}.md"
         _ = path.write_text(path.read_text().replace(midnight.isoformat(), day.isoformat()))
-        page = list_page.render(self.root / "reviews", include_counts=False).decode()
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         dated_row, timed_row = (
             page.split(f'data-number="{item.number}"', 1)[1].split("</tbody>", 1)[0] for item in (dated, timed)
         )
@@ -7187,7 +7322,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
         root = self.root / "reviews"
         with patch.object(list_page, "read_linked_reviews", return_value=reviews) as read, patch.object(list_page, "counts_strip", return_value=""):
-            body = list_page.render(root).decode()
+            body = self.render_card_fixture(root).decode()
         read.assert_called_once_with(root, members=staff.snapshot())
         for item, (identities, expected) in zip(items, cases):
             with self.subTest(item=item.id):
@@ -7221,14 +7356,14 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(positions, sorted(positions))
         with patch.object(review_items, "read", return_value=[
                 replace(review, state=review_items.ReviewState.DONE) for review in reviews]) as read:
-            refreshed = list_page.render(root).decode()
+            refreshed = self.render_card_fixture(root).decode()
         read.assert_called_once()
         first = refreshed.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
         self.assertIn("Reviews done — decide: close, keep or park", first)
         self.assertNotIn("2 changes for you", first)
         with (patch.object(list_page, "read_linked_reviews", return_value=reviews) as read,
               patch.object(list_page, "counts_strip", return_value="")):
-            partial = list_page.render(root, review_records={}).decode()
+            partial = self.render_card_fixture(root, review_records={}).decode()
         read.assert_called_once_with(root, members=staff.snapshot())
         first = partial.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
         self.assertIn("2 changes for you", first)
@@ -7247,7 +7382,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         parked = the_list.park(MORTY.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
         with (patch.object(review_items, "read", return_value=[ready]) as read,
               patch.object(the_list, "_save", side_effect=OSError("The store is read-only.")) as save):
-            before = list_page.render(root, include_counts=False).decode()
+            before = self.render_card_fixture(root, include_counts=False).decode()
             self.assertIn("Parked until delivered", before)
             self.assertFalse(root.exists())
             self.assertEqual(list_page.waiting_updates(console.NewsRequest(root)), frozenset())
@@ -7273,14 +7408,14 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         parking = the_list.ParkUntilDelivered.DELIVERED
         _ = the_list.park(MORTY.id, item.id, parking, source="morty")
         with patch.object(review_items, "read", return_value=[review]):
-            before = list_page.render(root, include_counts=False, status=status).decode()
+            before = self.render_card_fixture(root, include_counts=False, status=status).decode()
             pending = list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", "")
             self.assertIn("Parked until delivered", pending)
             self.assertIn('value="unpark"', pending)
             self.assertNotIn(' hidden>Unpark', pending)
             self.assertIn('data-list-review-card="" aria-haspopup="dialog">C1</a>', pending)
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
-            after = list_page.render(root, include_counts=False, status=status).decode()
+            after = self.render_card_fixture(root, include_counts=False, status=status).decode()
             self.assertRegex(after, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
         setup = "<script>window.fetch=()=>Promise.reject(new Error('Fixture does not send requests'));</script>"
         self.browser_actions(before, setup, r"""<script>
@@ -7311,7 +7446,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_unlinked_rows_do_not_read_the_review_stores(self) -> None:
         _ = self.add("Work without reviews")
         with patch.object(review_items, "read", side_effect=AssertionError("No review read is needed")) as read:
-            body = list_page.render(self.root / "reviews").decode()
+            body = self.render_card_fixture(self.root / "reviews").decode()
         read.assert_not_called()
         self.assertIn('<strong>Work without reviews</strong>', body)
         self.assertNotIn("Reviews done — decide", body)
@@ -7334,7 +7469,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 _ = the_list.link(MORTY.id, item.id, (review.key,), source="morty")
                 with patch.object(review_items, "read", return_value=[ready, done, proposal, efficiency]) as read, patch.object(
                         list_page, "counts_strip", return_value=""):
-                    body = list_page.render(self.root / "reviews").decode()
+                    body = self.render_card_fixture(self.root / "reviews").decode()
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
                 self.assertIn(expected, row)
@@ -7350,7 +7485,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         missing = staff.StaffId("owner-without-row")
         for owner in (missing, the_list.UnassignedOwner.NATE, the_list.UnassignedOwner.NOT_RECORDED):
             _ = self.add("Work for " + owner, owner=owner)
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         owners = body.split('data-filter-row="owner"', 1)[1].split('</div>', 1)[0]
         for label in (str(missing), "nate", "Not recorded"):
             self.assertIn('>' + label + ' <b>1</b></button>', owners)
@@ -7388,7 +7523,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
         _ = the_list.update(MORTY.id, item.id, {"latest_status": text("Status"), "done_when": text("Completion"),
             "evidence": text("Evidence"), "next_step": text("Next")}, source="morty")
-        body = list_page.render(self.root / "reviews").decode()
+        body = self.render_card_fixture(self.root / "reviews").decode()
         next_step = body.split('<td data-label="Next step">', 1)[1].split('</td>', 1)[0]
         details = body.split('<div class="list-panel"><div>', 1)[1].split('<section class="list-log-panel"><h3>Log · newest first', 1)[0]
         self.assertNotIn('<h3>Evidence</h3>', details)
@@ -7498,7 +7633,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
         def page(words: str) -> str:
             _ = the_list.update(MORTY.id, item.id, {"next_step": "Run this command:\n\n" + words}, source="morty")
-            return list_page.render(root, include_counts=False).decode()
+            return self.render_card_fixture(root, include_counts=False).decode()
 
         initial, fresh = page(command), page(updated)
         steps = r'''
@@ -7552,7 +7687,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "bad"'))
         errors = io.StringIO()
         with redirect_stderr(errors):
-            body = list_page.render(self.root / "reviews").decode()
+            body = self.render_card_fixture(self.root / "reviews").decode()
             news = list_page.waiting_updates(console.NewsRequest(self.root))
         self.assertIn('<strong>Valid item</strong>', body)
         self.assertNotIn('<strong>Invalid item</strong>', body)
@@ -7600,7 +7735,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn(field, stored)
         _ = path.write_text(stored)
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
         probe = '''<script>
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const chip=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
@@ -7682,7 +7817,7 @@ document.body.append(result);
                                  "schedule": the_list.ScheduledRun(NOW + timedelta(days=1), "Check the result."),
                              })
         _ = the_list.mark_read(MORTY.id, "L23", source="nate")
-        markup = list_page.render(root, status=status, include_counts=False).decode()
+        markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
         self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "0", "0", "2", "2", "2", "9", "2"])
@@ -7757,7 +7892,7 @@ document.body.append(result);
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             for item in items:
                 list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Did it pass?"))))
-            initial = list_page.render(root, include_counts=False).decode()
+            initial = self.render_card_fixture(root, include_counts=False).decode()
             for item in items:
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "It passed."]), 0)
 
@@ -7767,7 +7902,7 @@ document.body.append(result);
                              ["2", str(needs_me), "0", "0", "0", "0", "0", str(parked), "0"])
 
         check_counts(initial, 0, 2)
-        answered = list_page.render(root, include_counts=False).decode()
+        answered = self.render_card_fixture(root, include_counts=False).decode()
         check_counts(answered, 2, 0)
         self.assertEqual(without_scripts(answered).count('<small data-new-answer>New answer</small>'), 2)
         news = list_page.waiting_updates(console.NewsRequest(root))
@@ -7782,7 +7917,7 @@ document.body.append(result);
             self.assertEqual((state.get("unread_answer"), state["parked"]), ("false", "true"))
             self.assertEqual(the_list.load(MORTY.id, item.id).parked_until, until)
         self.assertFalse(list_page.waiting_updates(console.NewsRequest(root)))
-        check_counts(list_page.render(root, include_counts=False).decode(), 0, 2)
+        check_counts(self.render_card_fixture(root, include_counts=False).decode(), 0, 2)
 
         steps = r'''
  const item=number=>document.querySelector('[data-number="'+number+'"]');
@@ -7832,7 +7967,7 @@ document.body.append(result);
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             answer("Q1")
-            initial = list_page.render(root, include_counts=False).decode()
+            initial = self.render_card_fixture(root, include_counts=False).decode()
             requests = [urlencode(self.fields(the_list.load(MORTY.id, item.id), "park", until=choice))
                         for item, choice in zip(items, choices, strict=True)]
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
@@ -7840,13 +7975,13 @@ document.body.append(result);
             for state in states:
                 assert state is not None
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
-            parked = without_scripts(list_page.render(root, include_counts=False).decode())
+            parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "2", "0"])
             self.assertNotIn("<small data-new-answer>New answer</small>", parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                 answer("Q2")
-            answered = list_page.render(root, include_counts=False).decode()
+            answered = self.render_card_fixture(root, include_counts=False).decode()
 
         for item, fields, choice in zip(items, requests, choices, strict=True):
             _ = list_page.submit(root, fields)
@@ -7894,7 +8029,7 @@ document.body.append(result);
               patch.object(accounts, "role_colors",
                            wraps=accounts.role_colors) as colors,
               patch.object(counts_row, "question_counts", return_value=(0, ""))):
-            body = list_page.render(self.root / "reviews").decode()
+            body = self.render_card_fixture(self.root / "reviews").decode()
         colors.assert_called_once()
         chip = body.split('<span class="list-count-chip">', 1)[1].split('<a ', 1)[0]
         self.assertRegex(chip, r'data-color-text="role.showrunner"[^>]*>sdlc</span> · ')
@@ -7921,7 +8056,7 @@ document.body.append(result);
         ):
             with self.subTest(query=query, expected=expected), patch.object(list_page, "counts_strip",
                     side_effect=AssertionError("The List read the counts.")):
-                markup = list_page.render(self.root / "reviews", defer_counts=True, review_records=lookup).decode()
+                markup = self.render_card_fixture(self.root / "reviews", defer_counts=True, review_records=lookup).decode()
                 self.assertIn("Show this row first", markup)
                 self.assertEqual("Checking linked reviews…" in markup, bool(expected))
                 setup = """<script>
@@ -7965,7 +8100,7 @@ window.fetch=async (url,options)=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_refresh_updates_other_page_counts_with_a_row_open(self) -> None:
         _ = self.add("Keep this row open")
-        markup = list_page.render(self.root / "reviews", defer_counts=True, review_records={}).decode()
+        markup = self.render_card_fixture(self.root / "reviews", defer_counts=True, review_records={}).decode()
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         setup = r'''<script>
 const snapshot=SNAPSHOT;
@@ -8025,14 +8160,14 @@ window.fetch=async url=>{
             "page_request_timeout_seconds=15\n", "page_request_timeout_seconds=4\n"))
         root = self.root / "reviews"
         changed = self.add("Keep the changed row usable")
-        counts_only = list_page.render(root, defer_counts=True, review_records={}).decode()
+        counts_only = self.render_card_fixture(root, defer_counts=True, review_records={}).decode()
         stable = self.add("Keep the unchanged row usable")
         changed = the_list.link(MORTY.id, changed.id, ("sdlc/C1",), source="morty")
         stable = the_list.link(MORTY.id, stable.id, ("sdlc/C1",), source="morty")
-        markup = list_page.render(root, defer_counts=True,
+        markup = self.render_card_fixture(root, defer_counts=True,
                                   review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
         renewed = the_list.update(MORTY.id, changed.id, {"title": "Show the new title"}, source="morty")
-        refreshed = list_page.render(root, defer_counts=True,
+        refreshed = self.render_card_fixture(root, defer_counts=True,
                                      review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
 
         def update(item: the_list.ListItem, label: str) -> str:
@@ -8193,7 +8328,7 @@ window.fetch=(url,options)=>{
                 function = {"questions": "question_counts", "changes": "change_counts", "rebuilds": "read"}[reader]
                 with (self.subTest(failed_count=reader), patch.object(target, function, side_effect=OSError("Unavailable")),
                       patch.object(staff, "snapshot", return_value=members)):
-                    available = list_page.render(self.root / "reviews").decode()
+                    available = self.render_card_fixture(self.root / "reviews").decode()
                     self.assertIn('<strong>A valid List row</strong>', available)
                     self.assertNotIn(f'</b> {label}<', available)
                     self.assertNotIn(f'</b> {label}s<', available)
@@ -8236,7 +8371,7 @@ window.fetch=(url,options)=>{
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                     repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.REPAIRED,
                                                 "next_step": instructions}, source="dwight")
-                page = list_page.render(root, include_counts=False, query="show=needs-me").decode()
+                page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
@@ -8288,7 +8423,7 @@ window.fetch=(url,options)=>{
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "")
                 self.assertNotIn('<h3>Next step</h3>', panel.get("detail_html", ""))
-                done_page = list_page.render(root, include_counts=False, query="show=needs-me").decode()
+                done_page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 row = re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>', done_page)
                 self.assertIsNotNone(row)
                 assert row is not None
@@ -8415,7 +8550,7 @@ window.fetch=(url,options)=>{
             self.assertEqual(send.call_count, 1)
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].state, "sent")
-        body = list_page.render(root, include_counts=False).decode()
+        body = self.render_card_fixture(root, include_counts=False).decode()
         self.assertIn("Feedback sent to dwight", without_role_colors(body))
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
@@ -8429,7 +8564,7 @@ window.fetch=(url,options)=>{
         _ = list_page.submit(root, urlencode(fields))
         moved = the_list.move_open_producer(MORTY.id, item.id, DWIGHT.id, MORTY.id, source="morty")
         self.assertEqual(moved.producer, MORTY.id)
-        log = list_page.render(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
+        log = self.render_card_fixture(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
         self.assertIn("Feedback for dwight", without_role_colors(log.split("</ol>", 1)[0]))
         with patch.object(change_page, "send_to_staff") as send:
             list_page.recover_pending(self.root / "reviews")
@@ -8448,7 +8583,7 @@ window.fetch=(url,options)=>{
         self.assertEqual(alert.call_args.args[0], MORTY.id)
         feedback = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[fields["request"]]
         self.assertEqual((feedback.state, feedback.alerted_to), ("alerted", "morty"))
-        markup = without_role_colors(list_page.render(self.root / "reviews", include_counts=False).decode())
+        markup = without_role_colors(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
         self.assertIn("Feedback could not reach dwight", markup)
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             list_page.recover_pending(self.root / "reviews")
@@ -8517,7 +8652,7 @@ window.fetch=(url,options)=>{
         root = self.root / "reviews"
         items = [self.add(f"Waiting result {number}", the_list.ItemState.WAITING_FOR_NATE, number=number)
                  for number in (1, 2)]
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         with patch.object(change_page, "send_to_staff"):
             _, state = list_page.save_action(root, urlencode(self.fields(items[0], "read")), include_detail=True)
         assert state is not None
@@ -8727,7 +8862,7 @@ window.fetch=(url,options)=>{
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(saved.parked_until, datetime(2026, 12, 4, 0, 30, tzinfo=UTC))
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["parked_until"], "Dec 3 19:30 EST")
-        body = list_page.render(root).decode()
+        body = self.render_card_fixture(root).decode()
         self.assertIn("Parked until Dec 3 19:30 EST</small>", body)
         self.assertIn("Parked until</dt><dd>Dec 3 19:30 EST</dd>", body)
 
@@ -8817,7 +8952,7 @@ window.fetch=(url,options)=>{
                                         "latest_status": 'Please Tell Morty & confirm the "release result".'})
         _ = the_list.update(MORTY.id, request.id, {"latest_status": "The result is ready."}, source="morty")
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
         setup = '''<script>
 const requests=[];let finishPost;
 window.fetch=async(_path,options={})=>{
@@ -9023,7 +9158,7 @@ window.fetch=async(_path,options={})=>{
     def test_browser_schedule_picker_stays_in_view_on_resize(self) -> None:
         _ = self.add("Check the schedule picker")
         page = self.root / "studio.html"
-        _ = page.write_bytes(list_page.render(self.root / "reviews", include_counts=False))
+        _ = page.write_bytes(self.render_card_fixture(self.root / "reviews", include_counts=False))
         browser = self.chrome()
         session = browser.session
 
@@ -9093,6 +9228,8 @@ window.fetch=async(_path,options={})=>{
         finish_next_run = self.finish_next_scheduled_run
         advanced = False
 
+        render_card_fixture = self.render_card_fixture
+
         class FixtureList(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 url = urlsplit(self.path)
@@ -9105,7 +9242,7 @@ window.fetch=async(_path,options={})=>{
                                                          park_request=query["park-request"][0], include_detail=True)
                     mime, content = "application/json", json.dumps(state).encode()
                 else:
-                    mime, content = "text/html; charset=utf-8", list_page.render(root, include_counts=False)
+                    mime, content = "text/html; charset=utf-8", render_card_fixture(root, include_counts=False)
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 self.end_headers()
@@ -10181,7 +10318,7 @@ window.fetch=async(_path,options={})=>{
         unparked = self.add("Unparked item", number=2)
         _ = the_list.park(MORTY.id, parked.id, NOW + timedelta(days=2), source="nate")
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(unparked.number))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         with patch.object(the_list, "now", return_value=NOW + timedelta(hours=2)):
             _ = the_list.unpark(MORTY.id, parked.id, source="nate")
             saved = json.dumps({**list_page.saved_action_state(MORTY.id, parked.id), "unpark_outcome": "cleared"})
@@ -10276,22 +10413,22 @@ window.fetch=async(_path,options={})=>{
         status = change_page.DeliveryStatus(root)
         if unpark:
             _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
-        before = list_page.render(root, include_counts=False, status=status).decode()
+        before = self.render_card_fixture(root, include_counts=False, status=status).decode()
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             list_page.deliver(list_page.submit(root, urlencode(
                 self.fields(item, "question", words="Which check passed?")), status))
-        waiting = list_page.render(root, include_counts=False, status=status).decode() if unpark else None
+        waiting = self.render_card_fixture(root, include_counts=False, status=status).decode() if unpark else None
         action = "unpark" if unpark else "park"
         submission = list_page.submit(root, urlencode(self.fields(item, action, until="delivered")), status)
         outcome = list_page.saved_action_state(MORTY.id, item.id, status=status)
         response: dict[str, object] = dict(outcome)
         if isinstance(submission, list_page.ListUnparkSubmission):
             response["unpark_outcome"] = submission.response_outcome(outcome).value
-        saved = list_page.render(root, include_counts=False, status=status).decode()
+        saved = self.render_card_fixture(root, include_counts=False, status=status).decode()
         with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
               redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The check passed."]), 0)
-        answered = list_page.render(root, include_counts=False, status=status).decode()
+        answered = self.render_card_fixture(root, include_counts=False, status=status).decode()
         fixture = json.dumps({
             "waiting": waiting, "action": action, "response": response, "saved": saved, "answered": answered,
             "lost": lost,
@@ -10560,7 +10697,7 @@ window.fetch=async(_path,options={})=>{
         _ = the_list.close(MORTY.id, 'L13', 'The row returns later.', source='nate')
 
         def page() -> str:
-            return list_page.render(root, include_counts=False).decode().replace(
+            return self.render_card_fixture(root, include_counts=False).decode().replace(
                 '</head>', '<style>.list-row td { line-height: 22px; }</style></head>')
 
         initial = page()
@@ -10653,7 +10790,7 @@ window.fetch=async(_path,options={})=>{
             _ = self.add(f"List item {number}", number=number)
 
         def page() -> str:
-            return list_page.render(root, include_counts=False).decode()
+            return self.render_card_fixture(root, include_counts=False).decode()
 
         cases = (("top", 2, (1,)), ("bottom", 9, (10, 11, 12, 13)))
         for edge, opened, removed in cases:
@@ -10698,10 +10835,10 @@ window.fetch=async(_path,options={})=>{
         root = self.root / "reviews"
         for number in range(1, 9):
             _ = self.add(f"List item {number}", number=number)
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         for number in range(2, 9):
             _ = the_list.close(MORTY.id, f"L{number}", "The work has finished.", source="nate")
-        after = list_page.render(root, include_counts=False).decode()
+        after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const scroller=document.scrollingElement;
  const summary=()=>document.querySelector('[data-number="1"] .list-row');
@@ -10734,9 +10871,9 @@ window.fetch=async(_path,options={})=>{
         root = self.root / "reviews"
         _ = self.add("The row above", number=1)
         _ = self.add("The open row", number=2)
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.close(MORTY.id, "L1", "The work has finished.", source="nate")
-        after = list_page.render(root, include_counts=False).decode()
+        after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const scroller=document.scrollingElement,main=document.querySelector('main');
  const summary=()=>document.querySelector('[data-number="2"] .list-row');
@@ -10865,9 +11002,9 @@ window.fetch=async(_path,options={})=>{
         root = self.root / "reviews"
         for number in range(1, 18):
             _ = self.add(f"List item {number}", number=number)
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.update(MORTY.id, "L1", {"state": the_list.ItemState.BLOCKED}, source="morty")
-        after = list_page.render(root, include_counts=False).decode()
+        after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const main=document.querySelector('main'),firstContent=main.firstElementChild;
  const summary=()=>document.querySelector('[data-number="ANCHOR_NUMBER"] .list-row');
@@ -10908,7 +11045,7 @@ window.fetch=async(_path,options={})=>{
             state = the_list.ItemState.DELIVERED if number == 5 else the_list.ItemState.WORKING
             _ = self.add(f"List item {number}", state, number=number)
         parked = self.add("The item to park", the_list.ItemState.BLOCKED, number=17)
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.park(MORTY.id, parked.id, NOW + timedelta(days=2), source="nate")
         _ = the_list.update(MORTY.id, parked.id, {"state": the_list.ItemState.WORKING}, source="morty")
         recovered = {**list_page.saved_action_state(MORTY.id, parked.id), "park_request_saved": True}
@@ -10944,9 +11081,9 @@ window.fetch=async(_path,options={})=>{
         root = self.root / "reviews"
         _ = self.add("Open item", owner=OTHER.id, number=1)
         visible = self.add("Original title", number=2)
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.update(MORTY.id, visible.id, {"title": "Updated title"}, source="morty")
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const first=()=>document.querySelector('[data-number="1"]');
  const second=()=>document.querySelector('[data-number="2"]');
@@ -10972,10 +11109,10 @@ window.fetch=async(_path,options={})=>{
     def test_browser_refresh_applies_new_data_to_the_open_row_in_place(self) -> None:
         root = self.root / "reviews"
         item = self.add("Original title", number=1)
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.update(MORTY.id, item.id, {"title": "Updated title", "latest_status": "The refreshed status.",
                                                 "state": the_list.ItemState.BLOCKED}, source="morty")
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const input=form.elements.words;
  input.value='Keep these words';input.dispatchEvent(new Event('input'));
@@ -11001,9 +11138,9 @@ window.fetch=async(_path,options={})=>{
         item = self.add("Parked item", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
             _ = the_list.update(MORTY.id, item.id, {"latest_status": "The refreshed status."}, source="morty")
-            fresh = list_page.render(self.root / "reviews").decode()
+            fresh = self.render_card_fixture(self.root / "reviews").decode()
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="1"', markup, count=1)
         setup = r'''<script>
 window.fetch=async()=>new Response(FRESH);
@@ -11035,12 +11172,12 @@ observer.observe(original.parentElement,{childList:true});
     def test_browser_keeps_a_deadline_refresh_due_until_the_menu_closes(self) -> None:
         root = self.root / "reviews"
         item = self.add("Timed park", number=1)
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         deadline = NOW + timedelta(minutes=1)
         _ = the_list.park(MORTY.id, item.id, deadline, source="nate")
-        timed = list_page.render(root, include_counts=False).decode()
+        timed = self.render_card_fixture(root, include_counts=False).decode()
         with patch.object(time, "time", return_value=deadline.timestamp()):
-            expired = list_page.render(root, include_counts=False).decode()
+            expired = self.render_card_fixture(root, include_counts=False).decode()
         initial = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', initial, count=1)
         setup = r'''<script>
 const replies=[];
@@ -11108,10 +11245,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
     def test_browser_retries_two_lost_park_dates_after_a_confirmed_remove(self) -> None:
         root = self.root / "reviews"
         item = self.add("Test List action retries", number=1)
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.", source="nate")
         _ = the_list.reopen(MORTY.id, item.id, source="morty")
-        reopened = json.dumps(list_page.render(root, include_counts=False).decode()).replace("</", "<\\/")
+        reopened = json.dumps(self.render_card_fixture(root, include_counts=False).decode()).replace("</", "<\\/")
         self.browser_action_sequence('''
  const originalParks=[];
  for(const date of ['2026-12-03','2026-12-04']){
@@ -11233,7 +11370,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         for number in range(1, 9):
             _ = self.add(f"List item {number}", number=number)
         with patch.object(list_page, "counts_strip", return_value=""):
-            page = list_page.render(self.root / "reviews")
+            page = self.render_card_fixture(self.root / "reviews")
         self.assertEqual(save_notice_failures(page, 'remove'), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -11273,9 +11410,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         root = self.root / "reviews"
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         with patch.object(session_pane, "session_place"):
-            before = list_page.render(root, include_counts=False).decode()
+            before = self.render_card_fixture(root, include_counts=False).decode()
         _ = the_list.update(MORTY.id, item.id, {"producer": MORTY.id}, source="morty")
-        after = json.dumps(list_page.render(root, include_counts=False).decode()).replace("</", r"<\/")
+        after = json.dumps(self.render_card_fixture(root, include_counts=False).decode()).replace("</", r"<\/")
         steps = r"""
  const original=form.querySelector('[value="question"]');
  const name=original.getAttribute('aria-label').split(', ')[1];
@@ -11354,7 +11491,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         question_clock.configure_mock(**{"now.side_effect": (asked_at, answered_at)})
         with patch.object(page_question, "datetime", question_clock):
             delivery = list_page.submit(root, urlencode(fields), status)
-            opened = without_scripts(list_page.render(root, status=status).decode())
+            opened = without_scripts(self.render_card_fixture(root, status=status).decode())
             self.assertIn('data-waiting-for-answer="true"', opened)
             self.assertRegex(opened, r'<p data-waiting-note><span[^>]*data-color-text="role.producer"[^>]*>morty</span> will answer.</p>')
             status_cell = opened.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
@@ -11370,7 +11507,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                   patch.object(the_list, "now", return_value=answer_logged_at), redirect_stdout(io.StringIO())):
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The <filter> changed."]), 0)
         _ = list_page.submit(root, urlencode(fields))
-        answered = without_scripts(list_page.render(root).decode())
+        answered = without_scripts(self.render_card_fixture(root).decode())
         self.assertIn('data-waiting-for-answer="false"', answered)
         self.assertIn('name="action" value="question"', answered)
         self.assertIn('aria-label="Unread update"', answered)
@@ -11387,7 +11524,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         current = the_list.load(MORTY.id, item.id)
         _ = list_page.submit(root, urlencode(self.fields(current, "read")))
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update arrived."}, source="morty")
-        read = without_scripts(list_page.render(root).decode())
+        read = without_scripts(self.render_card_fixture(root).decode())
         self.assertIn('aria-label="Unread update"', read)
         panel, log = read.split('<ol class="list-log">', 1)
         self.assertNotIn('data-question="Q1"', panel)
@@ -11442,7 +11579,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 _ = list_page.submit(root, urlencode(fields), status)
                 saved = the_list.load(MORTY.id, item.id)
                 self.assertEqual(the_list.unread_update(saved), the_list.unread_update(current))
-                markup = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+                markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
                 panel, log = markup.split('<ol class="list-log">', 1)
                 self.assertIn('data-question="Q2"', panel)
                 self.assertIn('class="question-unread">Unread</span>', panel)
@@ -11512,7 +11649,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                         list_page.deliver(second)
                         send.assert_called_once()
                     self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=status)["waiting_for_answer"], "false")
-                    markup = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+                    markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
                     self.assertRegex(markup, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
                     sections: dict[str, str] = {
                         match.group(1): match.group(2)
@@ -11547,7 +11684,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 assert isinstance(sending.owner, delivery_state.QuestionSendOwner)
                 change_page.publish_question_attempt(path, replace(sending, owner=replace(sending.owner, job_id="damaged")))
             self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=reopened)["waiting_for_answer"], "false")
-            body = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
+            body = without_scripts(self.render_card_fixture(root, include_counts=False, status=reopened).decode())
             self.assertIn("Which check finished?", body)
             self.assertNotIn("Question not delivered.", body)
             self.assertNotIn('value="resend-Q1"', body)
@@ -11744,7 +11881,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         reopened = change_page.DeliveryStatus(root)
         self.assertEqual(reopened.slots(page, delivery.row).verdict, intent)
         self.assertEqual(reopened.failed_delivery(page, delivery.row), failure)
-        markup = without_scripts(list_page.render(root, include_counts=False).decode())
+        markup = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
         self.assertRegex(markup, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
         self.assertNotIn("Question not delivered.", markup)
         self.assertNotIn('value="resend-', markup)
@@ -11792,22 +11929,22 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         moved = replace(DWIGHT, current_session=staff.StaffId(str(uuid4())))
         with (patch.object(the_list, "monotonic", return_value=100.0) as clock,
               patch.object(session_pane, "session_place", return_value=HerdrPlace("native", "w1:p1")) as place):
-            self.assertIn(b'aria-label="Ask question, dwight"', list_page.render(root, include_counts=False))
+            self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
             clock.return_value = 108.0
             place.side_effect = OSError("Producer offline")
-            self.assertIn(b'aria-label="Ask question, dwight"', list_page.render(root, include_counts=False))
+            self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
             place.assert_called_once_with(DWIGHT.current_session)
 
             clock.return_value = 109.0
             for _ in range(2):
-                self.assertIn(b'aria-label="Ask question, morty"', list_page.render(root, include_counts=False))
+                self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
             self.assertEqual(place.call_count, 2)
 
             members = staff.snapshot()
             changed = replace(members, rows=tuple(moved if row.id == DWIGHT.id else row for row in members.rows))
             place.side_effect = None
             with staff.supplied_snapshot(changed):
-                self.assertIn(b'aria-label="Ask question, dwight"', list_page.render(root, include_counts=False))
+                self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
             self.assertEqual(place.call_count, 3)
             place.assert_called_with(moved.current_session)
 
@@ -11819,7 +11956,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         words = "Which check passed?"
         def form(identity: str, *, full_page: bool = False) -> tuple[dict[str, str], str]:
             current = the_list.load(MORTY.id, identity)
-            markup = (list_page.render(root, include_counts=False, status=status).decode() if full_page else
+            markup = (self.render_card_fixture(root, include_counts=False, status=status).decode() if full_page else
                       list_page.action_state(MORTY.id, current, status=status, include_detail=True).get("detail_html", ""))
             feedback = markup.split('<form method="post" data-feedback-form onsubmit="return false">', 1)[1].split('</form>', 1)[0]
             fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', feedback))
@@ -11846,7 +11983,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             submission = list_page.submit(root, urlencode(new_form), status)
         saved = the_list.load(MORTY.id, item.id).questions[0]
         self.assertEqual(saved.recipient, question_record.KeeperForUnavailableProducer(MORTY.id, DWIGHT.id))
-        markup = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+        markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
         self.assertIn(words, markup)
         note_match = re.search(r'<p data-waiting-note(?: hidden)?>(.*?)</p>', markup)
         assert note_match is not None
@@ -11964,7 +12101,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertEqual(list_page.saved_action_state(MORTY.id, first.id, status=recovering)["waiting_for_answer"], "false")
                 second = first_jobs[message_id]
                 self.assertEqual(list_page.saved_action_state(MORTY.id, second.id, status=recovering)["waiting_for_answer"], "true")
-                markup = without_scripts(list_page.render(root, include_counts=False, status=recovering).decode())
+                markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=recovering).decode())
                 self.assertIn('Question Q1 — waiting for an answer', markup)
                 self.assertNotIn("Question not delivered.", markup)
                 self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 2)
@@ -11993,7 +12130,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             restarted = change_page.DeliveryStatus(root)
             change_page.recover_review_messages(restarted)
             list_page.deliver(list_page.submit(root, urlencode(fields), restarted))
-        markup = without_scripts(list_page.render(root, include_counts=False).decode())
+        markup = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
         self.assertIn('data-waiting-for-answer="true"', markup)
         self.assertNotIn('value="resend-Q1"', markup)
         self.assertEqual(len(transport.calls), 1)
@@ -12077,7 +12214,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                     waiting_html = saved.get("waiting_details_html", "")
                     self.assertIn(note, without_role_colors(waiting_html))
                     self.assertRegex(waiting_html, r'data-color-text="role.producer"[^>]*>morty</span> will answer.')
-                body = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+                body = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
                 self.assertIn(f'data-key="{MORTY.id}/{item.id}"', body)
                 self.assertNotIn('value="resend-Q1"', body)
 
@@ -12114,7 +12251,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                     change_page.recover_review_messages(status)
                     send.assert_not_called()
                     self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=status)["waiting_for_answer"], "false")
-                    body = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+                    body = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
                     self.assertIn(f'data-key="{MORTY.id}/{item.id}"', body)
                     self.assertNotIn('value="resend-', body)
                     current = the_list.load(MORTY.id, item.id)
@@ -12184,7 +12321,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
               redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The check passed."]), 0)
         reopened = change_page.DeliveryStatus(root)
-        body = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
+        body = without_scripts(self.render_card_fixture(root, include_counts=False, status=reopened).decode())
         self.assertIn('data-waiting-for-answer="false"', body)
         self.assertIn('aria-label="Unread update"', body)
         self.assertNotIn("Question not delivered.", body)
@@ -12194,7 +12331,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 1)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=reopened)["unread"], "true")
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
-        read = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
+        read = without_scripts(self.render_card_fixture(root, include_counts=False, status=reopened).decode())
         self.assertRegex(read, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
 
     def test_list_chip_open_question_state_matrix(self) -> None:
@@ -12253,7 +12390,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         rows.append(list_page.ListRecord(MORTY.id, closed))
         with (patch.object(list_page, "records", return_value=rows),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
-            markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         for chip, numbers in expected.items():
             self.assertRegex(markup, rf'data-filter-value="{chip}"[^>]*data-filter-count="{len(numbers)}"')
         probe = r'''<script>
@@ -12448,7 +12585,7 @@ document.body.append(result);
         first = self.fields(item, "remove", words=words)
         second = self.fields(item, "remove", words=words)
         with patch.object(list_page, "signed_item_request", return_value=(second["request"], second["token"])):
-            initial = list_page.render(root, include_counts=False).decode()
+            initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = list_page.submit(root, urlencode(first))
         delivery = list_page.submit(root, urlencode(second))
         self.assertIsInstance(delivery, change_page.NoMessageDelivery)
@@ -12456,7 +12593,7 @@ document.body.append(result);
         self.assertNotIn(second["request"], the_list.feedback_requests(closed))
         state = list_page.saved_action_state(MORTY.id, item.id, park_request=second["request"], include_detail=True)
         _ = the_list.reopen(MORTY.id, item.id, source="morty")
-        reopened = list_page.render(root, include_counts=False).decode()
+        reopened = self.render_card_fixture(root, include_counts=False).decode()
         self.browser_action_sequence('''
  show('all');
  form.elements.words.value='Close the duplicate.';
@@ -12682,7 +12819,7 @@ document.body.append(result);
                                          + json.dumps(json.dumps([question_record.stored(question)])) + "\n---\n", 1)
         _ = path.write_text(stored)
         self.assertEqual(the_list.load(MORTY.id, item.id), replace(closed, questions=(question,)))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         self.assertNotIn("Closed with a waiting question", markup)
         self.assertNotIn(f'data-filter-value="staff:{OTHER.id}"', markup)
         self.browser_action_sequence(r'''
@@ -12811,7 +12948,7 @@ document.body.append(result);
         _ = self.add("Keep the next item in place", number=2)
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "An update is ready."}, source="morty")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
   const {realFetch,posts,until,undo}=fixtureUndo();
@@ -12860,7 +12997,7 @@ document.body.append(result);
         item = self.add("Keep the parking time", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
@@ -12886,7 +13023,7 @@ document.body.append(result);
         item = self.add("Keep the parking time", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
@@ -13053,13 +13190,13 @@ document.body.append(result);
             list_page.deliver(list_page.submit(root, urlencode(self.fields(
                 target, "question", words="Which check passed?"))))
         with patch.object(list_page, "counts_strip", return_value=""):
-            before = list_page.render(root).decode()
+            before = self.render_card_fixture(root).decode()
             with (
                 patch.object(staff, "caller_identity", return_value=MORTY.current_session),
                 redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(the_list.main(["answer", target.id, "--question", "Q1", "--text", "The gate passed."]), 0)
-            answered = list_page.render(root).decode()
+            answered = self.render_card_fixture(root).decode()
         setup = r"""<script>
 if(!history.state?.recordTable && !location.hash) history.replaceState(null,'','#show=working');
 const snapshot=SNAPSHOT;
@@ -13181,7 +13318,7 @@ window.fetch=async(_url,options)=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_clears_only_the_sent_draft_after_a_panel_refresh(self) -> None:
         _ = self.add("Check the item after a refresh", number=1)
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         markup = markup.replace("function applyListSnapshot(fresh){",
             "window.applyListSnapshot=applyListSnapshot;\nfunction applyListSnapshot(fresh){", 1)
         for action, readonly, edit_after in (
@@ -13287,7 +13424,7 @@ window.fetch=async(_url,options)=>{
         feedback_url = "https://example.test/feedback"
         item = self.file_repaired_report("Fix the menu", f"Try {repair_url}.")
         root = self.root / "reviews"
-        body = list_page.render(root, include_counts=False).decode()
+        body = self.render_card_fixture(root, include_counts=False).decode()
         row = body.split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
         self.assertIn(f"Try {repair_url}.", row)
         self.assertNotIn("<a ", row)
@@ -13483,7 +13620,7 @@ window.fetch=async(_url,options)=>{
 (async()=>{
  const row=document.querySelector('[data-number="ITEM_NUMBER"]');
  row.querySelector('.list-toggle').click();
- const form=recordDetails(row).querySelector('[data-feedback-form]');
+ const form=await STUDIO_FORM(row);
  const button=form.querySelector('[value="not works"]'),words=form.elements.words;
  const actualFetch=window.fetch,postedHolds=[];
  let result;
@@ -13518,7 +13655,7 @@ window.fetch=async(_url,options)=>{
  await settled();
  return {posts:postedHolds.length,state:result?.not_fixed_receipt?.state ?? 'no result'};
 })()
-""".replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
+""".replace("STUDIO_FORM", AWAIT_STUDIO_FORM).replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
         script = script.replace("WAIT_SECONDS", str(wait_seconds))
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -13623,7 +13760,7 @@ window.fetch=async(_url,options)=>{
     def test_list_not_fixed_keeps_the_draft_until_delivery_is_confirmed(self) -> None:
         repaired = self.file_repaired_report("Fix the menu")
         root = self.root / "reviews"
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         words = "The last choice is missing."
         _ = list_page.submit(root, urlencode(self.fields(repaired, "not works", words=words)))
         saved = list_page.saved_action_state(MORTY.id, "L1", include_detail=True)
@@ -13948,7 +14085,7 @@ window.fetch=async(_url,options)=>{
 (async()=>{
  const row=document.querySelector('[data-number="1"]');
  row.querySelector('.list-toggle').click();
- const form=recordDetails(row).querySelector('[data-feedback-form]');
+ const form=await STUDIO_FORM(row);
  const ask=form.querySelector('[value="question"]');
  const label=ask.getAttribute('aria-label');
  const toast=new Promise(resolve=>{
@@ -13975,7 +14112,7 @@ window.fetch=async(_url,options)=>{
  ask.click();
  return [label,await toast,await sent];
 })()
-"""
+""".replace("STUDIO_FORM", AWAIT_STUDIO_FORM)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(list_page, "counts_strip", return_value=""),
@@ -14093,12 +14230,12 @@ window.fetch=async(_url,options)=>{
             OWNER.id, OWNER.id, "Check the change", review_items.ReviewState.OPEN,
             review_items.ReviewTimes(NOW, NOW), (), (), review_items.ProposalLedgerSource(self.root / "review.md"))
         published: list_page.ReviewRecords = {change.key: change}
-        initial = list_page.render(root, include_counts=False, review_records=published).decode()
+        initial = self.render_card_fixture(root, include_counts=False, review_records=published).decode()
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "The question was saved."}, source="morty")
-        saved = list_page.render(root, include_counts=False, review_records=published).decode()
-        deferred = list_page.render(root, defer_counts=True, review_records={}).decode()
+        saved = self.render_card_fixture(root, include_counts=False, review_records=published).decode()
+        deferred = self.render_card_fixture(root, defer_counts=True, review_records={}).decode()
         updates = list_page.render_review_updates(root, staff.snapshot(), published)
-        changed = list_page.render(root, include_counts=False, review_records={
+        changed = self.render_card_fixture(root, include_counts=False, review_records={
             change.key: replace(change, state=review_items.ReviewState.DONE)}).decode()
         steps = r'''
  const view=document.querySelector('[data-record-inline-view]');
@@ -14146,7 +14283,7 @@ window.fetch=async(_url,options)=>{
     def test_list_save_readbacks_time_out_before_headers_and_during_the_body(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=4\n")
         _ = self.add("Keep the List usable after a timeout", number=1)
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         steps = r'''
  const action=ACTION,headerStall=HEADER_STALL;
  const view=document.querySelector('[data-record-inline-view]');
@@ -14340,10 +14477,10 @@ window.fetch=async(_url,options)=>{
             fields = self.fields(item, "question", words="Which check passed?")
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The gate passed."]), 0)
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update from morty."}, source="morty")
-        refreshed = list_page.render(root, include_counts=False).decode()
+        refreshed = self.render_card_fixture(root, include_counts=False).decode()
         setup = r"""<script>
 history.replaceState(null,'','#show=needs-me');
 const snapshot=SNAPSHOT,reads=[];
@@ -14715,13 +14852,13 @@ const change=async path=>{
         self.assertEqual(the_list.answerable_asks(opened, members), (ask,))
         self.assertNotIn(unknown, the_list.answerable_asks(opened, members))
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertEqual(markup.count("data-ask="), 1)
         self.assertIn("natemerge, the merge director of sdlc", text(without_role_colors(markup)))
         self.assertRegex(markup, r'Pressing Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn("data-ask=", markup)
         self.assertIn("Go — nate: Merge needsme to main. → natemerge", text(without_role_colors(markup)))
         closed = self.add("Closed with an open ask", number=2)
@@ -14741,9 +14878,9 @@ const change=async path=>{
         entry = go_ledger.record(root, ask=ask, item=f"{MORTY.id}/{item.id}", recipients=(OWNER.id,),
                                  client="192.0.2.2", page="/console/list.html", moment=the_list.now())
         with patch.object(list_page, "counts_strip", return_value=""):
-            self.assertIn('data-ask="A1"', list_page.render(root).decode())
+            self.assertIn('data-ask="A1"', self.render_card_fixture(root).decode())
             the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "The merge is complete.", caller=MORTY)
-            markup = list_page.render(root).decode()
+            markup = self.render_card_fixture(root).decode()
         self.assertNotIn('data-ask="A1"', markup)
         self.assertIn("Ask A1 withdrawn", markup)
         self.assertIn("The merge is complete.", markup)
@@ -14765,7 +14902,7 @@ const change=async path=>{
                                what="Continue the review.", why="The clone needs nate's go.",
                                config=False, requester=MORTY.id, source="morty")
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertIn(f'data-ask="{ask.ask_id}"', markup)
         self.assertIn("alpha-copy, a standalone session", re.sub(r"<[^>]+>", "", without_role_colors(markup)))
 
@@ -15060,15 +15197,24 @@ const park=preset=>card=>{
             _ = self.add("Test List action retries", number=1)
         if markup is None:
             with patch.object(list_page, "counts_strip", return_value=""):
-                markup = list_page.render(self.root / "reviews").decode()
+                markup = self.render_card_fixture(self.root / "reviews").decode()
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
         setup = '''<script>
 const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
+const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
+  if(query.get('detail')==='1'){
+   const key=query.get('item');
+   const snapshot=refreshMarkup && new DOMParser().parseFromString(refreshMarkup,'text/html');
+   const item=snapshot && rowIn(snapshot,key);
+   const body=(item && recordDetails(item).innerHTML) || initialCards.get(key);
+   if(!body) throw new Error('Fixture detail refused');
+   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+'</div>'};
+  }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
    return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,json:async()=>result});});
@@ -15104,7 +15250,8 @@ window.fetch=async(path,options={})=>{
         probe = '''<script>
 (async()=>{
  const failures=[],check=(ok,name)=>{if(!ok) failures.push(name);};
- const row=document.querySelector('[data-number="OPEN_NUMBER"]'),form=recordDetails(row).querySelector('form');
+ const row=document.querySelector('[data-number="OPEN_NUMBER"]');
+ let form;
  const submit=(action,target=form)=>{
   const count=requests.length;
   target.requestSubmit(target.querySelector('[value="'+action+'"]'));
@@ -15132,7 +15279,21 @@ window.fetch=async(path,options={})=>{
   waiting_for_answer:item.dataset.waitingForAnswer,
  });
  try{
-  document.querySelector('OPEN_CONTROL').click();
+  for(const item of document.querySelectorAll('[data-list-item]')){
+   initialCards.set(item.dataset.key,recordDetails(item).innerHTML);
+  }
+  if(row && !recordIsOpen(row)) recordDetails(row).replaceChildren();
+  document.querySelector('OPEN_CONTROL')?.click();
+  if(row && recordIsOpen(row)) await new Promise((resolve,reject)=>{
+   const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The fixture card did not load: '+recordDetails(row).textContent));},3500);
+   const observer=new MutationObserver(ready);
+   function ready(){
+    if(!recordDetails(row).querySelector('.list-panel')) return;
+    observer.disconnect();clearTimeout(timer);resolve();
+   }
+   observer.observe(row,{childList:true,subtree:true});ready();
+  });
+  form=recordDetails(row)?.querySelector('form');
 ''' + steps + '''
  }catch(error){failures.push(String(error));}
  const result=parent.document.createElement('p');result.id='probe-results';
@@ -15176,7 +15337,7 @@ window.fetch=async(path,options={})=>{
             with (self.subTest(state=feedback.state, action=feedback.action, alerted_to=feedback.alerted_to),
                   patch.object(the_list, "feedback_notice_time", return_value=NOW),
                   patch.object(the_list, "feedback_requests", return_value={feedback.request: feedback})):
-                body = list_page.render(self.root / "reviews").decode()
+                body = self.render_card_fixture(self.root / "reviews").decode()
                 cell = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
                 notice = ElementTree.fromstring('<root>' + cell + '</root>').find('small')
                 if text is None:
@@ -16181,7 +16342,7 @@ async function until(condition,message){
                 created = the_list.folder(MORTY.id) / f"{item.id}.md"
                 _ = (legacy / f"{item.id}.md").write_text(created.read_text().replace(MORTY.id, keeper))
                 created.unlink()
-                markup = list_page.render(root, include_counts=False).decode()
+                markup = self.render_card_fixture(root, include_counts=False).decode()
                 self.assertIn(f'data-key="{keeper}/{item.id}"', markup)
                 member = staff.local_snapshot().by_id(keeper)
                 keeper_name = member.name if member is not None else keeper
@@ -16259,7 +16420,7 @@ async function until(condition,message){
                         self.assertEqual(item.log[-1].what, the_list.MarkedRead())
                     self.assertEqual(item.log[-2 if action == "tell" else -1].what, feedback)
                     self.assertEqual(the_list.feedback_notice_time(item), NOW)
-                    body = list_page.render(root).decode()
+                    body = self.render_card_fixture(root).decode()
                     if action == "remove":
                         self.assertNotIn(f'data-key="{MORTY.id}/{item.id}"', body)
                     else:
@@ -16276,7 +16437,7 @@ async function until(condition,message){
                     self.assertEqual(send.call_args.args[2], expected)
                     item = the_list.load(MORTY.id, item.id)
                     if action != "remove":
-                        body = list_page.render(root).decode()
+                        body = self.render_card_fixture(root).decode()
                         update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
                         self.assertNotIn('<small>', update)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
@@ -16352,7 +16513,7 @@ async function until(condition,message){
         root = self.root / "reviews"
         item = self.add("The assigned item")
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
-        body = list_page.render(root, include_counts=False).decode()
+        body = self.render_card_fixture(root, include_counts=False).decode()
         self.assertIn('>Tell dwight</button>', body)
         self.assertIn('placeholder="Your words for dwight about this item"', body)
         fields = self.fields(item, "tell", words="Keep these words.")
@@ -16373,7 +16534,7 @@ async function until(condition,message){
             self.assertEqual(send.call_args.kwargs["recipient_key"], DWIGHT.id)
         saved = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[fields["request"]]
         self.assertEqual((saved.state, saved.words, saved.recipient), ("sent", "Keep these words.", DWIGHT.id))
-        body = without_role_colors(list_page.render(root, include_counts=False).decode())
+        body = without_role_colors(self.render_card_fixture(root, include_counts=False).decode())
         self.assertIn('>Tell morty</button>', body)
         self.assertIn('Feedback sent to dwight', body)
         update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
@@ -16387,7 +16548,7 @@ async function until(condition,message){
         with patch.object(change_page, "send_to_staff"):
             list_page.deliver(list_page.submit(root, urlencode(fields)))
         _ = the_list.update(MORTY.id, item.id, {"producer": MORTY.id}, source="morty")
-        body = without_role_colors(list_page.render(root, include_counts=False).decode())
+        body = without_role_colors(self.render_card_fixture(root, include_counts=False).decode())
         self.assertIn('>Tell morty</button>', body)
         self.assertIn('Feedback sent to dwight', body)
         self.assertNotIn('Feedback sent to morty', body)
@@ -16405,7 +16566,7 @@ async function until(condition,message){
             self.assertEqual(send.call_args.args[2], f"List page: nate's words for item {item.number}\nRecover these words.")
         feedback = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[request]
         self.assertEqual((feedback.state, feedback.recipient_id(MORTY.id)), ("sent", MORTY.id))
-        body = without_role_colors(list_page.render(root, include_counts=False).decode())
+        body = without_role_colors(self.render_card_fixture(root, include_counts=False).decode())
         self.assertIn('Feedback sent to morty', body)
 
     def test_tell_keeps_words_and_alerts_the_showrunner_if_the_producer_is_missing(self) -> None:
@@ -16574,7 +16735,7 @@ async function until(condition,message){
         item = self.add("Check the update")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         with patch.object(list_page, "counts_strip", return_value=""):
-            markup = list_page.render(self.root / "reviews").decode()
+            markup = self.render_card_fixture(self.root / "reviews").decode()
         setup = '''<script>
 window.fetch=async(_path,options={})=>{
  if(options.method!=='POST') throw new Error('Fixture refresh refused');
@@ -16627,7 +16788,7 @@ window.fetch=async(_path,options={})=>{
  const chip=document.getElementById('filter-show-needs-me');
  const before=[row.hidden,Number(chip.dataset.filterCount)];
  row.querySelector('.list-toggle').click();
- const form=recordDetails(row).querySelector('form');
+ const form=await STUDIO_FORM(row);
  const words=form.elements.words;
  words.value='Use the waiting result.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -16644,7 +16805,7 @@ window.fetch=async(_path,options={})=>{
  await finished;
  return {before,after:[row.hidden,Number(chip.dataset.filterCount),row.dataset.state],
   sameRow:row===document.querySelector('[data-number="ITEM_NUMBER"]')};
-})()""".replace("ITEM_NUMBER", str(item.number)),
+})()""".replace("STUDIO_FORM", AWAIT_STUDIO_FORM).replace("ITEM_NUMBER", str(item.number)),
                         "awaitPromise": True, "returnByValue": True}, browser.session)
                     self.assertNotIn("exceptionDetails", result)
                     value = cast(dict[str, object], result["result"])
@@ -16659,7 +16820,7 @@ window.fetch=async(_path,options={})=>{
     def test_browser_tell_uses_the_producer_in_the_saved_form(self) -> None:
         root = self.root / "reviews"
         item = self.add("Check the reassigned item")
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         read = self.fields(item, "read")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         _ = list_page.submit(root, urlencode(read))
@@ -16697,7 +16858,7 @@ window.fetch=async(_path,options={})=>{
         steps = steps.replace("SAVED_STATE", json.dumps(saved)).replace("RECIPIENT_ID", json.dumps(DWIGHT.id))
         self.browser_action_sequence(steps, add_item=False, markup=markup, reduced_motion=True)
 
-        refreshed = list_page.render(root, include_counts=False).decode()
+        refreshed = self.render_card_fixture(root, include_counts=False).decode()
         retry = r'''
  const words=form.elements.words,tell=form.querySelector('[value="tell"]'),label=tell.textContent;
  words.value='Retry the same words.';words.dispatchEvent(new Event('input'));
@@ -16750,9 +16911,9 @@ window.fetch=async(_path,options={})=>{
             alerted = the_list.load(MORTY.id, item.id)
             latest = tuple(the_list.feedback_requests(alerted).values())[-1]
             self.assertEqual((latest.state, latest.alerted_to), ("alerted", "sdlc"))
-            self.assertNotIn("not sent to morty; sdlc told", without_role_colors(list_page.render(root).decode()))
+            self.assertNotIn("not sent to morty; sdlc told", without_role_colors(self.render_card_fixture(root).decode()))
             self.assertEqual(the_list.mark_read(MORTY.id, item.id, source="morty"), alerted)
-            self.assertNotIn("not sent to morty; sdlc told", without_role_colors(list_page.render(root).decode()))
+            self.assertNotIn("not sent to morty; sdlc told", without_role_colors(self.render_card_fixture(root).decode()))
         self.assertEqual(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
 
     def test_failed_alert_keeps_feedback_pending_for_post_and_startup_retries(self) -> None:
@@ -16767,7 +16928,7 @@ window.fetch=async(_path,options={})=>{
             tries = conf.read("review_links").whole("delivery_tries")
             self.assertEqual(send.call_count, tries + 1)
             self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id))[fields["request"]].state, "pending")
-            self.assertNotIn("not sent to morty; sdlc told", without_role_colors(list_page.render(root).decode()))
+            self.assertNotIn("not sent to morty; sdlc told", without_role_colors(self.render_card_fixture(root).decode()))
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             self.assertEqual(send.call_count, 2 * (tries + 1))
             list_page.recover_pending(self.root / "reviews")
@@ -16845,7 +17006,7 @@ window.fetch=async(_path,options={})=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_shared_page_status_uses_the_real_list_loader(self) -> None:
         _ = self.add("Check the List loader")
-        assert_status_states(self, list_page.render(self.root / "reviews", include_counts=False).decode(), 15)
+        assert_status_states(self, self.render_card_fixture(self.root / "reviews", include_counts=False).decode(), 15)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     @closes_idle_chrome
@@ -16853,7 +17014,7 @@ window.fetch=async(_path,options={})=>{
         if self._chrome is not None:
             self._chrome.close()
         _ = self.fixture_items()
-        self.browser(list_page.render(self.root / "reviews").decode())
+        self.browser(self.render_card_fixture(self.root / "reviews").decode())
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_staff_chip_rows_and_owner_names(self) -> None:
@@ -16873,7 +17034,7 @@ window.fetch=async(_path,options={})=>{
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
             member.to_json() for member in (MORTY, DWIGHT, OWNER, replace(OTHER, name="builds-unit"),
                 replace(OTHER, id=spacetime, name="spacetimebuilds", current_session=spacetime))]}))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = """<script>
 (async()=>{
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -16961,7 +17122,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             _ = self.assign_legacy_producer(item, identity)
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
             member.to_json() for member in (MORTY, OWNER, replace(OTHER, name="builds-unit-unit"))]}))
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = """<script>
 const failures=[];
 for(const [number,label] of [['1','builds'],['2','-unit']]){
@@ -17408,7 +17569,7 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify([...failed,...er
                 for identity in ("L105", "L106"):
                     _ = the_list.update(MORTY.id, identity,
                         {"latest_status": f"The fixture uses a width of {width} pixels."}, source="morty")
-                markup = list_page.render(self.root / "reviews").decode()
+                markup = self.render_card_fixture(self.root / "reviews").decode()
                 setup_for_width = setup.replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
                 probe_for_width = probe.replace('FIXTURE_WIDTH', str(width))
                 page = markup.replace('<head>', '<head>' + setup_for_width, 1).replace('</body>', probe_for_width + '</body>').encode()
@@ -17416,13 +17577,15 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify([...failed,...er
                 results: list[list[str]] = []
                 complete = threading.Event()
 
+                render_card_fixture = self.render_card_fixture
+
                 class Probe(BaseHTTPRequestHandler):
                     def do_GET(self) -> None:
                         self.send_response(200)
                         self.send_header('Content-Type', 'text/html; charset=utf-8')
                         self.end_headers()
                         if self.path == '/fresh':
-                            _ = self.wfile.write(list_page.render(root).decode().encode())
+                            _ = self.wfile.write(render_card_fixture(root))
                         elif self.path == '/complete':
                             _ = complete.wait(40)
                         else:
