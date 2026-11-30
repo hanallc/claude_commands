@@ -31,6 +31,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, main_publish, operation_deadline
+from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, record_store, repeat_rule, session_pane, staff, the_list, update_registration
@@ -636,22 +637,25 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(self.command("mark-read", "--id", item.id, "--source", "nate"), (0, "", ""))
         self.assertIs(the_list.load(MORTY.id, item.id).unread_since, the_list.NoTimestamp.UNSET)
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=10)):
-            self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--eta", "Delivered",
-                "--next-step", "Review the page.", "--latest-status", "The page is available.", "--source", "sdlc report"), (0, "", ""))
+            self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered",
+                                          "--source", "sdlc report")[0], 1)
+            self.assertEqual(self.command("update", "--id", item.id, "--state", "Waiting for nate", "--eta",
+                "Delivered", "--next-step", "Review the page.", "--latest-status", "The page is available.",
+                "--source", "sdlc report"), (0, "", ""))
         item = the_list.load(MORTY.id, item.id)
         self.assertEqual((item.state, item.eta, item.latest_status),
-                         (the_list.ItemState.DELIVERED, the_list.EtaStatus.DELIVERED, "The page is available."))
+                         (the_list.ItemState.WAITING_FOR_NATE, the_list.EtaStatus.DELIVERED, "The page is available."))
         self.assertEqual(item.unread_since, START + timedelta(minutes=10))
         self.assertEqual([entry.source for entry in item.log], ["nate", "nate", "sdlc report"])
         self.assertEqual(item.log[-1].what, the_list.FieldChange("Updated", {
-            "state": the_list.ItemState.DELIVERED, "eta": the_list.EtaStatus.DELIVERED,
+            "state": the_list.ItemState.WAITING_FOR_NATE, "eta": the_list.EtaStatus.DELIVERED,
             "next_step": "Review the page.", "latest_status": "The page is available."}))
         self.assertEqual(item.log[0], initial_log)
         self.assertEqual(item.next_step, "Review the page.")
         self.assertIn('"action": "Marked read"', path.read_text())
         self.assertEqual(item.log[1], the_list.ItemChange(START, the_list.MarkedRead(), "nate"))
         self.assertIn("| # | Owner | Producer | Item | State | Next step | ETA | Update |", self.command("list")[1])
-        self.assertIn('| 106 | show | morty | The page: "List" | Delivered;', self.command("list")[1])
+        self.assertIn('| 106 | show | morty | The page: "List" | Waiting for nate;', self.command("list")[1])
 
     def test_add_and_update_check_visible_fields_before_writing(self) -> None:
         add = ("add", "--source", "morty", "--owner", RUNNER.id, "--title", "Keep the display usable")
@@ -1318,8 +1322,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(remaining.runs_used, 1)
                 self.assertEqual([(run.number, run.run.start) for run in remaining.runs()], [(1, moved)])
                 if case == "state changed":
-                    self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered",
-                                                  "--source", "nate"), (0, "", ""))
+                    self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where", "The console.", "--proof", "nate opened it.",
+                                                  "--source", "nate"), (0, f"{item.id} Delivered\n", ""))
                     delivered = the_list.load(MORTY.id, item.id)
                     self.assertIs(delivered.state, the_list.ItemState.DELIVERED)
                     self.assertEqual(delivered.schedule, remaining)
@@ -1380,8 +1384,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              [(due[2], the_list.AwaitingInstruction.OWNER)])
 
         with patch.object(the_list, "now", return_value=due[2]):
-            self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--source", "nate"),
-                             (0, "", ""))
+            self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where", "The console.", "--proof", "nate opened it.", "--source", "nate"),
+                             (0, f"{item.id} Delivered\n", ""))
             delivered = the_list.load(MORTY.id, item.id)
             self.assertIs(delivered.state, the_list.ItemState.DELIVERED)
             self.assertEqual(delivered.schedule, active.schedule)
@@ -4680,6 +4684,50 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("unpark", "--id", item.id, "--source", "morty"), (0, "", ""))
         self.assertIn(item.title, self.command("list")[1])
 
+    def test_deliver_writes_a_fixed_status_that_the_cli_cannot_change(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WORKING, "next_step": "Build the button."})
+        live = START + timedelta(hours=1)
+        self.assertEqual(self.command("add", "--title", "Ship it", "--owner", RUNNER.id, "--state", "Delivered",
+                                      "--source", "nate"), (1, "", f"the_list: {the_list.DELIVER_COMMAND}\n"))
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--source", "nate"),
+                         (1, "", f"the_list: {the_list.DELIVER_COMMAND}\n"))
+        self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open New item", "--where", " ",
+                                      "--proof", "x", "--source", "nate"), (1, "", "the_list: --where needs one sentence.\n"))
+        with patch.object(the_list, "now", return_value=live):
+            self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open  New item at any scroll position.",
+                                          "--where", "Each console page, top right", "--source", "nate"),
+                             (0, f"{item.id} Working\n", ""))
+        when = shown_time(live, labeled=True)
+        lines = ("How: Open New item at any scroll position.", "Where: Each console page, top right.",
+                 f"When: Live since {when}.")
+        unproved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((unproved.state, unproved.latest_status, unproved.next_step),
+                         (the_list.ItemState.WORKING, "\n".join((the_list.NOT_PROVED, *lines)), "Build the button."))
+        self.assertEqual(the_list.delivered_status_lines(unproved), ())
+        with patch.object(the_list, "now", return_value=live):
+            self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open New item at any scroll position.",
+                                          "--where", "Each console page, top right.", "--proof",
+                                          "morty scrolled the live List page and saw the button.", "--source", "nate"),
+                             (0, f"{item.id} Delivered\n", ""))
+        delivered = the_list.load(MORTY.id, item.id)
+        proof = "Proof: morty scrolled the live List page and saw the button."
+        self.assertEqual((delivered.state, delivered.latest_status, delivered.next_step),
+                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines, proof)), "Nothing is open."))
+        self.assertEqual(the_list.delivered_status_lines(delivered), (*lines, proof))
+        for change in (("--latest-status", "Shipped."), ("--next-step", "Watch it."),
+                       ("--state", "Delivered", "--latest-status", "Shipped.")):
+            with self.subTest(change=change):
+                self.assertEqual(self.command("update", "--id", item.id, *change, "--source", "nate"),
+                                 (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(self.command("deliver", "--id", item.id, "--how", "a", "--where", "b", "--proof", "c",
+                                      "--source", "nate"), (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--source", "nate"),
+                         (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--latest-status", "Reopened.",
+                                      "--source", "nate"), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "Reopened.")
+
     def test_park_until_delivered_through_the_cli(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         self.assertEqual(self.command("park", "--id", item.id, "--until", "delivered", "--source", "morty"),
@@ -4690,8 +4738,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "now", return_value=START + timedelta(days=30)):
             self.assertNotIn(item.title, self.command("list")[1])
             self.assertIn("parked until delivered", self.command("list", "--include-parked")[1])
-            self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--source", "morty"),
-                             (0, "", ""))
+            self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where", "The console.", "--proof", "nate opened it.", "--source", "morty"),
+                             (0, f"{item.id} Delivered\n", ""))
             delivered = the_list.load(MORTY.id, item.id)
             self.assertIs(delivered.state, the_list.ItemState.DELIVERED)
             self.assertIs(delivered.parked_until, the_list.NoTimestamp.UNSET)

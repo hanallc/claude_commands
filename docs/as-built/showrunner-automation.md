@@ -629,6 +629,16 @@ Quoted log values preserve line endings as JSON escapes.
 States are `New`, `Working`, `Scheduled`, `Blocked`, `Waiting for nate`, `Delivered`, `Done`, `Paused`, and `Closed`.
 Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
+
+Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Live since <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.`
+Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
+`add` and `update` refuse `--state Delivered`.
+`update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+To change a Delivered item, move it to another state first.
+A producer runs `deliver` only on items it produces.
+The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
 Linked changes supply review information on the List.
 The List shows a waiting panel while each unanswered question has a pending send or confirmed delivery.
 If a question send fails, the item shows Question not delivered.
