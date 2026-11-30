@@ -1037,7 +1037,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             '.1' if row.region == 'us-east-2' else '.5' for row in variants})
         for region in regions:
             self.fake.spot_history[region] = [dict(InstanceType=row.instance_type, AvailabilityZone=row.zone,
-                SpotPrice='.05' if region == 'eu-south-2' else '.6', Timestamp='2026-01-15T00:59:00Z')
+                SpotPrice='.04' if region == 'eu-south-2' else '.6', Timestamp='2026-01-15T00:59:00Z')
                 for row in variants if row.region == region]
         return worker, variants
 
@@ -1103,7 +1103,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(east.prices, ())
             prices = [price for reading in reads for price in reading.prices]
             ranked = worker.rank_variants(variants, 'gate', prices)
-            # Every type in eu-south-2 has the live price, so all of them come before us-east-2.
+            # The live price makes even a 16-vCPU eu-south-2 run cheaper than a 32-vCPU us-east-2 run.
             self.assertEqual([row.region for row in ranked[:8]], ['eu-south-2'] * 6 + ['us-east-2'] * 2)
             self.assertEqual((self.state / 'spot-prices.json').read_bytes(), hourly)
         finally:
@@ -1112,6 +1112,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(timeouts), 1)
         self.assertGreater(timeouts[0], 0)
         self.assertLessEqual(timeouts[0], read_limit_s)
+
+    def test_equal_run_cost_across_vcpu_counts_keeps_the_configured_type_order(self) -> None:
+        worker, variants = self.live_price_fixture()
+        south = next(row for row in variants if row.region == 'eu-south-2' and row.instance_type == 'm7a.4xlarge')
+        east = next(row for row in variants if row.region == 'us-east-2' and row.instance_type == 'm7a.8xlarge')
+        live = ledger.RegionalSpotPrice(south.region, south.zone, south.instance_type, Decimal('.05'), int(self.now))
+
+        self.assertEqual(worker.rank_variants([south, east], 'gate', [live]), [east, south])
 
     def test_all_live_price_failures_keep_the_hourly_order(self) -> None:
         worker, variants = self.live_price_fixture()
