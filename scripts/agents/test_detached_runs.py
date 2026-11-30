@@ -1513,7 +1513,9 @@ sys.exit(1)
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_slice_stop_waits_for_nested_step_scopes(self) -> None:
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
-                        "natural", "cleanup interrupted", "unreadable", "missing", "replaced"):
+                        "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
+                        "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
+                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop"):
             with self.subTest(outcome=outcome), contextlib.ExitStack() as descriptors:
                 path = self.record(["fixture command"])
                 proc = self.root / f"proc-{outcome}"
@@ -1527,17 +1529,22 @@ sys.exit(1)
                 step.mkdir()
                 events = run_slice / "cgroup.events"
                 kill = run_slice / "cgroup.kill"
+                freezer = run_slice / "cgroup.freeze"
                 _ = (run_slice / "cgroup.procs").write_text("")
                 _ = (command_scope / "cgroup.procs").write_text("701\n")
                 _ = (step / "cgroup.procs").write_text("702\n")
                 _ = events.write_text("populated 1\n")
                 _ = kill.write_text("0\n")
+                _ = freezer.write_text("0\n")
                 for pid, start, name in ((701, "11", command_scope.name), (702, "22", step.name)):
                     directory = proc / str(pid)
                     directory.mkdir(parents=True)
                     fields = ["S", "1", str(pid), str(pid), *(["0"] * 15), start]
                     _ = (directory / "stat").write_text(f"{pid} (test process) " + " ".join(fields))
                     _ = (directory / "cgroup").write_text(f"0::{relative}/{name}\n")
+                    _ = (directory / "cmdline").write_bytes(b"python3\0-m\0unittest\0")
+                step_command = proc / "702/cmdline"
+                hold_request = "1" * 32
                 self.update_record(path, kind="python-tests", command_pid=701, command_group=701,
                                    command_started="11", pane_dispatch_id="")
                 root = Path(__file__).resolve().parents[2]
@@ -1563,6 +1570,13 @@ sys.exit(1)
                     _ = (step / "cgroup.procs").write_text("unreadable\n")
                 if outcome == "resume":
                     self.update_record(path, stop_reason="fixture stop", stop_pass_requested=True)
+                if outcome == "gate during Builds recovery":
+                    self.update_record(path, stop_reason=detached_runs.BUILDS_STOP_REASON_PREFIX + 'fixture"',
+                                       stop_pass_requested=True, pending_hold_stop_requests=[hold_request])
+                    _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                if outcome == "hold already owns stop":
+                    self.update_record(path, stop_reason="fixture hold", stop_pass_requested=True,
+                                       pending_hold_stop_requests=[hold_request])
                 now = 0.0
                 interrupted = False
 
@@ -1572,8 +1586,15 @@ sys.exit(1)
                     _ = descriptors.callback(os.close, write)
                     return read
 
-                def term(_descriptor: int, number: int) -> None:
+                def send(_descriptor: int, number: int) -> None:
                     nonlocal interrupted
+                    if number == signal.SIGKILL:
+                        self.assertIn(outcome, ("Builds KILL", "gate joins after the KILL check"))
+                        self.assertEqual(freezer.read_text(), "1\n")
+                        self.assertIn("frozen 1", events.read_text())
+                        if outcome == "Builds KILL":
+                            _ = events.write_text("populated 0\nfrozen 1\n")
+                        return
                     self.assertEqual(number, signal.SIGTERM)
                     saved = worker_lifecycle.read_json_object(path)
                     self.assertNotIn("finished_at", saved)
@@ -1589,6 +1610,9 @@ sys.exit(1)
                         interrupted = True
                         raise SystemExit("fixture supervisor died during cleanup")
                     self.assertEqual(kill.read_text(), "0\n")
+                    if outcome in ("Builds KILL", "gate before Builds KILL", "gate joins after the KILL check"):
+                        self.assertEqual(freezer.read_text(), "1\n")
+                        self.assertIn("frozen 1", events.read_text())
                     if outcome == "EPERM":
                         raise PermissionError("fixture denies TERM")
                     if outcome in ("natural", "TERM", "unreadable"):
@@ -1599,31 +1623,122 @@ sys.exit(1)
                     now += seconds
                     with path.with_suffix(".record.lock").open("a") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if outcome == "gate before Builds KILL":
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
                     if outcome in ("KILL", "scan error", "resume", "cleanup interrupted") and kill.read_text() == "1\n":
                         self.assertNotIn("finished_at", worker_lifecycle.read_json_object(path))
                         _ = events.write_text("populated 0\n")
 
                 write = os.write
                 kill_stat = kill.stat()
+                freezer_stat = freezer.stat()
 
                 def write_kill(descriptor: int, data: bytes) -> int:
-                    if os.path.samestat(os.fstat(descriptor), kill_stat):
+                    identity = os.fstat(descriptor)
+                    if os.path.samestat(identity, freezer_stat):
+                        populated = events.read_text().splitlines()[0]
+                        _ = events.write_text(f"{populated}\nfrozen {data.decode()}")
+                        if data == b"1\n" and outcome == "gate at Builds freeze":
+                            _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                    if os.path.samestat(identity, kill_stat):
                         self.assertGreaterEqual(now, 2.0)
                         if outcome == "EPERM":
                             raise PermissionError("fixture denies KILL")
                     return write(descriptor, data)
 
+                pread = os.pread
+                events_stat = events.stat()
+                kill_reads = 0
+
+                def read_events(descriptor: int, size: int, offset: int) -> bytes:
+                    nonlocal kill_reads
+                    data = pread(descriptor, size, offset)
+                    if (now >= 2.0 and b"frozen 1\n" in data
+                            and os.path.samestat(os.fstat(descriptor), events_stat)):
+                        kill_reads += 1
+                        # Let a gate join after the last check of the frozen slice.
+                        if kill_reads == 2:
+                            late_gate = proc / "703"
+                            late_gate.mkdir()
+                            _ = (late_gate / "cmdline").write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                            _ = (step / "cgroup.procs").write_text("702\n703\n")
+                    return data
+
+                if outcome == "gate joins after the KILL check":
+                    _ = descriptors.enter_context(patch.object(os, "pread", side_effect=read_events))
                 with (patch.object(detached_run_process, "supervises", return_value=False),
                       patch.object(process_stop, "PROC", proc),
                       patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "release_slice"),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
-                      patch.object(signal, "pidfd_send_signal", side_effect=term) as send_term,
+                      patch.object(signal, "pidfd_send_signal", side_effect=send) as send_term,
                       patch.object(os, "write", side_effect=write_kill),
                       contextlib.redirect_stdout(io.StringIO()),
                       contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    if outcome == "hold already owns stop":
+                        self.assertFalse(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
+                        saved = worker_lifecycle.read_json_object(path)
+                        self.assertEqual(saved["stop_reason"], "fixture hold")
+                        self.assertEqual(saved["pending_hold_stop_requests"], [hold_request])
+                        self.assertNotIn("stop_notice_id", saved)
+                        send_term.assert_not_called()
+                        continue
+                    if outcome == "gate joins after the KILL check":
+                        with self.assertRaisesRegex(detached_runs.BuildsSliceProcessSurvived, "Still running after Kill: pid 703"):
+                            _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                        self.assertEqual(send_term.call_args_list,
+                                         [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                        self.assertEqual(kill.read_text(), "0\n")
+                        self.assertIn("703\n", (step / "cgroup.procs").read_text())
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        self.assertNotIn("stop_pass_requested", worker_lifecycle.read_json_object(path))
+                        continue
+                    if outcome in ("Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
+                                   "gate during Builds recovery"):
+                        if outcome == "Builds KILL":
+                            self.assertTrue(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
+                            self.assertEqual(send_term.call_args_list,
+                                             [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                            self.assertEqual(kill.read_text(), "0\n")
+                            self.assertTrue(process_stop.slice_has_ended(published))
+                        elif outcome == "gate at Builds freeze":
+                            self.assertEqual(step_command.read_bytes(), b"python3\0-m\0unittest\0")
+                            with self.assertRaises(detached_runs.BuildsSliceStopRefused):
+                                _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                            send_term.assert_not_called()
+                        elif outcome == "gate before Builds KILL":
+                            with self.assertRaises(detached_runs.BuildsSliceStopRefused):
+                                _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                            send_term.assert_called_once_with(ANY, signal.SIGTERM)
+                        else:
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+                            send_term.assert_not_called()
+                        if outcome != "Builds KILL":
+                            self.assertEqual(kill.read_text(), "0\n")
+                            self.assertFalse(process_stop.slice_has_ended(published))
+                            saved = worker_lifecycle.read_json_object(path)
+                            self.assertEqual(saved["scope_error"], detached_runs.BUILDS_SLICE_STOP_REFUSAL)
+                            self.assertIn("frozen 0\n", events.read_text())
+                            if outcome == "gate during Builds recovery":
+                                self.assertIs(saved["stop_pass_requested"], True)
+                                self.assertEqual(saved["pending_hold_stop_requests"], [hold_request])
+                                self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+                                _ = events.write_text("populated 0\n")
+                                self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+                                finished = worker_lifecycle.read_json_object(path)
+                                self.assertEqual(finished["status"], "finished")
+                                self.assertEqual(finished["hold_stop_requests"], [hold_request])
+                                self.assertNotIn("pending_hold_stop_requests", finished)
+                                self.assertNotIn("stop_pass_requested", finished)
+                                send_term.assert_not_called()
+                            else:
+                                self.assertNotIn("stop_pass_requested", saved)
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        continue
                     if outcome in ("missing", "replaced"):
                         _ = events.write_text("populated 0\n")
                         _ = run_slice.rename(run_slice.with_name(slice_name + ".old"))

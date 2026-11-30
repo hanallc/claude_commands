@@ -1,21 +1,24 @@
 """Stop an exact Linux process lifetime or its dedicated command tree."""
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
+from enum import Enum, auto
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
 import sys
 import time
 from typing import TypeGuard, TypedDict, cast
+from uuid import uuid4
 
-from scripts.lib import atomic_file, process_start
+from scripts.lib import atomic_file, cancellation, file_lock, process_start
 
 
 PROC = Path("/proc")
@@ -56,6 +59,22 @@ def is_slice_identity(value: object) -> TypeGuard[RunSliceIdentity]:
 
 class SliceStopFailed(OSError):
     """The stop could not confirm an empty run slice."""
+
+
+class GateControllerRegistrationFailed(OSError):
+    """Registration failed before the service could start."""
+
+
+class GateControllerStopFailed(SliceStopFailed):
+    """The stop could not confirm the end of a gate controller."""
+
+
+class GateControllerBusy(GateControllerStopFailed):
+    """Another caller holds the controller submission lock."""
+
+
+class GateControllerCleanupUnconfirmed(GateControllerStopFailed):
+    """The invocation ended without a matching cleanup receipt."""
 
 
 class _SliceRemoved(FileNotFoundError):
@@ -126,6 +145,324 @@ def _read_cgroup_file(directory: int, name: str) -> bytes:
 
 DETACHED_SLICE_ENV = "DETACHED_RUN_SLICE"
 RUN_SLICE_RECORD_SUFFIX = ".run-slice"
+GATE_CONTROLLER_ENV = "AWS_GATE_CONTROLLER_RECORD"
+_GATE_UNIT = re.compile(r"cloud-(?:gate|paired-trial)-[0-9a-f]{32}")
+_INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
+
+
+class UserUnitState(Enum):
+    GONE = auto()
+    ENDED = auto()
+    LIVE = auto()
+
+
+@dataclass(frozen=True)
+class UserUnitReading:
+    state: UserUnitState
+    invocation: str
+    description: str
+
+
+def _user_runtime_directory() -> str:
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def user_systemd_environment() -> dict[str, str]:
+    """Reach the user manager from callers without a session environment."""
+    return {**os.environ, "XDG_RUNTIME_DIR": _user_runtime_directory(), "LC_ALL": "C"}
+
+
+def read_user_unit(unit: str, timeout: float) -> UserUnitReading:
+    reply = subprocess.run(["systemctl", "--user", "show", "--all",
+        "--property=LoadState,ActiveState,ControlGroup,Job,InvocationID,Description", unit],
+        env=user_systemd_environment(), check=False, capture_output=True, text=True, timeout=timeout)
+    fields = dict(line.split("=", 1) for line in reply.stdout.splitlines() if "=" in line)
+    ended = (fields.get("ActiveState") in ("inactive", "failed") and fields.get("ControlGroup") == ""
+             and fields.get("Job") in ("", "0"))
+    if ended and fields.get("LoadState") == "not-found":
+        return UserUnitReading(UserUnitState.GONE, "", "")
+    if reply.returncode or not fields.get("LoadState") or not fields.get("ActiveState"):
+        raise OSError(f"cannot read the unit state. {reply.stderr.strip()}")
+    state = UserUnitState.ENDED if ended else UserUnitState.LIVE
+    invocation = fields.get("InvocationID", "")
+    if invocation == "0" * 32:
+        invocation = ""
+    if invocation and not _INVOCATION_ID.fullmatch(invocation):
+        raise OSError("the unit has an invalid invocation ID")
+    return UserUnitReading(state, invocation, fields.get("Description", ""))
+
+
+def _gate_controllers(slice_name: str) -> Path:
+    if not _is_run_slice_name(slice_name):
+        raise SliceStopFailed(f"invalid run slice {slice_name!r}")
+    return Path(_user_runtime_directory(), "claude-gate-controllers", slice_name)
+
+
+def _gate_controller_records(slice_name: str) -> list[Path]:
+    with suppress(FileNotFoundError):
+        return [path for path in _gate_controllers(slice_name).iterdir()
+                if path.suffix == ".controller" and not path.with_suffix(".unconfirmed").is_file()]
+    return []
+
+
+@dataclass(frozen=True)
+class UnreadableGateControllerRecord:
+    path: Path
+    reason: str
+
+
+@dataclass(frozen=True)
+class UnconfirmedGateControllers:
+    """Units without cleanup receipts and unreadable records for other marked units."""
+
+    units: tuple[str, ...]
+    unreadable_records: tuple[UnreadableGateControllerRecord, ...]
+
+
+def unconfirmed_gate_controllers(run_slice: RunSliceIdentity) -> UnconfirmedGateControllers:
+    """Read the cleanup markers for a run slice."""
+    try:
+        records = sorted(path.with_suffix(".controller") for path in _gate_controllers(run_slice["unit"]).iterdir()
+                         if path.suffix == ".unconfirmed")
+    except FileNotFoundError:
+        return UnconfirmedGateControllers((), ())
+    units: set[str] = set()
+    unreadable_records: list[UnreadableGateControllerRecord] = []
+    for record in records:
+        try:
+            units.add(GateController.read(record).unit)
+        except (OSError, ValueError, RecursionError) as error:
+            unreadable_records.append(UnreadableGateControllerRecord(record, str(error)))
+    return UnconfirmedGateControllers(tuple(sorted(units)), tuple(unreadable_records))
+
+
+def _saved_invocation(path: Path) -> str:
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+
+
+def gate_controller_lock(folder: Path) -> Path:
+    return folder / "controller-submission.lock"
+
+
+@dataclass(frozen=True)
+class GateController:
+    unit: str
+    timeout: float
+    record: Path
+    folder: Path
+    slice_name: str = ""
+
+    @classmethod
+    def register(cls, unit: str, timeout: float, folder: Path) -> GateController:
+        folder = folder.resolve()
+        slice_name = os.environ.get(DETACHED_SLICE_ENV, "")
+        if slice_name:
+            if not any(parent.name == slice_name and _is_run_slice_path(parent)
+                       for parent in _cgroup_path(os.getpid()).parents):
+                raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
+        controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
+        atomic_file.write_text_atomic(controller.record, json.dumps({
+            "unit": unit, "timeout": timeout, "folder": str(folder), "slice": slice_name,
+        }), new_file_mode=0o600)
+        if slice_name:
+            registry = _gate_controllers(slice_name)
+            registry.mkdir(parents=True, exist_ok=True)
+            (registry / controller.record.name).symlink_to(controller.record)
+            atomic_file.sync_folder(registry)
+        return controller
+
+    @classmethod
+    def read(cls, record: Path) -> GateController:
+        record = record.resolve(strict=True)
+        value = cast(object, json.loads(record.read_text()))
+        if isinstance(value, dict):
+            fields = cast(dict[object, object], value)
+            slice_name = fields.get("slice", "")
+            match fields:
+                case {"unit": str(unit), "timeout": int(timeout) | float(timeout), "folder": str(folder)} if (
+                        _GATE_UNIT.fullmatch(unit) and type(timeout) is not bool and 0 < timeout < float("inf")
+                        and Path(folder).is_absolute() and "\x00" not in folder
+                        and isinstance(slice_name, str) and (not slice_name or _is_run_slice_name(slice_name))):
+                    return cls(unit, timeout, record, Path(folder), slice_name)
+                case _:
+                    pass
+        raise ValueError(f"{record}: invalid gate controller record")
+
+    @property
+    def description(self) -> str:
+        return f"Gate controller {self.record.stem}"
+
+    def _forget_index(self) -> None:
+        if self.slice_name:
+            index = _gate_controllers(self.slice_name) / self.record.name
+            index.unlink(missing_ok=True)
+
+    def _forget(self) -> None:
+        self._forget_index()
+        self.record.unlink(missing_ok=True)
+        for suffix in (".stop", ".started", ".clean", ".ended"):
+            self.record.with_suffix(suffix).unlink(missing_ok=True)
+
+    def _has_receipt(self, invocation: str) -> bool:
+        with suppress(UnicodeError):
+            return bool(_INVOCATION_ID.fullmatch(invocation) and
+                        _saved_invocation(self.record.with_suffix(".clean")) == invocation)
+        return False
+
+    def _has_end(self, invocation: str) -> bool:
+        if invocation and not _INVOCATION_ID.fullmatch(invocation):
+            return False
+        with suppress(FileNotFoundError, UnicodeError):
+            return self.record.with_suffix(".ended").read_text(encoding="ascii") == invocation + "\n"
+        return False
+
+    @classmethod
+    def pending_in(cls, folder: Path) -> Generator[GateController]:
+        """Read controller records whose invocation has no receipt or end record."""
+        try:
+            records = [path for path in folder.iterdir() if path.suffix == ".controller"]
+        except FileNotFoundError:
+            return
+        for record in records:
+            controller = cls.read(record)
+            if controller.folder != folder.resolve():
+                raise ValueError(f"{record}: the gate controller names a different folder")
+            invocation = (_saved_invocation(controller.record.with_suffix(".started"))
+                          or _saved_invocation(controller.record.with_suffix(".stop")))
+            if not (controller._has_receipt(invocation) or controller._has_end(invocation)):
+                yield controller
+
+    @classmethod
+    def submit(cls, unit: str, timeout: float, folder: Path, start: Callable[[GateController], int], *,
+               registration: AbstractContextManager[None]) -> int:
+        """Submit and check the unit under the same lock as a stop."""
+        folder = folder.resolve()
+        folder.mkdir(parents=True, exist_ok=True)
+        with file_lock.exclusive(gate_controller_lock(folder), wait=False) as access:
+            if access is file_lock.LockResult.BUSY:
+                raise GateControllerBusy(f"{unit}: the controller submission is busy")
+            with registration:
+                try:
+                    controller = cls.register(unit, timeout, folder)
+                except GateControllerStopFailed:
+                    raise
+                except OSError as error:
+                    raise GateControllerRegistrationFailed(f"{unit}: {error}") from error
+            try:
+                status = start(controller)
+            except BaseException as interrupted:
+                with cancellation.defer_cleanup_signals():
+                    try:
+                        controller._stop_locked()
+                    except GateControllerStopFailed as error:
+                        print(f"Gate controller stop failed. {error}", file=sys.stderr, flush=True)
+                        raise interrupted from error
+                raise
+            with cancellation.defer_cleanup_signals():
+                invocation = _saved_invocation(controller.record.with_suffix(".started"))
+                if controller._has_receipt(invocation):
+                    controller._forget()
+                else:
+                    controller._stop_locked()
+            return status
+
+    def stop(self) -> None:
+        """Stop the recorded invocation while submissions are excluded."""
+        with file_lock.exclusive(gate_controller_lock(self.folder), wait=False) as access:
+            if access is file_lock.LockResult.BUSY:
+                raise GateControllerBusy(f"{self.unit}: the controller submission is busy")
+            if self.record.is_file():
+                self._stop_locked()
+
+    def _stop_locked(self) -> None:
+        deadline = time.monotonic() + self.timeout
+
+        def remaining() -> float:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise OSError("the stop deadline expired")
+            return seconds
+
+        try:
+            intent = self.record.with_suffix(".stop")
+            _ = atomic_file.create_text_atomic(intent, "")
+            started = _saved_invocation(self.record.with_suffix(".started"))
+            invocation = started or _saved_invocation(intent)
+            if invocation and not _INVOCATION_ID.fullmatch(invocation):
+                raise OSError("the saved invocation ID is invalid")
+            end = self.record.with_suffix(".ended")
+            if not self._has_end(invocation):
+                unit = read_user_unit(self.unit, remaining())
+                # A delayed worker may not have written its start record yet.
+                if not invocation and unit.description == self.description:
+                    invocation = unit.invocation
+                if unit.state is UserUnitState.LIVE and not unit.invocation:
+                    raise OSError("the unit has not reported its invocation ID")
+                if unit.state is UserUnitState.LIVE and unit.invocation == invocation:
+                    atomic_file.write_text_atomic(intent, invocation + "\n")
+                    reply = subprocess.run(["systemctl", "--user", "stop", self.unit],
+                                           env=user_systemd_environment(), check=False, capture_output=True,
+                                           text=True, timeout=remaining())
+                    after = read_user_unit(self.unit, remaining())
+                    if after.state is UserUnitState.LIVE and (not after.invocation or after.invocation == invocation):
+                        raise OSError(f"the unit did not end. {reply.stderr.strip()}")
+                if not self._has_receipt(invocation):
+                    if invocation and not started:
+                        atomic_file.write_text_atomic(intent, invocation + "\n")
+                    atomic_file.write_text_atomic(end, invocation + "\n", new_file_mode=0o600)
+            if self._has_receipt(invocation):
+                self._forget()
+                return
+            if not invocation:
+                self._forget_index()
+                return
+        except (OSError, subprocess.SubprocessError) as error:
+            raise GateControllerStopFailed(f"{self.unit}: {error}") from error
+        raise GateControllerCleanupUnconfirmed(
+            f"{self.unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.")
+
+
+def start_gate_controller() -> bool:
+    """Save the worker's invocation before it can use AWS."""
+    value = os.environ.get(GATE_CONTROLLER_ENV)
+    if not value:
+        return True
+    record = Path(value)
+    fence = record.with_suffix(".stop")
+    invocation = os.environ.get("INVOCATION_ID", "")
+    if not _INVOCATION_ID.fullmatch(invocation) or fence.exists() or not record.is_file():
+        return False
+    started = record.with_suffix(".started")
+    saved = atomic_file.create_text_atomic(started, invocation + "\n")
+    return (saved or _saved_invocation(started) == invocation) and not fence.exists() and record.is_file()
+
+
+def record_gate_controller_cleanup() -> None:
+    value = os.environ.get(GATE_CONTROLLER_ENV)
+    if value and (record := Path(value)).is_file():
+        invocation = os.environ.get("INVOCATION_ID", "")
+        if not _INVOCATION_ID.fullmatch(invocation):
+            raise OSError("ExecStopPost has no invocation ID")
+        atomic_file.write_text_atomic(record.with_suffix(".clean"), invocation + "\n", new_file_mode=0o600)
+
+
+def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
+    """Stop the registered AWS controllers after the local processes end."""
+    failures: list[str] = []
+    for path in _gate_controller_records(run_slice["unit"]):
+        try:
+            controller = GateController.read(path)
+            controller.stop()
+        except GateControllerCleanupUnconfirmed as error:
+            print(str(error), file=sys.stderr, flush=True)
+            atomic_file.write_text_atomic(path.with_suffix(".unconfirmed"), str(error) + "\n", new_file_mode=0o600)
+        except (OSError, ValueError, RecursionError) as error:
+            failures.append(str(error))
+    if failures:
+        raise GateControllerStopFailed("\n".join(failures))
 
 
 def scope_slice_args(default: str = "", *, environment: Mapping[str, str] = os.environ) -> list[str]:
@@ -134,11 +471,15 @@ def scope_slice_args(default: str = "", *, environment: Mapping[str, str] = os.e
     return [f"--slice={name}"] if name else []
 
 
-def _is_run_slice_path(path: Path) -> bool:
+def _is_run_slice_name(name: str) -> bool:
     prefix = "builds-detached-"
-    suffix = path.stem.removeprefix(prefix)
+    suffix = name.removeprefix(prefix).removesuffix(".slice")
+    return name.startswith(prefix) and name.endswith(".slice") and suffix.isascii() and suffix.isalnum()
+
+
+def _is_run_slice_path(path: Path) -> bool:
     return (path.anchor == "/" and ".." not in path.parts and "\x00" not in str(path) and path.suffix == ".slice"
-            and path.name.startswith(prefix) and suffix.isascii() and suffix.isalnum()
+            and _is_run_slice_name(path.name)
             and path.parent.name == "builds-detached.slice" and path.parent.parent.name == "builds.slice")
 
 
@@ -215,8 +556,9 @@ def _check_saved_slice(scope: RunSliceIdentity) -> None:
 def slice_has_ended(scope: RunSliceIdentity) -> bool:
     """Use the kernel event for the full run slice."""
     with suppress(_SliceRemoved), _slice_events(scope) as (_, descriptor):
-        return _slice_is_empty(scope, descriptor)
-    return True
+        if not _slice_is_empty(scope, descriptor):
+            return False
+    return not _gate_controller_records(scope["unit"])
 
 
 @contextmanager
@@ -298,10 +640,15 @@ def _term_slice(directory: int, scope: RunSliceIdentity) -> None:
             continue
 
 
-def slice_ends_by(scope: RunSliceIdentity, deadline: float) -> bool:
+def slice_processes_end_by(scope: RunSliceIdentity, deadline: float) -> bool:
+    """Wait for the kernel to report that the run slice has no processes."""
     with suppress(_SliceRemoved), _slice_events(scope) as (_, descriptor):
         return _slice_ends_on(scope, descriptor, deadline)
     return True
+
+
+def slice_ends_by(scope: RunSliceIdentity, deadline: float) -> bool:
+    return slice_processes_end_by(scope, deadline) and not _gate_controller_records(scope["unit"])
 
 
 def _wait_slice_event(descriptor: int, seconds: float) -> None:
@@ -321,6 +668,11 @@ def _slice_ends_on(scope: RunSliceIdentity, descriptor: int, deadline: float) ->
 
 def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> None:
     """Send TERM, then kill the slice if it stays populated through the grace period."""
+    _stop_slice_processes(run_slice, grace, kill_grace)
+    stop_gate_controllers(run_slice)
+
+
+def _stop_slice_processes(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> None:
     if not supported():
         raise SliceStopFailed("this system does not support pidfd stop")
     with suppress(_SliceRemoved), _slice_events(run_slice) as (directory, events):
@@ -359,6 +711,12 @@ def release_slice(run_slice: RunSliceIdentity) -> None:
                 return
     except _SliceRemoved:
         return
+    if _gate_controller_records(run_slice["unit"]):
+        return
+    records = _gate_controllers(run_slice["unit"])
+    with suppress(FileNotFoundError):
+        if not any(records.iterdir()):
+            records.rmdir()
     try:
         stopped = subprocess.run(["systemctl", "--user", "--no-block", "stop", "--", run_slice["unit"]],
                                  capture_output=True, text=True, check=False)
