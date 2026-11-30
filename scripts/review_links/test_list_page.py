@@ -4380,7 +4380,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(second.dataset.sending && status(second).hidden,'The older Bug does not change the pending request.');
  reply(Response.json({reason:'The second save was refused.'},{status:409}));
  await paint();
- check(status(second).textContent==='Not saved: The second save was refused.','The newer refusal stays visible.');
+ check(status(second).textContent==='Not saved: The second save was refused. Your words were not sent.',
+  'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
  const third=linked();
@@ -4393,7 +4394,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  await paint();
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
- check(status(fourth).textContent==='Not saved: The fourth save was refused.',
+ check(status(fourth).textContent==='Not saved: The fourth save was refused. Your words were not sent.',
   'The older save receipt leaves the newer refusal visible.');
 """)
 
@@ -4674,7 +4675,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   finishPost({reason:'The question changed. Check it again before marking it read.'});
   await flush();
   if(pageReads) await replaced;
-  check(!detail().querySelector('[data-send-status]').textContent,'The stale read shows no refusal.');
+  check(detail().querySelector('[data-send-status]').textContent.includes('Your words were not sent.'),
+   'The stale read shows that the words were not sent.');
  }else await refresh(ANSWERED);
  const offered=toast();
  if(secondUpdate){
@@ -13265,7 +13267,7 @@ window.fetch=async(_url,options)=>{
         save_action = list_page.save_action
 
         def save(request_root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
-                 review_records: list_page.ImmediateReviewRecords, include_detail: bool,
+                 review_records: list_page.ImmediateReviewRecords, include_detail: bool, accepted_hold: bool,
                  top_priority: list_page.TopPriority) -> tuple[list_page.ListActionSubmission, list_page.SavedActionState | None]:
             fields = parse_qs(body, keep_blank_values=True)
             if fields["action"] == ["not works"]:
@@ -13273,7 +13275,7 @@ window.fetch=async(_url,options)=>{
                 if scenario == "temporary failure" and len(posted) == 2:
                     raise OSError("The List is temporarily unavailable.")
             return save_action(request_root, body, status, review_records=review_records,
-                               include_detail=include_detail, top_priority=top_priority)
+                               include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
                  key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
@@ -13444,7 +13446,8 @@ window.fetch=async(_url,options)=>{
  check(shown().length===1 && !row.getClientRects().length && all.dataset.filterCount==='1',
   'The held question removes its item from the List and the chip count.');
  toast().getAnimations()[0].finish();
- await changed(()=>notice.textContent==='Not saved: The question failed.','The row did not report the failure.');
+ await changed(()=>notice.textContent==='Not saved: The question failed. Your words were not sent.',
+  'The row did not report the failure.');
  await changed(()=>row.getClientRects().length,'The failed question did not return.');
  check(order()===before && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
   'Failure restores the open item, its draft, and the chip count.');
@@ -13454,6 +13457,37 @@ window.fetch=async(_url,options)=>{
                 _ = the_list.update(MORTY.id, item.id, {"producer": producer.id}, source="morty")
                 with patch.object(session_pane, "session_place"):
                     self.browser_action_sequence(steps, add_item=False, window_size=(500, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_list_refused_held_ask_shows_unsent_words_and_keeps_the_draft(self) -> None:
+        self.browser_action_sequence(r'''
+ const notice=form.querySelector('[data-send-status]');
+ const failure='the List token does not match this page';
+ const draft='Which check passed?';
+ const words=form.elements.words;
+ const changed=async(test,message)=>{
+  const end=performance.now()+4000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(message);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ window.fetch=async(url,options={})=>{
+  if(String(url).startsWith('/send-hold/')) return Response.json({reason:failure},{status:400});
+  if(options.method!=='POST') throw new Error('Fixture refresh refused');
+  requests.push(new URLSearchParams(options.body));
+  return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+ };
+ words.value=draft;words.dispatchEvent(new Event('input'));
+ submit('question');
+ const toast=()=>document.querySelector('[data-send-undo]:has(button)');
+ await changed(toast,'The Undo toast did not show.');
+ toast().getAnimations()[0].finish();
+ await changed(()=>notice.getClientRects().length && !notice.hidden,'The refusal did not appear.');
+ check(notice.getClientRects().length && notice.textContent.includes('Your words were not sent.'),
+  'The open card shows that the words were not sent.');
+ check(recordIsOpen(row) && words.value===draft,'The open card keeps the words.');
+''', window_size=(500, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_ask_shows_saved_and_keeps_the_named_recipient(self) -> None:
@@ -16790,7 +16824,7 @@ try{
  await refused;
  check(reads.length===3 && refreshed.isConnected,'A refused row save makes no List request after the event.');
  check(refreshed.dataset.unread==='true' && refusedForm.elements.words.value==='Keep my draft' &&
-       refusedForm.querySelector('[data-send-status]').textContent==='Not saved: The row save was refused.',
+       refusedForm.querySelector('[data-send-status]').textContent==='Not saved: The row save was refused. Your words were not sent.',
        'A refusal restores the unread state and shows the reason beside the draft.');
  realFeedback=true;lostReplies=2;
  const tellRow=rows().find(row=>row.dataset.number==='105');tellRow.querySelector('.list-toggle').click();

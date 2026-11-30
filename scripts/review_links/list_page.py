@@ -1659,18 +1659,19 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     hidden_attr = ' hidden' if hidden else ''
     body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
                    schedule=schedule, mark=mark, progress=progress, routing=routing, linked_items=linked_items)
-    revision = detail_revision(item, body)
+    revision = detail_revision(item, body, secret)
     return (f'<tbody data-list-item{attrs} data-detail-revision="{revision}"{hidden_attr}><tr class="list-row">' + row
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}">'
             + body + '</td></tr></tbody>')
 
 
-def detail_revision(item: the_list.ListItem, body: str) -> str:
+def detail_revision(item: the_list.ListItem, body: str, secret: str) -> str:
     version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
     # Keep the unread fingerprint in the detail revision.
     version = re.sub(r'(name="request" value=")[a-f0-9]{32}', r'\1', version)
     version = re.sub(r'(name="token" value=")[a-f0-9]{64}', r'\1', version)
-    return hashlib.sha256(f'{item.updated}\0{item.title}\0{version}'.encode()).hexdigest()
+    return hmac.new(secret.encode(), f'list-detail:{item.updated}\0{item.title}\0{version}'.encode(),
+                    hashlib.sha256).hexdigest()
 
 @dataclass(frozen=True)
 class ListQuestionDelivery:
@@ -1916,7 +1917,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
-            revision = "action:" + detail_revision(item, body)
+            revision = "action:" + detail_revision(item, body, secret)
             saved.update(detail_html=body, detail_revision=revision)
     return saved
 
@@ -2038,13 +2039,17 @@ def save_schedule(keeper: staff.StaffId, identity: str, request: str, operation:
                                        action_words=feedback if operation is the_list.ScheduleOperation.REMOVE else "")
 
 
-def _signed_list_request(root: Path, fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+def _list_request(fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
     keeper, identity = staff.StaffId(fields["keeper"][0]), fields["id"][0]
     if re.fullmatch(r"L[1-9]\d*", identity) is None:
         raise question_record.AnswerRefused("the List request does not match this page")
     prefix, retry = ListFormRequestPrefix.parse(fields["request"][0])
+    return keeper, identity, prefix.format() + retry, prefix
+
+
+def _signed_list_request(root: Path, fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+    keeper, identity, request, prefix = _list_request(fields)
     signed_prefix = prefix.format()
-    request = signed_prefix + retry
     expected = signed_token(form_secret(root), keeper, identity, signed_prefix)
     token = fields["token"][0].encode()
     if not secrets.compare_digest(token, expected.encode()):
@@ -2172,18 +2177,31 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
     return change_page.DeliveryUnconfirmed()
 
 
-def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
-                review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
-                include_detail: bool = False,
-                top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
-    """Accept signed item actions and save their notices."""
+_SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_revision"}
+
+
+def list_action_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
     if (not required <= fields.keys()
-            or fields.keys() - required - {"scope", "run", "schedule_words", "repeat", "schedule_revision"}
+            or fields.keys() - required - _SCHEDULE_FORM_FIELDS
             or any(len(values) != 1 for values in fields.values())):
         raise question_record.AnswerRefused("use the form on this page")
-    keeper, identity, request, prefix = _signed_list_request(root, fields)
+    return fields
+
+
+def validate_held_action(root: Path, body: str) -> None:
+    """Check the token before the server accepts the hold."""
+    _ = _signed_list_request(root, list_action_fields(body))
+
+
+def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
+                review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
+                include_detail: bool = False, accepted_hold: bool = False,
+                top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
+    """Save an item action after the server checks its token."""
+    fields = list_action_fields(body)
+    keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
@@ -2199,7 +2217,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
-        if fields.keys() != required:
+        if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
     if edits_tags:
@@ -3973,7 +3991,9 @@ const repairRequests=(()=>{
     const delivered=state==='delivered' && !result.send_failure && !result.delivery_pending;
     return {result,delivered,clearDraft:delivered && complete(key,id,true)};
    }
-   if(response.status===400 && state==='refused' && !accepted){
+   const refused=response.headers?.get('X-Send-Hold')==='refused' ||
+    response.status>=400 && response.status<500 && result?.reason && !listHoldMissing(response,result);
+   if(!accepted && (state==='refused' || refused)){
     complete(key,id,false);
     return {refusal:result.reason};
    }
@@ -4026,6 +4046,14 @@ const unparkMessages={
  expired:'Parking time already expired',
  no_active_parking:'No active parking time to clear',
 };
+const listTokenRefusal='the List token does not match this page';
+function listHoldMissing(response,result){
+ return result?.hold_state===reviewHeldMissing || response.headers?.get('X-Send-Hold-Outcome')==='missing';
+}
+function unsentListWords(reason,words){
+ if(!words?.trim()) return reason;
+ return reason+(/[.!?]$/.test(reason) ? ' ' : '. ')+'Your words were not sent.';
+}
 function restoreEvidenceDetails(fresh){
  const opened=new Map();
  for(const details of content.querySelectorAll('.log-evidence[open]')){
@@ -5119,6 +5147,7 @@ function bindFeedbackForm(form,view=tableView){
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false;
+   let refreshListToken=false;
    let repairDelivered=false;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
@@ -5209,9 +5238,12 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
+    const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
+    if(holdRefused) refused=true;
+    if(listHoldMissing(response,result)) refused=false;
     if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
-    if(questionRead) refused=!response.ok && response.status<500 &&
-     result?.hold_state!==reviewHeldMissing && !result?.failure_attempt;
+    if(questionRead) refused=holdRefused || (!response.ok && response.status<500 &&
+     !listHoldMissing(response,result) && !result?.failure_attempt);
     if(questionRead && response.ok && result?.words_saved!==true){
      throw new Error(reviewUnreadableSave);
     }
@@ -5231,7 +5263,8 @@ function bindFeedbackForm(form,view=tableView){
     delete item.dataset.undoPending;
     if(priorityWithWords){
      const matches=result?.priority_request===data.get('request');
-     refused=response.status===409 && matches && result.priority_outcome==='not_saved';
+     refused=holdRefused || (response.status===400 && Boolean(result?.reason)) ||
+      (response.status===409 && matches && result.priority_outcome==='not_saved');
      if(refused){
       forgetPriorityWords(key,data.get('request'));
       bindActionWordsRetries(item,form);
@@ -5341,6 +5374,7 @@ function bindFeedbackForm(form,view=tableView){
     });
    }catch(error){
     stale=!currentRequest();
+    refreshListToken=refused && error.message===listTokenRefusal;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
     const unknownRead=questionRead && !saved && !refused && !undone;
@@ -5410,7 +5444,8 @@ function bindFeedbackForm(form,view=tableView){
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
-      if(!refreshQuestionUpdate){
+      const refusedWords=data.get('words') || data.get('schedule_words');
+      if(!refreshQuestionUpdate || refusedWords?.trim()){
        const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
         ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
        const label='Item '+item.dataset.number;
@@ -5419,7 +5454,8 @@ function bindFeedbackForm(form,view=tableView){
         view.showActionResult(item,undefined,label,
          {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
        }else{
-        const message=undone ? error.message : prefix+error.message;
+        const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
+        const message=undone ? error.message : prefix+reason;
         view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
        }
       }
@@ -5496,7 +5532,7 @@ function bindFeedbackForm(form,view=tableView){
       }
      }
     }
-    refreshAfterListSave(latestRequest() && (refreshQuestionUpdate || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
+    refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }
@@ -5700,7 +5736,7 @@ document.addEventListener('submit',async event=>{
  button.disabled=true;
  startListSave();
  const submission=view.startAction(item);
- let saved=false,refused=false;
+ let saved=false,refused=false,refreshListToken=false;
  try{
   const response=await fetch(form.action,{method:'POST',body:data});
   refused=!response.ok && response.status<500;
@@ -5723,13 +5759,15 @@ document.addEventListener('submit',async event=>{
   }
  }catch(error){
   button.disabled=false;
+  const reason=error instanceof Error ? error.message : String(error);
+  refreshListToken=refused && reason===listTokenRefusal;
   view.showActionResult(item,submission,'Item '+item.dataset.number,
-   {kind:'failure',message:'Not sent: '+(error instanceof Error ? error.message : String(error))});
+   {kind:'failure',message:refused ? 'Not sent: '+unsentListWords(reason,data.get('words')) : 'Send not confirmed: '+reason});
   if(!refused && data.get('words').trim())
    void checkActionWords(item,submission,data,{...wordsPath,unknown:true});
  }finally{
   saving--;
-  refreshAfterListSave(saved);
+  refreshAfterListSave(saved || refreshListToken);
  }
 });
 let listCounts=null,reviewSaveVersion=0;
