@@ -54,8 +54,7 @@ def upkeep() -> None:
         herdr.save_shared_layout(running)
         _ = detection_rules.refresh(running, herdr.reload_agent_rules)
         try:
-            with operation_deadline.within(time.monotonic() + operation_deadline.remaining() / 4):
-                the_list.fire_scheduled(timedelta(seconds=cadence.interval_seconds))
+            the_list.start_scheduled_job(timedelta(seconds=cadence.interval_seconds))
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"herdr-upkeep: scheduled List items: {error}", file=sys.stderr)
         producers = accounts.producer_upkeep_members()

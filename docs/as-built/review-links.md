@@ -1880,7 +1880,7 @@ The optional `following_runs` field names the run numbers kept by a scoped rule 
 The `exceptions` field stores changes and skips by run number.
 Active deliveries and confirmations use the `run_deliveries` field.
 The page and the dispatcher use `ScheduledSeries.next_run()` to select the pending run from saved progress.
-Herdr upkeep calls `the_list.fire_scheduled`.
+Herdr upkeep starts the `the-list-scheduled` user unit, which calls `the_list.fire_scheduled`.
 The dispatcher reads `scheduled_check` to decide when to load the full record.
 
 For a browser filing, `new_item_draft_id` holds the Scheduled draft ID and its filing claim.

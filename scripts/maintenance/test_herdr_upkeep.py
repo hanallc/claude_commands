@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import timedelta
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
@@ -20,7 +21,7 @@ from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
-from scripts.production import gate, staff
+from scripts.production import gate, staff, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.whoami import account
 
@@ -42,6 +43,7 @@ class ProducerRestoreClock:
 
 class UpkeepTests(unittest.TestCase):
     root: Path = Path()
+    scheduled_starts: list[timedelta] = []
 
     @override
     def setUp(self) -> None:
@@ -53,6 +55,9 @@ class UpkeepTests(unittest.TestCase):
             "GATE_STATE_DIR": str(self.root / "merge-gate"),
             "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
             "HERDR_UPKEEP_CONFIG": str(self.root / "config.toml")}))
+        # The real start makes a systemd user unit that reads live state.
+        self.scheduled_starts = []
+        _ = self.enterContext(patch.object(the_list, "start_scheduled_job", side_effect=self.scheduled_starts.append))
         _ = (self.root / "config.toml").write_text(
             f"[job]\ninterval_seconds=120\ntimeout_seconds={TEST_HANG_GUARD_SECS}\n")
 
@@ -101,6 +106,7 @@ class UpkeepTests(unittest.TestCase):
             job.upkeep()
         layout.assert_called_once_with({"shared"})
         rules.assert_called_once_with({"shared"}, herdr.reload_agent_rules)
+        self.assertEqual(self.scheduled_starts, [timedelta(seconds=120)])
 
     def test_upkeep_skips_rows_during_live_restart(self) -> None:
         with (shutdown_record.active_operation(), patch.object(herdr, "restore_server") as restore,
