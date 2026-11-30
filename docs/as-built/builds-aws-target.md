@@ -905,6 +905,14 @@ The queue offers AWS only when both the registry and the scaler settings enable 
 The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
+The spending child reuses the decoded ledger, bills, and launch records while their file stamps match.
+After a ledger rewrite, it reuses unchanged observations and gate reservations.
+It validates changed rows and checks all rules that use more than one row.
+It decodes the full launch history when its file stamp changes.
+It checks the ledger stamp from the snapshot used for the decision.
+It refuses a booking if the cost files change during the check.
+It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
+It recalculates the current booking, open charges, and bill eligibility for each request.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
@@ -1499,7 +1507,16 @@ Without applicable fresh prices, the gate preserves configured order except for 
 Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
 The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
-`MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect every variant of the region.
+`MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
+The launch walk skips the remaining variants in that pool after a quota refusal.
+A resumed walk reads the full launch history because workers can append older rows late.
+It rebuilds its skipped pools from quota refusals for the same attempt.
+A zone refusal advances to the next variant.
+The ledger keeps the latest refusal time for each pool when writes arrive out of order.
+The ledger clears the refusal early only when a valid launch reply confirms a request sent in a later second.
+The request must use the same pool. The ledger stores refusal times in whole seconds.
+The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
+The worker logs launch evidence before it reads the instance ID.
 Ranking reads the end of `cloud-gate-launches.jsonl` in 64 KiB blocks.
 It stops at the first row before the longer of the price-age and cooldown windows.
 The current two-hour window reads 65,536 bytes from a 750,584-byte local history file.
