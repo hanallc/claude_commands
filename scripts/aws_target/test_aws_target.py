@@ -10,13 +10,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from typing import override
+from typing import cast, override
 import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
-from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture
+from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
@@ -119,6 +119,48 @@ class BuildlogAwsSnapshotTests(AwsSettingsFixture):
                 self.assertIn('AuthFailure', failure.reason)
                 hours.assert_called_once_with(checkout_settings, directory)
                 placement.assert_called_once_with(checkout_settings, directory)
+
+
+class HoursGapPolicyTests(CostFixture):
+    now: int = instant('2026-01-15T12:00:00Z')
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.configure('region=us-east-2\ncost_explorer_interval_seconds=1\n')
+        self.configure_gate('instance_types=m7a.8xlarge\n')
+        end = instant('2026-01-15T00:00:00Z')
+        book = ledger.CostLedger(self.state)
+        with book.transaction():
+            pass
+        bill = ledger.ChargeRead('2026-01-14', end + 1, end - 86400, end, Decimal(1), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(1), Decimal(2), 'Hrs'),))
+        write_settled_bill(self.state, bill, self.settings)
+        account_home = self.root / 'account'
+        account = account_fixture_path(account_home)
+        account.parent.mkdir(parents=True)
+        _ = account.write_bytes(self.settings.read_bytes())
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            'HOME': str(account_home), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent),
+        })))
+
+    def test_unsettled_bill_sends_no_gap_notice(self) -> None:
+        self.replace('cost_explorer_unchanged_reads', '3')
+        with mock.patch.object(aws_target, 'send_hours_gap', return_value=True) as notice:
+            self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
+            notice.assert_not_called()
+            self.replace('cost_explorer_unchanged_reads', '2')
+            self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
+            notice.assert_called_once()
+
+    def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
+        self.remove('cost_explorer_unchanged_reads')
+        errors = StringIO()
+        with mock.patch.object(aws_target, 'send_hours_gap') as notice, redirect_stderr(errors):
+            self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
+        notice.assert_not_called()
+        self.assertIn('AWS bill settlement unavailable', errors.getvalue())
+        self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
 
 
 class SpotPlacementTests(CostFixture):

@@ -640,6 +640,11 @@ class ChargeRead:
         return self.actual_usd - self.estimated_usd
 
 
+class InvalidChargeFilePolicy(Enum):
+    SKIP = 'skip'
+    REJECT = 'reject'
+
+
 @dataclass(frozen=True)
 class CompleteDayAmount:
     start: int
@@ -1582,16 +1587,20 @@ def matches_utc_charge_day(name: str, reading: ChargeRead, day: date) -> bool:
             and (reading.period_start, reading.period_end) == period_bounds(day, ZoneInfo('UTC')))
 
 
-def _bill_day_reads(readings: Iterable[tuple[str, _ChargeReadHistory]], now: int) -> Iterator[_ChargeReadHistory]:
+def _utc_account_bill_reads(readings: Iterable[tuple[str, _ChargeReadHistory]], now: int) -> Iterator[_ChargeReadHistory]:
     for name, history in readings:
         reading = history.latest
         try:
             matches = matches_utc_charge_day(name, reading, date.fromisoformat(reading.day))
         except (OSError, ValueError, ArithmeticError):
             continue
-        if (matches and reading.at <= now
-                and reading.account_bill and reading.actual_usd >= Decimal('.01')):
+        if matches and reading.at <= now and reading.account_bill:
             yield history
+
+
+def _bill_day_reads(readings: Iterable[tuple[str, _ChargeReadHistory]], now: int) -> Iterator[_ChargeReadHistory]:
+    return (history for history in _utc_account_bill_reads(readings, now)
+            if history.latest.actual_usd >= Decimal('.01'))
 
 
 def _bill_is_complete(history: _ChargeReadHistory, settings: SpendingSettings, now: int) -> bool:
@@ -2490,25 +2499,35 @@ class CostLedger:
     def read_bills(self) -> tuple[ChargeRead, ...]:
         return tuple(read_charge(path) for path in self.bill_paths())
 
-    def _strict_charge_reads(self) -> Iterator[tuple[str, _ChargeReadHistory]]:
+    def _strict_charge_reads(self, *, invalid_files: InvalidChargeFilePolicy) -> Iterator[tuple[str, _ChargeReadHistory]]:
         for path in self.bill_paths():
             try:
                 record = _strict_charge_record(path.read_text())
                 history = _decode_charge_history(record, _decode_charge(record))
             except (OSError, ValueError, ArithmeticError):
+                if invalid_files is InvalidChargeFilePolicy.REJECT:
+                    raise
                 continue
             yield path.name, history
 
+    def read_settled_bills(self, settings: SpendingSettings, now: int, *,
+                           invalid_files: InvalidChargeFilePolicy) -> tuple[ChargeRead, ...]:
+        """Read the latest bill for each settled UTC day."""
+        readings = self._strict_charge_reads(invalid_files=invalid_files)
+        return tuple(history.latest for history in _utc_account_bill_reads(readings, now)
+                     if is_billed_day(history.latest) and _bill_is_complete(history, settings, now))
+
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""
+        readings = self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP)
         return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end, history.latest.actual_usd)
-                     for history in _bill_day_reads(self._strict_charge_reads(), now)
+                     for history in _bill_day_reads(readings, now)
                      if _bill_is_complete(history, settings, now))
 
     def read_charge_watch(self, settings: SpendingSettings, now: int) -> tuple[WatchedChargeDay, ...]:
         """Read the settlement status of every recorded account bill day."""
         watched: list[WatchedChargeDay] = []
-        for name, history in self._strict_charge_reads():
+        for name, history in self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP):
             latest = history.latest
             try:
                 day = date.fromisoformat(latest.day)
