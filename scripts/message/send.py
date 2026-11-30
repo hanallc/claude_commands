@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from enum import Enum, auto
+from enum import Enum
 from functools import cache, partial
 from io import StringIO
 from pathlib import Path
@@ -1778,17 +1778,7 @@ def is_once_accepted_skip(detail: str) -> bool:
     return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
 
 
-class OnceReceipt(Enum):
-    ACCEPTED = auto()
-    CONFIRMED = auto()
-
-
-def has_once_receipt(states: KeyStates, key: str, receipt: OnceReceipt) -> bool:
-    state = states.get(key, {"last": {}})
-    return bool(state.get("once_confirmed") or receipt is OnceReceipt.ACCEPTED and state.get("once_accepted"))
-
-
-def record_once_locked(keys: Iterable[str], receipt: OnceReceipt = OnceReceipt.ACCEPTED) -> None:
+def record_once_locked(keys: Iterable[str]) -> None:
     keys = tuple(keys)
     if not keys:
         return
@@ -1796,10 +1786,8 @@ def record_once_locked(keys: Iterable[str], receipt: OnceReceipt = OnceReceipt.A
     changed = False
     for key in keys:
         state = states.setdefault(key, {"last": {}})
-        if not has_once_receipt(states, key, receipt):
-            field: Literal["once_confirmed", "once_accepted"] = (
-                "once_confirmed" if receipt is OnceReceipt.CONFIRMED else "once_accepted")
-            state[field] = True
+        if not state.get("once_accepted"):
+            state["once_accepted"] = True
             changed = True
         if "once_remote" in state:
             del state["once_remote"]
@@ -1823,7 +1811,8 @@ def queued_once(entry: QueuedMessage) -> bool:
 
 def once_accepted(key: str) -> bool:
     with locked():
-        return has_once_receipt(read_key_states(), key, OnceReceipt.ACCEPTED)
+        state = read_key_states().get(key, {"last": {}})
+        return bool(state.get("once_accepted") or state.get("once_confirmed"))
 
 
 def recover_once(key: str) -> bool:
@@ -3128,7 +3117,6 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         receipts: dict[int, str] = {}
         rewrites: list[tuple[Path, list[QueueRow]]] = []
         socket_outcomes: dict[str, SocketReplyOutcome] | None = None
-        once_states: KeyStates | None = None
         candidates = list(dict.fromkeys([*paths, *(STATE / "queue").glob("*.jsonl")]))
         for path in candidates:
             selected: list[QueuedMessage] = []
@@ -3171,13 +3159,6 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         continue
                     if outcome is SocketReplyOutcome.UNCONFIRMED:
                         matches = False
-                key = entry["key"]
-                if matches and key is not None and queued_once(entry):
-                    if once_states is None:
-                        once_states = read_key_states()
-                    if has_once_receipt(once_states, key, OnceReceipt.CONFIRMED):
-                        identified.append(row)
-                        continue
                 if matches and isinstance(hold, review_hold.DirectorPauseHold):
                     receipt = _socket_recovery_id(path, index, row)
                     if entry.get("socket_recovery") != receipt:
@@ -3239,10 +3220,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
-        record_once_locked(
-            (entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry)),
-            OnceReceipt.CONFIRMED,
-        )
+        record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
         if emit and text:
             rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
                         if isinstance(output, CodexHookContext) else text)

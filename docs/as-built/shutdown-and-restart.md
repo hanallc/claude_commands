@@ -87,9 +87,8 @@ The Mac takes the pause lock, then asks the owner to write the staff record.
 The hold commands use the staff record lock and bypass the staff operation lock.
 The hold saves normal messages, urgent messages, and worker results in one open file per director.
 Queue drains and review releases transfer waiting reports to the same file.
-Both queue drains use the message's saved ID to prevent a second copy after an interrupted drain.
-The native queue drain saves a confirmation receipt for a once-per-key message before it writes the output.
-On retry, it removes rows with this confirmation without printing them again.
+Both queue drains use the message's saved ID to prevent a second copy in the hold after an interrupted drain.
+A printed queue drain delivers at least once. A stop after output and before row removal can print a row twice. Only older senders queue continuations for this path.
 The native queue drain leaves its rows in place if it cannot read the staff record.
 The sender releases the pause lock before it sends a failed lookup notice.
 Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.

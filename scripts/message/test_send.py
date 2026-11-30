@@ -2693,24 +2693,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
 
-    def test_once_queue_drain_clears_an_emitted_row_without_repeating_it(self) -> None:
+    def test_once_queue_drain_retries_when_output_stops_after_the_receipt(self) -> None:
         key = "agents-resume:recipient:2026-11-24T08:31:00-08:00"
         address = "session:recipient"
         body = "Continue where you stopped."
         options = local_options(["--to", address, "--key", key, "--once-per-key", "--text", body])
         self.assertEqual(send.send(options).outcome, "queued")
+        with send.key_states() as states:
+            del states[key]
         self.session("recipient", "Recipient")
         path = send.queue_path("session-recipient")
         with (redirect_stdout(io.StringIO()) as first,
-              mock.patch.object(send, "_rewrite_queue", side_effect=OSError("fixture drain interruption")),
+              mock.patch.object(first, "write", side_effect=OSError("fixture drain interruption")),
               self.assertRaisesRegex(OSError, "fixture drain interruption")):
             _ = send.pending(address, emit=True)
-        self.assertEqual(first.getvalue().count(body), 1)
+        self.assertEqual(first.getvalue(), "")
         self.assertTrue(path.exists())
+        self.assertTrue(send.once_accepted(key))
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
         with redirect_stdout(io.StringIO()) as retry:
-            self.assertEqual(send.pending(address, emit=True), "")
-        self.assertEqual(retry.getvalue(), "")
+            _ = send.pending(address, emit=True)
+        self.assertEqual(retry.getvalue().count(body), 1)
         self.assertFalse(path.exists())
 
     def test_once_send_retries_definite_failure_and_stops_after_acceptance(self) -> None:
