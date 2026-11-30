@@ -388,3 +388,26 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 - A new top-level import of a module in `COUNTS_PATH_UNLOADED` on the counts path fails the guard test.
 
 **Ruled out:** deferring `console_text.check`, `message.sessions`, `models_registry` and `unit_config`: other loaded modules import them, and `pane_launch`, `herdr` and `session_staff` use two of them at module level.
+
+### Phase 13 — Round 12: a config fixture merge runs each layer key search once  · status: todo
+
+#### Work Order
+
+**Goal:** `review_links/test_review_page.py` (99-108 AWS CPU s per run) and the other config-fixture modules use less CPU. Each test and each assertion stays. In the queued cProfile of `test_review_page.py`, `conf_fixture.config_lines` takes 10.1 of 67.2 in-process CPU s: 291 setUps write 2675 config fixtures, and each layer key searches all lines with `str.partition` and `str.strip` (9.15M and 11.6M calls).
+
+**Spec:**
+1. `config_lines` reads the defaults of its file name, then calls one `lru_cache` merge function. The key holds only strings, the explicit flag and the two module-level readers. The merge returns a tuple, and `config_lines` returns a new list on each call.
+2. The merge keeps one key for each line in a list, in step with the lines. Each layer key search is one `list.index` scan.
+3. The merged lines stay the same for each input.
+
+**Files:** `scripts/lib/conf_fixture.py`.
+
+**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- builds 10:53 EST: the cache key holds only immutable copies of the inputs.
+- `lib/test_conf.py` patches `TEST_CONFIG_DEFAULTS`, so the defaults text goes in the key, not the file name.
+
+**Acceptance gate:** a parity check of the old and new `config_lines` on each config template gives the same lines. `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair (`--targets claude-aws` on both sides) on `test_review_page.py` plus two other heavy config-fixture modules, with controls that use no config fixtures, shows a gain of 3 CPU s or more with a control ratio near 1.0. Asserts before and after are the same. The Round flow `--affected` run on the tip is green.
