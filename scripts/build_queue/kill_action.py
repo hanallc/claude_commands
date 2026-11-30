@@ -819,6 +819,13 @@ class KillActions:
             return self._finish(action, {**action.result, "stop": StopState.ALREADY_ENDED})
         if not process_stop.slice_has_ended(route.run_slice):
             return action
+        cleanup = process_stop.unconfirmed_gate_controllers(route.run_slice)
+        details = (*cleanup.units, *(f"unreadable controller record {record.path.name}: {record.reason}"
+                                     for record in cleanup.unreadable_records))
+        if details:
+            print(f"review-links build kill {action.run.reference}: cleanup unconfirmed for {', '.join(details)}",
+                  file=sys.stderr)
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED})
         return self._stopped(action)
 
     def _recover(self, references: tuple[str, ...]) -> None:

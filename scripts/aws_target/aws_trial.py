@@ -39,7 +39,7 @@ from scripts.lib import conf, origin_deletion
 from scripts.build_queue import snapshot_codec
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.process_group import send_process_group
-from scripts.lib import cancellation
+from scripts.lib import cancellation, process_stop
 from scripts.build_queue.admission_records import process_start_time
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.build_targets import target_config
@@ -268,16 +268,22 @@ def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path,
     return total, complete
 
 
+def trial_query_cost(folder: Path) -> Decimal:
+    path = folder / 'query-cost.json'
+    return Decimal(str(cloud_gate.read(path)['usd'])) if path.exists() else Decimal(0)
+
+
 def cleanup_trial(folder: Path, worker: cloud_gate.GateWorker) -> bool:
     return cloud_gate.cleanup_folder(folder, worker)
 
 
 def sweep_trial_resources(folder: Path, worker: cloud_gate.GateWorker) -> None:
     """Clean expired trials before a new trial reserves boxes."""
+    previous_trials = [path for path in sorted(folder.parent.iterdir()) if path != folder and path.is_dir()]
+    for previous in previous_trials:
+        cloud_gate.recover_attempt_controllers(previous)
     unresolved = {row.attempt for row in worker.book.read_snapshot().gate_reservations if worker.cleanup_due(row)}
-    for previous in sorted(folder.parent.iterdir()):
-        if previous == folder or not previous.is_dir():
-            continue
+    for previous in previous_trials:
         requests = [(path, cloud_gate.read(path)) for path in sorted(previous.glob('*/request.json'))]
         if requests and all(ledger.instant(row, 'expires') <= worker.clock() for _, row in requests):
             due = [path for path, row in requests if ledger.text(row, 'attempt') in unresolved]
@@ -298,7 +304,10 @@ def paired_cleanup_main(argv: Sequence[str], settings_path: Path, directory: Pat
         cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path,
         args.paired_cleanup / 'reservation.cgroup', clock=time.time)
     with cancellation.defer_cleanup_signals():
-        return int(not cleanup_trial(args.paired_cleanup, worker))
+        if not cleanup_trial(args.paired_cleanup, worker):
+            return 1
+        process_stop.record_gate_controller_cleanup()
+        return 0
 
 
 class LaunchBarrier(Protocol):
@@ -366,7 +375,7 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
     abort_sent = False
     failed = False
     fee_path = folder / 'query-cost.json'
-    query_fee = Decimal(str(cloud_gate.read(fee_path)['usd'])) if fee_path.exists() else Decimal(0)
+    query_fee = trial_query_cost(folder)
     def record_query(fee: Decimal) -> None:
         nonlocal query_fee
         query_fee += fee
@@ -525,22 +534,19 @@ def paired_worker_main(argv: Sequence[str], settings_path: Path, directory: Path
     class WorkerArguments(argparse.Namespace):
         paired_worker: Path = Path()
     args = parser.parse_args(list(argv), namespace=WorkerArguments())
+    if not process_stop.start_gate_controller():
+        return 1
     return coordinate_trial(args.paired_worker, directory, settings_path)
 
 
-def paired_service(command: Sequence[str], unit: str) -> int:
-    """Stop the service if its terminal command raises an exception."""
-    completed = False
+def paired_service(command: Sequence[str], folder: Path, stop_timeout: float) -> int:
+    """Run the paired controller and stop it after an interrupt."""
     try:
-        status = subprocess.call(command)
-        completed = True
-        return status
-    except KeyboardInterrupt:
+        return cloud_gate.run_gate_controller(command, paired_unit(folder), folder, stop_timeout, subprocess.call)
+    except KeyboardInterrupt as interrupted:
+        if isinstance(interrupted.__cause__, process_stop.GateControllerStopFailed):
+            raise interrupted.__cause__ from None
         return 1
-    finally:
-        if not completed:
-            with cancellation.defer_cleanup_signals():
-                _ = subprocess.run(['systemctl', '--user', 'stop', unit], check=False)
 
 
 def paired_unit(folder: Path) -> str:
@@ -550,12 +556,8 @@ def paired_unit(folder: Path) -> str:
 def discard_unowned_trial_archive(folder: Path, directory: Path) -> None:
     """Remove the package after systemd and the ledger confirm that it has no owner."""
     try:
-        reply = subprocess.run(['systemctl', '--user', 'show', paired_unit(folder),
-            '--property=LoadState,ActiveState,ControlGroup,Job'], capture_output=True, text=True,
-            timeout=cloud_gate.settings().number('api_timeout_s'), check=False)
-        fields = dict(line.split('=', 1) for line in reply.stdout.splitlines() if '=' in line)
-        if (reply.returncode or fields.get('LoadState') != 'not-found' or fields.get('ActiveState') != 'inactive'
-                or fields.get('ControlGroup') != '' or fields.get('Job') not in ('', '0')):
+        unit = process_stop.read_user_unit(paired_unit(folder), cloud_gate.settings().number('api_timeout_s'))
+        if unit.state is not process_stop.UserUnitState.GONE:
             return
         attempts = {path.parent.name for path in folder.glob('*/request.json')}
         book = ledger.CostLedger(directory)
@@ -589,6 +591,7 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
     unit = paired_unit(folder)
     folder_created = False
     submission_attempted = False
+    attempts: set[str] = set()
     status = 1
     try:
         modules = args.modules
@@ -622,13 +625,27 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
             path.mkdir()
             cloud_gate.save(path / 'request.json', {**module_request(trial, module, path.name, expires), **source_fields})
             cloud_gate.save(path / 'deployment.json', deployment)
-        command = cloud_gate.service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)], unit, paired=True)
+            attempts.add(path.name)
+        stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
+                                                        unit, paired=True, stop_timeout=stop_timeout)
         submission_attempted = True
-        status = paired_service(command, unit)
+        status = paired_service(command, folder, stop_timeout)
         return status
     except (OSError, ValueError, GateRefused, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print('paired trial: ' + str(error), file=sys.stderr)
-        print(json.dumps({'total_cost_usd': 0, 'cost_basis': 'estimate', 'cleanup_complete': True}))
+        cost: float | None = 0
+        cleanup = not submission_attempted
+        if submission_attempted:
+            try:
+                recorded, settled = trial_cost(ledger.CostLedger(directory), attempts, account_settings_path(), int(time.time()))
+                cost = float(recorded + trial_query_cost(folder))
+                cleanup = settled and not (isinstance(error, process_stop.GateControllerStopFailed)
+                                           or isinstance(error.__cause__, process_stop.GateControllerStopFailed))
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as cost_error:
+                print(f'Paired trial costs are unavailable. {cost_error}', file=sys.stderr)
+                cost = None
+        print(json.dumps({'total_cost_usd': cost, 'cost_basis': 'estimate', 'cleanup_complete': cleanup}))
         return 1
     finally:
         with cancellation.defer_cleanup_signals():

@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from argparse import Namespace
-from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout, suppress
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 import fcntl
@@ -19,12 +19,14 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import IO, cast, override
+from typing import IO, Literal, cast, override
 import unittest
 from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
+from scripts.aws_target import cloud_gate
+from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_queue import admission_client, admission_records as records, admission_wire, kill_action
 from scripts.build_queue.admission_jobs import VerifyCall
 from scripts.build_queue.queue_fixture import write_process
@@ -33,6 +35,7 @@ from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
 from scripts.lib import atomic_file, process_group, process_start, process_stop, scratch
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import write_config_fixture
@@ -689,6 +692,25 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         group.assert_not_called()
 
     def test_record_with_the_completion_contract_gets_kill_and_stops_after_the_slice_empties(self) -> None:
+        for unconfirmed in (False, True):
+            with self.subTest(unconfirmed=unconfirmed):
+                self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
+                    self.check_detached_stop_result(unconfirmed=unconfirmed)
+
+    def test_kill_keeps_cleanup_unconfirmed_when_a_controller_record_is_unreadable(self) -> None:
+        cases: tuple[tuple[bool, Literal["missing", "nested"]], ...] = (
+            (True, "missing"), (False, "missing"), (True, "nested"),
+        )
+        for known_unit, record_state in cases:
+            with self.subTest(known_unit=known_unit, record_state=record_state):
+                self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
+                    self.check_detached_stop_result(unconfirmed=known_unit, record_state=record_state)
+
+    def check_detached_stop_result(
+        self, *, unconfirmed: bool, record_state: Literal["none", "missing", "nested"] = "none",
+    ) -> None:
         target, _, member_scope = self.scoped_target()
         events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 1\n")
@@ -707,13 +729,119 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             send.assert_not_called()
 
             _ = events.write_text("populated 0\n")
+            unit = "cloud-gate-" + "a" * 32
+            if unconfirmed or record_state != "none":
+                folder = self.root / "claude-gate-controllers" / target.route.run_slice["unit"]
+                folder.mkdir(parents=True)
+                if unconfirmed:
+                    record = folder / "fixture.controller"
+                    _ = record.write_text(json.dumps({"unit": unit, "timeout": 10, "folder": str(self.root)}))
+                    _ = record.with_suffix(".unconfirmed").write_text(f"{unit}: fixture cleanup unconfirmed\n")
+                if record_state != "none":
+                    incomplete = folder / f"{record_state}.controller"
+                    _ = incomplete.with_suffix(".unconfirmed").write_text("fixture cleanup unconfirmed\n")
+                    if record_state == "nested":
+                        depth = 10_000
+                        _ = incomplete.write_text("[" * depth + "0" + "]" * depth)
+            self.finish_run(target)
+            errors = StringIO()
+            with redirect_stderr(errors):
+                result = self.resume()
+
+        stop.assert_called_once()
+        if unconfirmed or record_state != "none":
+            self.assertEqual((result["stop"], result["delivery"]),
+                             (kill_action.StopState.UNCONFIRMED, kill_action.DeliveryState.PENDING))
+            self.assertNotIn("reason", result)
+            if unconfirmed:
+                self.assertIn(unit, errors.getvalue())
+            if record_state != "none":
+                self.assertIn(f"{record_state}.controller", errors.getvalue())
+            if record_state == "nested":
+                self.assertIn("maximum recursion depth exceeded", errors.getvalue())
+            send.assert_not_called()
+        else:
+            self.assertEqual((result["stop"], result["delivery"]),
+                             (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+            send.assert_called_once()
+
+    def test_kill_checks_cleanup_submission_receipt_after_the_client_dies(self) -> None:
+        for receipt in (False, True):
+            with self.subTest(receipt=receipt):
+                self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                self.check_cleanup_submission_stop(receipt=receipt)
+
+    def check_cleanup_submission_stop(self, *, receipt: bool) -> None:
+        target, _, member_scope = self.scoped_target()
+        run_slice = target.route.run_slice
+        events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
+        _ = events.write_text("populated 0\n")
+        install_aws_fixture_settings(self.root)
+        _ = write_config_fixture(self.root / "user_zone.conf")
+        _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
+        folder = self.root / ("a" * 32)
+        unit = cloud_gate.gate_unit(folder)
+        invocation = "b" * 32
+
+        def abandoned_submission() -> int:
+            def interrupted_cleanup(_folder: Path, _worker: cloud_gate.GateWorker) -> bool:
+                os._exit(73)
+
+            def client(command: Sequence[str]) -> int:
+                environment = dict(argument.removeprefix("--setenv=").split("=", 1)
+                                   for argument in command if argument.startswith("--setenv="))
+                with (patch.dict(os.environ, {**environment, "INVOCATION_ID": invocation}),
+                      patch.object(sys, "argv", command[command.index("-m") + 1:]),
+                      patch.object(cloud_gate, "cleanup_folder", side_effect=interrupted_cleanup)):
+                    return cloud_gate.main()
+
+            with (patch("scripts.lib.process_stop._cgroup_path", return_value=member_scope),
+                  patch.object(process_stop, "read_user_unit", side_effect=AssertionError("The client died"))):
+                return int(not cloud_gate.submit_attempt_cleanup(folder, self.root, client))
+
+        environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
+                       process_stop.DETACHED_SLICE_ENV: run_slice["unit"],
+                       "AWS_TARGET_CONFIG": str(self.root / "aws_target.conf")}
+        child = forked_main(abandoned_submission, (), environment, self.root, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(child.returncode, 73, child.stderr)
+        index, = (self.root / "claude-gate-controllers" / run_slice["unit"]).glob("*.controller")
+        record = process_stop.GateController.read(index).record
+        self.assertEqual(record.with_suffix(".started").read_text().strip(), invocation)
+
+        def stop_unit(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command, ["systemctl", "--user", "stop", unit])
+            if receipt:
+                with patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(record), "INVOCATION_ID": invocation}):
+                    process_stop.record_gate_controller_cleanup()
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        reference = target.candidate.reference
+        actions = kill_action.KillActions(self.root)
+        active = process_stop.UserUnitReading(process_stop.UserUnitState.LIVE, invocation, "")
+        gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
+        errors = StringIO()
+        with (patch.dict(os.environ, environment), redirect_stderr(errors),
+              patch.object(process_stop, "read_user_unit", side_effect=[active, gone]) as read_unit,
+              patch.object(subprocess, "run", side_effect=stop_unit) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+            offers, _ = actions.options(15)
+            _ = actions.stop(reference, offers[reference]["handle"], "")
+            self.assertEqual(self.saved_action(target).result["stop"], kill_action.StopState.STOPPING)
+            stop.assert_called_once()
+            self.assertEqual(read_unit.call_args_list, [call(unit, ANY), call(unit, ANY)])
+            send.assert_not_called()
             self.finish_run(target)
             result = self.resume()
 
-        self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
-        stop.assert_called_once()
-        send.assert_called_once()
+        self.assertEqual(result["stop"], kill_action.StopState.STOPPED if receipt else kill_action.StopState.UNCONFIRMED)
+        self.assertNotIn("reason", result)
+        if receipt:
+            send.assert_called_once()
+        else:
+            self.assertIn(f"{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.",
+                          errors.getvalue())
+            self.assertNotIn("ExecStopPost", errors.getvalue())
+            send.assert_not_called()
 
     def launch_live_run(
         self, caller: detached_runs.Caller, *, handle_term: bool = False,
