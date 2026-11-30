@@ -798,8 +798,15 @@ class ImagesTests(ImagesFixture):
         )), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_approval_post_timeout_rejects_snapshots_from_before_admission(self) -> None:
-        identity = self.register()["id"]
+    def test_answer_post_timeout_rejects_snapshots_from_before_admission(self) -> None:
+        # Send Feedback takes the same timeout path as Approved (List 823).
+        for action in ("approved", "feedback"):
+            identity = self.register()["id"]
+            with self.subTest(action=action):
+                self.check_answer_post_timeout(identity, action)
+            images.delete(self.root, identity)
+
+    def check_answer_post_timeout(self, identity: str, action: str) -> None:
         initial = images.render(self.status).decode()
         stale = images.render(self.status).decode()
         released = images.render(self.status).decode()
@@ -809,7 +816,7 @@ class ImagesTests(ImagesFixture):
  const frames=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const list=()=>document.querySelector('[data-images]');
  const card=()=>list().querySelector('article');
- const approval=()=>card()?.querySelector('[value="approved"]');
+ const approval=()=>card()?.querySelector('[value="ACTION"]');
  const staleRead=Promise.withResolvers(),releaseRead=Promise.withResolvers();
  let posts=0,reads=0,request='';
  window.fetch=async(path,options={})=>{
@@ -823,7 +830,7 @@ class ImagesTests(ImagesFixture):
   if(++reads===1){staleRead.resolve();return new Response(STALE_PAGE);}
   releaseRead.resolve();
   const generation=document.querySelector('[data-page-status]').dataset.snapshotGeneration;
-  if(!query.getAll('after-approval').includes(request+'@'+generation))
+  if(!query.getAll('after-answer').includes(request+'@'+generation))
    failures.push('The snapshot does not ask about the timed-out approval and its server.');
   return new Response(RELEASED_PAGE.replace('APPROVAL_ID',request));
  };
@@ -846,7 +853,8 @@ class ImagesTests(ImagesFixture):
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         self.assertIn(f'data-image="{identity}"', stale)
-        released = released.replace('data-handled-approvals=""', 'data-handled-approvals="APPROVAL_ID"', 1)
+        probe = probe.replace('ACTION', action)
+        released = released.replace('data-handled-answers=""', 'data-handled-answers="APPROVAL_ID"', 1)
         for key, value in (('STALE_PAGE', stale), ('RELEASED_PAGE', released)):
             probe = probe.replace(key, json.dumps(value).replace('</', '<\\/'))
         self.assertEqual(firefox_probe_results(initial.replace('</body>', probe + '</body>').encode()), [[]])
@@ -918,7 +926,7 @@ class ImagesTests(ImagesFixture):
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         probe = probe.replace("HELD_PAGE", json.dumps(held).replace("</", "<\\/"))
-        released = released.replace('data-handled-approvals=""', 'data-handled-approvals="APPROVAL_ID"', 1)
+        released = released.replace('data-handled-answers=""', 'data-handled-answers="APPROVAL_ID"', 1)
         probe = probe.replace("RELEASED_PAGE", json.dumps(released).replace("</", "<\\/"))
         self.assertEqual(firefox_probe_results(initial.replace("</body>", probe + "</body>").encode()), [[]])
 
@@ -966,6 +974,30 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(self.sent, [])
         with self.assertRaisesRegex(question_record.AnswerRefused, f"no image {record['id']}"):
             self.submit(body)
+
+    def test_a_new_copy_replaces_only_an_older_unanswered_copy(self) -> None:
+        # List 823: two copies of one picture looked like an answered card that came back.
+        older = self.register("Cards")
+        asked = self.register("Cards")
+        change_page.deliver(images.ask_question(self.root, asked["id"], "Which row?", self.status), self.status)
+        answering = self.register("Cards")
+        directory = images.images_root(self.root)
+        saved = image_store.new_answers(answering)
+        saved["attempts"]["review:held"] = {"message": "Held.", "answered": [], "recipients": [], "confirmed": []}
+        image_store.write_answers(directory, saved)
+        other = self.register("Other cards")
+        newer = self.register("Cards")
+        self.sent.clear()
+        self.assertEqual(images.replace_older_copies(self.root, newer), (older["id"],))
+        self.assertEqual({record["id"] for record in images.records(self.root)},
+                         {asked["id"], answering["id"], other["id"], newer["id"]})
+        self.assertEqual(image_store.read_answers(directory, older["id"]).get("replaced_by"), newer["id"])
+        token = images.request_token(images.console_token(self.root), older["id"])
+        body = urlencode({"image": older["id"], "token": token, "action": "feedback", "feedback": "Too dark."})
+        with self.assertRaisesRegex(question_record.AnswerRefused, f"replaced by a newer copy, {newer['id']}"):
+            self.submit(body)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(images.replace_older_copies(self.root, newer), ())
 
     def test_delete_refuses_a_wrong_token_or_unknown_image(self) -> None:
         record = self.register()
@@ -2766,8 +2798,8 @@ class ImagesServerTests(ImagesFixture):
         token = images.request_token(images.console_token(self.root), identity)
         body = urlencode({'image': identity, 'token': token, 'action': 'approved'})
         request_id = send_hold.new_hold_id()
-        path = images.PAGE_PATH + '?' + urlencode({'after-approval': request_id})
-        receipt = f'data-handled-approvals="{request_id}"'.encode()
+        path = images.PAGE_PATH + '?' + urlencode({'after-answer': request_id})
+        receipt = f'data-handled-answers="{request_id}"'.encode()
         posted = threading.Event()
         finish = serve.ReviewLinksServer.finish_image_request
         acknowledge = serve.ReviewLinksServer.handled_image_requests
@@ -2798,9 +2830,9 @@ class ImagesServerTests(ImagesFixture):
               patch.object(images, 'submit', side_effect=question_record.AnswerRefused('Approval refused.'))):
             self.assertEqual(self.http('POST', images.PAGE_PATH, body, held=True, request_id=direct_id)[0], 400)
             self.assertTrue(posted.wait(TEST_HANG_GUARD_SECS))
-        direct = self.http('GET', images.PAGE_PATH + '?after-approval=' + direct_id)[2]
+        direct = self.http('GET', images.PAGE_PATH + '?after-answer=' + direct_id)[2]
         self.assertIn(image, direct)
-        self.assertIn(f'data-handled-approvals="{direct_id}"'.encode(), direct)
+        self.assertIn(f'data-handled-answers="{direct_id}"'.encode(), direct)
 
     def test_images_snapshot_releases_an_approval_sent_to_a_server_that_restarted(self) -> None:
         server = self.review_server
@@ -2811,11 +2843,11 @@ class ImagesServerTests(ImagesFixture):
         current = page_frame.snapshot_generation()
         lost, in_flight, unknown = (send_hold.new_hold_id() for _ in range(3))
         server.start_image_request(in_flight)
-        query = urlencode([('after-approval', f'{lost}@{earlier}'), ('after-approval', f'{in_flight}@{earlier}'),
-                           ('after-approval', f'{unknown}@{current}')])
+        query = urlencode([('after-answer', f'{lost}@{earlier}'), ('after-answer', f'{in_flight}@{earlier}'),
+                           ('after-answer', f'{unknown}@{current}')])
         page = self.http('GET', images.PAGE_PATH + '?' + query)[2]
         self.assertIn(image, page)
-        self.assertIn(f'data-handled-approvals="{lost}"'.encode(), page)
+        self.assertIn(f'data-handled-answers="{lost}"'.encode(), page)
 
     def test_images_snapshot_restores_the_card_after_undo_or_send_failure(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -3069,9 +3101,12 @@ function refreshImages() {
         if expire:
             self.assertEqual(self.http("POST", path + "/send")[0], 200)
             self.assertEqual(self.http("GET", path)[0], 200)
-            with patch.object(send_hold, "RESULT_KEEP_SECONDS", 0.0):
+            # The replay handler keeps the hold active for a short time after its reply, and expire skips an active hold.
+            deadline = time.monotonic() + 5
+            with patch.object(send_hold, "RESULT_KEEP_SECONDS", -1.0):
                 assert self.holds is not None
-                self.holds.expire()
+                while self.http("GET", path)[0] != 404 and time.monotonic() < deadline:
+                    self.holds.expire()
             self.assertEqual(self.http("GET", path)[0], 404)
         browser.loaded.clear()
         _ = browser.command("Page.reload", {}, browser.session)

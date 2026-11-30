@@ -202,11 +202,39 @@ def delete(root: Path, identity: str) -> None:
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError(f"no image {identity}")
         record = image_store.read_record(folder)
-        saved = _image_answers(directory, record)
-        if "list_item" in saved and "list_keeper" not in saved:
-            saved["list_keeper"] = the_list.image_list_keeper(saved["list_item"])
-        image_store.write_answers(directory, saved)
-        shutil.rmtree(folder)
+        _remove(directory, _image_answers(directory, record))
+
+
+def replace_older_copies(root: Path, record: image_store.ImageRecord) -> tuple[str, ...]:
+    """Remove the owner's older copies of this picture that still wait for a first answer or question.
+
+    A copy matches on owner, List item and title. The user then sees one card for the picture.
+    """
+    directory = images_root(root)
+    replaced: list[str] = []
+    if not directory.is_dir():
+        return ()
+    with file_lock.exclusive(directory / LOCK):
+        for older in records(root):
+            if (older["id"] == record["id"] or older["owner"] != record["owner"]
+                    or older.get("list_item") != record.get("list_item") or older["title"] != record["title"]
+                    or "feedback_at" in older or older.get("questions")):
+                continue
+            saved = _image_answers(directory, older)
+            if saved["attempts"]:
+                continue
+            saved["replaced_by"] = record["id"]
+            _remove(directory, saved)
+            replaced.append(older["id"])
+    return tuple(replaced)
+
+
+def _remove(directory: Path, saved: image_store.ImageAnswers) -> None:
+    """Keep the answers file, then remove the picture folder. The caller holds the lock."""
+    if "list_item" in saved and "list_keeper" not in saved:
+        saved["list_keeper"] = the_list.image_list_keeper(saved["list_item"])
+    image_store.write_answers(directory, saved)
+    shutil.rmtree(directory / saved["id"])
 
 
 def console_token(root: Path) -> str:
@@ -517,9 +545,9 @@ def held_images(token: str, bodies: tuple[bytes, ...]) -> frozenset[str]:
 
 
 def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tuple[bytes, ...]] | None = None,
-           handled_approvals: Callable[[int], tuple[str, ...]] | None = None) -> bytes:
+           handled_answers: Callable[[int], tuple[str, ...]] | None = None) -> bytes:
     sequence = page_frame.next_snapshot_sequence()
-    handled = handled_approvals(sequence) if handled_approvals is not None else ()
+    handled = handled_answers(sequence) if handled_answers is not None else ()
     started, read_at = time.perf_counter(), time.time()
     root = status.root
     token = console_token(root)
@@ -570,7 +598,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + '<p hidden data-image-notice role="status"></p>'
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
-               + f' data-handled-approvals="{" ".join(handled)}"'
+               + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
                + f' data-suppress-drafts="{" ".join(sorted(suppress_drafts))}"'
                + f' data-inactive-drafts="{" ".join(sorted(inactive_drafts))}"'
@@ -723,6 +751,9 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             saved = image_store.read_answers(directory, identity)
         except FileNotFoundError as error:
             raise question_record.AnswerRefused(f"no image {identity}") from error
+        if "replaced_by" in saved and retry_key is None:
+            raise question_record.AnswerRefused(
+                f"Image {identity} was replaced by a newer copy, {saved['replaced_by']}. Check the new picture.")
     else:
         saved = _image_answers(directory, record)
 
@@ -925,8 +956,8 @@ const notice = document.querySelector('[data-image-notice]');
 let list = document.querySelector('[data-images]');
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
-const pendingApprovals = () => [...pictureStates.values()].filter(state => state.approval);
-const refreshSeconds = () => pendingApprovals().length ? list.dataset.answerRefreshSeconds : list.dataset.refreshSeconds;
+const pendingAnswers = () => [...pictureStates.values()].filter(state => state.answer);
+const refreshSeconds = () => pendingAnswers().length ? list.dataset.answerRefreshSeconds : list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
 const currentImageSnapshot = snapshotOrder();
 // The server process that served the newest snapshot. A restart loses its record of finished sends.
@@ -1022,7 +1053,7 @@ function restoreForms(root, previous = []) {
   const confirmed = JSON.parse(root.dataset.confirmedDrafts || '{}');
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
-    if (state.approval) {
+    if (state.answer) {
       form.closest('article').remove();
       continue;
     }
@@ -1039,7 +1070,7 @@ function restoreForms(root, previous = []) {
                                         .map(form => [imageId(form), form]));
   let cleared = false;
   for (const [image, state] of pictureStates) {
-    if (state.approval) continue;
+    if (state.answer) continue;
     for (const [key, error] of state.attempts) {
       // A missing card does not confirm delivery.
       if (!attempts.has(key) && !error) state.attempts.delete(key);
@@ -1181,11 +1212,11 @@ async function submit(event) {
   const card = form.closest('article');
   const hold = holdCard(card, hidden => { if (hidden) apply(); });
   let postFailed = false, retryable = true, checkingSend = true;
-  let approvalId;
+  let answerId;
   try {
     const response = await hold.post(location.pathname, {
       method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(),
-      onRequestId: id => { if (action === 'approved') approvalId = id; },
+      onRequestId: id => { if (!question) answerId = id; },
     }, sendReceiver(event.submitter));
     checkingSend = false;
     if (!response.ok) {
@@ -1226,8 +1257,8 @@ async function submit(event) {
     const undone = error instanceof SendUndone;
     if (undone) checkingSend = false;
     if (checkingSend) {
-      state.approval = approvalId;
-      state.approvalGeneration = serverGeneration;
+      state.answer = answerId;
+      state.answerGeneration = serverGeneration;
       hold.hide();
       list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
       pageRefresh.restart();
@@ -1264,7 +1295,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
   const isCurrent = () => own === refreshRequest && current();
   try {
     const query = new URLSearchParams();
-    for (const state of pendingApprovals()) query.append('after-approval', state.approval + '@' + state.approvalGeneration);
+    for (const state of pendingAnswers()) query.append('after-answer', state.answer + '@' + state.answerGeneration);
     const url = location.pathname + (query.size ? '?' + query : '');
     const response = await fetch(url, {cache: 'no-store', signal: pageRequestSignal()});
     if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -1288,11 +1319,11 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     saveDrafts();
     if (!fresh) throw new Error('The page has no image list.');
     const previousRate = refreshSeconds();
-    const handled = new Set(fresh.dataset.handledApprovals?.split(' '));
-    for (const state of pendingApprovals()) {
-      if (handled.has(state.approval)) {
-        delete state.approval;
-        delete state.approvalGeneration;
+    const handled = new Set(fresh.dataset.handledAnswers?.split(' '));
+    for (const state of pendingAnswers()) {
+      if (handled.has(state.answer)) {
+        delete state.answer;
+        delete state.answerGeneration;
       }
     }
     showActionFailure(actionFailure);
@@ -1375,11 +1406,14 @@ def main(arguments: list[str]) -> int:
                               f"Change {change}" if change is not None else f"Phase {phase}",
                               look_for=tuple(cast(list[str], args.look_for)), before=before,
                               list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves))
+            replaced = replace_older_copies(review_link.review_root().resolve(), record)
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             place = console.place_query("images", f"{PAGE_PATH}#image={record['id']}")
             print(f"Image link: {origin}/{change_page.CONSOLE_FOLDER}/{place}")
+            for older in replaced:
+                print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
             answer_question(review_link.review_root().resolve(), cast(str, args.id),
                             cast(str, args.question), cast(str, args.text))
