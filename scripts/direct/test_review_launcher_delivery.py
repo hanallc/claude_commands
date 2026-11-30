@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -163,7 +164,7 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
             process = subprocess.Popen(self.review_command(session, "", ""), env=environment,
                                        stdout=output, stderr=output, text=True, start_new_session=True)
             try:
-                descriptor = os.pidfd_open(wait_for_pid(child_ready, processes=(process,)))
+                descriptor = open_descendant_pidfd(wait_for_pid(child_ready, processes=(process,)))
                 try:
                     send_process_group(process.pid, signal.SIGTERM)
                     _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -173,10 +174,11 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     os.close(descriptor)
             finally:
-                try:
-                    send_process_group(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if process.poll() is None:
+                    try:
+                        send_process_group(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
 
     def test_early_launcher_timeout_reaps_its_group_before_fixture_cleanup(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+import importlib
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
@@ -26,6 +28,7 @@ from scripts.hooks.conversation_pause_test_support import ConversationPauseFixtu
 from scripts.message import send
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, recorded_unit
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 HOOKS = Path(__file__).resolve().parent
@@ -33,6 +36,20 @@ SESSION = fixture_runtime_id("wait-director")
 SHOWRUNNER_SESSION = fixture_runtime_id("wait-showrunner")
 STOP = "stop-direct-continue.py"
 PROMPT = "user-prompt-submit-conversation-pause.py"
+# The hook deadline forks the test process for each in-process hook call, and the forked worker
+# keeps no import. Import the hook work's modules once, so that each worker gets them at no cost.
+HOOK_WORK_MODULES = (
+    "scripts.direct.progress_history", "scripts.hooks.compaction_marker", "scripts.hooks.conversation_pause",
+    "scripts.hooks.goal_card", "scripts.hooks.idle_update", "scripts.hooks.mac_files", "scripts.hooks.pause_record",
+    "scripts.hooks.review_hold_delivery", "scripts.message.review_hold",
+)
+
+
+def setUpModule() -> None:
+    # pass_record reads HOME at import. Each fixture home has no configuration, and this home has none.
+    with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
+        for name in HOOK_WORK_MODULES:
+            _ = importlib.import_module(name)
 
 
 @dataclass(frozen=True)
@@ -162,7 +179,7 @@ def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct")
             "CONVERSATION_PAUSE_NOTIFIER": false_command, "AUTO_SILENCE_COMMAND": true_command,
             "CONVERSATION_PAUSE_HOOK_BUDGET": "25",
             "SHOWRUNNERS_SESSIONS": str(session_lookup), "NOTIFIER_SESSIONS_DIR": str(sessions),
-            "STAFF_FILE": staff_environment["STAFF_FILE"], "HERDR_BIN": "/nonexistent/herdr",
+            "STAFF_FILE": staff_environment["STAFF_FILE"], "HERDR_BIN": MISSING_HERDR_BIN,
         }
         yield DirectorWaitFixture(root, run, history, environment, execution)
 

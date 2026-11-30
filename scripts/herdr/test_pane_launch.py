@@ -22,6 +22,7 @@ from scripts.message import sessions
 from scripts.agents import pane_record
 from scripts.herdr import herdr
 from scripts.herdr.test_herdr import codex_foreground_cases
+from scripts.worktree import worktree_records
 
 
 class LaunchEnvironmentTests(unittest.TestCase):
@@ -29,6 +30,18 @@ class LaunchEnvironmentTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         _ = self.enterContext(isolated_staff_file(Path(directory) / "staff.json", {}))
+
+    def test_native_launch_translates_its_saved_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old = root / "former"
+        new = root / "current"
+        new.mkdir()
+        entry = pane_launch.launch("w1:p1", "native-session", str(old), {}, ["claude"])
+        with patch.object(worktree_records, "resolve_saved_path", return_value=new) as resolve:
+            current = pane_launch.current_launch(entry, staff.StaffSnapshot(()))
+        resolve.assert_called_once_with(old)
+        self.assertEqual(current["cwd"], str(new))
+        self.assertEqual(entry["cwd"], str(old))
 
     def test_retained_pane_with_unreadable_current_identity_is_not_a_shell_candidate(self) -> None:
         owner = staff.StaffRow(staff.StaffId("owner"), "unit", "other-unit", staff.STAFF_ROOT,
@@ -196,7 +209,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                                 if pid == 999 else observed)
                     with (patch.object(staff, "initial_snapshot", return_value=record),
                           patch.object(staff, "local_snapshot", return_value=record),
-                          patch.dict("os.environ", {"MODELS_CONFIG_FILE": str(registry)}),
+                          patch.dict("os.environ", {"CONF_DIR": str(registry.parent)}),
                           patch.object(herdr, "native_process", side_effect=native_process),
                           patch.object(herdr.Herdr, "result", return_value={"process_info": {
                               "shell_pid": 998, "foreground_process_group_id": 999,

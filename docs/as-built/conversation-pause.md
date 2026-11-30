@@ -38,7 +38,9 @@ At capacity, the store logs and removes the oldest record before it accepts a ne
 Slash-command classification is a heuristic, as described in `session-roster.md`.
 Raw agent calls to `herdr send-text` remain outside this source-marking rule.
 
-`scripts/hooks/user-prompt-submit-conversation-pause.py` classifies the prompt, stamps typed activity through `escalate.typed()`, and calls `message_arrived`. `scripts/hooks/stop-conversation-pause.py` calls:
+`scripts/hooks/user-prompt-submit-conversation-pause.py` classifies the prompt, records typed activity through `escalate.typed()`, and calls `message_arrived`.
+`scripts/hooks/pause_record.py` defines the pause record and scheduled prompt record.
+The Stop hook imports this module in its worker and calls:
 
 ```python
 mark_reply_ended(session_id: str, now: int) -> None
@@ -68,7 +70,9 @@ PauseRecord(
 
 `PausePhase` is `Replying | Quiet | QuestionPending | Asked | KeptOff | Returned`. `Asked` contains `QuestionNotRead | QuestionRead(replies_ended)`. The record lists only notifier instances that this pause switched off. A record written while reply footers existed (before 2026-10-18) also has `footers`, which nothing reads now.
 
-`session_reports(session_id)` finds every notifier instance whose `conf` has `TARGET=session:<id>` and no `RUN=`. That rule covers `unit-*` and `worker-*` status reports, other targeted reports, and other scheduled reports. The pause stops enabled instances with `notifier.sh stop`.
+`session_reports(session_id)` finds every notifier instance whose `conf` has `TARGET=session:<id>` and no `RUN=`.
+That rule covers `unit-*` and `worker-*` status reports, other targeted reports, and other scheduled reports.
+The pause suspends enabled instances with `notifier.sh pause`.
 
 `ensure_watcher()` creates or repairs the run-only `conversation-pause` notifier instance:
 
@@ -143,7 +147,19 @@ Missing action flags cause a usage error with exit 2.
 Callers use `send.py`; they do not invoke `pushover.py` directly.
 Mac callers add `--machine natedev`.
 
-A script never writes a literal phone text. It renders a catalog entry from `scripts/notify/push_catalog.py` and sends it with `push_texts.user_send_argv`, which becomes `send.py --to user --text-id ID --value k=v…`; the entry sets the need and the action. The script callers are `rust_release.send_release_text(push)` (`rust.*`), the phone branch of `sweep.send_floor_alert` (`sweep.disk_floor`), `codex_winddown` (`codex.reset_ready`), `quota_alert` (`quota.*`) and `restart_support.alert_user` (`shutdown.*`, the only phone path in `scripts/agents/`). `escalate.py` delivers registered holds through the same helper. It retains legacy free-text holds without delivery. `ci_points.review_watch` writes its alert to the production log and sends no push. The showrunner, build-report and fix instructions use the session command.
+Scripts render phone text from `scripts/notify/push_catalog.py`. Each catalog entry sets the need and the action.
+The helper `push_texts.user_send_argv` builds `send.py --to user --text-id ID --value k=v…`.
+These scripts use the helper.
+
+- `rust_release.send_release_text(push)` sends `rust.*`.
+- `sweep.send_floor_alert` sends `sweep.disk_floor` through its phone branch.
+- `quota_alert` sends `quota.*`.
+- `restart_support.alert_user` sends `shutdown.*`. It is the only phone path in `scripts/agents/`.
+- `escalate.py` sends registered holds. It retains legacy free-text holds without delivery.
+
+The showrunner, build-report, and fix instructions use the session command.
+
+The 2026-11-24 change removed the review watch and its push.
 
 ## Invariants
 

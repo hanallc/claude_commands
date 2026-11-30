@@ -33,9 +33,9 @@ from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
 from typing import ClassVar, TextIO, cast, override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
-from scripts.production import session_staff, staff, unit_config
+from scripts.production import change_review, session_staff, staff, unit_config, unit_phases
 from scripts.production.staff_test_support import (
     StaffTestCase, isolated_staff_file, isolated_source_readers, source_environment,
     fixture_member, fixture_worker, fixture_runtime_id, fixture_session, recorded_showrunner, recorded_unit,
@@ -48,10 +48,12 @@ from scripts.direct.findings_test_support import STANDARD_CONFIG, invoke_finding
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.history.rounds import load_phases
 from scripts.history import history as stage_history
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.herdr import worker_panes
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli
 
 
@@ -64,6 +66,14 @@ BOARD = Path(__file__).with_name("board.sh")
 # points apart drew four ETAs hours apart.
 SWING_REPORTS: tuple[tuple[int, int], ...] = ((86, 15), (82, 20), (78, 40), (84, 55))
 SUMMARY_HEADER = ["Scope", "%", "Elapsed", "ETA", "Unchanged", "ETA low", "ETA high"]
+DIRECT_DISPLAY_SETTINGS = "plan_history.max_rate_factor=2.0\nboard.max_note_chars=72\n"
+
+
+def setUpModule() -> None:
+    """Remove the runner's own session: a dispatch would read its live transcript for the director model."""
+    unittest.enterModuleContext(patch.dict(os.environ))
+    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+        _ = os.environ.pop(key, None)
 
 
 def recorder_parser() -> argparse.ArgumentParser:
@@ -73,11 +83,11 @@ def recorder_parser() -> argparse.ArgumentParser:
     return cast(Callable[[], argparse.ArgumentParser], builder)()
 
 
-def recorder_handler(name: str) -> Callable[[argparse.Namespace], None]:
+def recorder_handler(name: str) -> Callable[[argparse.Namespace], progress_history.InterruptedWorkerPasses | None]:
     handler = vars(progress_history).get(name)
     if not callable(handler):
         raise AssertionError(f"progress recorder handler is unavailable: {name}")
-    return cast(Callable[[argparse.Namespace], None], handler)
+    return cast(Callable[[argparse.Namespace], progress_history.InterruptedWorkerPasses | None], handler)
 
 
 class ProgressHistoryTests(unittest.TestCase):
@@ -129,7 +139,7 @@ class ProgressHistoryTests(unittest.TestCase):
         # writes to this same path: one file, so arm-review resolves the agent
         # the test wrote instead of reading an empty one beside it.
         self.team_slot = ""
-        self.models_config_file = self.root / ".claude" / "config" / "models.conf"
+        self.models_config_file = self.root / "models.conf"
         _ = write_registry(self.models_config_file)
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
@@ -202,29 +212,27 @@ class ProgressHistoryTests(unittest.TestCase):
         script.parent.mkdir(parents=True)
         _ = script.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(log)!r}).touch()\n")
         script.chmod(0o755)
-        digest = cast(Callable[[], str], vars(pass_recorder)["config_digest"])
-        clear = cast(Callable[[], None], getattr(digest, "cache_clear"))
         reads = self.root / "config-reads"
+        registry = settings / "models.conf"
         original = self.models_config_file.read_text()
-        configuration = models_registry.LaunchModelConfiguration(self.models_config_file, original, ())
+        configuration = models_registry.LaunchModelConfiguration(registry, original, ())
         for inherited in (False, True):
             _ = reads.write_text("")
             with self.subTest(inherited=inherited), patch.object(pass_recorder, "inherited_registry_text", wraps=pass_recorder.inherited_registry_text) as launches, patch.object(models_registry, "__file__", str(script.parent.parent / "lib/models_registry.py")), patch.dict(os.environ, {
-                "HOME": str(self.root), "CONF_DIR": str(settings), "MODELS_CONFIG_FILE": str(self.models_config_file),
+                "HOME": str(self.root), "CONF_DIR": str(settings),
                 "MODELS_CONFIG_TIER_ONLY": "0", "CODEX_CATALOG_SYNC_STATE_FILE": str(self.root / "missing-sync-state"),
                 "MODELS_LAUNCH_CONFIGURATION": configuration.environment({})["MODELS_LAUNCH_CONFIGURATION"] if inherited else "",
             }):
-                _ = self.models_config_file.write_text(original + "# later edit\n")
-                clear()
-                try:
-                    text = original if inherited else self.models_config_file.read_text()
-                    with conf_reads.record_reads(reads):
-                        self.assertEqual(digest(), hashlib.sha256(text.encode() + b"fixture=1\n").hexdigest()[:12])
-                    self.assertIn("direct", reads.read_text().splitlines())
-                    self.assertFalse(log.exists(), "progress telemetry ran catalog synchronization")
-                    self.assertEqual(launches.call_count, int(inherited), "telemetry decoded unexpected inherited text")
-                finally:
-                    clear()
+                # The two subtests call the digest in one process with a changed environment and file,
+                # as verify_helper.py does in two calls.
+                _ = registry.write_text(original + "# later edit\n")
+                text = original if inherited else registry.read_text()
+                with conf_reads.record_reads(reads):
+                    self.assertEqual(pass_recorder.config_digest(),
+                                     hashlib.sha256(text.encode() + b"fixture=1\n").hexdigest()[:12])
+                self.assertIn("direct", reads.read_text().splitlines())
+                self.assertFalse(log.exists(), "progress telemetry ran catalog synchronization")
+                self.assertEqual(launches.call_count, int(inherited), "telemetry decoded unexpected inherited text")
 
     def test_review_trial_counts_rerun_findings_as_code(self) -> None:
         self.write_full_config()
@@ -249,7 +257,9 @@ class ProgressHistoryTests(unittest.TestCase):
                     "production": "old-production", "unit": "old-unit",
                 })
                 self.assertEqual(identity, progress_history.ProductionUnitIdentity("Example", "unit-a"))
-        parent = recorded_showrunner("Receiving", document)
+        receiving = self.root / "receiving-production.md"
+        _ = receiving.write_text("# Receiving production\n")
+        parent = recorded_showrunner("Receiving", receiving)
         _ = staff.move(member.id, staff.ReportsTo(parent.id))
         self.assertEqual(progress_history.resolve_production_unit({"owner_staff_id": member.id}),
                          progress_history.ProductionUnitIdentity("Receiving", "unit-a"))
@@ -337,9 +347,10 @@ class ProgressHistoryTests(unittest.TestCase):
             history.unlink()
 
     def write_interval(self, seconds: object) -> None:
-        _ = self.config_file.write_text(
-            f"UNIT_PROGRESS_INTERVAL_SECONDS={seconds}\nROUTING_FROM_ROUND=4\nASTRA_AFTER_FAILED_FIXES=2\n",
-            encoding="utf-8",
+        _ = write_config_fixture(
+            self.config_file,
+            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nastra_after_failed_fixes=2\n"
+            + DIRECT_DISPLAY_SETTINGS,
         )
 
     def test_cold_recorder_calls_use_each_home_and_restore_the_callers_configuration(self) -> None:
@@ -350,13 +361,11 @@ from pathlib import Path
 from unittest.mock import patch
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct import progress_history
-from scripts.direct import pass_record as pass_recorder
-from scripts.lib import user_zone
+from scripts.lib import conf
 
 root, working = map(Path, sys.argv[1:])
 caller = (os.environ.copy(), Path.cwd(), sys.argv.copy(), sys.path.copy(),
-          pass_recorder.DEFAULT_MODELS_CONFIG_PATH,
-          user_zone.CONF, {sig: signal.getsignal(sig) for sig in
+          conf.path('user_zone'), {sig: signal.getsignal(sig) for sig in
                           (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)})
 plan = working / 'cold-plan.md'
 plan.write_text('## Delegation Context\n\n- **Project:** Cold recorder\n')
@@ -366,12 +375,12 @@ for number in (1, 2):
     config.mkdir(parents=True)
     settings = config / 'direct.conf'
     registry = config / 'models.conf'
-    settings.write_text(f'UNIT_PROGRESS_INTERVAL_SECONDS={number * 60}\n')
+    settings.write_text(f'unit_progress_interval_seconds={number * 60}\n')
     registry.write_text(f'registry-{number}\n')
     environment = {**os.environ, 'HOME': str(home), 'USER_ZONE': 'UTC',
                    'UNIT_SYNC_WRITES': '0', 'UNIT_PASS_OWNER': 'launcher',
                    'UNIT_NOW_EPOCH': '1000'}
-    for key in ('CONF_DIR', 'MODELS_CONFIG_FILE', 'UNIT_HISTORY_DIR',
+    for key in ('CONF_DIR', 'UNIT_HISTORY_DIR',
                 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID'):
         environment.pop(key, None)
     session = home / 'session'
@@ -393,15 +402,12 @@ for number in (1, 2):
     events = [json.loads(line) for line in history.read_text().splitlines()]
     started, = [event for event in events if event['event_type'] == 'pass_started']
     assert started['config_digest'] == hashlib.sha256(registry.read_bytes() + settings.read_bytes()).hexdigest()[:12]
-    assert pass_recorder.config_digest.cache_info().currsize == 0
     restored = (os.environ.copy(), Path.cwd(), sys.argv.copy(), sys.path.copy(),
-                pass_recorder.DEFAULT_MODELS_CONFIG_PATH,
-                user_zone.CONF, {sig: signal.getsignal(sig) for sig in caller[-1]})
+                      conf.path('user_zone'), {sig: signal.getsignal(sig) for sig in caller[-1]})
     assert restored == caller, (restored, caller)
 print('two homes isolated; recorder lock retained; caller restored')
 '''
-        environment = {**os.environ, "HOME": str(caller),
-                       "USER_ZONE_CONF": str(caller / "zone.conf")}
+        environment = {**os.environ, "HOME": str(caller), "CONF_DIR": str(caller / "config")}
         result = subprocess.run([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", program, str(self.root), str(self.working_dir)],
                                 env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -455,7 +461,6 @@ print('two homes isolated; recorder lock retained; caller restored')
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["TZ"] = zone
         environment["USER_ZONE"] = zone
         environment["UNIT_NOW_EPOCH"] = str(at)
@@ -484,7 +489,6 @@ print('two homes isolated; recorder lock retained; caller restored')
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["TZ"] = zone
         environment["USER_ZONE"] = zone
         environment["UNIT_NOW_EPOCH"] = str(at)
@@ -504,15 +508,14 @@ print('two homes isolated; recorder lock retained; caller restored')
 
     def invoke_handler(
         self,
-        handler: Callable[[argparse.Namespace], None],
+        handler: Callable[[argparse.Namespace], progress_history.InterruptedWorkerPasses | None],
         arguments: argparse.Namespace,
         at: int,
         refresh_result: subprocess.CompletedProcess[str] | BaseException,
-    ) -> tuple[None, str, str]:
+    ) -> tuple[progress_history.InterruptedWorkerPasses | None, str, str]:
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["UNIT_NOW_EPOCH"] = str(at)
         environment["UNIT_PASS_OWNER"] = "launcher"
         environment["TZ"] = "UTC"
@@ -2108,6 +2111,10 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertEqual(load_phases(old), phases)
         self.assertEqual((phases[0]["started_at"], phases[0]["finished_at"]), (1010, 1060))
 
+    def fixture_commit(self, message: str) -> str:
+        """Make an empty commit in the fixture working dir and return its full hash."""
+        return commit_repository(self.working_dir, message, allow_empty=True)
+
     def covered_wait_phase(self, name: str) -> Path:
         session = self.start_run(name, 1000)
         _ = self.run_command("start-phase", "--session-dir", str(session), "--phase-id", "6",
@@ -2394,7 +2401,7 @@ print('two homes isolated; recorder lock retained; caller restored')
         name = "stopped-phase-publication"
         session = self.start_run(name, 1000)
         arguments = ["start-phase", "--session-dir", str(session), "--phase-id", "13", "--phase-title", "Rerun"]
-        with stop_once(pass_recorder, "append_event", when="before",
+        with stop_once(progress_history, "_append_event", when="before",
                        argument=1, matches=lambda value: isinstance(value, dict)
                        and cast(dict[str, object], value).get("event_type") == "phase_started"):
             with self.assertRaises(InjectedStop):
@@ -2583,7 +2590,7 @@ print('two homes isolated; recorder lock retained; caller restored')
                     with self.subTest(across_runs=across_runs, active_later=active_later, associations=associations):
                         name = f"checkpoint-{across_runs}-{active_later}-{associations}"
                         first = self.covered_wait_phase(name)
-                        commit = "a" * 40
+                        commit = self.fixture_commit(name)
                         if associations:
                             _ = self.run_command("checkpoint", "--session-dir", str(first), "--phase", "6", "--commit", commit, at=1015)
                         _ = self.run_command("finish-phase", "--session-dir", str(first), "--status", "completed", at=1020)
@@ -2642,7 +2649,7 @@ print('two homes isolated; recorder lock retained; caller restored')
     def test_checkpoint_from_another_worktree_marks_the_requested_phases_uncertain(self) -> None:
         first = self.start_run("other-checkpoint-owner", 1000)
         _ = self.run_command("start-phase", "--session-dir", str(first), "--phase-id", "7", "--phase-title", "Owner", at=1010)
-        commit = "c" * 40
+        commit = self.fixture_commit("other checkpoint owner")
         _ = self.run_command("checkpoint", "--session-dir", str(first), "--phase", "7", "--commit", commit, at=1015)
         self.working_dir = self.root / "different-worktree"
         self.working_dir.mkdir()
@@ -2741,9 +2748,350 @@ print('two homes isolated; recorder lock retained; caller restored')
         wait, = cast(list[dict[str, object]], report["handoffs"])
         self.assertEqual(wait["owner_session"], "receiving-director")
 
+    def test_checkpoint_refuses_a_hash_that_is_not_a_commit_and_records_a_real_commit(self) -> None:
+        session = self.covered_wait_phase("checkpoint-commit-check")
+        missing = "4d38667805cd7cdb0f8a0b8e2e6e1c4d3dc3e4f0"
+        refused = self.run_failing_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                           "--commit", missing, at=1015)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stderr.splitlines(),
+                         [f"checkpoint refused: {missing} is not a commit in {self.working_dir.resolve()}"])
+        self.assertEqual(self.phase_events(session.name, "checkpoint"), [])
+        commit = self.fixture_commit("real checkpoint")
+        _ = subprocess.run(["git", "-C", str(self.working_dir), "tag", "-a", "annotated", "-m", "annotated", commit],
+                           check=True, capture_output=True)
+        tag = subprocess.run(["git", "-C", str(self.working_dir), "rev-parse", "annotated"],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        self.assertNotEqual(tag, commit)
+        refused = self.run_failing_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                           "--commit", tag, at=1018)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stderr.splitlines(),
+                         [f"checkpoint refused: {tag} is not a commit in {self.working_dir.resolve()}"])
+        recorded = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1020)
+        checkpoints = self.phase_events(session.name, "checkpoint")
+        self.assertEqual([(event["checkpoint_commit"], event["event_id"]) for event in checkpoints], [(commit, recorded)])
+        repeated = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1025)
+        self.assertEqual((repeated, len(self.phase_events(session.name, "checkpoint"))), (recorded, 1))
+
+    def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
+        session = self.start_run("moved-checkpoint", 1000, unit_owned=True)
+        self.start_numbered_phase(session, "6", 1010)
+        commit = self.fixture_commit("moved checkpoint")
+        row = unit_runs.run_owner(self.read_state(session), staff.snapshot())
+        assert isinstance(row, staff.StaffRow)
+        moved = self.root / "moved-worktree"
+        _ = self.working_dir.rename(moved)
+        _ = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), moved), expected=row.worktree)
+        recorded = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1020)
+        self.assertEqual([(event["checkpoint_commit"], event["event_id"])
+                          for event in self.phase_events(session.name, "checkpoint")], [(commit, recorded)])
+
+    def test_checkpoint_ignores_an_unreadable_override_for_a_commit_in_the_run_folder(self) -> None:
+        session = self.start_run("unreadable-override-checkpoint", 1000, unit_owned=True)
+        self.start_numbered_phase(session, "6", 1010)
+        commit = self.fixture_commit("Checkpoint in the run folder")
+        directory = phase_reservation.phase_directory(session, "6")
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_bytes(b"\xff\n")
+
+        recorded = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                    "--commit", commit, at=1020)
+        event, = self.phase_events(session.name, "checkpoint")
+        self.assertEqual((event["checkpoint_commit"], event["event_id"]), (commit, recorded))
+
+    def test_checkpoint_checks_the_style_phase_worktree(self) -> None:
+        self.check_style_phase_checkpoint(closed=False)
+
+    def test_checkpoint_closed_checks_the_style_phase_worktree(self) -> None:
+        self.check_style_phase_checkpoint(closed=True)
+
+    def check_style_phase_checkpoint(self, *, closed: bool) -> None:
+        session = self.start_run("style-checkpoint", 1000, unit_owned=True)
+        _ = self.run_command("start-phase", "--session-dir", str(session), "--phase-id", "6",
+                             "--phase-title", "s3-declarations", at=1010)
+        checkout = self.root / "style-phase-worktree"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        baseline = commit_repository(checkout, "Style phase baseline", allow_empty=True)
+        commit = commit_repository(checkout, "Style checkpoint", allow_empty=True)
+        directory = phase_reservation.phase_directory(session, "6")
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(f"{checkout}\n", encoding="utf-8")
+        command = ("checkpoint", "--session-dir", str(session), "--phase-id", "6", "--commit", commit)
+        if closed:
+            self.finish_numbered_phase(session, 1012, "--phase-id", "6")
+            command += ("--closed",)
+
+        refused = self.run_failing_command(*command, at=1015)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stderr.splitlines(),
+                         [f"checkpoint refused: {commit} is not a commit in {self.working_dir.resolve()}"])
+        self.assertEqual(self.phase_events(session.name, "checkpoint"), [])
+
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(f"{baseline}\n", encoding="utf-8")
+        recorded = self.run_command(*command, at=1020)
+        event, = self.phase_events(session.name, "checkpoint")
+        self.assertEqual((event["checkpoint_commit"], event["event_id"]), (commit, recorded))
+
+    def test_checkpoint_refuses_an_unrelated_repository_in_the_saved_worktree(self) -> None:
+        session = self.start_run("unrelated-checkpoint", 1000, unit_owned=True)
+        self.start_numbered_phase(session, "6", 1010)
+        checkout = self.root / "unrelated-worktree"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        commit = commit_repository(checkout, "Unrelated checkpoint", allow_empty=True)
+        baseline = self.fixture_commit("Phase baseline")
+        directory = phase_reservation.phase_directory(session, "6")
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(f"{checkout}\n", encoding="utf-8")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(f"{baseline}\n", encoding="utf-8")
+
+        refused = self.run_failing_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                           "--commit", commit, at=1020)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stderr.splitlines(),
+                         [f"checkpoint refused: {commit} is not a commit in {self.working_dir.resolve()}"])
+        self.assertEqual(self.phase_events(session.name, "checkpoint"), [])
+
+    def test_checkpoint_wait_matches_a_late_checkpoint_in_the_moved_worktree(self) -> None:
+        session = self.start_run("moved-late-checkpoint", 1000, unit_owned=True)
+        self.start_numbered_phase(session, "6", 1010)
+        self.finish_numbered_phase(session, 1020, "--phase-id", "6")
+        started, = self.phase_events(session.name, "phase_started")
+        commit = self.fixture_commit("late checkpoint in moved worktree")
+        row = unit_runs.run_owner(self.read_state(session), staff.snapshot())
+        assert isinstance(row, staff.StaffRow)
+        moved = self.root / "moved-worktree"
+        _ = self.working_dir.rename(moved)
+        _ = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), moved), expected=row.worktree)
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--closed",
+                             "--phase-id", "6", "--commit", commit, at=1030)
+        checkpoint, = self.phase_events(session.name, "checkpoint")
+        self.assertEqual(checkpoint["working_dir"], str(moved))
+        self.assertEqual(started["working_dir"], str(self.working_dir))
+        wait_id = self.run_command("start-checkpoint-wait", "--commit", commit, "--working-dir", str(moved),
+                                   "--phase-id", "6", "--owner-session", "receiver", at=1040)
+        report = cast(dict[str, object], json.loads(self.run_command("waits", "--session-dir", str(session), at=1050)))
+        wait, = cast(list[dict[str, object]], report["waits"])
+        self.assertEqual((wait["wait_id"], wait["run_id"], wait["phase_instance_id"], wait["working_dir"]),
+                         (wait_id, session.name, started["phase_instance_id"], str(moved)))
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            old_path = progress_history.resolve_checkpoint(commit, self.working_dir, "6")
+        self.assertIsInstance(old_path, progress_history.UnresolvedWaitAttribution)
+
+    def test_checkpoint_wait_records_unresolved_attribution_for_an_invalid_stored_path(self) -> None:
+        session = self.covered_wait_phase("invalid-checkpoint-path")
+        self.finish_numbered_phase(session, 1020, "--phase-id", "6")
+        commit = self.fixture_commit("checkpoint with invalid path")
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--closed",
+                             "--phase-id", "6", "--commit", commit, at=1030)
+        events = self.read_events(session.name)
+        checkpoint = events[-1]
+        self.assertEqual(checkpoint["event_type"], "checkpoint")
+        checkpoint["working_dir"] = str(self.working_dir) + "\0"
+        history = self.history_dir / "runs" / f"{session.name}.jsonl"
+        _ = history.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+        wait_id = self.run_command("start-checkpoint-wait", "--commit", commit, "--working-dir", str(self.working_dir),
+                                   "--phase-id", "6", "--owner-session", "receiver", at=1040)
+        report = cast(dict[str, object], json.loads(self.run_command("waits", "--session-dir", str(session), at=1050)))
+        self.assertEqual(report["waits"], [])
+        missing, = cast(list[dict[str, object]], report["missing"])
+        self.assertEqual(missing["wait_id"], wait_id)
+        self.assertEqual(missing["wait_record_state"],
+                         {"state": "NotRecorded", "reason": f"checkpoint {commit} has 1 records and 0 valid phase matches"})
+
+    def test_checkpoint_of_a_transferred_unit_checks_its_current_folder_when_the_old_folder_remains(self) -> None:
+        session = self.start_run("transferred-checkpoint", 1000, unit_owned=True)
+        self.start_numbered_phase(session, "6", 1010)
+        row = unit_runs.run_owner(self.read_state(session), staff.snapshot())
+        assert isinstance(row, staff.StaffRow)
+        current = self.root / "transferred-worktree"
+        _ = subprocess.run(["git", "init", "-q", str(current)], check=True, capture_output=True)
+        commit = commit_repository(current, "transferred checkpoint", allow_empty=True)
+        _ = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), current), expected=row.worktree)
+        recorded = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1020)
+        self.assertEqual([(event["checkpoint_commit"], event["event_id"])
+                          for event in self.phase_events(session.name, "checkpoint")], [(commit, recorded)])
+        missing = "4d38667805cd7cdb0f8a0b8e2e6e1c4d3dc3e4f0"
+        refused = self.run_failing_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                           "--commit", missing, at=1025)
+        folders = f"{self.working_dir.resolve()} or {current}"
+        self.assertEqual(refused.stderr.splitlines(), [f"checkpoint refused: {missing} is not a commit in {folders}"])
+
+    def test_checkpoint_without_a_phase_started_event_checks_the_current_directory(self) -> None:
+        session = self.covered_wait_phase("checkpoint-current-directory")
+        history = self.history_dir / "runs" / f"{session.name}.jsonl"
+        _ = history.write_text("".join(line + "\n" for line in history.read_text().splitlines()
+                                       if '"event_type":"phase_started"' not in line))
+        state_file = session / plan_history.STATE_FILENAME
+        state = cast(dict[str, object], json.loads(state_file.read_text()))
+        state["working_dir"] = ""
+        _ = state_file.write_text(json.dumps(state))
+        current = self.root / "current-directory"
+        _ = subprocess.run(["git", "init", "-q", str(current)], check=True, capture_output=True)
+        commit = commit_repository(current, "current directory checkpoint", allow_empty=True)
+        refused = self.run_failing_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                           "--commit", commit, at=1015)
+        self.assertEqual(refused.stderr.splitlines(), [f"checkpoint refused: {commit} is not a commit in {Path.cwd()}"])
+        with chdir(current):
+            recorded = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6",
+                                        "--commit", commit, at=1020)
+        self.assertEqual([(event["checkpoint_commit"], event["event_id"])
+                          for event in self.phase_events(session.name, "checkpoint")], [(commit, recorded)])
+
+    def test_checkpoint_closed_records_both_phases_and_uses_the_newest_instance(self) -> None:
+        session = self.covered_wait_phase("closed-checkpoints")
+        for phase_id, at in (("s4-coverage", 1020), ("s4-coverage", 1040), ("s4-sites-regex", 1060)):
+            self.start_numbered_phase(session, phase_id, at)
+            self.finish_numbered_phase(session, at + 5, "--phase-id", phase_id)
+        state_file = session / unit_runs.STATE_FILE
+        state_before = state_file.read_bytes()
+        finished = {event["phase_id"]: event for event in self.phase_events(session.name, "phase_finished")}
+        history_report = load_phases(self.read_events(session.name))
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            for phase_id, at in (("s4-coverage", 1080), ("s4-sites-regex", 1090)):
+                with self.subTest(phase_id=phase_id):
+                    commit = self.fixture_commit(phase_id)
+                    phase_args = ("--session-dir", str(session), "--phase", phase_id)
+                    timeline = self.run_command("timeline", *phase_args, at=at)
+                    trial = self.run_command("review-trial", *phase_args, at=at)
+                    command = ("checkpoint", "--session-dir", str(session), "--closed",
+                               "--phase-id", phase_id, "--commit", commit)
+                    recorded = self.run_command(*command, at=at)
+                    event = self.read_events(session.name)[-1]
+                    end = finished[phase_id]
+                    self.assertEqual((event["event_type"], event["event_id"], event["checkpoint_commit"]),
+                                     ("checkpoint", recorded, commit))
+                    for field in ("phase_id", "phase_instance_id", "phase_title", "phase_started_at"):
+                        self.assertEqual(event[field], end[field])
+                    self.assertEqual(event["timestamp_epoch"], at)
+                    history = self.history_dir / "runs" / f"{session.name}.jsonl"
+                    before = history.read_bytes()
+                    self.assertEqual(self.run_command(*command, at=at + 1), recorded)
+                    self.assertEqual(history.read_bytes(), before)
+                    resolved = progress_history.resolve_checkpoint(commit, self.working_dir, phase_id)
+                    assert isinstance(resolved, progress_history.ResolvedCheckpointPhase), resolved
+                    self.assertEqual(resolved.identity["event_id"], recorded)
+                    self.assertEqual(self.run_command("timeline", *phase_args, at=at), timeline)
+                    self.assertEqual(self.run_command("review-trial", *phase_args, at=at), trial)
+        self.assertEqual(load_phases(self.read_events(session.name)), history_report)
+        self.assertEqual(self.open_phase_ids(session), ["6"])
+        self.assertEqual(state_file.read_bytes(), state_before)
+
+    def test_checkpoint_closed_refuses_invalid_requests(self) -> None:
+        session = self.covered_wait_phase("closed-checkpoint-refusals")
+        self.start_numbered_phase(session, "7", 1020)
+        self.finish_numbered_phase(session, 1030, "--phase-id", "7")
+        self.start_numbered_phase(session, "7", 1040)
+        self.start_numbered_phase(session, "8", 1050)
+        self.finish_numbered_phase(session, 1060, "--phase-id", "8")
+        commit = self.fixture_commit("real checkpoint")
+        missing = "4d38667805cd7cdb0f8a0b8e2e6e1c4d3dc3e4f0"
+        for phase_args, value, message in (
+            ((), commit, "checkpoint --closed requires --phase-id"),
+            (("--phase-id", "7"), commit, "Phase 7 is open. Use checkpoint without --closed."),
+            (("--phase-id", "9"), commit, "Phase 9 has no finished instance"),
+            (("--phase-id", "8"), commit[:7], "checkpoint requires a full commit hash"),
+            (("--phase-id", "8"), missing, f"checkpoint refused: {missing} is not a commit in {self.working_dir}"),
+        ):
+            with self.subTest(message=message):
+                result = self.run_failing_command("checkpoint", "--session-dir", str(session), "--closed",
+                                                  *phase_args, "--commit", value, at=1070)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.splitlines(), [message])
+        self.assertEqual(self.phase_events(session.name, "checkpoint"), [])
+
+    def test_void_in_one_run_leaves_another_runs_checkpoint_of_the_same_commit(self) -> None:
+        first = self.covered_wait_phase("void-run-a")
+        second = self.covered_wait_phase("void-run-b")
+        commit = self.fixture_commit("shared checkpoint")
+        voided = self.run_command("checkpoint", "--session-dir", str(first), "--phase", "6", "--commit", commit, at=1015)
+        kept = self.run_command("checkpoint", "--session-dir", str(second), "--phase", "6", "--commit", commit, at=1016)
+        _ = self.run_command("void-checkpoint", "--session-dir", str(first), "--event-id", voided,
+                             "--reason", "recorded in the wrong run", at=1020)
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            events = progress_history.load_events({"checkpoint"})[0]
+        self.assertEqual([(event["event_id"], event["run_id"]) for event in events], [(kept, second.name)])
+
+    def test_void_checkpoint_hides_the_wrong_checkpoint_from_every_reader(self) -> None:
+        session = self.covered_wait_phase("void-checkpoint")
+        history = self.history_dir / "runs" / f"{session.name}.jsonl"
+        wrong = self.fixture_commit("wrong checkpoint")
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", wrong, at=1015)
+        wrong_id = str(self.phase_events(session.name, "checkpoint")[0]["event_id"])
+        run_events = cast(Callable[[dict[str, object]], list[dict[str, object]]], vars(progress_history)["_run_events"])
+
+        def checkpoint_ids() -> dict[str, list[str]]:
+            """The checkpoint event ids each reader of checkpoint events sees."""
+            with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+                producers = change_review.checkpoint_producers(staff.initial_snapshot())
+                readers = {
+                    "load_events": progress_history.load_events({"checkpoint"})[0],
+                    "load_events_all": progress_history.load_events()[0],
+                    "events_for_worktrees": progress_history.events_for_worktrees(
+                        (self.working_dir,), frozenset({"checkpoint"})),
+                    "run_events": run_events({"history_file": str(history)}),
+                    "read_run_events": plan_history.read_run_events(history),
+                }
+            ids = {name: [str(event["event_id"]) for event in events if event.get("event_type") == "checkpoint"]
+                   for name, events in readers.items()}
+            ids["checkpoint_producers"] = [wrong_id] if wrong in producers else []
+            sent = unit_phases.phase_sent_work(plan_history.read_run_events(history))
+            ids["phase_sent_work"] = [wrong_id] if isinstance(sent, unit_phases.SentCommit) and sent.commit == wrong else []
+            return ids
+
+        def resolved(commit: str) -> bool:
+            with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+                found = progress_history.resolve_checkpoint(commit, self.working_dir, "6")
+            return isinstance(found, progress_history.ResolvedCheckpointPhase)
+
+        self.assertTrue(all(ids == [wrong_id] for ids in checkpoint_ids().values()), checkpoint_ids())
+        self.assertTrue(resolved(wrong))
+        before = history.read_bytes()
+        _ = self.run_command("void-checkpoint", "--session-dir", str(session), "--event-id", wrong_id,
+                             "--reason", "hash names no commit", at=1020)
+        after = history.read_bytes()
+        self.assertTrue(after.startswith(before))
+        appended = [cast(dict[str, object], json.loads(line)) for line in after[len(before):].decode().splitlines()]
+        self.assertEqual([(event["event_type"], event["voided_event_id"], event["reason"], event["phase_id"])
+                          for event in appended],
+                         [("checkpoint_voided", wrong_id, "hash names no commit", "6")])
+        self.assertTrue(all(ids == [] for ids in checkpoint_ids().values()), checkpoint_ids())
+        self.assertFalse(resolved(wrong))
+        right = self.fixture_commit("right checkpoint")
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", right, at=1030)
+        self.assertTrue(resolved(right))
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", wrong, at=1040)
+        self.assertEqual([event["checkpoint_commit"] for event in self.phase_events(session.name, "checkpoint")],
+                         [wrong, right, wrong])
+
+    def test_void_checkpoint_refuses_unknown_non_checkpoint_repeated_and_unexplained_voids(self) -> None:
+        session = self.covered_wait_phase("void-refusals")
+        history = self.history_dir / "runs" / f"{session.name}.jsonl"
+        commit = self.fixture_commit("voided once")
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1015)
+        checkpoint_id = str(self.phase_events(session.name, "checkpoint")[0]["event_id"])
+        started_id = str(self.phase_events(session.name, "phase_started")[0]["event_id"])
+        _ = self.run_command("void-checkpoint", "--session-dir", str(session), "--event-id", checkpoint_id,
+                             "--reason", "wrong phase", at=1020)
+        recorded = history.read_bytes()
+        for event_id, reason, refusal in (
+            ("no-such-event", "typo", "void-checkpoint refused: event no-such-event is not in this run"),
+            (started_id, "not a checkpoint",
+             f"void-checkpoint refused: event {started_id} is a phase_started event, not a checkpoint"),
+            (checkpoint_id, "again", f"void-checkpoint refused: checkpoint {checkpoint_id} is already voided"),
+            (checkpoint_id, "  ", "void-checkpoint requires a reason"),
+        ):
+            with self.subTest(refusal=refusal):
+                refused = self.run_failing_command("void-checkpoint", "--session-dir", str(session),
+                                                   "--event-id", event_id, "--reason", reason, at=1030)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stderr.splitlines(), [refusal])
+                self.assertEqual(history.read_bytes(), recorded)
+
     def test_phase_finish_marks_an_external_gate_unclosed_and_preserves_later_gate_completion(self) -> None:
         session = self.covered_wait_phase("external-close")
-        commit = "e" * 40
+        commit = self.fixture_commit("external close")
         _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1015)
         first = self.run_command("start-checkpoint-wait", "--commit", commit, "--working-dir", str(self.working_dir),
                                  "--phase-id", "6", "--owner-session", "receiver", at=1020)
@@ -2759,24 +3107,23 @@ print('two homes isolated; recorder lock retained; caller restored')
 
     def test_external_start_serializes_with_phase_finish_publication(self) -> None:
         session = self.covered_wait_phase("external-interleave")
-        commit = "f" * 40
+        commit = self.fixture_commit("external interleave")
         _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1015)
         environment = {**os.environ, "UNIT_HISTORY_DIR": str(self.history_dir), "UNIT_NOW_EPOCH": "1030",
-                       "CONF_DIR": str(Path(self.config_file).parent), "MODELS_CONFIG_FILE": str(self.models_config_file)}
+                       "CONF_DIR": str(Path(self.config_file).parent)}
         self.isolate_recorder_roots(environment)
         self.isolate_identity(environment)
         finish_program = '''import sys
 from unittest.mock import patch
 from scripts.direct import progress_history as recorder
-from scripts.direct import pass_record as pass_recorder
-append = pass_recorder.append_event
+append = recorder._append_event
 def publication(state, event):
     if event.get("event_type") == "phase_finished":
         print("publishing", flush=True)
         sys.stdin.readline()
     append(state, event)
 sys.argv = ["progress_history.py", *sys.argv[1:]]
-with patch.object(pass_recorder, "append_event", publication):
+with patch.object(recorder, "_append_event", publication):
     recorder.main()
 '''
         start_program = '''import fcntl, sys
@@ -3226,7 +3573,7 @@ with patch.object(fcntl, "flock", admission):
         phase = cast(list[dict[str, object]], report["phases"])[0]
         self.assertEqual((phase["state"], phase["wait_n"]), ("Covered", 0))
 
-    def test_slot_waits_follow_the_live_pass_across_reused_servers_and_parallel_phases(self) -> None:
+    def test_waits_follow_the_live_pass_across_reused_servers_and_parallel_phases(self) -> None:
         session = self.covered_wait_phase("wait-slot")
         self.team_slot = "impl"
         _ = self.run_command("start-pass", "--session-dir", str(session), "--phase-id", "6",
@@ -3253,7 +3600,7 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual((records[first]["phase_id"], records[second]["phase_id"]), ("6", "7"))
         self.assertNotEqual(records[first]["phase_instance_id"], records[second]["phase_instance_id"])
 
-    def test_unresolved_slot_wait_is_counted_without_borrowing_the_current_phase(self) -> None:
+    def test_wait_without_an_open_pass_is_counted_without_borrowing_the_current_phase(self) -> None:
         session = self.covered_wait_phase("wait-missing-slot")
         printed_id = self.run_command("start-wait", "--session-dir", str(session), "--slot", "absent",
                                       "--kind", "WaitingForMemoryOrSlot", "--reason", "admission busy", at=1020)
@@ -3714,7 +4061,6 @@ with patch.object(fcntl, "flock", admission):
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["TZ"] = "UTC"
         environment["USER_ZONE"] = "UTC"
         environment["UNIT_NOW_EPOCH"] = str(at)
@@ -3747,8 +4093,17 @@ with patch.object(fcntl, "flock", admission):
                 assert isinstance(owner, staff.StaffRow)
                 if failure == "stale-pointer":
                     _ = staff.set_run(owner.id, staff.OpenRun(session_dir))
+                    before = self.read_state(session_dir)
+                    refused = self.run_failing_command(
+                        "start-phase", "--session-dir", str(session_dir),
+                        "--phase-id", "4", "--phase-title", "Resume the unit", at=20_025)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("complete the pending run end before reopening it", refused.stderr)
+                    self.assertEqual(self.read_state(session_dir), before)
+                    _ = self.run_command("finish-run", "--session-dir", str(session_dir),
+                                         "--status", status, at=20_026)
                 if failure == "state-write":
-                    with patch.object(pass_recorder, "write_state", side_effect=OSError("state write failed")):
+                    with patch.object(progress_history, "_write_state", side_effect=OSError("state write failed")):
                         with self.assertRaisesRegex(OSError, "state write failed"):
                             _ = self.run_command(
                                 "start-phase", "--session-dir", str(session_dir),
@@ -3865,6 +4220,12 @@ with patch.object(fcntl, "flock", admission):
     def test_finish_pass_outside_a_launcher_only_cancels_an_orphan(self) -> None:
         session_dir = self.start_run("orphan", 20_000)
         self.start_phase_and_pass(session_dir, 20_010)
+        slot, passed = next(iter(self.pass_slots(session_dir).items()))
+        status = session_dir / f"{slot}_status"
+        atomic_file.write_text_atomic(status, "running\n")
+        instance = str(passed["instance_id"])
+        progress_history.save_dispatch_delivery(session_dir, instance, pass_recorder.DispatchDelivery("", instance, "",
+            actions=pass_recorder.CompletionActions(status_file=str(status))))
         unowned = self.run_unowned_command(
             "finish-pass", "--session-dir", str(session_dir), "--status", "completed", at=20_030
         )
@@ -3881,6 +4242,7 @@ with patch.object(fcntl, "flock", admission):
         )
         self.assertNotEqual(wrong_status.returncode, 0)
         self.assertIn("--status canceled", wrong_status.stderr)
+        self.assertEqual(status.read_text(), "running\n")
         canceled = self.run_unowned_command(
             "finish-pass",
             "--session-dir",
@@ -3891,6 +4253,7 @@ with patch.object(fcntl, "flock", admission):
             at=20_050,
         )
         self.assertEqual(canceled.returncode, 0, canceled.stderr)
+        self.assertEqual(status.read_text(), "error\n")
         history = (self.history_dir / "runs" / "orphan.jsonl").read_text(encoding="utf-8")
         self.assertIn('"status":"canceled"', history.replace(" ", ""))
         repeated = self.run_unowned_command(
@@ -4261,13 +4624,39 @@ with patch.object(fcntl, "flock", admission):
         self.start_phase(session, 41_010)
         self.start_slot_pass(session, "impl", "impl", 41_020, worker_name="implementer")
         self.start_slot_pass(session, "review", "review", 41_030, worker_name="review2")
+        status = session / "impl_status"
+        atomic_file.write_text_atomic(status, "running\n")
+        instance = str(self.pass_slots(session)["impl"]["instance_id"])
         with patch.dict(os.environ, {"HOME": str(self.root)}):
+            progress_history.save_dispatch_delivery(session, instance, pass_recorder.DispatchDelivery(
+                "", "", "", actions=pass_recorder.CompletionActions(status_file=str(status))))
             self.assertEqual(progress_history.cancel_worker_passes(session, stopped.id), 1)
             self.assertEqual(progress_history.cancel_worker_passes(session, stopped.id), 0)
+        self.assertEqual(status.read_text(), "error\n")
         self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
         self.assertEqual(self.pass_slots(session)["review"]["status"], "active")
         finished = self.pass_events("canceled-pass", "pass_finished")
         self.assertEqual([event["status"] for event in finished], ["canceled"])
+
+    def test_detached_run_stop_finalizes_the_assignment_status(self) -> None:
+        session = self.start_run("stopped-detached-pass", 41_000, staff_owned=True)
+        owner = unit_runs.run_owner(self.read_state(session), staff.local_snapshot())
+        assert isinstance(owner, staff.StaffRow)
+        stopped = fixture_worker("implementer", owner.id)
+        self.start_phase(session, 41_010)
+        prompt = session / "impl_prompt.txt"
+        atomic_file.write_text_atomic(prompt, "Review the changes.\n")
+        status = session / "impl_status"
+        with patch.dict(os.environ, {"HOME": str(self.root), progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            instance = progress_history.begin_dispatch(session, slot="impl", phase="3", role="impl",
+                worker_name=stopped.name, worker_id=stopped.id, launcher_command=["assign.sh"],
+                prompt=prompt, kind="assign", lens="")
+            self.assertEqual(status.read_text(), "running\n")
+            notice = progress_history.stop_dispatch(session, "impl", instance, stopped, owner.id,
+                run_id="detached-1", reason="The supervisor ended before the command.")
+        self.assertIsInstance(notice, progress_history.StoppedPassNotice)
+        self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
+        self.assertEqual(status.read_text(), "error\n")
 
     def test_invalid_launcher_arguments_leave_the_active_pass_unchanged(self) -> None:
         session = self.start_run("invalid-launcher", 41_000)
@@ -4330,7 +4719,7 @@ with patch.object(fcntl, "flock", admission):
         _ = prompt.write_text("Phase 3 — Retry handling\nRead the requested files.\n")
         command = ["bash", "assign.sh", "impl", str(prompt)]
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             first = progress_history.begin_dispatch(
                 session, slot="impl2", phase="3", role="review", worker_name="impl2",
                 worker_id=member.id,
@@ -4400,7 +4789,7 @@ with patch.object(fcntl, "flock", admission):
                 prompt=prompt, kind="impl", lens="")
 
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             predecessor = begin()
             progress_history.complete_dispatch(session, "impl", predecessor, status="error")
             failed_pass = self.pass_slots(session)["impl"]
@@ -4487,7 +4876,7 @@ with patch.object(fcntl, "flock", admission):
         _ = prompt.write_text("Phase 3 — Retry handling\nRead the requested files.\n")
         command = ["bash", "assign.sh", "review", str(prompt)]
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             instance = progress_history.begin_dispatch(
                 session, slot="test", phase="3", role="review", worker_name="impl2",
                 worker_id=member.id,
@@ -4541,7 +4930,7 @@ with patch.object(fcntl, "flock", admission):
         _ = prompt.write_text("Phase 3 — Retry handling\nRepair the failed gate.\n")
         command = ["bash", "assign.sh", "--role", "fix", "--prompt", str(prompt)]
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             with self.assertRaisesRegex(SystemExit, "Fix launch has no ledger round"):
                 _ = progress_history.begin_dispatch(
                     session, slot="test", phase="3", role="fix", worker_name="fix",
@@ -4706,12 +5095,15 @@ with patch.object(fcntl, "flock", admission):
                                        parent=parent.id if kind in ("unit", "worker") else None)
                 run = unit_runs.RUN_ROOT / f"prepared-{kind}"
                 run.mkdir()
-                _ = staff.set_run(owner.id, staff.OpenRun(run))
+                if kind != "worker":
+                    _ = staff.set_run(owner.id, staff.OpenRun(run))
                 _ = self.run_command(
                     "start-run", "--session-dir", str(run), "--working-dir", str(self.working_dir),
                     "--main-family", "codex", "--main-model", "gpt-main", "--main-effort", "xhigh",
                     "--main-session-id", owner.current_session, at=46_000,
                 )
+                if kind == "worker":
+                    _ = staff.clear_run(parent.id, run)
                 for finished_at in (46_200, 46_300):
                     _ = staff.set_run(owner.id, staff.OpenRun(run))
                     _ = self.run_command("finish-run", "--session-dir", str(run),
@@ -5338,7 +5730,7 @@ with patch.object(fcntl, "flock", admission):
 
     def test_findings_refuses_fewer_than_two_stalled_rounds(self) -> None:
         _ = self.config_file.write_text(
-            STANDARD_CONFIG.replace("STALLED_ROUNDS=2", "STALLED_ROUNDS=1"),
+            STANDARD_CONFIG.replace("stalled_rounds=2", "stalled_rounds=1"),
             encoding="utf-8",
         )
         result = invoke_findings(
@@ -5347,29 +5739,29 @@ with patch.object(fcntl, "flock", admission):
             self.working_dir,
         )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("STALLED_ROUNDS", result.stderr)
+        self.assertIn("stalled_rounds", result.stderr)
         self.assertIn("outside range 2..", result.stderr)
 
     def write_full_config(self) -> None:
         """findings.py refuses every convergence limit it cannot read."""
-        _ = self.config_file.write_text(
+        _ = write_config_fixture(
+            self.config_file,
             "\n".join(
                 (
-                    "# whole: 1..", "UNIT_PROGRESS_INTERVAL_SECONDS=180",
-                    "# whole: 1..", "MIN_REPAIR_BUDGET=3",
-                    "# range: 5e-324..", "REPAIR_ROUNDS_PER_FINDING=0.5",
-                    "# whole: 1..", "RUNAWAY_ROUNDS=5",
-                    "# whole: 1..", "MAX_FIX_ATTEMPTS=2",
-                    "# whole: 1..", "MAX_REOPENS=2",
-                    "# whole: 2..", "STALLED_ROUNDS=2",
-                    "# whole: 1..", "MAX_CONSECUTIVE_SAME_KIND_PASSES=3",
-                    "# whole: 0..", "MAX_REVIEW_CANCELLATIONS=1",
-                    "# whole: 1..", "ROUTING_FROM_ROUND=4",
-                    "# whole: 1..", "ASTRA_AFTER_FAILED_FIXES=2",
+                    "# whole: 1..", "unit_progress_interval_seconds=180",
+                    "# whole: 1..", "min_repair_budget=3",
+                    "# range: 5e-324..", "repair_rounds_per_finding=0.5",
+                    "# whole: 1..", "runaway_rounds=5",
+                    "# whole: 1..", "max_fix_attempts=2",
+                    "# whole: 1..", "max_reopens=2",
+                    "# whole: 2..", "stalled_rounds=2",
+                    "# whole: 1..", "max_consecutive_same_kind_passes=3",
+                    "# whole: 0..", "max_review_cancellations=1",
+                    "# whole: 1..", "routing_from_round=4",
+                    "# whole: 1..", "astra_after_failed_fixes=2",
                     "",
                 )
-            ),
-            encoding="utf-8",
+            ) + DIRECT_DISPLAY_SETTINGS,
         )
 
     def run_findings(self, session_dir: Path, *arguments: str, at: int) -> str:
@@ -5558,6 +5950,22 @@ with patch.object(fcntl, "flock", admission):
         # words in the table do not.
         self.assertIn("- **Agent 1** (impl) gpt-called high · 3m ago · rerunning the scoped test", header)
         self.assertIn("- **Agent 2** (test) · 4m ago · writing the token race test", header)
+
+    def test_board_note_reads_the_character_limit_on_each_report(self) -> None:
+        session = self.start_run("note-limit", 63_000)
+        self.start_phase(session, 63_000)
+        self.run_board(session, "post", "test", "register", "up", at=63_001)
+        self.start_slot_pass(session, "impl", "impl", 63_002)
+        self.team_slot = ""
+        message = "a" * 73
+        self.run_board(session, "post", "test", "status", message, at=63_003)
+
+        for limit, expected in ((72, "a" * 71 + "…"), (9, "a" * 8 + "…"), (901, "status")):
+            with self.subTest(limit=limit):
+                _ = write_config_fixture(self.config_file, f"board.max_note_chars={limit}\n")
+                header = self.run_progress(session, 63_030)
+                note = next(line for line in header.splitlines() if "(test)" in line and "ago" in line)
+                self.assertEqual(note.rsplit(" · ", 1)[-1], expected)
 
     def test_a_finished_worker_keeps_its_own_last_words_under_the_launcher_done(self) -> None:
         """The launcher's exit post names the kind; the worker's narration names the work."""
@@ -6142,6 +6550,116 @@ with patch.object(fcntl, "flock", admission):
             self.run_command("review-trial", "--session-dir", str(session_dir), at=base + 6_000),
             "review trial: ux 1 findings, code 1 findings, review-worker minutes 3, "
             + "ux check minutes 3, ux repair minutes 20",
+        )
+
+    def test_review_trial_counts_a_back_dated_subagent_review_as_review_worker_minutes(self) -> None:
+        """A subagent review recorded after it returns adds its own minutes, and none to the ux check."""
+        self.write_full_config()
+        base = 73_000
+        session_dir = self.start_run("subagent-review", base)
+        self.start_phase(session_dir, base + 10)
+
+        def moment(offset: int) -> str:
+            return datetime.fromtimestamp(base + offset, UTC).isoformat()
+
+        _ = self.run_command(
+            "start-activity", "--session-dir", str(session_dir), "--label", "Subagent review",
+            "--activity", "reviewing the diff", "--started-at", moment(100), at=base + 2_000,
+        )
+        _ = self.run_command(
+            "finish-activity", "--session-dir", str(session_dir), "--finished-at", moment(1_300),
+            at=base + 2_010,
+        )
+        started = self.phase_events("subagent-review", "activity_started")[-1]
+        finished = self.phase_events("subagent-review", "activity_finished")[-1]
+        self.assertEqual((started.get("timestamp_epoch"), started.get("backfilled")), (float(base + 100), True))
+        self.assertEqual((finished.get("timestamp_epoch"), finished.get("activity_elapsed_seconds")),
+                         (float(base + 1_300), 1_200))
+        self.assertEqual(
+            self.run_command("review-trial", "--session-dir", str(session_dir), at=base + 2_100),
+            "review trial: ux 0 findings, code 0 findings, review-worker minutes 20, "
+            + "ux check minutes 0, ux repair minutes 0",
+        )
+
+    def test_a_back_dated_activity_time_out_of_bounds_is_refused(self) -> None:
+        """Each refusal leaves the open activity active and records no finish."""
+        base = 74_000
+        session_dir = self.start_run("bad-activity-time", base)
+        self.start_phase(session_dir, base + 100)
+
+        def moment(offset: int) -> str:
+            return datetime.fromtimestamp(base + offset, UTC).isoformat()
+
+        def assert_refused(result: subprocess.CompletedProcess[str], cause: str, label: str, finishes: int) -> None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(cause, result.stderr)
+            phase = recorder_state.open_phases(self.read_state(session_dir))[-1]
+            activity = cast(dict[str, object], phase["activity"])
+            self.assertEqual((activity["label"], activity["status"]), (label, "active"))
+            self.assertEqual(len(self.phase_events("bad-activity-time", "activity_finished")), finishes)
+
+        def start(offset: int) -> subprocess.CompletedProcess[str]:
+            return self.run_failing_command(
+                "start-activity", "--session-dir", str(session_dir), "--label", "Subagent review",
+                "--activity", "reviewing", "--started-at", moment(offset), at=base + 400,
+            )
+
+        def finish(offset: int) -> subprocess.CompletedProcess[str]:
+            return self.run_failing_command(
+                "finish-activity", "--session-dir", str(session_dir), "--finished-at", moment(offset),
+                at=base + 410,
+            )
+
+        _ = self.run_command(
+            "start-activity", "--session-dir", str(session_dir), "--label", "Verify",
+            "--activity", "verifying", at=base + 150,
+        )
+        assert_refused(start(500), f"--started-at {moment(500)} is in the future", "Verify", 0)
+        assert_refused(start(50), "--started-at is before Phase 3 started", "Verify", 0)
+        # The accepted start interrupts Verify: one finish event.
+        self.assertEqual(start(200).returncode, 0)
+        assert_refused(finish(180), "--finished-at is before the activity 'Subagent review' started",
+                       "Subagent review", 1)
+        assert_refused(finish(600), f"--finished-at {moment(600)} is in the future", "Subagent review", 1)
+
+    def test_a_back_dated_activity_start_interrupts_the_active_one_at_that_time(self) -> None:
+        base = 75_000
+        session_dir = self.start_run("back-dated-interrupt", base)
+        self.start_phase(session_dir, base + 10)
+        _ = self.run_command(
+            "start-activity", "--session-dir", str(session_dir), "--label", "Verify",
+            "--activity", "verifying", at=base + 50,
+        )
+        _ = self.run_command(
+            "start-activity", "--session-dir", str(session_dir), "--label", "Subagent review",
+            "--activity", "reviewing", "--started-at",
+            datetime.fromtimestamp(base + 100, UTC).isoformat(), at=base + 900,
+        )
+        closed = self.phase_events("back-dated-interrupt", "activity_finished")[-1]
+        self.assertEqual(
+            (closed.get("activity_label"), closed.get("status"), closed.get("timestamp_epoch"),
+             closed.get("activity_elapsed_seconds"), closed.get("backfilled")),
+            ("Verify", "interrupted", float(base + 100), 50, True),
+        )
+
+    def test_a_back_dated_start_before_the_active_activity_closes_it_at_now(self) -> None:
+        base = 75_500
+        session_dir = self.start_run("back-dated-before-active", base)
+        self.start_phase(session_dir, base + 10)
+        _ = self.run_command(
+            "start-activity", "--session-dir", str(session_dir), "--label", "Verify",
+            "--activity", "verifying", at=base + 500,
+        )
+        _ = self.run_command(
+            "start-activity", "--session-dir", str(session_dir), "--label", "Subagent review",
+            "--activity", "reviewing", "--started-at",
+            datetime.fromtimestamp(base + 100, UTC).isoformat(), at=base + 900,
+        )
+        closed = self.phase_events("back-dated-before-active", "activity_finished")[-1]
+        self.assertEqual(
+            (closed.get("activity_label"), closed.get("status"), closed.get("timestamp_epoch"),
+             closed.get("activity_elapsed_seconds"), closed.get("backfilled")),
+            ("Verify", "interrupted", float(base + 900), 400, None),
         )
 
     def test_the_board_refuses_a_handoff_that_names_no_role(self) -> None:
@@ -7923,7 +8441,7 @@ with patch.object(fcntl, "flock", admission):
         def prepare(
             command: str,
             name: str,
-        ) -> tuple[Callable[[argparse.Namespace], None], argparse.Namespace]:
+        ) -> tuple[Callable[[argparse.Namespace], progress_history.InterruptedWorkerPasses | None], argparse.Namespace]:
             session_dir = self.start_run(name, started_at)
             if command != "start-phase":
                 self.start_phase_and_pass(session_dir, started_at)
@@ -8013,7 +8531,13 @@ with patch.object(fcntl, "flock", admission):
                     refresh_result=refusal,
                 )
 
-                self.assertEqual(refused[:2], successful[:2])
+                self.assertEqual(refused[1], successful[1])
+                if command == "finish-phase":
+                    for returned, arguments in ((successful[0], success_arguments), (refused[0], failure_arguments)):
+                        self.assertEqual(returned,
+                            progress_history.InterruptedWorkerPasses(Path(cast(str, arguments.session_dir))))
+                else:
+                    self.assertEqual(refused[0], successful[0])
                 self.assertEqual(successful[2], "")
                 self.assertEqual(
                     refused[2],
@@ -8042,7 +8566,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    f"- **Showrunner checkout:** {self.working_dir}",
                     "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
@@ -8122,7 +8645,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    f"- **Showrunner checkout:** {self.working_dir}",
                     "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
@@ -8229,13 +8751,9 @@ with patch.object(fcntl, "flock", admission):
         return source
 
     def test_reused_phase_id_claims_its_new_worktree_and_baselines(self) -> None:
-        self.working_dir = self.model_phase_source()
-        _ = subprocess.run(["git", "init", "-q", "-b", "feature/rubric", str(self.working_dir)],
+        source = self.model_phase_source()
+        _ = subprocess.run(["git", "init", "-q", "-b", "feature/rubric", str(source)],
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-        session_dir = self.start_run("reused-57c", 40_000, unit_owned=True)
-        self.start_numbered_phase(session_dir, "57c", 40_010)
-        directory = phase_reservation.phase_directory(session_dir, "57c")
-        _ = phase_reservation.enroll(directory, "57c", "unconfigured")
 
         def git(root: Path, *arguments: str) -> str:
             return subprocess.run(
@@ -8244,6 +8762,12 @@ with patch.object(fcntl, "flock", admission):
                 capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
             ).stdout.strip()
 
+        _ = git(source, "commit", "--allow-empty", "-qm", "base")
+        self.working_dir = make_fixture_worktree(source, "reservation", "home")
+        session_dir = self.start_run("reused-57c", 40_000, unit_owned=True)
+        self.start_numbered_phase(session_dir, "57c", 40_010)
+        directory = phase_reservation.phase_directory(session_dir, "57c")
+        _ = phase_reservation.enroll(directory, "57c", "unconfigured")
         _ = git(self.working_dir, "add", ".")
         _ = git(self.working_dir, "commit", "-qm", "home baseline")
         with redirect_stdout(io.StringIO()):
@@ -8284,15 +8808,16 @@ with patch.object(fcntl, "flock", admission):
             self.assertEqual(owners.refused, [])
 
     def test_explicit_phase_checkout_stays_selected_after_the_staff_folder_moves(self) -> None:
-        run = self.start_run("phase-checkout", 40_000, unit_owned=True)
-        self.start_numbered_phase(run, "4a", 40_010)
-        row = unit_runs.run_owner(self.read_state(run), staff.snapshot())
-        assert isinstance(row, staff.StaffRow)
         source = self.model_phase_source()
         _ = subprocess.run(["git", "init", "-q", str(source)], capture_output=True, check=True)
         _ = subprocess.run(["git", "-C", str(source), "-c", "user.name=Test",
                             "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "phase"],
                            capture_output=True, check=True)
+        self.working_dir = make_fixture_worktree(source, "reservation", "home")
+        run = self.start_run("phase-checkout", 40_000, unit_owned=True)
+        self.start_numbered_phase(run, "4a", 40_010)
+        row = unit_runs.run_owner(self.read_state(run), staff.snapshot())
+        assert isinstance(row, staff.StaffRow)
         checkout = make_fixture_worktree(source, "reservation", "p4a")
         with redirect_stdout(io.StringIO()):
             self.assertEqual(phase_reservation.main([
@@ -8348,6 +8873,7 @@ with patch.object(fcntl, "flock", admission):
              "commit", "--allow-empty", "-qm", "phase baseline"],
             check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
         )
+        self.working_dir = make_fixture_worktree(source, "reservation", "home")
         checkout = make_fixture_worktree(source, "reservation", "p57c")
         for name, extra in (("retry-57c", ()),
                             ("retry-backfilled-57c", ("--started-at", "1970-01-01T11:06:45+00:00"))):
@@ -8455,6 +8981,7 @@ with patch.object(fcntl, "flock", admission):
         session = self.start_run("four-open-phases", base)
         arguments = ("--session-dir", str(session))
         ids = ("75", "76", "77", "78")
+        commit = self.fixture_commit("four open phases")
         expected: dict[str, tuple[int, str]] = {}
         for index, phase_id in enumerate(ids):
             started = base + index * 10
@@ -8464,7 +8991,7 @@ with patch.object(fcntl, "flock", admission):
                                  "gpt-called", 0, "--phase-id", phase_id)
             self.team_slot = ""
             _ = self.run_command("checkpoint", *arguments, "--phase", phase_id,
-                                 "--commit", "a" * 40, at=started + 2)
+                                 "--commit", commit, at=started + 2)
             _ = self.run_command("start-wait", *arguments, "--phase-id", phase_id,
                                  "--owner-session", "fixture-director", "--kind", "WaitingForUser", at=started + 3)
             eta = f"13:{index:02d}"
@@ -8606,7 +9133,7 @@ with patch.object(fcntl, "flock", admission):
         self.start_slot_pass(session_dir, "impl", "impl", started_at + 140, "gpt-called", 0,
                              "--worker-id", worker.id, worker_name=worker.name)
         self.team_slot = ""
-        append = pass_recorder.append_event
+        append = cast(Callable[[dict[str, object], dict[str, object]], None], vars(progress_history)["_append_event"])
 
         def fail_drop(state: dict[str, object], event: dict[str, object]) -> None:
             if event.get("event_type") == "phase_dropped":
@@ -8619,7 +9146,7 @@ with patch.object(fcntl, "flock", admission):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             self.assertEqual(passes.worker_ids, (worker.id,))
 
-        with (patch.object(pass_recorder, "append_event", side_effect=fail_drop),
+        with (patch.object(progress_history, "_append_event", side_effect=fail_drop),
               patch.object(progress_history, "_close_interrupted_workers", side_effect=close_workers) as cleanup):
             with self.assertRaisesRegex(OSError, "The drop append failed"):
                 _ = self.run_command("drop-phase", "--session-dir", str(session_dir), "--phase-id", "9",
@@ -8662,6 +9189,60 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual(event["prompt_file"], prompt_file)
         self.assertFalse(any(row["event_type"] == "pass_started" for row in records))
 
+    def test_pass_recorder_refuses_an_enrolled_owner_before_it_creates_the_run(self) -> None:
+        doc = self.root / "production-live.md"
+        _ = doc.write_text("- **Merge checkout:** `/fixture/main`\n", encoding="utf-8")
+        owner = fixture_member("showrunner", name="enrolled-recorder", doc=staff.LiveDoc(remote.local_machine(), doc))
+        run = self.root / "enrolled-run"
+        _ = staff.set_run(owner.id, staff.OpenRun(run))
+        commands = (
+            ("check-launch", "--pass-kind", "review", "--phase-id", "3"),
+            ("start-pass", "--pass-kind", "review", "--phase-id", "3", "--activity", "review",
+             "--called-task", "direct.review", "--called-family", "codex", "--called-model", "fixture"),
+            ("finish-pass", "--status", "completed"),
+        )
+        for command, *arguments in commands:
+            with self.subTest(command=command):
+                result = self.run_failing_command(command, "--session-dir", str(run), *arguments,
+                                                  at=42_530, complete_launch=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("enrolled showrunners must use the assigned review launcher", result.stderr)
+                self.assertFalse(run.exists())
+
+    def test_pass_recorder_checks_run_admission_before_starting_a_pass(self) -> None:
+        cases = (
+            ("ended", {"status": "completed", "finished_at": 42_520}, "the run has ended dispatch admission"),
+            ("helper", {unit_runs.PRIVATE_HELPER_SLOT: "review"}, "only review can dispatch in this private helper run"),
+        )
+        for name, fields, message in cases:
+            with self.subTest(run=name):
+                run = self.start_run(name, 42_500)
+                self.start_phase(run, 42_510)
+                path = pass_recorder.state_path(run)
+                _ = path.write_text(json.dumps({**self.read_state(run), **fields}), encoding="utf-8")
+                before = path.read_bytes()
+                self.team_slot = "impl"
+                result = self.launch_probe(run, "--phase-id", "3")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(self.pass_events(name, "pass_started"), [])
+
+    def test_pass_recorder_retains_replaced_passes_with_pending_completion(self) -> None:
+        run = self.start_run("replaced-pass", 42_500)
+        self.start_phase(run, 42_510)
+        self.start_slot_pass(run, "review", "review", 42_520)
+        first = self.pass_slots(run)["review"]
+        instance = cast(str, first["instance_id"])
+        delivery = progress_history.DispatchDelivery(
+            line="Review the change", completion_id="fixture-completion", reply_file="reply.txt")
+        progress_history.save_dispatch_delivery(run, instance, delivery)
+        self.start_slot_pass(run, "review", "impl", 42_530)
+        self.assertNotEqual(self.pass_slots(run)["review"]["instance_id"], instance)
+        retained = progress_history.pass_for_finalization(run, instance)
+        self.assertEqual(retained["instance_id"], instance)
+        self.assertEqual(progress_history.dispatch_delivery(retained), delivery)
+
     def test_launch_without_an_explicit_phase_records_a_refusal(self) -> None:
         for phase_open in (False, True):
             with self.subTest(phase_open=phase_open):
@@ -8680,6 +9261,49 @@ with patch.object(fcntl, "flock", admission):
         result = self.launch_probe(session, "--phase-id", "13")
         self.assert_launch_refused(session, result, phase_id="13")
         self.assertIn("Phase 13 is not open", result.stderr)
+
+    def test_as_built_launch_does_not_authorize_a_closed_numbered_phase(self) -> None:
+        session = self.start_run("launch-after-plan", 42_500)
+        self.start_numbered_phase(session, "13", 42_510)
+        self.finish_numbered_phase(session, 42_520, "--phase-id", "13")
+
+        closed = self.launch_probe(session, "--phase-id", "13")
+        self.assert_launch_refused(session, closed, phase_id="13")
+        self.assertIn("Phase 13 is not open; open phases: none", closed.stderr)
+        as_built = self.launch_probe(session, "--phase-id", "as-built", at=42_540)
+        self.assertEqual(as_built.returncode, 0, as_built.stderr)
+
+    def test_as_built_recorder_refuses_a_finished_run(self) -> None:
+        session = self.start_run("as-built-finished", 42_500, unit_owned=True)
+        self.start_numbered_phase(session, "13", 42_510)
+        _ = self.run_command("finish-run", "--session-dir", str(session), "--status", "completed", at=42_520)
+        for command in ("check-launch", "start-pass"):
+            with self.subTest(command=command):
+                result = (self.launch_probe(session, "--phase-id", "as-built") if command == "start-pass"
+                          else self.run_failing_command("check-launch", "--session-dir", str(session),
+                                                        "--pass-kind", "impl", "--phase-id", "as-built", at=42_525))
+                self.assert_launch_refused(session, result, phase_id="as-built")
+                self.assertIn("Run as-built requires an open run.", result.stderr)
+
+    def test_start_phase_refuses_while_an_as_built_pass_is_active(self) -> None:
+        session = self.start_run("start-phase-during-as-built", 42_500, unit_owned=True)
+        self.start_numbered_phase(session, "13", 42_510)
+        self.finish_numbered_phase(session, 42_520, "--phase-id", "13")
+        launched = self.launch_probe(session, "--phase-id", "as-built")
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        before = self.read_state(session)
+        events = self.read_events(session.name)
+
+        result = self.run_failing_command("start-phase", "--session-dir", str(session),
+                                          "--phase-id", "16", "--phase-title", "Next phase", at=42_540)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Finish the as-built pass first.", result.stderr)
+        self.assertEqual(self.read_state(session), before)
+        self.assertEqual(self.read_events(session.name), events)
+        _ = self.run_command("finish-pass", "--session-dir", str(session), "--status", "completed", at=42_550)
+        self.start_numbered_phase(session, "16", 42_560)
+        self.assertEqual(self.open_phase_ids(session), ["16"])
 
     def test_launch_refuses_each_stale_prompt_identity(self) -> None:
         for index, line in enumerate((
@@ -8871,6 +9495,28 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual([event.get("phase_id") for event in finished], ["18", "6"])
         self.assertEqual(self.read_state(session_dir)["open_phases"], [])
 
+    def test_finish_run_interrupts_the_active_as_built_pass(self) -> None:
+        session = self.start_run("finish-run-as-built", 45_000, unit_owned=True)
+        self.start_numbered_phase(session, "6", 45_010)
+        self.finish_numbered_phase(session, 45_020, "--phase-id", "6")
+        owner = unit_runs.run_owner(self.read_state(session), staff.initial_snapshot())
+        assert isinstance(owner, staff.StaffRow)
+        worker = fixture_worker("writer", owner.id)
+        _ = self.run_command("start-pass", "--session-dir", str(session), "--pass-kind", "impl",
+                             "--activity", "Write as-built documentation", "--called-task", "direct.implementation",
+                             "--called-family", "codex", "--called-model", "fixture-model",
+                             "--phase-id", "as-built", "--worker-id", worker.id, at=45_030)
+        with (patch.object(worker_panes, "observe_worker", return_value=worker_panes.ClosedWorker(worker)),
+              patch.object(worker_panes, "close", return_value=worker_panes.Closed()) as close):
+            _ = self.run_command("finish-run", "--session-dir", str(session), "--status", "completed", at=45_040)
+
+        close.assert_called_once_with(owner.id, staff.WorkerName.parse(worker.name), lock=ANY)
+        self.assertIsNone(unit_runs.open_run(owner.current_session))
+        finished, = self.pass_events(session.name, "pass_finished")
+        self.assertEqual((finished["phase_id"], finished["status"]), ("as-built", "interrupted"))
+        self.assertEqual([event["phase_id"] for event in self.phase_events(session.name, "phase_finished")], ["6"])
+        self.assertEqual(self.read_events(session.name)[-1]["event_type"], "run_finished")
+
 
 
 
@@ -9034,9 +9680,27 @@ class PublicPhaseHelperTests(unittest.TestCase):
         )
 
     def test_eta_band_seconds_exposes_the_existing_projection_math(self) -> None:
+        config = self.root / "eta-configuration"
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
+        settings = config / "direct.conf"
+        _ = write_config_fixture(settings, "plan_history.max_rate_factor=2.0\n")
         self.assertEqual(
             plan_history.eta_band_seconds(50, 100, 10.0),
             plan_history.EtaBand(remaining=100, earliest=66, latest=150),
+        )
+        self.assertEqual(
+            plan_history.eta_band_seconds(20, 100, 100.0),
+            plan_history.EtaBand(remaining=400, earliest=150, latest=900),
+        )
+        _ = write_config_fixture(settings, "plan_history.max_rate_factor=1.0\n")
+        self.assertEqual(
+            plan_history.eta_band_seconds(20, 100, 100.0),
+            plan_history.EtaBand(remaining=400, earliest=400, latest=400),
+        )
+        _ = write_config_fixture(settings, "plan_history.max_rate_factor=0.5\n")
+        self.assertIsInstance(
+            plan_history.eta_band_seconds(20, 100, 100.0),
+            plan_history.EtaProjectionUnavailable,
         )
         self.assertIsInstance(
             plan_history.eta_band_seconds(0, 100, 10.0),
@@ -9071,6 +9735,49 @@ class PublicPhaseHelperTests(unittest.TestCase):
             {"UNIT_HISTORY_DIR": str(self.root / "history")},
         ):
             self.assertEqual(plan_history.plan_runs(plan), [older, newer])
+
+    def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        former_plan = old / "docs/plan.md"
+        current_plan = new / "docs/plan.md"
+        current_plan.parent.mkdir(parents=True)
+        _ = current_plan.write_text("# Plan\n")
+        history = self.root / "run.jsonl"
+        start = {"working_dir": str(old), "plan_doc": "docs/plan.md"}
+
+        def translate(path: Path) -> Path:
+            return current_plan if path == former_plan else path
+
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=translate),
+              patch.object(plan_history, "run_starts", return_value=[(history, start)])):
+            self.assertEqual(plan_history.resolve_plan_path(old, "docs/plan.md"), current_plan)
+            self.assertEqual(plan_history.plan_runs(current_plan, record=staff.StaffSnapshot(())), [history])
+            self.assertEqual(plan_history.plan_runs(former_plan, record=staff.StaffSnapshot(())), [history])
+
+    def test_checkpoint_readers_match_history_under_the_former_worktree(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        fields = {"working_dir": str(old), "run_id": "run", "phase_id": "1", "phase_instance_id": "instance"}
+        commit = "a" * 40
+        phase: dict[str, object] = {**fields, "event_type": "phase_started"}
+        checkpoint: dict[str, object] = {**fields, "event_type": "checkpoint", "checkpoint_commit": commit}
+
+        def translate(path: Path) -> Path:
+            return new if path == old else path
+
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=translate),
+              patch.object(progress_history, "load_events", return_value=([phase, checkpoint], 0))):
+            events = progress_history.events_for_worktrees((new,), frozenset({"phase_started", "checkpoint"}))
+            self.assertEqual(events, [{**event, "working_dir": str(new)} for event in (phase, checkpoint)])
+            self.assertEqual(progress_history.resolve_checkpoint(commit, new, "1"),
+                             progress_history.ResolvedCheckpointPhase(checkpoint))
+        self.assertEqual(checkpoint["working_dir"], str(old))
 
     def test_plan_runs_ignores_project_plan_inherited_without_a_run_plan(self) -> None:
         working_dir = self.root / "worktree"
@@ -9171,7 +9878,9 @@ class EtaWorkClockTests(unittest.TestCase):
         # supply the Project chain. Only the phase retains that projection.
         project = {"percent": 90, "elapsed": 10 * 3600, "unchanged": 0}
         phase = {"percent": 20, "elapsed": 3600, "unchanged": 0}
-        with patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(config / "direct.conf", "plan_history.max_rate_factor=2.0\n")
+        with patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config)}):
             rows = [
                 [cell.strip() for cell in line.strip("|").split("|")]
                 for line in summary_table("7", project, phase, {}, 10.0, 0.0, 0.0, {})

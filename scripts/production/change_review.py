@@ -31,18 +31,20 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import Literal, TypeVar, cast
 from zoneinfo import ZoneInfo
 
-from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_text_atomic  # noqa: E402
-from scripts.lib import build_folders, conf, scratch, unit_runs  # noqa: E402
+from scripts.console_text import check as console_text
+
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic  # noqa: E402
+from scripts.lib import build_folders, conf, main_push_lock, scratch, unit_runs  # noqa: E402
 from scripts.direct.progress_history import load_events  # noqa: E402
 from scripts.lib import urgency, file_lock  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
@@ -50,9 +52,13 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import issues  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
-from scripts.production.production_doc import ProductionDocument, Refusal, production_field
+from scripts.production.production_doc import (
+    EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
+    resolve_production_paths,
+)
 from scripts.review_links import image_store, review_events, review_later
 from scripts.agents import remote
+from scripts.worktree import worktrees
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
@@ -62,9 +68,12 @@ HELD_NEXT_STEP = (f"commit a checkpoint (a plain commit, not a merge: a merge ma
 LIST_HEADER = "- **Change review:**"
 SECTION = "## To review"
 REVIEWED = "## Reviewed"
+WITHDRAWN = "withdrawn"
+WITHDRAWAL_PREFIX = "Withdrawn: "
 CHECK = "How to check"
 URGENCY = "Urgency"
-# Open rows hold the owner's fixed staff id. Reviewed rows keep their recorded production.
+SAVED_BLANKS = "Saved blank fields"
+# Open and withdrawn rows keep the owner's staff ID. Other closed rows keep the production name.
 PRODUCTION = "Production"
 PRODUCER = change_routing.PRODUCER
 IMAGE = "Image"
@@ -95,6 +104,10 @@ _CHECKPOINT = re.compile(r"^checkpoint\((?P<branch>[^)]+)\):")
 _HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
 # The columns an older row keeps its merge hash in, in the order they are read.
 HASH_COLUMNS = ("Merged", "On the Mac build")
+SCRATCH_NOT_REMOVED = "scratch not removed:"
+TRY_FOLDER_NOT_CHECKED = "try folder not checked:"
+# A verdict intent stays for a retry while a line starts with one of these.
+RETRY_PREFIXES = (SCRATCH_NOT_REMOVED, TRY_FOLDER_NOT_CHECKED)
 lists_directory = change_routing.lists_directory
 PREFIX = "change-review - "
 FENCE = "---"
@@ -282,13 +295,13 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
     refs: dict[Path, str] = {}
     for doc in docs:
         try:
-            lines = doc.read_text(encoding="utf-8").splitlines()
             if list_path(doc, record=record) is None:
                 continue
-            where = Path(production_field(lines, "Repository")).expanduser()
-            if common_git_directory(where) != common:
+            lines = doc.read_text(encoding="utf-8").splitlines()
+            location = session_staff.production_merge_git(doc, lines)
+            if common_git_directory(location.repository) != common:
                 continue
-            branch = production_field(lines, "Merge branch")
+            branch = location.branch
             if f"refs/remotes/origin/{branch}" in available:
                 refs[doc] = f"origin/{branch}"
         except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
@@ -567,9 +580,35 @@ def _print_warning(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+@dataclass
+class _ReadinessCommits:
+    pending: dict[Path, tuple[str, int]] = field(default_factory=dict)
+    failures: dict[Path, str] = field(default_factory=dict)
+
+    def add(self, path: Path, subject: str, rows: list[str]) -> None:
+        previous, count = self.pending.get(path, (subject, 0))
+        self.pending[path] = (subject if rows else previous, count + len(rows))
+
+    def commit(self) -> None:
+        for path, (subject, _) in self.pending.items():
+            try:
+                with _list_lock(path):
+                    _commit([path], subject, readiness=self)
+            except OSError as error:
+                self.failures[path] = next(iter(str(error).splitlines()), type(error).__name__)
+
+    def report(self) -> None:
+        for path, reason in self.failures.items():
+            count = self.pending[path][1]
+            label = "row" if count == 1 else "rows"
+            _print_warning(f"change review: {path}: {count} new {label} saved. The commit attempt failed ({reason})."
+                           + " The next successful write commits the list.")
+
+
 def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], Result],
           what: Callable[[Result], str], *, report_warning: Callable[[str], None] = _print_warning,
-          publish: Callable[[Path, str], None] | None = None) -> Result:
+          publish: Callable[[Path, str], None] | None = None,
+          defer_commit: Callable[[Path, str, Result], None] | None = None) -> Result:
     """Change the list's lines under the lock, then write and commit them.
 
     A change that raises an error writes nothing. The lock is the list's directory.
@@ -587,11 +626,16 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
                 _sort(path, lines)
                 _stamp(path, lines, production, day)
                 (publish or write_text_atomic)(path, "".join(lines))
-        _commit([path], f"{_owner(path)} {what(result)}", report_warning=report_warning)
+        subject = f"{_owner(path)} {what(result)}"
+        if defer_commit is None:
+            _commit([path], subject, report_warning=report_warning)
+        else:
+            defer_commit(path, subject, result)
         return result
 
 
-def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str], None] = _print_warning) -> None:
+def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str], None] = _print_warning,
+            readiness: _ReadinessCommits | None = None) -> None:
     """Commit only the lists through Git plumbing, without refreshing the index."""
     folder = paths[0].parent
 
@@ -617,32 +661,36 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
             return
         root = Path(checked("rev-parse", "--show-toplevel"))
         folder = root
-        blobs = [(str(path.resolve().relative_to(root)),
-                  checked("hash-object", "-w", "--path", str(path.resolve().relative_to(root)), "--", str(path.resolve())))
-                 for path in paths]
-        subject = f"change-review: {what}"
-        with build_folders.tool_folder("change-review-index") as temporary:
-            index = temporary / "index"
-            environment = {**os.environ, "GIT_INDEX_FILE": str(index)}
-            for attempt in range(5):
-                head = git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()
-                _ = checked("read-tree", head if head else "--empty", env=environment)
-                for name, blob in blobs:
-                    _ = checked("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=environment)
-                tree = checked("write-tree", env=environment)
-                if head and tree == checked("rev-parse", head + "^{tree}"):
-                    return
-                for name, blob in blobs:
-                    _ = checked("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
-                commit = checked("commit-tree", tree, *(["-p", head] if head else []), "-m", subject)
-                updated = git("update-ref", "-m", subject, "HEAD", commit, head or "0" * len(commit))
-                if not updated.returncode:
-                    return
-                if attempt == 4 or git("rev-parse", "--verify", "-q", "HEAD").stdout.strip() == head:
-                    raise ChangeReviewError(updated.stderr.strip() or "git update-ref failed")
+        with main_push_lock.main_push_lock(root, "change-review", wait=False):
+            blobs = [(str(path.resolve().relative_to(root)),
+                      checked("hash-object", "-w", "--path", str(path.resolve().relative_to(root)), "--", str(path.resolve())))
+                     for path in paths]
+            subject = f"change-review: {what}"
+            with build_folders.tool_folder("change-review-index") as temporary:
+                index = temporary / "index"
+                environment = {**os.environ, "GIT_INDEX_FILE": str(index)}
+                for attempt in range(5):
+                    head = git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()
+                    _ = checked("read-tree", head if head else "--empty", env=environment)
+                    for name, blob in blobs:
+                        _ = checked("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=environment)
+                    tree = checked("write-tree", env=environment)
+                    if head and tree == checked("rev-parse", head + "^{tree}"):
+                        return
+                    for name, blob in blobs:
+                        _ = checked("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+                    commit = checked("commit-tree", tree, *(["-p", head] if head else []), "-m", subject)
+                    updated = git("update-ref", "-m", subject, "HEAD", commit, head or "0" * len(commit))
+                    if not updated.returncode:
+                        return
+                    if attempt == 4 or git("rev-parse", "--verify", "-q", "HEAD").stdout.strip() == head:
+                        raise ChangeReviewError(updated.stderr.strip() or "git update-ref failed")
     except (ChangeReviewError, OSError) as error:
         reason = next(iter(str(error).splitlines()), type(error).__name__)
-        report_warning(f"change review: {paths[0]} written but not committed: {reason}; the next write commits it")
+        if readiness is None:
+            report_warning(f"change review: {paths[0]} written but not committed: {reason}; the next write commits it")
+        else:
+            readiness.failures[paths[0]] = reason
 
 
 def _table(path: Path, lines: list[str], section: str) -> tuple[list[str], int, int]:
@@ -678,9 +726,430 @@ def _insert(lines: list[str], at: int, rows: list[str]) -> None:
     lines[at:at] = [row + "\n" for row in rows]
 
 
+@dataclass(frozen=True)
+class JoinedLists:
+    text: str
+    names: change_routing.ListRowRemap
+    renumbered: frozenset[str]
+    held: int
+
+
+def _join_frontmatter(path: Path, lines: list[str], incoming: list[str]) -> None:
+    def productions(text: list[str]) -> list[str]:
+        if not text or text[0].strip() != FENCE:
+            return []
+        end = next((index for index, line in enumerate(text[1:], 1) if line.strip() == FENCE), None)
+        if end is None:
+            raise ChangeReviewError(f"{path}: unclosed frontmatter")
+        return issues.header_fields(text[1:end], frozenset({PRODUCTIONS})).get(PRODUCTIONS, [])
+
+    listed: dict[Path, str] = {}
+    for value in (*productions(lines), *productions(incoming)):
+        _ = listed.setdefault(Path(value).expanduser().absolute(), value)
+    if not lines or lines[0].strip() != FENCE:
+        lines[:0] = [f"{FENCE}\n", f"{FENCE}\n", "\n"]
+    end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == FENCE)
+    if listed:
+        _set_key(lines, end, PRODUCTIONS, [f"{PRODUCTIONS}:\n", *(f'  - "{value}"\n' for value in listed.values())])
+        end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == FENCE)
+    name = _owner(path)
+    _set_key(lines, end, "showrunner", [f"showrunner: {name}\n"])
+    end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == FENCE)
+    title = f"# {name} showrunner: changes to review\n"
+    at = next((index for index in range(end + 1, len(lines))
+               if lines[index].startswith(("# ", "## "))), end + 1)
+    if at < len(lines) and lines[at].startswith("# "):
+        lines[at] = title
+    else:
+        lines[at:at] = [title, "\n"]
+
+
+def _join_rows(path: Path, lines: list[str]) -> dict[str, list[dict[str, str]]]:
+    sections: dict[str, list[dict[str, str]]] = {}
+    seen: set[str] = set()
+    for section in (SECTION, REVIEWED):
+        columns, first, end = _table(path, lines, section)
+        if not {"#", "Change"} <= set(columns) or len(set(columns)) != len(columns):
+            raise ChangeReviewError(f"{path}: invalid {section} columns")
+        rows: list[dict[str, str]] = []
+        for line in lines[first:end]:
+            cells = _cells(line)
+            if len(cells) != len(columns) or not cells or not _number(cells[0]) or cells[0] in seen:
+                raise ChangeReviewError(f"{path}: invalid or repeated row {line.strip()}")
+            seen.add(cells[0])
+            rows.append(dict(zip(columns, cells)))
+        sections[section] = rows
+    return sections
+
+
+def _remap_prerequisite(row: dict[str, str], names: change_routing.ListRowRemap,
+                        source: Path, destination: Path) -> None:
+    value = row.get(URGENCY, "")
+    if "after " not in value:
+        return
+    parts = value.split(",")
+    for index, part in enumerate(parts):
+        if match := re.fullmatch(r"(\s*after )(\S+)(\s*)", part):
+            after = match[2]
+            remapped = names.key(after, local=source)
+            if destination == names.destination and remapped.startswith(names.destination_key):
+                remapped = remapped.removeprefix(names.destination_key)
+            parts[index] = match[1] + remapped + match[3]
+    row[URGENCY] = ",".join(parts)
+
+
+def _joined_lists(source: Path, destination: Path, old: str, new: str | None, report: list[str]) -> JoinedLists:
+    lines = old.splitlines(keepends=True)
+    incoming = new.splitlines(keepends=True) if new is not None else []
+    base = _join_rows(source, lines)
+    added: dict[str, list[dict[str, str]]] = (
+        _join_rows(destination, incoming) if new is not None else {SECTION: [], REVIEWED: []})
+    producers = {path: {row["#"]: _plain(producer) for rows in tables.values() for row in rows
+                        if (producer := row.get(PRODUCER) or row.get(PRODUCTION))}
+                 for path, tables in ((source, base), (destination, added))}
+    by_change: dict[str, dict[str, str]] = {}
+    for rows in base.values():
+        for row in rows:
+            _ = by_change.setdefault(_plain(row["Change"]), row)
+    held = 0
+    incoming_ids: dict[str, str] = {}
+    renumbered: set[str] = set()
+    additions: dict[str, list[dict[str, str]]] = {SECTION: [], REVIEWED: []}
+    dropped: list[tuple[dict[str, str], dict[str, str]]] = []
+    source_name, destination_name = _owner(source), _owner(destination)
+    number = next_number(old)
+    numbered = ((section, row) for section, rows in added.items() for row in rows)
+    for section, row in sorted(numbered, key=lambda entry: _number(entry[1]["#"])):
+        previous = row["#"]
+        duplicate = by_change.get(_plain(row["Change"]))
+        verdict = _plain(row.get("Verdict", ""))
+        if duplicate is not None and not verdict:
+            incoming_ids[previous] = duplicate["#"]
+            dropped.append((duplicate, row))
+        else:
+            row["#"] = incoming_ids[previous] = f"C{number}"
+            renumbered.add(row["#"])
+            additions[section].append(row)
+            number += 1
+            if duplicate is not None:
+                saved = json.dumps(_plain(duplicate.get("Verdict", "")), ensure_ascii=False)
+                incoming_verdict = json.dumps(verdict, ensure_ascii=False)
+                report.append(f"held {source_name}/{duplicate['#']} ({saved}) and "
+                              + f"{destination_name}/{previous} ({incoming_verdict}) -> {destination_name}/{row['#']}")
+                held += 1
+    old_ids = {row["#"]: row["#"] for rows in base.values() for row in rows}
+    names = change_routing.ListRowRemap(destination, {source: old_ids, destination: incoming_ids}, producers)
+    for rows in base.values():
+        for row in rows:
+            _remap_prerequisite(row, names, source, destination)
+    for kept, row in dropped:
+        _remap_prerequisite(row, names, destination, destination)
+        for column, value in row.items():
+            if not value:
+                continue
+            if not kept.get(column):
+                kept[column] = value
+                report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {source_name}/{kept['#']}")
+            elif column == "Review log":
+                before = review_events.decode(_plain(kept[column]))
+                events = dict.fromkeys((*before, *review_events.decode(_plain(value))))
+                kept[column] = _cell(review_events.encode(tuple(sorted(events, key=lambda event: event.time.timestamp()))))
+    for section in (SECTION, REVIEWED):
+        joined = base[section]
+        for row in additions[section]:
+            _remap_prerequisite(row, names, destination, destination)
+            joined.append(row)
+        columns, _, _ = _table(source, lines, section)
+        if incoming:
+            extra, _, _ = _table(destination, incoming, section)
+            columns.extend(column for column in extra if column not in columns)
+        columns = list(dict.fromkeys((*columns, *(column for row in joined for column in row))))
+        _, first, end = _table(source, lines, section)
+        lines[first - 2:first] = [_join_cells(columns) + "\n", _join_cells("---" for _ in columns) + "\n"]
+        lines[first:end] = [_join_cells(row.get(column, "") for column in columns) + "\n" for row in joined]
+    _join_frontmatter(destination, lines, incoming)
+    return JoinedLists("".join(lines), names, frozenset(renumbered), held)
+
+
+def _joined_queue_files(names: change_routing.ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
+    updates: dict[Path, bytes | None] = {}
+    previous = next(iter(names.rows))
+    # A list name can be a prefix of another list name.
+    lists = {*names.rows, *names.destination.parent.glob(PREFIX + "*.md")}
+    queues = sorted(((queue(path), path) for path in lists), key=lambda entry: -len(entry[0]))
+
+    def source_for(value: str, *, filename: bool = False) -> tuple[str, Path | None]:
+        for name, path in queues:
+            prefix = urgency.queue_state_path(name).stem if filename else name
+            if value == prefix or value.startswith(prefix + "-"):
+                target = queue(names.destination) if path in names.rows else name
+                target = urgency.queue_state_path(target).stem if filename else target
+                return target + value[len(prefix):], path
+        return value, None
+
+    def remap(key: str, source: Path | None) -> str:
+        mapped = names.key(key, local=source)
+        return mapped.removeprefix(names.destination_key) if "/" not in key else mapped
+
+    files = [(path, *source_for(path.stem, filename=True)) for path in sorted(urgency.state_dir().glob("*.json"))]
+    states: dict[Path, dict[str, object]] = {}
+    originals: dict[Path, dict[str, object]] = {}
+    for path, new_name, listing in sorted(files, key=lambda entry: entry[2] != previous):
+        fields = delivery_state.read_fields(path)
+        originals[path] = fields
+        changed = dict(fields)
+        source = fields.get("source")
+        if isinstance(source, str):
+            moved_source, source_list = source_for(source)
+            if source_list is not None:
+                changed["source"] = moved_source
+                listing = source_list
+                if moved_source != source:
+                    report.append(f"remap {path} source {source} -> {moved_source}")
+        current = fields.get("current")
+        if isinstance(current, str):
+            changed["current"] = remap(current, listing)
+            if changed["current"] != current:
+                report.append(f"remap {path} current {current} -> {changed['current']}")
+        ended = fields.get("ended")
+        if isinstance(ended, dict):
+            mapped: dict[str, object] = {}
+            for key, value in cast(dict[str, object], ended).items():
+                destination_key = remap(key, listing)
+                if destination_key != key:
+                    report.append(f"remap {path} ended {key} -> {destination_key}")
+                mapped[destination_key] = value
+            changed["ended"] = mapped
+        target = path.with_name(new_name + ".json")
+        if path != target:
+            updates[path] = None
+            report.append(f"remap {path} -> {target}")
+        if target in states:
+            base = states[target]
+            for key in ("current", "source"):
+                if not base.get(key) and key in changed:
+                    base[key] = changed[key]
+            departed = {**cast(dict[str, object], changed.get("ended", {})),
+                        **cast(dict[str, object], base.get("ended", {}))}
+            if departed:
+                base["ended"] = departed
+        else:
+            states[target] = changed
+    for path, fields in states.items():
+        if path in updates or fields != originals.get(path):
+            updates[path] = (json.dumps(fields) + "\n").encode()
+    return updates
+
+
+def _joined_row_files(names: change_routing.ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
+    updates = _joined_queue_files(names, report)
+    later = review_later.path()
+    before = review_later.stored_times(later)
+    keys = {f"{_owner(path)}/{row}": None for path, rows in names.rows.items() for row in rows}
+    after = {key: value for key, value in before.items() if key not in keys}
+    for key in keys:
+        if key in before:
+            moved = names.key(key)
+            _ = after.setdefault(moved, before[key])
+            if moved != key:
+                report.append(f"remap {later} {key} -> {moved}")
+    if after != before:
+        updates[later] = (json.dumps(after) + "\n").encode()
+
+    holds = scratch.holds_file()
+    if holds.is_file():
+        tasks = {f"row:{_owner(path)}-{row}": f"row:{_owner(names.destination)}-{moved}"
+                 for path, rows in names.rows.items() for row, moved in rows.items()}
+        fields = delivery_state.read_fields(holds)
+        changed = False
+        for value in fields.values():
+            if isinstance(value, dict):
+                hold = cast(dict[str, object], value)
+                task = hold.get("task")
+                if isinstance(task, str) and task in tasks and task != tasks[task]:
+                    hold["task"] = tasks[task]
+                    report.append(f"remap {holds} {task} -> {tasks[task]}")
+                    changed = True
+        if changed:
+            updates[holds] = (json.dumps(fields) + "\n").encode()
+
+    prefixes = tuple(f"after {_owner(path)}/" for path in names.rows)
+    for path in sorted(names.destination.parent.glob(PREFIX + "*.md")):
+        if path in names.rows:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not any(prefix in text for prefix in prefixes):
+            continue
+        lines = text.splitlines(keepends=True)
+        for section in (SECTION, REVIEWED):
+            columns, first, end = _table(path, lines, section)
+            if URGENCY not in columns:
+                continue
+            for index in range(first, end):
+                row = dict(zip(columns, _cells(lines[index])))
+                if not any(prefix in row.get(URGENCY, "") for prefix in prefixes):
+                    continue
+                before_rank = row[URGENCY]
+                _remap_prerequisite(row, names, path, path)
+                if row[URGENCY] != before_rank:
+                    lines[index] = _row(path, columns, row) + "\n"
+                    report.append(f"remap {path} {row['#']} {before_rank} -> {row[URGENCY]}")
+        if (updated := "".join(lines)) != text:
+            updates[path] = updated.encode()
+    return updates
+
+
+@contextmanager
+def _join_list_locks(path: Path, root: Path) -> Generator[None]:
+    with ExitStack() as locks:
+        if root.is_dir():
+            _ = locks.enter_context(review_delivery_lock(root))
+        _ = locks.enter_context(_list_lock(path))
+        if path.is_file():
+            if root.is_dir():
+                _ = locks.enter_context(_image_reference_lock())
+            console_folder = root / change_routing.CONSOLE_FOLDER
+            if console_folder.is_dir():
+                _ = locks.enter_context(file_lock.exclusive(console_folder / change_routing.SEEN_LOCK))
+            alerts = root / change_routing.UNROUTED_FOLDER
+            for receipt in sorted(alerts.glob("*.json")):
+                _ = locks.enter_context(file_lock.exclusive(receipt.with_suffix(".lock")))
+            if review_later.path().parent.is_dir():
+                _ = locks.enter_context(review_later.locked())
+            if urgency.state_dir().is_dir():
+                _ = locks.enter_context(urgency.locked())
+            holds = scratch.holds_file()
+            if holds.parent.is_dir():
+                _ = locks.enter_context(file_lock.exclusive(holds.with_name(holds.name + ".lock")))
+        yield
+
+
+def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: bool
+                       ) -> tuple[JoinedLists, dict[Path, bytes | None], list[str]]:
+    for path in (source, destination):
+        if path.is_symlink():
+            raise ChangeReviewError(f"{path}: expected a regular review list")
+    old = source.read_bytes()
+    try:
+        new = destination.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        new = None
+    report: list[str] = []
+    joined = _joined_lists(source, destination, old.decode(), new, report)
+    updates = change_routing.remap_review_link_files(root, joined.names, report)
+    updates.update(_joined_row_files(joined.names, report))
+    updates[destination] = joined.text.encode()
+    if backup or new is not None:
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
+        saved = source.with_name(source.name + ".backup-" + stamp)
+        if saved.exists():
+            raise ChangeReviewError(f"{saved}: backup already exists")
+        updates[saved] = old
+    updates[source] = None
+    return joined, updates, report
+
+
+@contextmanager
+def _publish_join(updates: Mapping[Path, bytes | None], source: Path) -> Generator[None]:
+    """Restore the original files if publishing or renaming the staff row fails."""
+    before: dict[Path, tuple[bytes, int]] = {}
+    for path in updates:
+        if path.is_symlink():
+            raise ChangeReviewError(f"{path}: expected a regular file")
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ChangeReviewError(f"{path}: expected a regular file")
+        before[path] = path.read_bytes(), stat.S_IMODE(mode)
+    changed: list[Path] = []
+    with ExitStack() as preparations:
+        replacements: dict[Path, Path] = {}
+        for path, value in updates.items():
+            if value is not None:
+                mode = before[path][1] if path in before else before[source][1] if path.name.startswith(PREFIX) else 0o600
+                replacements[path] = preparations.enter_context(prepared_replacement(path, value, mode=mode))
+        try:
+            for path in updates:
+                if path in replacements:
+                    os.replace(replacements[path], path)
+                else:
+                    path.unlink()
+                changed.append(path)
+            for parent in dict.fromkeys(path.parent for path in changed):
+                sync_folder(parent)
+            yield
+        except BaseException as error:
+            failures: list[str] = []
+            for path in reversed(changed):
+                try:
+                    if path in before:
+                        previous, mode = before[path]
+                        write_bytes_atomic(path, previous, mode=mode)
+                    else:
+                        path.unlink()
+                        sync_folder(path.parent)
+                except OSError as failure:
+                    failures.append(str(failure))
+            if failures:
+                raise ChangeReviewError(f"{error}. Could not restore the review state. " + " ".join(failures)) from error
+            raise
+
+
+def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
+    try:
+        staff.validate_name("showrunner", old)
+        staff.validate_name("showrunner", new)
+    except staff.StaffRefused as error:
+        raise ChangeReviewError(str(error)) from error
+    if old == new:
+        raise ChangeReviewError("Use different showrunner names for --from and --to.")
+    folder = folder.resolve()
+    return folder / f"{PREFIX}{old}.md", folder / f"{PREFIX}{new}.md"
+
+
+def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
+    """Carry a showrunner's list in the same operation as its staff rename."""
+    folder = change_routing.lists_directory_if_configured()
+    if folder is None or not folder.is_dir():
+        return rename()
+    source, destination = _join_paths(folder, old, new)
+    root = change_routing.review_root()
+    with _join_list_locks(source, root):
+        if not source.exists() and not source.is_symlink():
+            return rename()
+        _, updates, _ = _join_list_changes(source, destination, root, backup=False)
+        with _publish_join(updates, source):
+            return rename()
+
+
+def join_lists(old: str, new: str, *, dry_run: bool = False) -> list[str]:
+    source, destination = _join_paths(lists_directory(), old, new)
+    root = change_routing.review_root()
+    if dry_run:
+        joined, updates, report = _join_list_changes(source, destination, root, backup=True)
+    else:
+        with _join_list_locks(source, root):
+            joined, updates, report = _join_list_changes(source, destination, root, backup=True)
+            with _publish_join(updates, source):
+                pass
+    retained = joined.names.rows[source]
+    incoming = joined.names.rows[destination]
+    renumbered = joined.renumbered
+    lines = [f"keep {old}/{row} -> {new}/{moved}" for row, moved in retained.items()]
+    lines.extend(f"{'renumber' if moved in renumbered else 'drop'} {new}/{row} -> {new}/{moved}"
+                 for row, moved in incoming.items())
+    lines.extend(report)
+    lines.extend(f"{'remove' if value is None else 'write'} {path}" for path, value in updates.items())
+    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(incoming) - len(renumbered)}. "
+                 + f"Renumbered: {len(renumbered)}. Held: {joined.held}.")
+    return lines
+
+
 def queue(path: Path) -> str:
     """The name urgency.py pins this list's current row under."""
-    return f"change-{_owner(path)}"
+    return urgency.CHANGE_QUEUE_PREFIX + _owner(path)
 
 
 def _add_column(path: Path, lines: list[str], section: str, name: str) -> None:
@@ -762,7 +1231,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 record: staff.StaffSnapshot, repo: Path = _CURRENT_REPO,
                 on_hold: Callable[[PublicationChange], None] | None = None,
                 merge_changes: Sequence[PublicationChange] = (), added_at: datetime | None = None,
-                on_image_problem: Callable[[PublicationChange, str], None] = _refuse_image_problem) -> list[str]:
+                on_image_problem: Callable[[PublicationChange, str], None] = _refuse_image_problem,
+                readiness: _ReadinessCommits | None = None) -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
@@ -856,7 +1326,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             visible = [WrittenReviewRow(path, row) for row in pending_rows]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
 
-    rows = _edit(path, production, day, write, what, publish=publish)
+    rows = _edit(path, production, day, write, what, publish=publish,
+                 defer_commit=readiness.add if readiness is not None else None)
     for name in sorted(unregistered):
         print(f"change review: no staff row for unit {name}; Producer stays empty")
     return rows
@@ -1321,6 +1792,8 @@ def _publication_docs(production: Path, record: staff.StaffSnapshot) -> list[Pat
 
 def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.StaffId | UnknownProducer, str]]:
     """Read each checkpoint's recorded owner once for a publication scan."""
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     recorded: dict[str, tuple[staff.StaffId | UnknownProducer, str]] = {}
     events, _ = load_events({"checkpoint"}, record=record)
     for event in events:
@@ -1333,7 +1806,8 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
         else:
             owner_row = unit_runs.run_owner(event, record)
             unit = (owner_row if isinstance(owner_row, staff.StaffRow) and owner_row.kind == "unit"
-                    else record.unit_by_worktree(remote.local_machine(), Path(str(event.get("working_dir", "")))))
+                    else record.unit_by_worktree(remote.local_machine(),
+                                                 resolve_saved_path(Path(str(event.get("working_dir", ""))))))
             producer = unit.id if unit is not None else UNKNOWN_PRODUCER
         recorded[checkpoint] = producer, str(event.get("unit", ""))
     return recorded
@@ -1392,6 +1866,29 @@ def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
         capture_output=True, check=False).returncode == 0), None)
 
 
+@dataclass(frozen=True)
+class EnrolledReviewCheckouts:
+    main: Path
+    repositories: tuple[Path, ...]
+
+
+def enrolled_review_checkouts(doc: Path, lines: list[str], *, record: staff.StaffSnapshot | None = None
+                              ) -> EnrolledReviewCheckouts | LegacyProduction:
+    """Read the checkouts available for an enrolled production review."""
+    if not staff.declares_merge_checkout(lines):
+        return LegacyProduction()
+    record = staff.snapshot() if record is None else record
+    machine = remote.local_machine()
+    if any(isinstance(row.doc, staff.WrappedDoc) and row.doc.machine == machine and row.doc.path == doc.absolute()
+           for row in record.find(kind="showrunner")):
+        main = session_staff.showrunner_folder(doc)
+        return EnrolledReviewCheckouts(main, (main,))
+    paths = resolve_production_paths(doc)
+    if isinstance(paths, EnrolledPaths):
+        return EnrolledReviewCheckouts(paths.main, (paths.main, paths.integration))
+    raise ProductionPathsError(f"{doc}: enrollment changed during review")
+
+
 class Tree:
     """The productions one list belongs to: the units they list, their repositories and merge branches."""
 
@@ -1407,17 +1904,26 @@ class Tree:
                 lines = doc.read_text(encoding="utf-8").splitlines()
             except OSError:
                 continue
-            for field in ("Repository", "Showrunner checkout"):
+            try:
+                paths = enrolled_review_checkouts(doc, lines, record=self.record)
+            except Refusal as error:
+                raise ChangeReviewError(str(error)) from error
+            if isinstance(paths, EnrolledReviewCheckouts):
+                repositories = paths.repositories
+            else:
                 try:
-                    repo = Path(production_field(lines, field)).expanduser()
+                    location = session_staff.showrunner_git(doc)
                 except Refusal:
                     continue
+                repositories = tuple(dict.fromkeys((location.repository, location.folder)))
+            try:
+                branch = session_staff.production_merge_git(doc, lines).branch
+            except Refusal:
+                continue
+            for repo in repositories:
                 if repo not in self.repos:
                     self.repos.append(repo)
-                try:
-                    _ = self.targets.setdefault((repo, production_field(lines, "Merge branch")), doc)
-                except Refusal:
-                    pass
+                _ = self.targets.setdefault((repo, branch), doc)
 
     def landed_on(self, repo: Path, sha: str) -> Path | None:
         """The production whose merge branch has the commit on its first-parent line: where it merged.
@@ -1593,13 +2099,14 @@ def describe(row: dict[str, str], *, record: staff.StaffSnapshot | None = None) 
     record = staff.initial_snapshot() if record is None else record
     shown = dict(row)
     member = record.by_id(staff.StaffId(row.get(PRODUCTION, "")))
-    if member is not None and not row.get("Verdict"):
+    if member is not None and row.get("Verdict") in (None, "", WITHDRAWN):
         parent = record.by_id(member.parent.id) if member.kind == "unit" and isinstance(member.parent, staff.ReportsTo) else member
         shown[PRODUCTION] = parent.name if parent is not None else member.name
     producer = record.by_id(staff.StaffId(row.get(PRODUCER, "")))
     if producer is not None:
         shown[PRODUCER] = producer.name
-    rest = [f"  {column}: {value}" for column, value in shown.items() if column not in ("#", "Change", CHECK) and value]
+    rest = [f"  {column}: {value}" for column, value in shown.items()
+            if column not in ("#", "Change", CHECK, SAVED_BLANKS) and value]
     return "\n".join([f"{row.get('#', '')} {row.get('Change', '')}", f"  {CHECK}: {row.get(CHECK, '')}", *rest])
 
 
@@ -1737,11 +2244,13 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
 
 def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdict: str, day: date) -> None:
     """Write a closed row with its merge, history and recorded production."""
-    identity = staff.initial_snapshot()
-    member = identity.by_id(staff.StaffId(_plain(cells.get(PRODUCTION, ""))))
-    if member is not None:
-        parent = identity.by_id(member.parent.id) if member.kind == "unit" and isinstance(member.parent, staff.ReportsTo) else member
-        cells[PRODUCTION] = _cell(parent.name if parent is not None else member.name)
+    member = None
+    if verdict != WITHDRAWN:
+        identity = staff.initial_snapshot()
+        member = identity.by_id(staff.StaffId(_plain(cells.get(PRODUCTION, ""))))
+        if member is not None:
+            parent = identity.by_id(member.parent.id) if member.kind == "unit" and isinstance(member.parent, staff.ReportsTo) else member
+            cells[PRODUCTION] = _cell(parent.name if parent is not None else member.name)
     if not any(line.strip() == REVIEWED for line in lines):
         reviewed_rows = list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True))
         _insert(lines, len(lines), reviewed_rows)
@@ -1756,6 +2265,10 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
     if cells.get(KIND):
         for column in (KIND, CHECK, PRODUCTION):
             _add_column(path, lines, REVIEWED, column)
+    if verdict == WITHDRAWN:
+        for column, value in cells.items():
+            if value:
+                _add_column(path, lines, REVIEWED, column)
     reviewed, top, _ = _table(path, lines, REVIEWED)
     _insert(lines, top, [_row(path, reviewed, {**dict.fromkeys(reviewed, ""), **cells,
                                                "Verdict": _cell(verdict), "Date": day.isoformat()})])
@@ -1814,11 +2327,15 @@ def record_verdict(
     return result
 
 
+def _caller_name() -> str:
+    identity = staff.runtime_id()
+    return (showrunners.session_name(identity) if identity else "") or "unknown"
+
+
 def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path) -> bool:
     """Close a row as withdrawn and keep its earlier verdict in the log."""
-    prefix = "Withdrawn: "
-    event = review_events.ReviewLog(stamp, "nate", prefix + _words("reason", words))
-    verdict = "withdrawn"
+    reason = _words("reason", words)
+    event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
 
     def write(lines: list[str]) -> bool:
         for section in (SECTION, REVIEWED):
@@ -1831,12 +2348,11 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
             cells = dict(zip(columns, _cells(lines[index])))
             events = review_events.decode(_plain(cells.get("Review log", "")))
             previous = _plain(cells.get("Verdict", ""))
-            if previous == verdict:
-                for earlier in reversed(events):
-                    if earlier.who == event.who and earlier.words.startswith(prefix):
-                        if earlier.words == event.words:
-                            return False
-                        raise ChangeReviewError(f"{row} is already withdrawn")
+            if previous == WITHDRAWN:
+                latest = next((earlier for earlier in reversed(events) if earlier.words.startswith(WITHDRAWAL_PREFIX)), None)
+                if latest is not None and latest.words == event.words:
+                    return False
+                raise ChangeReviewError(f"{row} is already withdrawn")
             try:
                 slots = change_routing.delivery_slots(delivery, strict=True)
             except (OSError, ValueError) as error:
@@ -1852,15 +2368,16 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
                 except ValueError:
                     previous_time = stamp
                     previous = f"Previous verdict ({previous_date or 'date unavailable'}) — {previous}"
-                events = (*events, review_events.ReviewLog(previous_time, event.who, previous))
+                events = (*events, review_events.ReviewLog(previous_time, "nate", previous))
             cells["Review log"] = _cell(review_events.encode((*events, event)))
             if section == SECTION:
+                cells[SAVED_BLANKS] = ", ".join(field for field in (URGENCY, CHECK) if not cells.get(field))
                 del lines[index]
-                _move_to_reviewed(path, lines, cells, verdict, stamp.date())
+                _move_to_reviewed(path, lines, cells, WITHDRAWN, stamp.date())
             else:
                 _add_column(path, lines, REVIEWED, "Review log")
                 reviewed, _, _ = _table(path, lines, REVIEWED)
-                cells.update({"Verdict": verdict, "Date": stamp.date().isoformat()})
+                cells.update({"Verdict": WITHDRAWN, "Date": stamp.date().isoformat()})
                 lines[index] = _row(path, reviewed, cells) + "\n"
             return True
         raise RowNotListed(f"{row} is not on the change review list")
@@ -1870,6 +2387,79 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
     delivery = change_routing.delivery_path(root, path, row)
     with review_delivery_lock(root):
         return _edit(path, production, stamp.date(), write, lambda _: f"withdraw {row}")
+
+
+def _row_locations(path: Path, lines: list[str], row: str,
+                   sections: tuple[str, ...]) -> Iterator[tuple[list[str], int, dict[str, str]]]:
+    """Find the matching rows in the selected tables."""
+    for section in sections:
+        if not any(line.strip() == section for line in lines):
+            continue
+        columns, first, end = _table(path, lines, section)
+        for index in range(first, end):
+            if lines[index].startswith(f"| {row} |"):
+                yield columns, index, dict(zip(columns, _cells(lines[index])))
+
+
+def _closed_withdrawal(path: Path, lines: list[str], row: str) -> tuple[int, dict[str, str]]:
+    for _, index, cells in _row_locations(path, lines, row, (REVIEWED,)):
+        if cells.get("Verdict") == WITHDRAWN:
+            return index, cells
+    raise ChangeReviewError(f"{row} is not withdrawn")
+
+
+def reopen_row(path: Path, row: str, words: str, stamp: datetime, production: Path) -> None:
+    """Restore a withdrawn row and record who reopened it."""
+    reason = _words("reason", words)
+
+    def write(lines: list[str]) -> None:
+        index, cells = _closed_withdrawal(path, lines, row)
+        saved_blanks = cells.pop(SAVED_BLANKS, "").split(", ")
+        missing = [field for field in (URGENCY, CHECK) if not cells.get(field) and field not in saved_blanks]
+        if missing:
+            raise ChangeReviewError(f"{row}: exact restoration is unavailable. Missing fields: {', '.join(missing)}.")
+        del lines[index]
+        _ = cells.pop("Verdict", None)
+        _ = cells.pop("Date", None)
+        if owner := _plain(cells.get(PRODUCTION, "")):
+            record = staff.initial_snapshot()
+            if record.by_id(staff.StaffId(owner)) is None:
+                matches = [member for member in record.find(kind="showrunner") if member.name == owner]
+                if len(matches) == 1:
+                    cells[PRODUCTION] = str(matches[0].id)
+        append_row_review_log(cells, review_events.ReviewLog(stamp, _caller_name(), "Reopened: " + reason))
+        for column, value in cells.items():
+            if value:
+                _add_column(path, lines, SECTION, column)
+        columns, _, end = _table(path, lines, SECTION)
+        _insert(lines, end, [_row(path, columns, dict.fromkeys(columns, "") | cells)])
+
+    root = change_routing.review_root()
+    root.mkdir(parents=True, exist_ok=True)
+    with review_delivery_lock(root):
+        _edit(path, production, stamp.date(), write, lambda _: f"reopen {row}")
+
+
+def correct_withdraw_who(path: Path, row: str, at: str, who: str, production: Path) -> None:
+    """Correct one withdrawal event in either review table."""
+    stamp = _words("at", at)
+    name = _words("who", who)
+
+    def write(lines: list[str]) -> None:
+        matches: list[tuple[list[str], int, dict[str, str], list[review_events.ReviewLog], int]] = []
+        for columns, index, cells in _row_locations(path, lines, row, (SECTION, REVIEWED)):
+            events = list(review_events.decode(_plain(cells.get("Review log", ""))))
+            matches.extend((columns, index, cells, events, event_index) for event_index, event in enumerate(events)
+                           if event.time.isoformat() == stamp and event.words.startswith(WITHDRAWAL_PREFIX))
+        if len(matches) != 1:
+            raise ChangeReviewError(f"{row} needs exactly one withdrawal event at {stamp}")
+        (columns, index, cells, events, match), = matches
+        if events[match].who != name:
+            events[match] = replace(events[match], who=name)
+            cells["Review log"] = _cell(review_events.encode(tuple(events)))
+            lines[index] = _row(path, columns, cells) + "\n"
+
+    _edit(path, production, today(), write, lambda _: f"correct withdraw who {row}")
 
 
 def review_rows(path: Path) -> list[dict[str, str]]:
@@ -1975,10 +2565,11 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
 
 
 def record_review_log(path: Path, row: str, words: str, production: Path, who: str = "nate", *,
-                      feedback_request_id: str = "") -> None:
+                      feedback_request_id: str = "",
+                      event_time: datetime | Literal["write-time"] = "write-time") -> None:
     """Keep the user's Review action in the authoritative table row."""
     now = datetime.now().astimezone(user_zone())
-    event = review_events.ReviewLog(now, who, words, feedback_request_id)
+    event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
     _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event),
           lambda _: f"review {row}")
 
@@ -2000,15 +2591,38 @@ def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
 
 
 def end_row_scratch(path: Path, row: str) -> list[str]:
-    """End the scratch task of `row` and return any error.
+    """End the scratch task and the try folder of `row`.
 
+    Return the error lines and the kept try folder lines.
     A verdict ends the row either way: a row returned to its unit comes back as a new row.
     """
     try:
         _ = scratch.end(f"row:{_owner(path)}-{row}")
-        return []
+        lines: list[str] = []
     except (conf.Unusable, scratch.ScratchError, OSError) as error:
-        return [f"scratch not removed: {error}"]
+        lines = [f"{SCRATCH_NOT_REMOVED} {error}"]
+    return lines + end_try_folder(path, row)
+
+
+def end_try_folder(path: Path, row: str) -> list[str]:
+    """Remove the try folder `try-<row>` of the row's Producer; return one line for each kept folder or error.
+
+    An empty Producer cell names the list's showrunner, and only a filled cell reads staff.
+    """
+    local = row.rpartition("/")[2]
+    try:
+        found = next((item for item in review_rows(path) if item["#"] == local), None)
+        identity = found.get(PRODUCER, "").strip() if found is not None else ""
+        team = _owner(path)
+        if identity:
+            producer = change_routing.producer_row(staff.snapshot(), staff.StaffId(identity))
+            if isinstance(producer, change_routing.UnroutedChange):
+                return [f"{TRY_FOLDER_NOT_CHECKED} {producer.note}"]
+            team = producer.name
+        return worktrees.remove_named(team, f"try-{local}")
+    except Exception as error:
+        first_line = str(error).partition("\n")[0]
+        return [f"{TRY_FOLDER_NOT_CHECKED} {first_line}"]
 
 
 class VerdictDurabilityUnconfirmed(RuntimeError):
@@ -2139,7 +2753,7 @@ class PendingVerdictCleanup:
                     return []
                 closeout(self.load(self.intent, self.path.parent.resolve()))
                 lines = end_row_scratch(self.path, self.row)
-                if not any(line.startswith('scratch not removed:') for line in lines):
+                if not any(line.startswith(RETRY_PREFIXES) for line in lines):
                     self.intent.unlink(missing_ok=True)
                 return lines
         except Exception as error:
@@ -2185,32 +2799,8 @@ def _validation_fault_event(production: Path, verdict: str) -> review_events.Rev
 @contextmanager
 def clear_change_later(path: Path, row: str) -> Generator[None, None, None]:
     """Clear the Later time before publishing the change state."""
-    target = review_later.path()
-    if not target.is_file():
+    with review_later.cleared(f"{_owner(path)}/{row}"):
         yield
-        return
-    key = f"{_owner(path)}/{row}"
-    with file_lock.exclusive(target.with_suffix('.lock')):
-        stored = review_later.times()
-        if key not in stored:
-            yield
-            return
-        encoded = {key: until.isoformat() for key, until in stored.items()}
-        until = encoded.pop(key)
-        try:
-            write_text_atomic(target, json.dumps(encoded) + '\n')
-        except AtomicDurabilityUnconfirmed:
-            encoded[key] = until
-            write_text_atomic(target, json.dumps(encoded) + '\n')
-            raise
-        try:
-            yield
-        except AtomicDurabilityUnconfirmed:
-            raise
-        except OSError:
-            encoded[key] = until
-            write_text_atomic(target, json.dumps(encoded) + '\n')
-            raise
 
 
 def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots) -> str:
@@ -2316,7 +2906,7 @@ def production_doc(production: str, *, record: staff.StaffSnapshot | None = None
         if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
             return row.doc.path
         raise ChangeReviewError(f"{row.name}: no production document")
-    found = showrunners.production_of(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    found = showrunners.production_of(staff.runtime_id(), record=record)
     if found is None:
         raise ChangeReviewError("this session is no production's showrunner; pass --production <name>")
     return found
@@ -2467,7 +3057,40 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                     review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
                     selection: ReadinessScan | CompletedStep = _READINESS_SCAN,
                     known_producer: KnownMergeProducer | UnknownProducer = UNKNOWN_PRODUCER) -> list[WrittenReviewRow]:
-    """Add live changes on origin/main, or release one completed step of one merge."""
+    """Add live changes on origin/main, or release one completed step of one merge.
+
+    Try the vault lock once per list after the scan. Report each list that could not be committed.
+    """
+    commits = _ReadinessCommits()
+    try:
+        return _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer, commits)
+    finally:
+        commits.commit()
+        commits.report()
+
+
+@contextmanager
+def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> Generator[Path]:
+    """Find the same owner's moved list under the directory lock."""
+    if not derived or not path.name.startswith(PREFIX) or path.parent.resolve() != lists_directory().resolve():
+        yield path
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _list_lock(path):
+        if not path.exists() and any(path.parent.glob(PREFIX + "*.md")):
+            owner = record.by_path(_owner(path))
+            if owner is not None and owner.kind == "showrunner":
+                current = staff.authority_snapshot().by_id(owner.id)
+                if current is not None and current.name != owner.name:
+                    moved = path.with_name(f"{PREFIX}{current.name}.md")
+                    if moved.is_file():
+                        path = moved
+        yield path
+
+
+def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_list: Path | None,
+                     record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep,
+                     known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits) -> list[WrittenReviewRow]:
     repo = repo.expanduser().resolve()
     try:
         fetched = subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
@@ -2587,14 +3210,17 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                             and change.item.readiness.step == selection.step]
             stamp = now()
             try:
-                written = append_rows(path, selected, stamp.date(), short, owner_doc, record=record, repo=repo,
-                                      on_hold=note if isinstance(selection, ReadinessScan) else None,
-                                      merge_changes=merge_changes[path], added_at=stamp, on_image_problem=image_problem)
+                derived = review_list is None or bool(own_list and Path(own_list).expanduser().absolute() == path.absolute())
+                with _ready_target(path, record, derived=derived) as target:
+                    written = append_rows(target, selected, stamp.date(), short, owner_doc, record=record, repo=repo,
+                                          on_hold=note if isinstance(selection, ReadinessScan) else None,
+                                          merge_changes=merge_changes[path], added_at=stamp, on_image_problem=image_problem,
+                                          readiness=commit_report)
             except ReviewListDurabilityUnconfirmed as error:
                 raise ReviewListDurabilityUnconfirmed(path, [*rows, *error.written_rows], error) from error
             except (ChangeReviewError, OSError, UnicodeError) as error:
                 raise ReviewListWriteFailed(path, rows, error) from error
-            rows.extend(WrittenReviewRow(path, row) for row in written)
+            rows.extend(WrittenReviewRow(target, row) for row in written)
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows
@@ -2634,6 +3260,8 @@ class CommandLine(argparse.Namespace):
     row: str = ""
     verdict: str = ""
     reason: str = ""
+    at: str = ""
+    who: str = ""
     validation: str = ""
     kind: str = ""
     production: str = ""
@@ -2645,6 +3273,9 @@ class CommandLine(argparse.Namespace):
     image: str = ""
     output: str = ""
     file: str = ""
+    from_name: str = ""
+    to_name: str = ""
+    dry_run: bool = False
 
 
 def _list(options: CommandLine) -> Path:
@@ -2652,13 +3283,16 @@ def _list(options: CommandLine) -> Path:
     return Path(options.list).expanduser() if options.list else production_list(options.production)
 
 
-def _visible(options: CommandLine) -> Visible:
+def _visible(options: CommandLine, identity: str) -> Visible:
     """The change, how to try it and what the user sees, from --change, --check and --see."""
     change = _words("change", options.change)
     for name, value in (("check", options.check), ("see", options.see)):
         if not value.strip():
             _ = _words(name, value)
-    return Visible(change, options.check.strip(), options.see.strip())
+    item = Visible(change, options.check.strip(), options.see.strip())
+    console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
+                         identity=identity, title=item.change, refusal=ChangeReviewError)
+    return item
 
 
 def _register_image(image: str, output: str) -> str:
@@ -2791,7 +3425,7 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         options.change, options.check, options.see = text("change"), text("check"), text("see")
         options.image, options.output = text("image"), text("output")
         item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                else _visible(options))
+                else _visible(options, f"{path}/{target.row}"))
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
         if existing is None:
             raise RowNotListed(f"{target.row} is not on the list to review")
@@ -2923,12 +3557,15 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "image": ("image", "output"),
     "add": ("repo", "merged", "list", "production", "change", "check", "see", "urgency", "due", "after", "image", "output", "hold"),
     "batch": ("file",),
+    "join-lists": ("from_name", "to_name", "dry_run"),
     "edit": ("list", "production", "row", "change", "check", "see", "image", "output"),
     "show": ("list", "production", "row"),
     "mark-important": ("list", "production", "row"),
     "set-kind": ("list", "production", "row", "kind"),
     "verdict": ("list", "production", "row", "verdict", "validation"),
     "withdraw": ("list", "production", "row", "reason"),
+    "reopen": ("list", "production", "row", "reason"),
+    "correct-withdraw-who": ("list", "production", "row", "at", "who"),
     "list-path": ("production",),
     "showrunner": ("production",),
     "backfill-production": ("list", "write"),
@@ -2940,7 +3577,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name == "hold" else False if name == "write" else ""
+        default = "." if name == "repo" else None if name == "hold" else False if name in {"write", "dry_run"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -2956,7 +3593,7 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            item, rank = _visible(options), _rank_option(options, path)
+            item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
             if options.image or options.output:
                 item = replace(item, image=_register_image(options.image, options.output))
             record = staff.snapshot()
@@ -2970,10 +3607,13 @@ def _run(options: CommandLine) -> int:
         case "batch":
             for line in batch(Path(options.file).expanduser()):
                 print(line)
+        case "join-lists":
+            for line in join_lists(options.from_name, options.to_name, dry_run=options.dry_run):
+                print(line)
         case "edit":
             target = _row_option(options)
             edited_item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                           else _visible(options))
+                           else _visible(options, f"{target.path.resolve()}/{target.row}"))
             image = _register_image(options.image, options.output) if options.image or options.output else ""
             print(edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image))
         case "show":
@@ -3020,6 +3660,14 @@ def _run(options: CommandLine) -> int:
             print(f"{shown} withdrawn" if written else f"{shown} already withdrawn")
             for line in end_row_scratch(target.path, target.row):
                 print(line)
+        case "reopen":
+            target = _row_option(options)
+            reopen_row(target.path, target.row, options.reason, now(), production_doc(options.production))
+            print(f"{row_display_id(target.path, target.row)} reopened")
+        case "correct-withdraw-who":
+            target = _row_option(options)
+            correct_withdraw_who(target.path, target.row, options.at, options.who, production_doc(options.production))
+            print(f"{row_display_id(target.path, target.row)} withdrawal author set to {options.who.strip()}")
         case "list-path":
             print(production_list(options.production))
         case "showrunner":
@@ -3038,7 +3686,8 @@ def _run(options: CommandLine) -> int:
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
                          if options.action == "live" else ReadinessScan())
             production = production_doc(options.production)
-            branch = options.merge_branch or production_field(production.read_text(encoding="utf-8").splitlines(), "Merge branch")
+            branch = options.merge_branch or session_staff.production_merge_git(
+                production, production.read_text(encoding="utf-8").splitlines()).branch
             rows = list_ready(Path(options.repo), production, branch,
                               review_list=Path(options.list).expanduser() if options.list else None,
                               selection=selection)
@@ -3057,18 +3706,21 @@ def _run(options: CommandLine) -> int:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw",
+    _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
-                                                   "backfill-production", "image", "batch"))
+                                                   "backfill-production", "image", "batch", "join-lists"))
     _ = parser.add_argument("--repo", default=".")
     for name in ("checkpoint", "previous", "merge-branch", "list", "merged", "step", "change", "check", "see",
-                 "row", "verdict", "reason", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):
+                 "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):
         _ = parser.add_argument(f"--{name}", default="")
     _ = parser.add_argument("--write", action="store_true")
+    _ = parser.add_argument("--from", dest="from_name", default="")
+    _ = parser.add_argument("--to", dest="to_name", default="")
+    _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--hold", action="append")
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
-    except (ChangeReviewError, OSError) as error:
+    except (ChangeReviewError, OSError, Refusal, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
 

@@ -18,8 +18,8 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -50,9 +50,21 @@ COST_INDEXES = (
     "CREATE INDEX IF NOT EXISTS steps_build_group_history ON steps"
     + " (host, build_history_group, build_base, started_at_us) WHERE finished_s IS NOT NULL",
 )
+# Install these indexes on the current file without changing its schema hash.
+GATE_HISTORY_INDEXES = (
+    # Include the filter columns so SQLite can use a covering search.
+    "CREATE INDEX IF NOT EXISTS gate_modules_passing_history ON gate_modules"
+    + " (suite, module, started_at DESC, run_id DESC, attempt DESC, wall_s, status, restart)"
+    + " WHERE status = 0 AND restart = '' AND wall_s > 0",
+    "CREATE INDEX IF NOT EXISTS gate_runs_passing_history ON gate_runs"
+    + " (vcpus, max_jobs, started_at DESC, id DESC, wall_s)"
+    + " WHERE status = 0 AND aborted = 0 AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0",
+)
 # Step and call fields under a former name, read as the current name.
 FORMER_FIELDS = (("seat", "worker"), ("delegate_session", "unit_session"))
 LOCK_NAME = "index.lock"
+# The update lock holder writes this file. The index file stays unchanged when no line is new.
+READ_STARTED_NAME = "index.read_started"
 INDEX_PREFIX = "index"
 INDEX_SUFFIX = ".sqlite"
 INDEX_PATTERN = re.compile(rf"{INDEX_PREFIX}(-[0-9a-f]{{64}})?{re.escape(INDEX_SUFFIX)}")
@@ -525,7 +537,7 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
     "gate_tests": (
         GATE_TEST_COLUMNS,
         "PRIMARY KEY (run_id, suite, module, attempt, test)",
-        "per-test rows of a gate module, kept only for tests that failed or took at least SLOW_TEST_S (config/test_times.conf)",
+        "per-test rows of a gate module, kept only for tests that failed or took at least slow_test_s (config/test_times.conf)",
     ),
     "ssh_attempts": (SSH_ATTEMPT_COLUMNS, "", "SSH attempts, including retained capacity after completion"),
     "queue_bumps": (QUEUE_BUMP_COLUMNS, "", "one row per user or session move to the head of the memory queue"),
@@ -536,7 +548,7 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
     "tests": (
         TEST_COLUMNS,
         "PRIMARY KEY (step_id, binary, test)",
-        "nextest rows that failed, were retried, took over NEXTEST_SLOW_TEST_S (config/test_times.conf), or hit SLOW",
+        "nextest rows that failed, were retried, took over nextest_slow_test_s (config/test_times.conf), or hit SLOW",
     ),
     "calls": (
         CALL_COLUMNS,
@@ -658,7 +670,7 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
                 if statement.startswith("CREATE TABLE ") and statement.split()[2] in GATE_TABLES}
     current = index_path_in(root)
     candidates: list[tuple[float, Path]] = []
-    read_wait = conf.read("buildlog").number("INDEX_READ_WAIT_SECONDS")
+    read_wait = conf.read("buildlog").number("index_read_wait_seconds")
     for path in root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}"):
         try:
             connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=read_wait)
@@ -701,7 +713,7 @@ def update_lock_in(root: Path) -> Generator[None]:
 
 
 def schema_statements() -> list[str]:
-    """Return the SQL that defines every table, column, index, and view."""
+    """Return the schema SQL that determines the index file name."""
     statements = list(BOOKKEEPING_TABLES.values())
     for table, (columns, key, _) in TABLES.items():
         body = [f"{name} {kind}" for name, kind, _ in columns]
@@ -744,6 +756,15 @@ def remove_index(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+def _restore_indexes(connection: sqlite3.Connection, statements: Sequence[str]) -> None:
+    indexes = {row[0] for row in cast(list[tuple[str]], connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index'"
+    ).fetchall())}
+    for statement in statements:
+        if statement.startswith("CREATE INDEX") and statement.split(" ON ", 1)[0].split()[-1] not in indexes:
+            connection.execute(statement).close()
+
+
 def open_for_update(path: Path) -> sqlite3.Connection:
     """Open the schema, rebuild invalid tables, and restore missing indexes."""
     connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
@@ -765,13 +786,8 @@ def open_for_update(path: Path) -> sqlite3.Connection:
         _ = connection.execute("BEGIN IMMEDIATE")
         create_schema(connection)
         _ = connection.execute("COMMIT")
-    indexes = {row[0] for row in cast(list[tuple[str]], connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'index'"
-    ).fetchall())}
-    for statement in schema_statements():
-        if statement.startswith("CREATE INDEX") and statement.split(" ON ", 1)[0].split()[-1] not in indexes:
-            _ = connection.execute(statement)
-    spill_pages = conf.read("buildlog").whole("INDEX_SPILL_PAGES")
+    _restore_indexes(connection, (*schema_statements(), *GATE_HISTORY_INDEXES))
+    spill_pages = conf.read("buildlog").whole("index_spill_pages")
     connection.execute(f"PRAGMA cache_spill = {spill_pages}").close()
     # SQLite reads the flag through 8 bits; ON enables spill and keeps the threshold.
     connection.execute("PRAGMA cache_spill = ON").close()
@@ -1252,7 +1268,7 @@ def cleanup_unused_indexes(root: Path, current: Path, settings: conf.ConfigRead)
             candidates.add(path)
     if not candidates:
         return
-    unused_days = settings.number("INDEX_UNUSED_DAYS")
+    unused_days = settings.number("index_unused_days")
     cutoff = time.time() - unused_days * 24 * 60 * 60
     for path in candidates:
         try:
@@ -1303,16 +1319,65 @@ def has_numeric_update_time(connection: sqlite3.Connection) -> bool:
     return True
 
 
+def read_started_path_in(root: Path) -> Path:
+    """Return the file that counts the updates that started their reads and the updates that completed."""
+    return root / READ_STARTED_NAME
+
+
+@dataclass(frozen=True)
+class ReadCounts:
+    """The index that the last update named, the count of updates that started reads and the count that completed."""
+
+    name: str
+    started: int
+    done: int
+
+
+NO_READ_COUNTS = ReadCounts("", 0, 0)
+
+
+def read_counts_in(root: Path) -> ReadCounts:
+    """Read the update counts. A missing or unreadable file counts no update."""
+    try:
+        name, started, done = read_started_path_in(root).read_text(encoding="utf-8").split()
+        return ReadCounts(name, int(started), int(done))
+    except (OSError, ValueError):
+        return NO_READ_COUNTS
+
+
+def record_read_counts(root: Path, counts: ReadCounts) -> None:
+    """Replace the update counts in one step, under the update lock."""
+    stamp = read_started_path_in(root)
+    pending = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
+    _ = pending.write_text(f"{counts.name} {counts.started} {counts.done}\n", encoding="utf-8")
+    os.replace(pending, stamp)
+
+
 def update_in(root: Path) -> int:
-    """Update the index in the selected build log root."""
+    """Update the index in the selected build log root.
+
+    A caller that waited for the lock while another update started its reads after the caller's request
+    and completed reads nothing: that update already holds each line written before the request.
+    The counts use no clock, so a clock change or a mocked time cannot skip a needed read.
+    """
     root.mkdir(parents=True, exist_ok=True)
+    requested = read_counts_in(root).started
     with update_lock_in(root):
         current = index_path_in(root)
+        counts = read_counts_in(root)
+        if current.exists() and counts.name == current.name and counts.done > requested:
+            # An older updater can complete the refresh without installing the gate history indexes.
+            with closing(sqlite3.connect(current, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)) as connection:
+                _restore_indexes(connection, GATE_HISTORY_INDEXES)
+            return 0
+        started = counts.started + 1
+        # This count is written before the first file read. A request that read a lower count can skip after it completes.
+        record_read_counts(root, ReadCounts(current.name, started, counts.done))
         connection = open_for_update(current)
         try:
             now = time.time()
             settings = conf.read("buildlog")
-            touch_minutes = settings.number("INDEX_TOUCH_MINUTES")
+            touch_minutes = settings.number("index_touch_minutes")
             if now - current.stat().st_mtime > touch_minutes * 60:
                 os.utime(current, (now, now))
             _ = connection.execute("BEGIN IMMEDIATE")
@@ -1346,6 +1411,7 @@ def update_in(root: Path) -> int:
             raise
         finally:
             connection.close()
+        record_read_counts(root, ReadCounts(current.name, started, started))
         cleanup_unused_indexes(root, current, settings)
     return lines
 

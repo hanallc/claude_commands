@@ -24,7 +24,7 @@ from scripts.lib import atomic_file, build_folders
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import unit_membership
-from scripts.worktree import worktrees
+from scripts.worktree import worktree_records, worktrees
 
 
 def setUpModule() -> None:
@@ -52,21 +52,6 @@ class AddUnitRerunTests(AddUnitTestCase):
         }) + "\n")
         return request, pending
 
-    def test_resume_check_keeps_dead_pending_opening_without_a_recorded_model(self) -> None:
-        request, pending = self.dead_pending_resume()
-        assert isinstance(request.session, add_unit.ResumedSession)
-        before = pending.read_bytes(), pending.stat().st_mtime_ns
-        state = self.staff.staff_file.read_bytes(), self.repository_state()
-        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
-              patch.object(unit_lookup, "labeled_session", return_value=None)):
-            checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
-                               request.session.session_id, "--cwd", str(request.worktree), "--check")
-        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        self.assertTrue(pending.exists(), "--check removed the dead pending opening")
-        self.assertEqual((pending.read_bytes(), pending.stat().st_mtime_ns), before)
-        self.assertEqual((self.staff.staff_file.read_bytes(), self.repository_state()), state)
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
-
     def test_dead_pending_resume_does_not_bypass_the_recorded_worktree(self) -> None:
         request, pending = self.dead_pending_resume()
         assert isinstance(request.session, add_unit.ResumedSession)
@@ -83,7 +68,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
             checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
-                               request.session.session_id, "--cwd", str(wrong), "--check")
+                               request.session.session_id, "--cwd", str(wrong))
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
         self.assertIn("its staff row names", checked.stderr)
         self.assertEqual(pending.read_bytes(), before)
@@ -158,17 +143,17 @@ class AddUnitRerunTests(AddUnitTestCase):
         tree = self.unit_tree("alpha")
         inode = tree.stat().st_ino
         with patch.dict(os.environ, self.env):
-            record_path = worktrees.record_file(tree)
-            pending = worktrees.read_record(record_path)
-        self.assertIs(pending.stage, worktrees.MakeStage.MAKING)
+            record_path = worktree_records.record_file(tree)
+            pending = worktree_records.read_record(record_path)
+        self.assertIs(pending.stage, worktree_records.MakeStage.MAKING)
         self.assertFalse((tree / "target").is_symlink())
 
         _ = self.successful(*arguments)
 
-        self.assertEqual(worktrees.read_record(record_path), replace(pending, stage=worktrees.MakeStage.DONE))
+        self.assertEqual(worktree_records.read_record(record_path), replace(pending, stage=worktree_records.MakeStage.DONE))
         self.assertEqual(tree.stat().st_ino, inode)
-        self.assertIsInstance(pending.layout, worktrees.RecordedWorktreeOutput)
-        assert isinstance(pending.layout, worktrees.RecordedWorktreeOutput)
+        self.assertIsInstance(pending.layout, worktree_records.RecordedWorktreeOutput)
+        assert isinstance(pending.layout, worktree_records.RecordedWorktreeOutput)
         self.assertEqual((tree / "target").readlink(), pending.layout.output)
 
     def test_retry_finishes_an_empty_pending_unit_checkout(self) -> None:
@@ -186,14 +171,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertIn("checkout stopped before Git", stopped.stderr)
         inode = tree.stat().st_ino
         with patch.dict(os.environ, self.env):
-            record_path = worktrees.record_file(tree)
-        self.assertIs(worktrees.read_record(record_path).stage, worktrees.MakeStage.MAKING)
+            record_path = worktree_records.record_file(tree)
+        self.assertIs(worktree_records.read_record(record_path).stage, worktree_records.MakeStage.MAKING)
         self.assertEqual(list(tree.iterdir()), [])
 
         _ = self.successful(*arguments)
 
         self.assertEqual(tree.stat().st_ino, inode)
-        self.assertIs(worktrees.read_record(record_path).stage, worktrees.MakeStage.DONE)
+        self.assertIs(worktree_records.read_record(record_path).stage, worktree_records.MakeStage.DONE)
         self.assertIn("/unit:direct", self.opening_prompt())
 
     def test_launch_refreshes_the_record_of_an_existing_unit_checkout(self) -> None:
@@ -204,12 +189,12 @@ class AddUnitRerunTests(AddUnitTestCase):
         legacy = worktrees.new_record(tree, branch, self.checkout, base, "old-owner", "")
         with patch.dict(os.environ, self.env):
             worktrees.write_record(legacy)
-            record_path = worktrees.record_file(tree)
+            record_path = worktree_records.record_file(tree)
             expected = worktrees.output_record("origin", "alpha", "worktree")
 
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
 
-        self.assertEqual(worktrees.read_record(record_path),
+        self.assertEqual(worktree_records.read_record(record_path),
                          replace(legacy, owner="alpha", merge_branch="build-followups", layout=expected))
         self.assertEqual((tree / "target").readlink(), expected.output)
         self.assertIn("/unit:direct", self.opening_prompt())

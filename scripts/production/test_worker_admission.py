@@ -18,6 +18,7 @@ from unittest import mock
 from scripts.agents import worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
+from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.direct import claude_worker
@@ -51,8 +52,7 @@ class RecordedDirectorAdmissionTests(StaffTestCase):
         self.assertEqual(str(missing_caller.exception), "the caller has no staff row and names no unit or production")
 
     def test_parent_prints_a_state_read_anomaly_once(self) -> None:
-        unit_runs.report_anomaly.cache_clear()
-        self.addCleanup(unit_runs.report_anomaly.cache_clear)
+        start_new_command(self)
         _, unit, _ = self.tree()
         run = self.root / "bad-state"
         run.mkdir()
@@ -456,7 +456,7 @@ class FamilyHandoffTests(StaffTestCase):
         self.assertEqual(repeated, allowed)
         self.assertEqual(self.staff_state(), before)
 
-    def test_switch_preserves_staff_graph_slot_folder_and_held_messages_before_dispatch(self) -> None:
+    def test_switch_preserves_staff_graph_build_folder_and_held_messages_before_dispatch(self) -> None:
         families: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
         for family in families:
             interrupted = family == "claude"
@@ -826,7 +826,10 @@ class ClaudeChildAdmissionTests(StaffTestCase):
     def turn(self, row: staff.StaffRow, run: Path, prompt: Path) -> claude_worker.ClaudeTurn:
         sender = self.root / 'send.py'
         write_text_atomic(sender, "print('SENT: fixture')\n")
-        environment = {**os.environ, 'CLAUDE_BIN': '/bin/true', 'CLAUDE_WORKER_SEND_SCRIPT': str(sender)}
+        binary = self.root / 'claude'
+        write_text_atomic(binary, f"#!{sys.executable}\nraise SystemExit('Unexpected Claude start')\n")
+        binary.chmod(0o700)
+        environment = {**os.environ, 'CLAUDE_BIN': str(binary), 'CLAUDE_WORKER_SEND_SCRIPT': str(sender)}
         return claude_worker.ClaudeTurn(row.name, run, self.root, prompt, run / 'summary', run / 'log', '', '', '', row.id, False, environment)
 
     def test_claude_retry_without_a_transcript_keeps_the_session_and_delivers_the_saved_handoff(self) -> None:

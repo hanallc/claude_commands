@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import unittest
 from typing import override
+from unittest import mock
 
-from scripts.lib import test_hang_guard
+from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lint.memory_test_support import write_config_fixture
 
+from scripts.build_hold import cargo_folder
 from scripts.build_hold.override_guard import require_checkout
 
 require_checkout(Path(__file__))
@@ -105,20 +110,19 @@ class CargoWrapperTest(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
-            prefix="cargo-test-", dir="/tmp",
-        )))
-        self.wrapper = self.root / "scripts" / "cargo"
-        self.wrapper.parent.mkdir()
+        self.root = Path(self.enterContext(short_socket_directory("cargo-test-")))
+        self.wrapper = self.root / "scripts" / "build_hold" / "cargo"
+        self.wrapper.parent.mkdir(parents=True)
         _ = shutil.copy2(SCRIPTS / "cargo", self.wrapper)
-        library = self.root / "lib"
+        library = self.wrapper.parent.parent / "lib"
         library.mkdir()
-        _ = shutil.copy2(SCRIPTS.parent / "lib" / "py", library / "py")
+        for name in ("py", "conf.sh", "conf_record.sh"):
+            _ = shutil.copy2(SCRIPTS.parent / "lib" / name, library / name)
         self.installer = self.wrapper.with_name("install_cargo_wrapper.sh")
         _ = shutil.copy2(SCRIPTS / self.installer.name, self.installer)
         _ = self.wrapper.with_name("hold_applies.py").write_text(HOLD_STUB)
         _ = self.wrapper.with_name("cargo_folder.py").write_text(FOLDER_STUB)
-        queue = self.root / "build_queue"
+        queue = self.wrapper.parent.parent / "build_queue"
         queue.mkdir()
         _ = (queue / "queue_place.py").write_text(QUEUE_STUB)
         self.front = self.root / "front"
@@ -197,6 +201,35 @@ class CargoWrapperTest(unittest.TestCase):
         self.assertTrue(self.python_log.exists())
         self.assertFalse(self.scope_log.exists())
 
+    def test_cargo_retries_when_the_output_parent_moves_after_lock_open(self) -> None:
+        parent = self.root / "output-root" / "unit"
+        parent.mkdir(parents=True)
+        output = parent / "target"
+        former = parent.with_name("former-unit")
+        workspace = cargo_folder.CargoWorkspace(self.cwd, str(self.home), self.cwd, self.cwd)
+        open_lock = build_folder_lock.open_lock
+        module = cargo_folder.__name__
+
+        def move_parent(path: Path, directory: int, *, create: bool) -> int:
+            descriptor = open_lock(path, directory, create=create)
+            if path == output and not former.exists():
+                _ = parent.rename(former)
+            return descriptor
+
+        with (ExitStack() as locks,
+              mock.patch.object(build_folders, "build_root", return_value=parent.parent),
+              mock.patch.object(build_folder_lock, "open_lock", side_effect=move_parent),
+              mock.patch(f"{module}._workspace", return_value=workspace),
+              mock.patch.object(cargo_folder, "assigned_output", return_value=cargo_folder.LinkedOutput(output)),
+              mock.patch(f"{module}._check_paths"), mock.patch(f"{module}._stamp_assignment"),
+              mock.patch("scripts.worktree.worktrees.git_exclude.ensure_excluded")):
+            checked = cargo_folder.check_step(["check"], self.cwd, locks, self.env, enforce=True)
+            self.assertIsInstance(checked, cargo_folder.CheckedOutputLock)
+            assert isinstance(checked, cargo_folder.CheckedOutputLock)
+            self.assertTrue(former.is_dir())
+            self.assertTrue(os.path.samestat(os.fstat(checked.descriptor), output.with_suffix(".lock").stat()))
+            self.assertEqual(build_folders.build_folder_state(output), "held")
+
     def test_non_building_commands_start_with_no_python_and_no_queue_request(self) -> None:
         _ = (self.hold / "holder").write_text("held")
         for args in (
@@ -265,12 +298,15 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertFalse(self.queue_log.exists())
                 self.assert_cargo(args)
 
-    def test_fast_path_keeps_the_output_lock_through_cargo_exec(self) -> None:
-        for name in ("hostname", "flock", "stat", "touch"):
+    def seed_fast_path_tools(self) -> None:
+        for name in ("uname", "flock", "stat", "touch"):
             executable = shutil.which(name)
             if executable is None:
                 self.skipTest(f"{name} is unavailable")
             (self.tools / name).symlink_to(executable)
+
+    def test_fast_path_keeps_the_output_lock_through_cargo_exec(self) -> None:
+        self.seed_fast_path_tools()
         workspace = self.root / "workspace"
         build = self.root / "build"
         self.cwd = workspace / "origin/demo/director"
@@ -290,9 +326,11 @@ class CargoWrapperTest(unittest.TestCase):
         lock = output.with_suffix(".lock")
         lock.touch()
         (self.cwd / "target").symlink_to(output, target_is_directory=True)
-        config = self.home / ".claude/config"
-        config.mkdir(parents=True)
-        _ = (config / "build_folders.conf").write_text(f"roots.workspace={workspace}\nroots.build={build}\n")
+        config = self.root / "fixture-config"
+        host = socket.gethostname().partition(".")[0]
+        _ = write_config_fixture(config / "build_folders.conf",
+                                 f"roots.workspace={workspace}\nroots.build.{host}={build}\n")
+        self.env["CONF_DIR"] = str(config)
         stamp = output / ".lint-sweep-used"
         self.env["FOLDER_EXIT"] = "1"
         for evidence in (None, f"{workspace}/other\n", f"{self.cwd}\nextra\n",
@@ -329,6 +367,43 @@ class CargoWrapperTest(unittest.TestCase):
             self.assertTrue((output / ".lint-sweep-used").is_file())
             self.assert_cargo(["build"])
 
+    def test_fast_path_finds_the_claude_commands_build_folder(self) -> None:
+        self.seed_fast_path_tools()
+        self.cwd = self.home / ".claude"
+        git = self.cwd / ".git"
+        git.mkdir(parents=True)
+        (git / "config").touch()
+        _ = (self.cwd / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        build = self.root / "build"
+        output = build / "commands-fixture/main"
+        output.mkdir(parents=True)
+        lock = output.with_suffix(".lock")
+        lock.touch()
+        _ = (output / ".lint-sweep-used").write_text(f"{self.cwd}\n")
+        (self.cwd / "target").symlink_to(output, target_is_directory=True)
+        config = self.root / "fixture-config"
+        config.mkdir()
+        read_log = self.root / "config-reads"
+        self.env.update({"CONF_DIR": str(config), "XDG_RUNTIME_DIR": str(self.root / "no-bus"),
+                         "FOLDER_EXIT": "1", "CHECK_CARGO_OUTPUT_LOCK": str(lock),
+                         "CONF_READ_LOG": str(read_log)})
+        host = socket.gethostname().partition(".")[0]
+        live = config / "build_folders.conf"
+        _ = write_config_fixture(live, f"roots.workspace={self.root}\nroots.build.{host}={build}\n"
+                                 + "repo_word.claude_commands=commands-fixture\n")
+        for source in ("fixture", "repository"):
+            with self.subTest(source=source):
+                if source == "repository":
+                    fallback = self.root / "config" / live.name
+                    fallback.parent.mkdir()
+                    _ = live.rename(fallback)
+                read_log.unlink(missing_ok=True)
+                result = self.invoke("build")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(self.folder_log.exists())
+                self.assert_cargo(["build"])
+                self.assertIn("build_folders", read_log.read_text().splitlines())
+
     def test_clean_with_toolchain_or_global_option_goes_to_cargo(self) -> None:
         self.env["FOLDER_EXIT"] = "1"
         for args in (["+missing", "clean"], ["-Zinvalid", "clean"], ["-C", ".", "clean"]):
@@ -353,16 +428,24 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assert_queue(args)
 
     def test_existing_build_scope_skips_hold_and_queue(self) -> None:
-        _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
         _ = (self.hold / "holder").write_text("held")
-        done = self.invoke("test")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assert_cargo(["test"])
-        self.assertFalse(self.scope_log.exists())
-        self.assertFalse(self.hold_log.exists())
-        self.assertFalse(self.python_log.exists())
-        self.assertFalse(self.queue_log.exists())
-        self.assertFalse(self.folder_log.exists())
+        detached_step = "/user.slice/builds.slice/builds-detached.slice/builds-detached-7.slice/run-42.scope"
+        base = dict(self.env)
+        for cgroup, variables in (
+            ("/user.slice/builds.slice/run-42.scope", {}),
+            (detached_step, {"BUILDLOG_STEP_SCOPE": f"/sys/fs/cgroup{detached_step}"}),
+        ):
+            with self.subTest(cgroup=cgroup):
+                _ = self.cgroup.write_text(f"0::{cgroup}\n")
+                self.env = {**base, **variables}
+                done = self.invoke("test")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_cargo(["test"])
+                self.assertFalse(self.scope_log.exists())
+                self.assertFalse(self.hold_log.exists())
+                self.assertFalse(self.python_log.exists())
+                self.assertFalse(self.queue_log.exists())
+                self.assertFalse(self.folder_log.exists())
 
     def test_layout_refusal_stops_before_queue_admission(self) -> None:
         self.env["FOLDER_EXIT"] = "1"
@@ -379,6 +462,50 @@ class CargoWrapperTest(unittest.TestCase):
         self.env["CARGO_FOLDER_CHECKED"] = "1"
         self.assertEqual(self.invoke("test").returncode, 0)
         self.assertFalse(self.folder_log.exists())
+
+    def test_the_folder_step_rule_of_cargo_folder_matches_the_wrapper(self) -> None:
+        calls = [[word] for word in sorted(cargo_folder.wrapper_words("build_subcommands"))]
+        calls.extend((
+            [], ["metadata"], ["clean", "-p", "x"], ["--version"], ["+nightly", "build"], ["--color", "build", "tree"],
+            ["--config", "x", "-Zy", "check"], ["-C", "dir", "test"], ["install", "--version", "1.0", "x"],
+            ["build", "--help"], ["test", "-h"], ["clippy", "-V"], ["nextest", "--version"],
+            ["clippy", "--build-info"], ["mend", "--build-info"], ["mend", "--", "--build-info"],
+            ["nextest", "run", "--", "--help"],
+        ))
+        cases: list[tuple[list[str], dict[str, str]]] = [(args, {}) for args in calls]
+        # The value of the own scope starts cargo at once; a value from another scope is stale.
+        own_scope = "/sys/fs/cgroup" + self.cgroup.read_text().strip().removeprefix("0::")
+        cases.extend((["build"], variables) for variables in (
+            {"CARGO_FOLDER_CHECKED": "1"}, {"CARGO_FOLDER_CHECKED": "0"}, {"BUILDLOG_STEP_SCOPE": "/step.scope"},
+            {"BUILDLOG_STEP_SCOPE": own_scope}, {"BUILDLOG_STEP_SCOPE": ""}))
+        base = dict(self.env)
+        for args, variables in cases:
+            with self.subTest(args=args, variables=variables):
+                self.env = {**base, **variables}
+                done = self.invoke(*args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.folder_log.exists(), cargo_folder.folder_step_due(args, self.env))
+
+    def test_the_wrapper_sets_each_word_list_only_on_the_line_that_cargo_folder_reads(self) -> None:
+        wrapper = SCRIPTS / "cargo"
+        lines = wrapper.read_text().splitlines()
+        names = ("value_options", "build_subcommands")
+        for name in names:
+            with self.subTest(name=name):
+                named = [line for line in lines if name in line]
+                defined = [line for line in named if re.fullmatch(rf"{name}=\([^)]*\)", line)]
+                self.assertEqual(len(defined), 1, named)
+                # Each other line only reads the whole list.
+                self.assertEqual([line for line in named if line not in defined
+                                  and name in line.replace(f'"${{{name}[@]}}"', "")], [])
+        # The lists that bash holds when the wrapper decides on a word that is not a build subcommand.
+        script = ('exec() { printf "%s\\n" "${value_options[*]}" "${build_subcommands[*]}"; builtin exit 0; }; '
+                  + 'source "$0" metadata')
+        done = subprocess.run(["bash", "-c", script, str(wrapper)], env=self.env, capture_output=True, text=True,
+                              check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([frozenset(line.split()) for line in done.stdout.splitlines()],
+                         [cargo_folder.wrapper_words(name) for name in names])
 
     def test_hold_refuses_build(self) -> None:
         _ = (self.hold / "holder").write_text("held")
@@ -397,16 +524,26 @@ class CargoWrapperTest(unittest.TestCase):
         # A hidden entry must also cause a hold check.
         _ = (self.hold / ".holder").write_text("held")
         self.env["HOLD_EXIT"] = "1"
-        for cgroup in (
-            "0::/user.slice/app-agents.slice/session.scope\n",
-            "0::/user.slice/builds.slice/builds-detached.slice/run-42.scope\n",
+        detached_run = "/user.slice/builds.slice/builds-detached.slice/run-42.scope"
+        other_step = "/sys/fs/cgroup/user.slice/builds.slice/builds-detached.slice/run-43.scope"
+        # A parent folder is not the step scope: only an equal folder starts cargo at once.
+        parent_slice = "/sys/fs/cgroup/user.slice/builds.slice/builds-detached.slice"
+        base = dict(self.env)
+        for cgroup, variables in (
+            ("/user.slice/app-agents.slice/session.scope", {}),
+            (detached_run, {}),
+            (detached_run, {"BUILDLOG_STEP_SCOPE": other_step}),
+            (detached_run, {"BUILDLOG_STEP_SCOPE": parent_slice}),
         ):
-            with self.subTest(cgroup=cgroup):
-                _ = self.cgroup.write_text(cgroup)
+            with self.subTest(cgroup=cgroup, variables=variables):
+                _ = self.cgroup.write_text(f"0::{cgroup}\n")
+                self.env = {**base, **variables}
                 done = self.invoke("test")
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(done.stderr, "cargo stderr\n")
                 self.assertTrue(self.hold_log.exists())
+                # A stale value from another scope does not skip the folder step.
+                self.assertTrue(self.folder_log.exists())
                 self.assert_cargo(["test"])
                 self.assert_queue(["test"])
 

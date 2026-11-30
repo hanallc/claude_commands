@@ -23,6 +23,7 @@ if __name__ == "__main__":
 
 from scripts.buildlog import parse
 from scripts.lib import conf
+from scripts.mac_test import floor_claims
 
 DIRECTORY = ".local/state/mac-test/logs"
 LOG_NAME = re.compile(r"nextest\.[a-z0-9_]{8}", re.IGNORECASE)
@@ -30,7 +31,6 @@ RETENTION_DAYS = "nextest_failure_log_days"
 TAIL_BYTES = "nextest_failure_tail_bytes"
 SUMMARY_BYTES = "nextest_failure_summary_bytes"
 DEFAULT_SETTINGS = Path(__file__).resolve().parents[2] / "config/mac_test.conf"
-SUMMARY_SCAN_BYTES = 8192
 
 
 @dataclass(frozen=True)
@@ -125,9 +125,10 @@ def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimi
             if log.read(1) != b"\n":
                 _ = output.write(b"\n")
     if status:
+        scan_bytes = conf.read("mac_test").whole("nextest.summary_scan_bytes")
         _ = log.seek(0)
         summary = b""
-        for line in parse.bounded_displayed_lines(log, SUMMARY_SCAN_BYTES):
+        for line in parse.bounded_displayed_lines(log, scan_bytes):
             if parse.SUMMARY.match(line):
                 summary = line.encode()[:limits.summary_bytes]
         if summary:
@@ -136,8 +137,6 @@ def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimi
 
 def run_logged(command: Sequence[str], limits: NextestOutputLimits, output: BinaryIO) -> int | None:
     """Hold the log lock through dispatch and replay."""
-    from scripts.copies import copies
-
     root = Path.home() / DIRECTORY
     with ExitStack() as files:
         try:
@@ -151,21 +150,30 @@ def run_logged(command: Sequence[str], limits: NextestOutputLimits, output: Bina
                 log = files.enter_context(os.fdopen(descriptor, "w+b", closefd=False))
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
                 status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
-                                        pass_fds=copies.inherited_mirror_descriptors(), check=False).returncode
+                                        pass_fds=floor_claims.inherited_mirror_descriptors(), check=False).returncode
             except (OSError, ValueError):
                 path.unlink(missing_ok=True)
                 raise
         except (OSError, ValueError) as error:
             print(f"mac_test: cannot start nextest with a log: {error}", file=sys.stderr)
             return None
-        try:
-            if status:
-                os.utime(log.fileno(), None)
-            replay_log(log, path, status, limits, output)
-            if status == 0:
-                path.unlink()
-        except OSError as error:
-            print(f"mac_test: cannot replay the nextest log: {error}", file=sys.stderr)
+        with conf.diagnostics(report=False) as diagnostics:
+            try:
+                if status:
+                    os.utime(log.fileno(), None)
+                replay_log(log, path, status, limits, output)
+                if status == 0:
+                    path.unlink()
+            except (OSError, conf.Unusable) as error:
+                diagnostics.append(f"mac_test: cannot replay the nextest log: {error}")
+        if diagnostics:
+            try:
+                lines = "".join(" ".join(message.splitlines()) + "\n" for message in diagnostics)
+                _ = output.write(lines.encode("utf-8", errors="replace"))
+                output.flush()
+            except OSError:
+                for message in diagnostics:
+                    print(message, file=sys.stderr)
     return 128 - status if status < 0 else status
 
 

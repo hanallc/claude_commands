@@ -71,7 +71,7 @@ Without a production name, the text ends with `not in the merge line`.
 A finished phase counts as merged when its checkpoint reaches main, its unit and phase have a successful result, or main records its merge.
 A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
 The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
-The production document's `Showrunner checkout` supplies the repository for main and carried-commit checks.
+The Git checkout that contains the staff document supplies the repository for main and carried-commit checks.
 A named phase dependency uses its owning production's checkout.
 The board caches repository evidence and shares copied-checkpoint decisions with dependencies.
 Exact successful results and matching merge subjects resolve open checkpoints before additional Git checks.
@@ -157,7 +157,7 @@ A process with an identity but no staff row produces no line and cannot use a un
 A process without an identity reports an unreadable thread when its pane holds staff.
 One staff candidate retains its pane placement with unknown status.
 Morty produces no anomaly when its native ID is on the producer staff row named `morty`.
-The command sends one message with all anomaly lines to `UNIT_ANOMALIES_TO` in `config/production.conf` (`sdlc`).
+The command sends one message with all anomaly lines to `unit_anomalies_to` in `config/production.conf` (`sdlc`).
 The same text to the same recipient sends once inside `units_anomaly_repeat_minutes`.
 A failed send adds one anomaly line. It changes neither the table nor the exit code.
 
