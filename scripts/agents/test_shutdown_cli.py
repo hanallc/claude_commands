@@ -55,8 +55,9 @@ from scripts.message import session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
     unit_lookup, unit_move, staff, staff_test_support, unit_config, add_unit, completion_receipt, worker,
-    production_admission, production_doc, production_lifecycle, rename_unit_test_support, update_registration,
+    change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, update_registration,
 )
+from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
@@ -507,6 +508,12 @@ stall_minutes=5
 # whole: 1..
 max_records=4096
 """,
+    "change_review": """\
+# text: nonempty path
+lists_directory=RENAME_FIXTURE/change-review
+# text: nonempty path
+review_links_directory=RENAME_FIXTURE/review-links
+""",
 }
 
 
@@ -518,6 +525,8 @@ def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
         if not destination.exists():
             if stem == "copies":
                 content = content.replace("~/remote-mirrors", str(root / "remote-mirrors"))
+            elif stem == "change_review":
+                content = content.replace("RENAME_FIXTURE", str(root))
             _ = write_config_fixture(destination, content)
     return {"CONF_DIR": str(root), "COPIES_CONFIG": str(root / "copies.conf"),
             "BUILD_TARGETS_CONFIG": str(root / "build_targets.conf")}
@@ -3532,6 +3541,52 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertTrue(self.doc.is_file())
         self.assertFalse(self.new_doc.exists())
+
+    def test_showrunner_rename_carries_the_list_and_its_next_number(self) -> None:
+        self.check_review_list_rename("move")
+
+    def test_showrunner_rename_joins_two_review_lists(self) -> None:
+        self.check_review_list_rename("join")
+
+    def test_showrunner_rename_without_a_review_list_keeps_the_folder_empty(self) -> None:
+        self.check_review_list_rename("absent")
+
+    def check_review_list_rename(self, action: str) -> None:
+        folder = self.root / "change-review"
+        folder.mkdir()
+        environment = {"CHANGE_REVIEW_DIR": str(folder), "REVIEW_LINKS_ROOT": str(self.root / "review-links"),
+                       "NEXT_STATE_DIR": str(self.root / "next"), "SCRATCH_HOLDS": str(self.root / "holds.json")}
+        with mock.patch.dict(os.environ, {**self.env, **environment}, clear=True):
+            source = change_review.list_file(OLD)
+            target = change_review.list_file(NEW)
+            before = change_review.skeleton(source, self.doc, change_review.today()).replace(
+                "\n\n## Reviewed", "\n| C20 | Kept change | 2026-11-01 | Read it |\n\n## Reviewed")
+            if action != "absent":
+                _ = source.write_text(before)
+            if action == "join":
+                _ = target.write_text(change_review.skeleton(target, self.doc, change_review.today()).replace(
+                    "\n\n## Reviewed", "\n| C1 | Joined change | 2026-11-01 | Read it |\n\n## Reviewed"))
+            _ = self.doc.write_text(self.doc.read_text() + f"\n- **Change review:** `{source}`\n")
+            self.assert_success(self.run_command(OLD, NEW, **environment))
+            self.assertFalse(source.exists())
+            if action == "absent":
+                self.assertEqual(list(folder.iterdir()), [])
+                return
+            content = target.read_text()
+            self.assertIn(f"showrunner: {NEW}\n", content)
+            self.assertIn(f"# {NEW} showrunner: changes to review\n", content)
+            self.assertIn("| C20 | Kept change |", content)
+            recovered = list(folder.glob(source.name + ".backup-*"))
+            if action == "join":
+                self.assertIn("| C21 | Joined change |", content)
+                self.assertEqual([path.read_text() for path in recovered], [before])
+            else:
+                self.assertEqual(recovered, [])
+            record = staff.snapshot()
+            self.assertEqual(change_review.list_path(self.doc, record=record), target)
+            rows = change_review.append_rows(target, pictured_changes([change_review.Visible("Next", "Read", "See")]),
+                                             change_review.today(), "", self.doc, record=record)
+            self.assertEqual([change_review.row_id(row) for row in rows], ["C22" if action == "join" else "C21"])
 
     def test_taken_staff_name_refuses_before_sources_change(self) -> None:
         _ = fixture_member("showrunner", name=NEW)

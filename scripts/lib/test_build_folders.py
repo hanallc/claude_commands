@@ -92,6 +92,7 @@ class FolderFormTests(unittest.TestCase):
             ("git@[::1]:example/cargo-liner.git", "cargo-liner"),
             ("file:///source/local.git", "local"),
             ("/source/repo.with.dots.git", "repo.with.dots"),
+            ("git@example.invalid:example/MixedCase.git", "MixedCase"),
         ):
             with self.subTest(url=url):
                 self.set_origin(url)
@@ -1049,6 +1050,21 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
                     os.kill(int(pid_file.read_text()), 0)
                     self.assertEqual((path / "source.txt").read_text(), "committed source\n")
                     self.assertEqual(folders.build_folder_state(path), "free")
+
+    def test_editable_repository_releases_the_lease_while_its_creator_is_alive(self) -> None:
+        source, tip, _ = self.editable_source()
+        path = self.root / "editable"
+        request = folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("editable", tip))
+        self.assertEqual(folders.create_build_folder(request), path)
+
+        fields = folders.gate_folder_lease_fields(path, path.parent)
+        self.assertEqual(fields["pid"], os.getpid())
+        self.assertIs(fields["released"], True)
+        with folders.hold_move_name(path, self.root) as lease:
+            assert isinstance(lease, folders.HeldFolderRemovalLease)
+            self.assertIs(lease.owner_state(), folders.LeaseOwnerState.ACTIVE)
+            self.assertIs(lease.owner_state(allow_released=True), folders.LeaseOwnerState.ENDED)
+            self.assertEqual(set(lease.idle_sidecars()), {path.name + ".lease.json", path.name + ".lock"})
 
     def test_new_worktree_request_keeps_a_branch_created_by_another_request(self) -> None:
         source, tip, _ = self.editable_source()
@@ -2147,6 +2163,25 @@ locks.probe_retry_seconds=0.005
                 self.assertFalse(lease.exists())
                 contents = "replacement\n" if action == "replace-lock" else "original\n"
                 self.assertEqual(lock.read_text(), contents)
+
+    def test_move_name_cleanup_keeps_a_replacement_lease(self) -> None:
+        old = self.root / "old"
+        old.mkdir()
+        lease_path = folders.lease_path(old)
+        _ = lease_path.write_text(json.dumps({"pid": os.getpid(), "released": True}))
+        replacement = self.root / "replacement"
+        contents = json.dumps({"pid": os.getpid()})
+        _ = replacement.write_text(contents)
+
+        with folders.hold_move_name(old, self.root) as lease:
+            assert isinstance(lease, folders.HeldFolderRemovalLease)
+            expected = lease.idle_sidecars()
+            _ = old.rename(self.root / "new")
+            _ = replacement.replace(lease_path)
+            with self.assertRaisesRegex(ValueError, "the build folder lock is held. Rerun when idle"):
+                lease.release_moved_sidecars(expected)
+
+        self.assertEqual(lease_path.read_text(), contents)
 
     def test_explicit_names_and_attribution_do_not_use_session_names(self) -> None:
         spec = folders.BuildFolderSpec(kind="temporary", parent=self.root, suffix_length=8,
