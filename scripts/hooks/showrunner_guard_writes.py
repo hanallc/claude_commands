@@ -43,6 +43,16 @@ class Snapshot(TypedDict):
     checkouts: dict[str, CheckoutSnapshot]
 
 
+def matched_tools(matcher: str, tools: frozenset[str]) -> set[str]:
+    """Return the tool names that the hook matcher covers."""
+    if matcher in ("", "*"):
+        return set(tools)
+    try:
+        return {tool for tool in tools if re.fullmatch(matcher, tool)}
+    except re.error:
+        return set()
+
+
 def report_fault(error: Exception) -> None:
     print(GUARD_REPORT_PREFIX + " ".join(str(error).splitlines()), file=sys.stderr)
 

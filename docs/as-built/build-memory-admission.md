@@ -338,6 +338,9 @@ The key stays the same when the queue confirms the attempt, so the tooltip stays
 A run that the queue assigned to a scaler target, such as `claude-aws`, shows in Running too.
 Its row has `scaler_run` with the target name and the state `running`.
 While the scaler assignment is current, the queue keeps the natedev fallback place of the run until the remote start hold ends.
+That place keeps the run's own need in the natedev room.
+It is not a head hold: rows behind it start in the room that is left (List 705).
+The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
 The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
 The tooltip shows `Runs on` and `Named targets`.

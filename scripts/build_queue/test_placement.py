@@ -2219,6 +2219,11 @@ class PlacementTests(unittest.TestCase):
                     self.assertIsInstance(fixture.server.slots[slot_key], records.ContinuationSlot)
 
                 later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+                if not slot_key:
+                    # The later row fits alone but not beside the head's need, so it waits (List 705).
+                    assert isinstance(later.profile, records.StepProfile)
+                    later = replace(later, profile=replace(later.profile,
+                        peak=replace(later.profile.peak, bytes=50 * GIB)))
                 if stale_local:
                     fixture.clock.advance(records.read_memory_config().waiting_pass_seconds + 1)
                     _ = publish_candidate(fixture, later)
@@ -2321,6 +2326,43 @@ class PlacementTests(unittest.TestCase):
                     self.assertNotIn(slot_key, fixture.server.slots)
                 self.assertEqual(set(fixture.caller_reservations()), {later.episode})
                 self.assertNotIn(head.owner.pid, fixture.queue_pids())
+
+    def test_a_row_behind_a_pending_mac_start_starts_in_the_room_left(self) -> None:
+        # The head keeps its place and its need on natedev while its Mac start is pending (List 705).
+        with PlacementFixture() as fixture:
+            fixture.configure(remote_start_hold_seconds=600)
+            head = placement_request(fixture, since=fixture.clock.now() - 60)
+            head = replace(head, constraints=replace(head.constraints,
+                candidates=(*head.constraints.candidates, local_candidate(fixture))))
+            local_only = replace(head, constraints=replace(head.constraints, candidates=(local_candidate(fixture),)))
+            _ = publish_candidate(fixture, head)
+            remote = assignment_for(fixture, head)
+            self.assertEqual(remote.destination.provider, "mac")
+
+            later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+            started, = fixture.connect(later).replies()
+            self.assertIsInstance(started, wire.LocalPlacementGranted)
+            self.assertEqual(set(fixture.caller_reservations()), {later.episode})
+            self.assertIn(head.owner.pid, fixture.queue_pids())
+
+            # The Mac is busy, so the head returns to natedev. Its need was kept, so it starts at once.
+            _ = publish_candidate(fixture, local_only)
+            _ = publish_candidate(fixture, head, placement.TemporaryExclusion("busy"))
+            refused, = fixture.connect(wire.ClaimFailure("mac-busy", remote, "busy")).replies()
+            assert isinstance(refused, wire.DispatchStatus)
+            self.assertEqual(refused.state, placement.ClosedAssignment("busy"))
+            spaced, = fixture.connect(head).replies()
+            assert isinstance(spaced, wire.PlacementWait) and isinstance(spaced.wait, wire.Wait)
+            reason = spaced.wait.reason
+            assert isinstance(reason, records.HeadAdmissionStatus)
+            # Only the start spacing after the later row's start holds it; its room passes.
+            assert isinstance(reason.cause, records.StartSpacingWait)
+            self.assertTrue(reason.decision.room.passes)
+            fixture.clock.advance(reason.cause.at - fixture.clock.now() + 1)
+            local, = fixture.connect(head).replies()
+            assert isinstance(local, wire.LocalPlacementGranted)
+            self.assertEqual(local.assignment.since, head.since)
+            self.assertEqual(set(fixture.caller_reservations()), {head.episode, later.episode})
 
     def test_ending_a_remote_start_releases_only_the_heads_claim(self) -> None:
         hold_seconds = 600

@@ -89,6 +89,7 @@ class FolderFormTests(unittest.TestCase):
             ("git@[::1]:example/cargo-liner.git", "cargo-liner"),
             ("file:///source/local.git", "local"),
             ("/source/repo.with.dots.git", "repo.with.dots"),
+            ("git@example.invalid:example/MixedCase.git", "MixedCase"),
         ):
             with self.subTest(url=url):
                 self.set_origin(url)
