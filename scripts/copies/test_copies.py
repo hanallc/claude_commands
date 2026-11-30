@@ -23,13 +23,14 @@ from unittest import mock
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.build_queue import admission_client, first_step, queue_wait
+from scripts.build_queue import admission_client, first_step, placement, queue_wait
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
 from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
 from textwrap import dedent
@@ -109,7 +110,7 @@ class RunCopyTests(unittest.TestCase):
                     raise copies.CopyError("cannot release gate placement")
 
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.object(first_step, "gate_targets", return_value=("mac-linux",)),
+                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
                       mock.patch.object(copies, "_command_copy", return_value=command_copy())):
                     result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
                 self.assertEqual(result, status)
@@ -117,8 +118,125 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
 
+    def test_only_the_copy_gate_script_is_placed_on_aws(self) -> None:
+        installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for script, requested, placed in (
+            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev"), ("claude-aws", "mac-linux", "natedev")),
+            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev"), ("claude-aws", "natedev")),
+            (installed, ("claude-aws", "mac-linux", "natedev"), ("mac-linux", "natedev")),
+            (installed, ("claude-aws",), None),
+        ):
+            command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
+            with self.subTest(script=script, requested=requested), redirect_stderr(io.StringIO()) as errors:
+                run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+                admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+                targets: list[tuple[str, ...]] = []
+
+                @contextmanager
+                def command_copy(*_: object, gate_targets: placement.GateTargets, **_options: object
+                                 ) -> Generator[copies.AdmittedCommandCopy]:
+                    targets.append(gate_targets.names)
+                    yield copies.AdmittedCommandCopy(tree, admitted)
+
+                with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(requested, ())),
+                      mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
+                if placed is None:
+                    self.assertEqual(targets, [])
+                    self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
+                    self.assertNotEqual(result, 0)
+                else:
+                    self.assertEqual(targets, [placed])
+                    self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+
+
+def hold_clone_leases(root: Path, owner: str, session: str, names: tuple[str, ...], ready: int, release: int) -> int:
+    """Take real folder leases, report their paths, and hold them until the release input closes."""
+    with ExitStack() as leases:
+        paths: list[str] = []
+        for name in names:
+            if Path(name).is_absolute():
+                checkout = Path(name)
+                spec = build_folders.BuildFolderSpec(kind="legacy-stable", parent=checkout.parent,
+                                                     suffix_length=0, purpose=checkout.name, owner=owner)
+                path = leases.enter_context(build_folders.leased_build_folder(spec))
+            else:
+                spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=root, suffix_length=0,
+                                                     suffix=copies.clone_owner_prefix(owner) + name, owner=owner)
+                path = leases.enter_context(build_folders.leased_build_folder(spec))
+                scratch.write_record(path, "gate:previous", time.time())
+                copies.register_scratch_clone(path, copies.CloneSource.UNAPPROVED, owner=owner,
+                                              repository="origin", session=session)
+                copies.mark_mirror(path, owner, "origin", session)
+                copies.record_clone_setup_lease(path)
+            paths.append(str(path))
+        with os.fdopen(ready, "w", encoding="utf-8") as output:
+            print(json.dumps(paths), file=output, flush=True)
+        with os.fdopen(release, encoding="utf-8") as stop:
+            _ = stop.read(1)
+    return 0
+
+
+class LeaseMaker:
+    """A forked lease maker with the input, output and wait of a Popen."""
+
+    def __init__(self, child: ForkChild, stdin: TextIO, stdout: TextIO) -> None:
+        self.child: ForkChild = child
+        self.stdin: TextIO | None = stdin
+        self.stdout: TextIO | None = stdout
+
+    def wait(self, timeout: float) -> int:
+        result = self.child.result(timeout)
+        _ = sys.stderr.write(result.stderr)
+        return result.returncode
+
+
+class RemoteMirrorLeaseTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
+    def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
+        registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
+        with mock.patch.object(copies, "remote_registry", return_value=registry):
+            copies.register_remote(mirror)
+            record = copies.remote_record_path(mirror)
+            previous = record.read_bytes()
+        program = dedent("""
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+            from unittest import mock
+            from scripts.copies import copies
+
+            registry, program, session = sys.argv[1:]
+            mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
+            with mock.patch.object(copies, "remote_registry", return_value=Path(registry)):
+                if session == "live":
+                    with copies.remote_lease(mirror):
+                        subprocess.run([sys.executable, "-c", program, registry, program, "contender"],
+                                       env={**os.environ, "CLAUDE_CODE_SESSION_ID": "contender"}, check=True)
+                else:
+                    try:
+                        with copies.remote_lease(mirror):
+                            raise AssertionError("The contender acquired the lease.")
+                    except copies.BusyRemoteMirror as error:
+                        print(error)
+            """)
+        environment = {**os.environ, "CLAUDE_CODE_SESSION_ID": "live"}
+        for name in ("UNIT_RUN_DIR", "PLAN_DELEGATE_BOARD_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_SESSION_DIR"):
+            _ = environment.pop(name, None)
+        result = subprocess.run([sys.executable, "-c", program, str(registry), program, "live"], env=environment,
+                                check=True, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(record.read_bytes(), previous)
+        self.assertIn("busy; held by session live", result.stdout)
+
+
 class StandingTests(unittest.TestCase):
-    source_seed: ClassVar[ImmutableGitSeed]
+    fixture_root: ClassVar[Path]
+    fixture_seed: ClassVar[Path]
+    copy_environment: ClassVar[Mapping[str, str]]
     base: Path = Path()
     source: Path = Path()
     gates: Path = Path()
@@ -131,8 +249,7 @@ class StandingTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        root = Path(tempfile.mkdtemp(prefix="copies-source-seed-")).resolve()
-        cls.addClassCleanup(shutil.rmtree, root)
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="copies-fixture-"))).resolve()
         home = root / "home"
         home.mkdir()
         environment = {key: value for key, value in os.environ.items()
@@ -144,29 +261,31 @@ class StandingTests(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "gate-tests@example.invalid",
         })
         with mock.patch.dict(os.environ, environment, clear=True):
-            cls.source_seed = ImmutableGitSeed.create(
-                root, "main", "Gate Tests", "gate-tests@example.invalid",
+            source_seed = ImmutableGitSeed.create(
+                root / "source-seed", "main", "Gate Tests", "gate-tests@example.invalid",
                 {"Cargo.toml": "[workspace]\n", "tracked.txt": "published\n", "stable.txt": "unchanged\n",
                  ".gitignore": "target/\nignored.txt\n"},
             )
             builder = cls()
-            _ = builder.git(cls.source_seed.origin, "remote", "add", "origin", "https://example.invalid/checkout.git")
-            cls.published = builder.git(cls.source_seed.checkout, "rev-parse", "HEAD")
-            _ = (cls.source_seed.checkout / "tracked.txt").write_text("source HEAD\n")
-            _ = builder.git(cls.source_seed.checkout, "commit", "-qam", "unpushed source commit")
-            cls.head = builder.git(cls.source_seed.checkout, "rev-parse", "HEAD")
+            _ = builder.git(source_seed.origin, "remote", "add", "origin", "https://example.invalid/checkout.git")
+            cls.published = builder.git(source_seed.checkout, "rev-parse", "HEAD")
+            _ = (source_seed.checkout / "tracked.txt").write_text("source HEAD\n")
+            _ = builder.git(source_seed.checkout, "commit", "-qam", "unpushed source commit")
+            cls.head = builder.git(source_seed.checkout, "rev-parse", "HEAD")
 
-    @override
-    def setUp(self) -> None:
-        _ = self.enterContext(fake_cargo_output_roots(children=True))
-        self.base = Path(tempfile.mkdtemp(prefix="copies-fixture-")).resolve()
-        self.addCleanup(shutil.rmtree, self.base)
-        temporary = self.base / "temporary"
-        temporary.mkdir()
-        _ = self.enterContext(mock.patch.object(tempfile, "tempdir", str(temporary)))
-        copy_configuration = private_copy_config(self.base)
+        cls.fixture_root = root / "case"
+        cls.fixture_seed = root / "fixture-seed"
+        cls.copy_environment = cls.build_fixture(cls.fixture_root)
+        source_seed.copy_to(cls.fixture_root / "checkout", cls.fixture_root / "origin.git")
+        _ = cls.fixture_root.rename(cls.fixture_seed)
+
+    @staticmethod
+    def build_fixture(base: Path) -> Mapping[str, str]:
+        base.mkdir(mode=0o700)
+        (base / "temporary").mkdir()
+        copy_configuration = private_copy_config(base)
         configuration = Path(copy_configuration.environment["CONF_DIR"])
-        home = self.base / "home"
+        home = base / "home"
         home.mkdir()
         _ = write_config_fixture(copy_configuration.settings, """\
 locks.probe_wait_seconds=0.25
@@ -184,8 +303,8 @@ prefixes.admit-sock=admit-sock-
 prefixes.copies-index=copies-index-
 roots.system=/tmp
 roots.temporary=${TMPDIR}/builds
-""" + f"roots.scratch={self.base / 'scratch'}\n"
-            + f"roots.scratch.{conf.local_host_key_name()}={self.base / 'scratch'}\n")
+""" + f"roots.scratch={base / 'scratch'}\n"
+            + f"roots.scratch.{conf.local_host_key_name()}={base / 'scratch'}\n")
         _ = write_config_fixture(configuration / "scratch.conf", f"""\
 default_life_seconds=86400
 record_lock_attempts=3
@@ -225,7 +344,20 @@ remote_start_hold_seconds=1200
 # range: 5e-324..
 source_check_seconds=1
 """ + ADMISSION_CONFIG_FIXTURE.read_text())
-        self.configuration = self.base / "copies.conf"
+        return copy_configuration.environment
+
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(fake_cargo_output_roots(children=True))
+        self.base = self.fixture_root
+        self.base.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, self.base)
+        # The configuration and Git remote name this path. Each test gets private files.
+        _ = subprocess.run(["cp", "-a", "--", f"{self.fixture_seed}/.", str(self.base)], check=True)
+        temporary = self.base / "temporary"
+        _ = self.enterContext(mock.patch.object(tempfile, "tempdir", str(temporary)))
+        home = self.base / "home"
+        self.configuration = Path(self.copy_environment["CONF_DIR"]) / "copies.conf"
         self.settings = {"owner.verify": "verify",
                          "remote_registry": str(self.base / "remote-mirrors"),
                          "git_timeout_seconds": "10",
@@ -235,9 +367,9 @@ source_check_seconds=1
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith(("GIT_", "COPIES_STEP_")) and key not in (
                            "UNIT_RUN_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "COPIES_RUN_PID",
-                           "BASH_ENV", "STAFF_CONFIG", admission_client.RESERVED_STEP_ENV)}
+                           "BASH_ENV", admission_client.RESERVED_STEP_ENV)}
         environment.update({
-            **copy_configuration.environment,
+            **self.copy_environment,
             "HOME": str(home),
             "USER_ZONE": "UTC",
             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Gate Tests",
@@ -246,7 +378,6 @@ source_check_seconds=1
             "SCRATCH_ROOT": str(self.base / "scratch"),
             "SCRATCH_HOLDS": str(self.base / "holds.json"),
             "SCRATCH_COPIES_ROOT": str(self.base / "workspaces"),
-            "COPIES_CONFIG": str(self.configuration),
             # A child's fresh copy goes in the test folder, so a killed child leaves nothing outside it.
             "TMPDIR": str(temporary),
         })
@@ -258,7 +389,6 @@ source_check_seconds=1
         os.environ["CODEX_THREAD_ID"] = ""
         os.environ["CLAUDE_CODE_SESSION_ID"] = owner.current_session
         self.source = self.base / "checkout"
-        self.source_seed.copy_to(self.source, self.base / "origin.git")
         self.gates = self.base / "build/origin/copy-owner"
 
     def lease_machine(self) -> str:
@@ -289,8 +419,7 @@ source_check_seconds=1
     def test_run_keeps_a_numbered_copy_with_the_childs_reason(self) -> None:
         reason = "checkout exit is unconfirmed"
         result = self.run_cli(command=(
-            sys.executable, "-c",
-            "import os, pathlib, sys; pathlib.Path(os.environ['COPIES_KEEP_FILE']).write_text(sys.argv[1])",
+            "sh", "-euc", 'printf %s "$1" > "$COPIES_KEEP_FILE"', "writer",
             reason,
         ))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -306,7 +435,7 @@ source_check_seconds=1
             self.assertIsInstance(lease, build_folders.RefusedRemovalLease)
         location = self.base / "command-location"
         next_run = self.run_cli(command=(
-            sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(str(pathlib.Path.cwd()))",
+            "sh", "-euc", 'printf %s "$(pwd -P)" > "$1"', "writer",
             str(location),
         ))
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
@@ -315,9 +444,9 @@ source_check_seconds=1
 
     def test_run_reuses_a_numbered_copy_when_the_child_leaves_no_reason(self) -> None:
         result = self.run_cli(command=(
-            sys.executable, "-c",
-            "import os, pathlib; path = pathlib.Path(os.environ['COPIES_KEEP_FILE']); "
-            + "assert path.is_absolute() and not path.exists(); path.touch(); raise SystemExit(7)",
+            "sh", "-euc",
+            'case $COPIES_KEEP_FILE in /*) ;; *) exit 1 ;; esac; test ! -e "$COPIES_KEEP_FILE"; '
+            + 'touch "$COPIES_KEEP_FILE"; exit 7',
         ))
         self.assertEqual(result.returncode, 7, result.stderr)
         first = self.gates / "1"
@@ -326,7 +455,7 @@ source_check_seconds=1
         self.assertIs(build_folders.folder_lease_fields(first)["released"], True)
         location = self.base / "command-location"
         next_run = self.run_cli(command=(
-            sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(str(pathlib.Path.cwd()))",
+            "sh", "-euc", 'printf %s "$(pwd -P)" > "$1"', "writer",
             str(location),
         ))
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
@@ -344,9 +473,7 @@ source_check_seconds=1
                     continue
                 location = self.base / "command-location"
                 result = self.run_cli(command=(
-                    sys.executable, "-c",
-                    "import json,os,sys; from pathlib import Path; "
-                    + "Path(sys.argv[1]).write_text(json.dumps([str(Path.cwd()), os.environ['COPIES_STEP_OWNER']]))",
+                    "sh", "-euc", """printf '["%s", "%s"]' "$(pwd -P)" "$COPIES_STEP_OWNER" > "$1\"""", "writer",
                     str(location),
                 ))
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -472,9 +599,17 @@ source_check_seconds=1
         _ = self.git(self.source, "switch", "-q", "main")
         return commit
 
-    def python_run(self, program: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-c", program, *arguments],
-                              capture_output=True, text=True, timeout=10)
+    def forked(self, action: Callable[[], int]) -> subprocess.CompletedProcess[str]:
+        """Run the action in a forked child, in place of a new Python with its imports."""
+        with ForkChildren() as children:
+            return children.start(action).result(TEST_HANG_GUARD_SECS)
+
+    def forked_copies(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        def run_cli() -> int:
+            sys.argv = [str(Path(copies.__file__).resolve()), *arguments]
+            return copies.main(list(arguments))
+
+        return self.forked(run_cli)
 
     def fresh_base(self) -> str:
         _ = self.git(self.source, "rm", "Cargo.toml")
@@ -744,6 +879,72 @@ source_check_seconds=1
         self.assertTrue(checkout.is_dir())
         self.assertEqual((self.source / "tracked.txt").read_text(), "source HEAD\n")
 
+        with self.subTest(holder="retired explicit owner"):
+            folder = scratch.target("gate:camera", "retired-owner").parent
+            before = set(folder.iterdir())
+            missing_owner = "00000000-0000-4000-8000-000000000001"
+            refused = self.cli(*arguments, "--name", "retired-owner", "--owner", missing_owner)
+            self.assertEqual(set(folder.iterdir()), before, refused.stderr)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("copy owner is absent from staff", refused.stderr)
+
+        with self.subTest(holder="implicit Mac clone has a natedev owner"):
+            from scripts.agents import remote
+
+            row = staff.by_id(staff.StaffId(self.owner_id))
+            assert row is not None
+            staff_file = Path(os.environ["STAFF_FILE"])
+            saved = staff_file.read_bytes()
+            _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.source), expected=row.worktree)
+            try:
+                with mock.patch.object(remote, "local_machine", return_value="mac"):
+                    result = self.cli(*arguments, "--name", "peer-owner")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((Path(result.stdout.strip()) / "tracked.txt").read_text(), "source HEAD\n")
+            finally:
+                _ = staff_file.write_bytes(saved)
+
+        for explicit in (True, False):
+            with self.subTest(holder="owner disappears during clone", explicit=explicit):
+                staff_file = Path(os.environ["STAFF_FILE"])
+                saved = staff_file.read_bytes()
+                initialize = copies.initialize_git
+                created: list[Path] = []
+
+                def retire_during_clone(path: Path, source: Path) -> None:
+                    initialize(path, source)
+                    created.append(path)
+                    _ = staff_file.write_text('{"schema": 2, "rows": []}\n')
+
+                try:
+                    with mock.patch.object(copies, "initialize_git", side_effect=retire_during_clone):
+                        result = self.cli(*arguments, "--name", "owner-lost",
+                                          *(("--owner", self.owner_id) if explicit else ()))
+                finally:
+                    _ = staff_file.write_bytes(saved)
+                (created_path,) = created
+                self.assertEqual((created_path / "tracked.txt").read_text(), "source HEAD\n")
+                self.assertIsInstance(scratch.task_of(created_path), copy_record.Registered)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("copy owner is absent from staff", result.stderr)
+                self.assertIn(f"localhost:{created_path}", result.stderr)
+
+        dashless = self.owner_id.replace("-", "")
+        partly_dashed = self.owner_id.replace("-", "", 1)
+        for maker_owner, caller_owner in ((self.owner_id, dashless), (dashless, self.owner_id),
+                                          (partly_dashed, self.owner_id), (partly_dashed, partly_dashed)):
+            with self.subTest(maker=maker_owner, caller=caller_owner), \
+                    tempfile.TemporaryDirectory(prefix="clone-spelling-", dir=checkout.parent) as directory, \
+                    mock.patch.dict(os.environ, {copy_record.ROOT_ENV: directory}):
+                with self.clone_lease_fixture(Path(directory), maker_owner, "fixture", [], second=False) as (maker, trees):
+                    assert maker.stdin is not None
+                    maker.stdin.close()
+                    self.assertEqual(maker.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                    result = self.cli(*arguments, "--name", "new-clone", "--owner", caller_owner)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("The holder ended for these clones.", result.stderr)
+                    self.assertIn(str(trees[0]), result.stderr)
+
         for holder in ("gone", "implicit owner", "live", "registration exited", "another owner",
                        "another host", "reused", "unreadable", "malformed start", "replaced clone",
                        "protected checkout", "wrong clone path", "invalid repository", "same owner replacement",
@@ -779,11 +980,14 @@ source_check_seconds=1
                     if holder in ("registration exited", "protected checkout", "wrong clone path", "malformed start",
                                   "invalid repository", "another host", "same owner replacement"):
                         # The registrar runs separately from the folder lease holder.
-                        registration = subprocess.run([
-                            sys.executable, str(Path(copies.__file__).resolve()), "register-remote",
-                            "--host", "localhost", "--path", str(tree), "--owner", owner,
-                            "--repository", "origin", "--session", "fixture",
-                        ], text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                        register = ("register-remote", "--host", "localhost", "--path", str(tree), "--owner", owner,
+                                    "--repository", "origin", "--session", "fixture")
+                        if holder == "registration exited":
+                            # This holder starts the real command line; the others fork the same CLI.
+                            registration = subprocess.run([sys.executable, str(Path(copies.__file__).resolve()),
+                                *register], text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                        else:
+                            registration = self.forked_copies(*register)
                         self.assertEqual(registration.returncode, 0, registration.stderr)
                     if holder in ("reused", "unreadable", "malformed start", "unusual start"):
                         fields = copies.clone_lease_fields(tree)
@@ -856,46 +1060,22 @@ source_check_seconds=1
 
     @contextmanager
     def clone_lease_fixture(self, root: Path, owner: str, session: str, setup: list[Path], *, second: bool
-                            ) -> Generator[tuple[subprocess.Popen[str], list[Path]]]:
+                            ) -> Generator[tuple[LeaseMaker, list[Path]]]:
         """Hold real folder leases until the fixture closes the maker's input."""
-        program = """
-import json
-from contextlib import ExitStack
-from pathlib import Path
-import sys
-import time
-from scripts.copies import copies
-from scripts.lib import build_folders, scratch
-
-root, owner, session, *names = sys.argv[1:]
-with ExitStack() as leases:
-    paths = []
-    for name in names:
-        if Path(name).is_absolute():
-            checkout = Path(name)
-            spec = build_folders.BuildFolderSpec(kind="legacy-stable", parent=checkout.parent,
-                                                suffix_length=0, purpose=checkout.name, owner=owner)
-            path = leases.enter_context(build_folders.leased_build_folder(spec))
-        else:
-            spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=Path(root),
-                                                suffix_length=0, suffix=copies.clone_owner_prefix(owner) + name, owner=owner)
-            path = leases.enter_context(build_folders.leased_build_folder(spec))
-            scratch.write_record(path, "gate:previous", time.time())
-            copies.register_scratch_clone(path, copies.CloneSource.UNAPPROVED, owner=owner,
-                                         repository="origin", session=session)
-            copies.mark_mirror(path, owner, "origin", session)
-            copies.record_clone_setup_lease(path)
-        paths.append(str(path))
-    print(json.dumps(paths), flush=True)
-    sys.stdin.read(1)
-"""
         names = tuple(map(str, setup)) if setup else ("old-clone-1", "old-clone-2") if second else ("old-clone",)
-        maker: subprocess.Popen[str] = subprocess.Popen(
-            [sys.executable, "-c", program, str(root), owner, session, *names],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        with maker:
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        with ForkChildren() as children, os.fdopen(ready_read, encoding="utf-8") as output, \
+                os.fdopen(release_write, "w", encoding="utf-8") as release:
+            try:
+                # A forked maker has its own pid and start time, and needs no new Python with its imports.
+                child = children.start(lambda: hold_clone_leases(root, owner, session, names, ready_write, release_read),
+                                       close_fds=(ready_read, release_write), pass_fds=(ready_write, release_read))
+            finally:
+                os.close(ready_write)
+                os.close(release_read)
+            maker = LeaseMaker(child, release, output)
             assert maker.stdout is not None and maker.stdin is not None
-            output = cast(TextIO, maker.stdout)
             self.assertTrue(select.select([output], [], [], TEST_HANG_GUARD_SECS)[0],
                             "The maker did not report the leases.")
             line = output.readline()
@@ -1334,7 +1514,7 @@ with patch.object(subprocess, 'run', pause_clone):
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         receive = ("mirror-receive", "--path", str(tree), "--owner", "verify",
-                   "--repository", "hana", "--session", "writer", "--", sys.executable, "-c", "pass")
+                   "--repository", "hana", "--session", "writer", "--", "true")
         with floor_claims.mirror_lock_path(tree).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             refused = self.cli(*receive)
@@ -1966,6 +2146,15 @@ with patch.object(subprocess, 'run', pause_clone):
                     self.assertTrue((tree / 'tracked.txt').is_file())
                     self.assertEqual(self.lease(tree)['unit'], tree.parent.name)
 
+    def test_copies_settings_select_the_fixture_or_the_code_checkout(self) -> None:
+        path, values = copies.config_settings()
+        self.assertEqual(path, self.configuration)
+        self.assertEqual(values["remote_registry"], str(self.base / "remote-mirrors"))
+        with mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            path, _ = copies.config_settings()
+        self.assertEqual(path, Path(copies.__file__).resolve().parents[2] / "config/copies.conf")
+
     def test_missing_or_invalid_required_configuration_refuses_before_clone(self) -> None:
         variants = [
             {**self.settings, key: value}
@@ -2467,16 +2656,12 @@ with patch.object(subprocess, 'run', pause_clone):
 
     def test_run_publishes_identical_bytes_after_a_repeat_build(self) -> None:
         program = dedent("""\
-            import os
-            import sys
-            from pathlib import Path
-
-            path = Path(os.environ["CARGO_TARGET_DIR"]) / "debug/artifact"
-            content = b"same artifact"
-            if sys.argv[1] == "repeat":
-                assert path.read_bytes() == content
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+            path=$CARGO_TARGET_DIR/debug/artifact
+            if [ "$1" = repeat ]; then
+                printf 'same artifact' | cmp -s - "$path"
+            fi
+            mkdir -p "${path%/*}"
+            printf 'same artifact' > "$path"
             """)
         cargo = self.base / "cargo"
         _ = cargo.write_text('#!/bin/sh\nexec "$@"\n')
@@ -2484,7 +2669,7 @@ with patch.object(subprocess, 'run', pause_clone):
         for build in ("first", "repeat"):
             with self.subTest(build=build):
                 result = self.run_cli("--publish", "target/debug/artifact",
-                                      command=(str(cargo), sys.executable, "-c", program, build))
+                                      command=(str(cargo), "sh", "-euc", program, "writer", build))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = [line for line in result.stdout.splitlines() if line.startswith("published: ")]
                 self.assertEqual(len(lines), 1, result.stderr)
@@ -2801,31 +2986,28 @@ with patch.object(subprocess, 'run', pause_clone):
     def test_run_uses_tree_cwd_substitution_and_command_exit_status(self) -> None:
         output = self.base / "command-result.json"
         evidence = self.base / "build-evidence.json"
-        program = "\n".join([
-            "import json,os,subprocess,sys; from pathlib import Path",
-            "Path(sys.argv[1]).write_text(json.dumps([os.getcwd(),sys.argv[2]]))",
-            "for relative, content, mode in [('target/debug/x', b'binary\\x00x', 0o751), "
-            + "('target/release/y', b'binary\\x00y', 0o705)]:",
-            "    path = Path(relative)",
-            "    path.parent.mkdir(parents=True, exist_ok=True)",
-            "    path.write_bytes(content)",
-            "    path.chmod(mode)",
-            "Path('target/debug/broken').mkdir(exist_ok=True)",
-            "Path(sys.argv[3]).write_text(json.dumps(["
-            + "subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), "
-            + "str(Path('target').resolve())]))",
-            "sys.exit(int(sys.argv[4]))",
-        ])
+        # A shell writer starts no Python process, so each case costs one start less.
+        program = dedent("""\
+            printf '["%s", "%s"]' "$(pwd -P)" "$2" > "$1"
+            built=target
+            mkdir -p "$built/debug" "$built/release"
+            printf 'binary\\000x' > "$built/debug/x"
+            chmod 751 "$built/debug/x"
+            printf 'binary\\000y' > "$built/release/y"
+            chmod 705 "$built/release/y"
+            mkdir -p "$built/debug/broken"
+            printf '["%s", "%s"]' "$(git rev-parse HEAD)" "$(pwd -P)/target" > "$3"
+            exit "$4"
+            """)
         verifier = self.base / "verify.sh"
         _ = verifier.write_text(dedent("""\
-            python=$1 script=$2
-            shift 2
+            python=$1 script=$2 program=$3
+            shift 3
             tree=$(git write-tree)
             exec "$python" "$script" hold --repo "$COPIES_STEP_SOURCE" --tree "$tree" \
-                -- "$python" -c "$@"
+                -- sh -euc "$program" writer "$@"
             """))
-        copy_write = program.replace("Path(relative)", "Path(os.environ['CARGO_TARGET_DIR']) / Path(relative).relative_to('target')").replace(
-            "Path('target/debug/broken')", "(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/broken')")
+        copy_write = program.replace("built=target", 'built="$CARGO_TARGET_DIR"')
         cases = (
             ("plain", (), 7, False),
             ("published", ("target/debug/x", "target/release/y"), 0, False),
@@ -2865,20 +3047,18 @@ with patch.object(subprocess, 'run', pause_clone):
                             loop = old.with_name("loop")
                             loop.unlink(missing_ok=True)
                             loop.symlink_to(loop.name)
-                    touch = "from pathlib import Path\nPath('target/debug/x').touch()\n"
+                    touch = "touch target/debug/x\n"
                     copy_command = copy_write
                     if label == "touched-copy-file":
                         copy_command = touch + copy_write
                     elif label == "metadata-only":
                         copy_command = touch
                     elif label == "copy-symlink-loop":
-                        copy_command = "from pathlib import Path\nPath('report.txt').write_text('step report\\n')"
+                        copy_command = "printf 'step report\\n' > report.txt"
                     elif label == "replaced-copy-symlink-loop":
-                        copy_command = dedent("""
-                            from pathlib import Path
-                            path = Path("target/debug/loop")
-                            path.unlink()
-                            path.write_bytes(b"replacement")
+                        copy_command = dedent("""\
+                            rm target/debug/loop
+                            printf replacement > target/debug/loop
                             """)
                     result = self.run_cli(*options, command=(
                         "sh", "-eu", str(verifier), sys.executable,
@@ -2906,20 +3086,18 @@ with patch.object(subprocess, 'run', pause_clone):
                     stale = inherited / "debug/x"
                     stale.parent.mkdir(parents=True)
                     _ = stale.write_bytes(b"stale inherited binary")
-                    target_program = program.replace(
-                        "Path(relative)", "Path(sys.argv[-1]) / Path(relative).relative_to('target')",
-                    ).replace("Path('target/debug/broken')", "(Path(sys.argv[-1]) / 'debug/broken')")
+                    # The last argument names the target folder, after "--target-dir".
+                    target_program = program.replace("built=target", 'built="$6"')
                     target_directory = "target"
                     if label == "two-changed-target-dirs":
                         target_directory = "target/override"
-                        target_program = ("import os; from pathlib import Path\n"
-                            + "path = Path(os.environ['CARGO_TARGET_DIR'], 'debug/x')\n"
-                            + "path.parent.mkdir(parents=True, exist_ok=True)\n"
-                            + "path.write_bytes(b'new default binary')\n"
+                        target_program = (
+                            'mkdir -p "$CARGO_TARGET_DIR/debug"\n'
+                            + "printf 'new default binary' > \"$CARGO_TARGET_DIR/debug/x\"\n"
                             + target_program)
                     with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(inherited)}):
                         result = self.run_cli(*options, command=(
-                            sys.executable, "-c", target_program, *arguments, "--target-dir", target_directory,
+                            "sh", "-euc", target_program, "writer", *arguments, "--target-dir", target_directory,
                         ))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     published = [Path(line.removeprefix("published: ").rsplit(" ", 1)[0])
@@ -2928,7 +3106,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     self.assertEqual(published[0].read_bytes(), b"binary\x00x")
                     self.assertEqual(stale.read_bytes(), b"stale inherited binary")
                     continue
-                result = self.run_cli(*options, command=(sys.executable, "-c", program, *arguments))
+                result = self.run_cli(*options, command=("sh", "-euc", program, "writer", *arguments))
                 self.assertEqual(result.returncode, command_exit, result.stderr)
                 row = cast(list[str], json.loads(output.read_text()))
                 checkout = Path(row[0])
@@ -3494,9 +3672,8 @@ with patch.object(subprocess, 'run', pause_clone):
             parent=next(row.id for row in staff.local_snapshot().rows if row.kind == "showrunner"))
         result_file = self.base / "command-owner"
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": member.current_session, "CODEX_THREAD_ID": ""}):
-            result = self.run_cli(command=(sys.executable, "-c",
-                "import json,os,sys; from pathlib import Path; " +
-                "Path(sys.argv[1]).write_text(json.dumps([os.environ['COPIES_STEP_OWNER'], os.getcwd()]))",
+            result = self.run_cli(command=(
+                "sh", "-euc", """printf '["%s", "%s"]' "$COPIES_STEP_OWNER" "$(pwd -P)" > "$1\"""", "writer",
                 str(result_file)))
         self.assertEqual(result.returncode, 0, result.stderr)
         owner, checkout = cast(list[str], json.loads(result_file.read_text()))
@@ -3526,21 +3703,25 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(list((self.base / 'workspaces').glob('**/.scratch.json')), [])
 
     def test_interrupted_first_record_publication_preserves_the_unregistered_folder(self) -> None:
-        program = dedent("""
-        import os, sys
-        from pathlib import Path
-        from scripts.copies import copies
-        from scripts.lib import build_folders
-        replace = build_folders.os.replace
-        def interrupt(source, destination, **options):
-            if str(destination).endswith('.lease.json'):
-                os._exit(19)
-            return replace(source, destination, **options)
-        build_folders.os.replace = interrupt
-        with copies.standing(copies.caller_owner(), Path(sys.argv[1]), copies.CommittedSource('HEAD')):
-            pass
-        """)
-        interrupted = self.python_run(program, str(self.source))
+        source = self.source
+
+        def interrupted_standing() -> int:
+            # This runs in the forked child only, so the replaced os.replace never reaches the test process.
+            replace = os.replace
+
+            def interrupt(path: str | os.PathLike[str], destination: str | os.PathLike[str], *,
+                          src_dir_fd: int | None = None, dst_dir_fd: int | None = None) -> None:
+                if str(destination).endswith(".lease.json"):
+                    os._exit(19)
+                replace(path, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+            # build_folders calls os.replace, as the old child program replaced it.
+            os.replace = interrupt
+            with copies.standing(copies.caller_owner(), source, copies.CommittedSource("HEAD")):
+                pass
+            return 0
+
+        interrupted = self.forked(interrupted_standing)
         self.assertEqual(interrupted.returncode, 19, interrupted.stderr)
         tree = self.gates / '1'
         self.assertFalse(tree.with_name(tree.name + '.lease.json').exists())
@@ -3771,8 +3952,7 @@ with patch.object(subprocess, 'run', pause_clone):
         _ = self.git(self.source, "remote", "set-url", "origin", relative)
         _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.published)
 
-        result = self.python_run(
-            "import sys; from scripts.copies import copies; sys.exit(copies.main(sys.argv[1:]))",
+        result = self.forked_copies(
             "run", "--repo", str(self.source), "--commit", "HEAD",
             "--merge", "origin/main", "--", "sh", "-c", "git rev-parse HEAD^2; cat incoming.txt")
 

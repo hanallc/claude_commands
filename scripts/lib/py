@@ -73,9 +73,29 @@ def launch():
     import os, sys
     root, mode, target = sys.argv[1:4]
     arguments = sys.argv[4:]
-    import runpy
     sys.argv = [target if mode in {"file", "m"} else "-c", *arguments]
-    runpy.run_path(os.path.join(root, "scripts/lib/python_startup/sitecustomize.py"), run_name="_shim_python_startup")["start_process"](sys.argv)
+    # Run the hook with the globals, sys.modules entry and argv[0] of runpy.run_path, but read its cached bytecode.
+    # The loader checks the bytecode against the source and compiles a changed or uncached file. It writes no bytecode.
+    from importlib.machinery import SourceFileLoader
+    from types import ModuleType
+    name = "_shim_python_startup"
+    path = os.path.join(root, "scripts/lib/python_startup/sitecustomize.py")
+    writes = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        code = SourceFileLoader(name, path).get_code(name)
+    finally:
+        sys.dont_write_bytecode = writes
+    hook = ModuleType(name)
+    hook.__dict__.update(__file__=path, __cached__=None, __loader__=None, __package__="", __spec__=None)
+    first = sys.argv[0]
+    sys.modules[name], sys.argv[0] = hook, path
+    try:
+        exec(code, hook.__dict__)
+    finally:
+        sys.argv[0] = first
+        del sys.modules[name]
+    hook.start_process(sys.argv)
     namespace = sys.modules["__main__"].__dict__
     builtins = namespace["__builtins__"]
     namespace.clear()

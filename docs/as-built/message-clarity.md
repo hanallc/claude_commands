@@ -41,7 +41,7 @@ The prefix also applies after leading spaces. Generated stamp lines keep their o
 Queue records and logs keep the raw caller text.
 These fields do not change the recipient, reply name, or message key.
 
-### Messages during an ad hoc review
+### Shared ad hoc reviews
 
 `/adhoc_review join <staff name>` opens the owner's review on the same machine.
 The owner keeps the decision document from the solo workflow.
@@ -60,29 +60,46 @@ Joined sessions can claim items, save decisions, and release claims while the ow
 The owner's claim stays with the owner.
 The owner's `end` freezes the shared record and returns the final decisions.
 Only the owner's `end --finish` removes the shared record. The owner saves the decisions first.
-Each session keeps its own message hold and item count.
+Each session has an item count for the statusline.
 Joined sessions apply the count after `join`, `next`, and `record`.
 
-`review_hold=off` in `config/send.conf` disables message holding for all sessions.
-The next prompt or session start delivers any messages still held.
-Use `/tune` to set `review_hold=on` when message holding can resume.
+### Producer and showrunner message batches
 
-`send.py` keeps local messages during an open review and returns `KEPT` with the held messages file path.
-The hold ends when the review ends (count 0), or after `review_hold_idle_minutes` with no user prompt.
-Each user prompt restarts that time.
-`scripts/message/review_hold.py end-now` ends the current session's hold and uses the idle release.
-The command keeps the review item count.
-The next user prompt delivers any pending messages and starts the hold again while the review has open items.
-A release appends the held messages to `~/.local/state/adhoc_review/.holds/<session>.held.md` (mode 0600).
-Each release starts with a `Released at HH:MM:SS <zone>` line, and its entries start again at 1, oldest first.
-Each entry keeps the sender, the Sent line, the `Sender native id:` line and the text.
-The session then gets one short notice: `N held messages from the review in <path>, under "Released at HH:MM:SS <zone>". Read them at your own pace.` (`Read it` for one message.)
-A send that ends a hold puts the notice above the new message.
-A failed append keeps the messages held. A send that carries a new message fails; other paths print one stderr line.
-When an urgent message replaces every held message by its key, nothing is filed and the urgent message goes plain.
-An unconfirmed delivery cuts the file back to its size before the append and keeps the messages held.
-If the file changed after the append, the file stays as it is and stderr gets one line.
-No code deletes the file; the agent reads it.
+`send.py` saves normal messages to staff members with the producer role.
+`KEPT` confirms storage.
+The stable staff ID identifies the batch when the producer's session changes.
+The release delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
+The delay starts at the first saved message or nate's last typed input in the producer's tab, whichever is later.
+Prompts from peers leave the release time unchanged.
+The same timing applies during an ad hoc review.
+
+A staff member with the showrunner role gets a group only while nate types in its tab.
+A normal message waits when nate's last typed input there is less than `producer_batch_minutes` old.
+Its group goes out `producer_batch_minutes` after that input; a saved message does not move the time.
+With no recent input, a message to a showrunner goes at once.
+An urgent message goes at once with any saved group.
+`review_hold.batch_wait()` names the rule for each role: `GROUP` for a producer, `WHILE_TYPING` for a showrunner.
+The batch state saves the rule in its `wait` field.
+
+A transient systemd user timer runs `send.py release-producer-batch STAFF_ID` for both roles.
+An early timer schedules the current release time when necessary.
+After a timer start fails, a send or typed input can release a due group.
+The session-start hook also requests release of a due group.
+A normal send checks for a due group before it saves the new message.
+
+An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
+The delivery includes any saved group.
+A paused producer receives the messages with the pause continuation.
+The pause lock protects the transfer.
+
+A release files the saved messages in `~/.local/state/adhoc_review/.holds/<staff-id>.held.md` with mode `0600`.
+The delivery notice names the file and the release section.
+Each section lists the messages in sent order with the sender, sent time, and native ID.
+The urgent text appears in the delivery.
+A delivery retry uses the same release section and receipt.
+A normal send with a key already in the batch reports `SKIPPED`.
+The repeat window starts when the group reaches the producer.
+
 The sender hook refuses native `SendMessage` calls to other sessions, including urgent calls.
 It matches bare socket paths, `uds:` addresses, `session:` addresses, and live local registry names.
 It ignores case and differences in spacing when it compares names.
@@ -91,12 +108,6 @@ For multiple matches, it lists the session IDs so the sender can choose one.
 The hook allows names with no live local match, including remote session names and local helpers.
 Use `send.py` for messages to other sessions. Add `--urgent` for an URGENT message.
 The hook works only after its `PreToolUse` entry is in `settings.json`.
-
-When the receiver keeps a native prompt, it blocks the prompt with "Kept for the end of the review."
-The block tells Claude Code to omit the original prompt text.
-A release batch passes an open hold: a line that starts with this session's held messages notice marks it.
-The session-start hook preserves the state and pending messages while the review hold is open.
-It delivers pending messages after the hold ends.
 
 ### Replies to relay sockets
 
@@ -211,7 +222,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 
   Each outcome also carries `ReviewMetadata(seconds, account, model, binary)`. Each failure is a `RuleFailure(rule, quote)`.
 - Each review runs `claude -p` once, through `_review()`:
-  - **Binary:** `reviewer_binary()` takes the first executable from `shutil.which("claude")`, `~/.local/bin/claude`, `/etc/profiles/per-user/$USER/bin/claude` or `/run/current-system/sw/bin/claude`. If none is found, the result is `Unreviewed("no claude binary: <paths tried>")`. The `review.jsonl` line records the resolved path or the paths tried.
+  - **Binary:** `reviewer_binary()` runs `agent_program.resolve_program("claude")` over PATH, then `~/.local/bin/claude`, `/etc/profiles/per-user/$USER/bin/claude` and `/run/current-system/sw/bin/claude`. It never returns a launcher from `scripts/accounts/bin`. If none is found, the result is `Unreviewed("no claude binary: <paths tried>")`. The `review.jsonl` line records the resolved path or the paths tried.
   - **Account:** `reviewer_environment()` removes the caller's `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `CLAUDE_CONFIG_DIR`, then applies `accounts.prepared_account(accounts.role_account("unit").label)`.
   - **Model:** `agents_resolve_print message_review.reviewer` sets the model, with a 2 s cap on that lookup. When it resolves nothing, the reviewer uses opus at medium effort. `config/models.conf` has no `message_review` entry today, so the fallback is what runs.
   - **System prompt:** the guide filtered by tag, followed by an instruction. Pushes use `push,all` and `reviewer_prompt.md`. Replies use `reply,all` and an inline prompt. Questions use `question,all` and an inline prompt.
@@ -260,7 +271,7 @@ The gate permits only an exact match. A missing template id or failed gate check
   Sent by: hana · Template: auto_mode.refused
   ```
 
-  - `Sent by` is `sender_name(source)`: the source on one line, at most 80 characters. A `send.py in <session>` source (`send.py`'s `default_sender()`) shows only the session; any other source (`stall-watch`, `rca`, `natedev`, `build-followups`, `send.py`, or the parent command line when there is no `--source`) shows as it is.
+  - `Sent by` shows the source on one line. `notify.pushover.max_source_chars` limits the sender name and the parent command to 80 characters. The parent command is the source when the command has no `--source` option. A source of the form `send.py in <session>` shows the session name.
   - `Template` is the `--text-id`, or `none (free text)` for a push with no text id.
   - The footer always fits in 1024 characters: a long message is cut at the end first, never the footer.
   - An empty sender is refused: nothing is posted, the log outcome is `refused before sending: no sender`, and the exit is 2.

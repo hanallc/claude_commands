@@ -34,3 +34,11 @@ class MacMirrorRoot:
     def local_path(self) -> Path:
         """Expand the validated root on the Mac."""
         return Path.home() / self.relative
+
+
+# The claim default lives here, so eligibility can name it without loading claim_state.
+class ResolveMacRepository:
+    """Read the repository at the claim caller boundary."""
+
+
+RESOLVE_MAC_REPOSITORY = ResolveMacRepository()

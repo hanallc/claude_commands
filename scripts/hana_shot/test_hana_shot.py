@@ -408,8 +408,7 @@ class BuildLogIsolatedTest(unittest.TestCase):
             settings += "resend_seconds=0.05\n"
         _ = write_config_fixture(self.scratch / "config/hana_shot.conf", settings)
         environment = fixture_git_environment(self.scratch)
-        for name in ("BASH_ENV", "STAFF_CONFIG"):
-            _ = environment.pop(name, None)
+        _ = environment.pop("BASH_ENV", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **config_environment(self.scratch / "config"),
@@ -1138,6 +1137,85 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": fixture_runtime_id("missing-caller")}):
             _ = self.launch_without_starting_hana()
         self.assertIn("HANA_TEST_OWNER=", self.launch_command)
+
+    def test_scene_launch_starts_hana_on_a_stripped_copy_and_its_toolbox(self) -> None:
+        self.stop_fake_listener()
+        saved = self.saved_scene()
+        launch_scratch = self.launch_scene(saved, hana_log="ready\n")
+        config = launch_scratch / "config" / "Hana"
+        self.assertEqual((config / "scene.hana.ron").read_text(), "stripped scene")
+        self.assertEqual((config / "toolbox.hana.ron").read_text(), "toolbox")
+        self.assertEqual((saved / "scene.hana.ron").read_text(), "scene")
+        self.assertIn(f"HOME={launch_scratch}", self.launch_command)
+        self.assertIn(f"XDG_CONFIG_HOME={launch_scratch / 'config'}", self.launch_command)
+
+    def test_scene_launch_fails_and_shuts_down_when_hana_creates_a_screen(self) -> None:
+        self.stop_fake_listener()
+        with mock.patch.object(hana_shot, "shutdown") as shutdown, self.assertRaisesRegex(
+            hana_shot.Failure, "did not keep the saved scene: .* shows 'Created Screen'",
+        ):
+            _ = self.launch_scene(self.saved_scene(), hana_log="Created Screen\n")
+        shutdown.assert_called_once()
+
+    def test_scene_launch_without_its_toolbox_refuses_before_starting_hana(self) -> None:
+        self.stop_fake_listener()
+        saved = self.saved_scene()
+        (saved / "toolbox.hana.ron").unlink()
+        with mock.patch.object(subprocess, "Popen") as start, self.assertRaisesRegex(
+            hana_shot.Refused, "--scene needs .*toolbox.hana.ron",
+        ):
+            _ = self.launch_scene(saved, hana_log="")
+        start.assert_not_called()
+
+    def test_plain_launch_keeps_the_callers_home(self) -> None:
+        self.stop_fake_listener()
+        _ = self.launch_without_starting_hana()
+        self.assertFalse([part for part in self.launch_command if part.startswith("HOME=")])
+
+    def saved_scene(self) -> Path:
+        """Write a saved scene, its toolbox and a fake strip tool under a fixture home."""
+        home = self.scratch / "home"
+        saved = self.scratch / "saved config" / "Hana"
+        saved.mkdir(parents=True)
+        _ = (saved / "scene.hana.ron").write_text("scene")
+        _ = (saved / "toolbox.hana.ron").write_text("toolbox")
+        strip = home / hana_shot.STRIP_SCENE_TOOL
+        strip.parent.mkdir(parents=True)
+        _ = strip.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            + "Path(sys.argv[2]).write_text('stripped ' + Path(sys.argv[1]).read_text())\n"
+        )
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(home)}))
+        return saved
+
+    def launch_scene(self, saved: Path, *, hana_log: str) -> Path:
+        """Launch with --scene; the strip tool runs, and the Hana start writes hana_log."""
+        launch_scratch = Path(os.environ["SCRATCH_ROOT"]) / f"hana-shot-{self.port}"
+        launch_scratch.mkdir(parents=True)
+        process = cast(subprocess.Popen[bytes], mock.Mock(pid=424242))
+        start_process = subprocess.Popen
+
+        def start(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            if command[0] == sys.executable:
+                return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
+            if command[-1] == str(self.executable):
+                self.launch_command = command
+                output = kwargs["stdout"]
+                assert isinstance(output, io.BufferedWriter)
+                _ = output.write(hana_log.encode())
+                output.flush()
+            return process
+
+        with (
+            mock.patch.object(hana_shot, "uncommitted_build_paths", return_value=[]),
+            mock.patch.object(scratch_folders, "new", return_value=launch_scratch),
+            mock.patch.object(subprocess, "Popen", side_effect=start),
+            mock.patch.object(hana_shot, "wait_ready"),
+            redirect_stderr(io.StringIO()),
+        ):
+            _ = hana_shot.launch(self.port, str(self.root), str(self.executable), purpose=LAUNCH_RECORDING_PURPOSE,
+                                 scene=saved / "scene.hana.ron")
+        return launch_scratch
 
     def stop_fake_listener(self) -> None:
         server = self.fake_listeners[-1]

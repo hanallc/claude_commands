@@ -18,10 +18,17 @@ from scripts.lib import atomic_file, file_lock
 ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
+PRICE_READ_REQUESTER = "aws-unit"
+SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
+_NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
 
 
 class ActionStoreError(ValueError):
     """An action cannot be read or changed safely."""
+
+
+class _RequesterMismatch(ActionStoreError):
+    """The action belongs to a requester outside the supplied keys."""
 
 
 def actions_folder() -> Path:
@@ -160,22 +167,24 @@ class ActionStore:
 
     def add(self, *, title: str, command: str, machine: str, cwd: str, requested_by: str,
             reason: str, waits: str, concerns: str, dedupe_key: str, key: str = "",
-            completion: ActionCompletion = "manual") -> UserAction:
+            completion: ActionCompletion = "manual",
+            requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:
         """Create one action or return an existing action for the request."""
         now = datetime.now(timezone.utc).isoformat()
         identifier = action_id(key) if key else str(uuid4())
         record = UserAction(f"action/{identifier}", 1, title, command, machine, cwd, requested_by,
                             reason, waits, concerns, dedupe_key, "open", now, now, completion=completion)
+        requester_keys = requester_aliases | {requested_by}
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
             records = self.list()
             for existing in records:
                 if existing.key == record.key:
-                    if (existing.requested_by, existing.dedupe_key) != (requested_by, dedupe_key):
+                    if existing.requested_by not in requester_keys or existing.dedupe_key != dedupe_key:
                         raise ActionStoreError("Another request uses this action key.")
                     return existing
             for existing in records:
-                if (existing.status == "open" and existing.requested_by == requested_by
+                if (existing.status == "open" and existing.requested_by in requester_keys
                         and existing.dedupe_key == dedupe_key):
                     return existing
             return self._write(record)
@@ -188,15 +197,16 @@ class ActionStore:
                 return record
         raise ActionStoreError(f"Unknown action: {canonical}")
 
-    def withdraw(self, key: str, *, requested_by: str, reason: str) -> UserAction:
+    def withdraw(self, key: str, *, requested_by: str, reason: str,
+                 requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:
         """Withdraw an open action only for its original requester."""
         if not reason.strip():
             raise ActionStoreError("Provide a withdrawal reason.")
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
             record = self.get(key)
-            if record.requested_by != requested_by:
-                raise ActionStoreError("Another requester owns this action.")
+            if record.requested_by not in requester_aliases | {requested_by}:
+                raise _RequesterMismatch("Another requester owns this action.")
             if record.status != "open":
                 raise ActionStoreError("Only an open action can be withdrawn.")
             return self._write(replace(record, status="withdrawn", withdraw_reason=reason,
@@ -234,6 +244,35 @@ def card_url(key: str) -> str:
     return url + review_place(key).removeprefix(REVIEW_PATH)
 
 
+@dataclass(frozen=True)
+class ActionRequester:
+    key: str
+    aliases: frozenset[str] = _NO_REQUESTER_ALIASES
+
+
+def resolve_requester(reference: str) -> ActionRequester:
+    """Find the key to save and the aliases that can match old actions."""
+    from scripts.production import staff
+
+    if reference in SERVICE_REQUESTER_KEYS:
+        return ActionRequester(reference)
+    try:
+        members = staff.snapshot()
+    except staff.StaffAbsent:
+        return ActionRequester(reference)
+    except staff.StaffRefused as error:
+        raise ActionStoreError(str(error)) from error
+    member = members.resolve_member_reference(reference)
+    if member is staff.UnresolvedStaffName.AMBIGUOUS:
+        raise ActionStoreError(f"Ambiguous staff name {reference!r}. Use a staff ID.")
+    if not isinstance(member, staff.StaffRow):
+        return ActionRequester(reference)
+    aliases = frozenset(alias for alias in (member.name, member.current_session)
+                        if alias != member.id and alias not in SERVICE_REQUESTER_KEYS
+                        and members.resolve_member_reference(alias) == member)
+    return ActionRequester(member.id, aliases)
+
+
 class Arguments(argparse.Namespace):
     """The fields accepted by the action filer."""
 
@@ -255,25 +294,37 @@ def main(argv: list[str]) -> int:
     """File, list, or withdraw an action without running its command."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
+    requester_help = "Use a staff ID, current session ID, unique staff name, or service key."
     add = commands.add_parser("add")
-    for name in ("title", "command", "machine", "cwd", "requested-by", "reason", "waits", "concerns", "dedupe-key"):
+    for name in ("title", "command", "machine", "cwd", "reason", "waits", "concerns", "dedupe-key"):
         _ = add.add_argument("--" + name, required=True)
+    _ = add.add_argument("--requested-by", required=True, help=requester_help)
     listing = commands.add_parser("list")
     _ = listing.add_argument("--json", action="store_true")
     withdraw = commands.add_parser("withdraw")
-    for name in ("id", "reason", "requested-by"):
+    for name in ("id", "reason"):
         _ = withdraw.add_argument("--" + name, required=True)
+    _ = withdraw.add_argument("--requested-by", required=True, help=(
+        "Match the stored key first, even if the staff name is ambiguous. "
+        + "If the key differs, resolve the requester. " + requester_help))
     args = parser.parse_args(argv, namespace=Arguments())
     store = ActionStore()
     try:
         if args.operation == "add":
+            requester = resolve_requester(args.requested_by)
             record = store.add(title=args.title, command=args.command, machine=args.machine, cwd=args.cwd,
-                               requested_by=args.requested_by, reason=args.reason, waits=args.waits,
-                               concerns=args.concerns, dedupe_key=args.dedupe_key)
+                               requested_by=requester.key, reason=args.reason, waits=args.waits,
+                               concerns=args.concerns, dedupe_key=args.dedupe_key, requester_aliases=requester.aliases)
             print(record.key)
             print(card_url(record.key))
         elif args.operation == "withdraw":
-            print(store.withdraw(args.id, requested_by=args.requested_by, reason=args.reason).key)
+            try:
+                record = store.withdraw(args.id, requested_by=args.requested_by, reason=args.reason)
+            except _RequesterMismatch:
+                requester = resolve_requester(args.requested_by)
+                record = store.withdraw(args.id, requested_by=requester.key, reason=args.reason,
+                                        requester_aliases=requester.aliases)
+            print(record.key)
         else:
             records = store.list()
             if args.json:

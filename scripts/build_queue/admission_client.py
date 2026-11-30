@@ -31,7 +31,7 @@ import uuid
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue.admission_wire import REPLACED_REASON
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON
 from scripts.build_queue.admission_wire import assignment_what
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
@@ -495,6 +495,8 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
     if isinstance(reply, wire.Refused):
         if (line := replaced_line(reply.reason, request.identity.unit)) is not None:
             raise RunReplaced(line)
+        if reply.reason.startswith(NAMED_MACHINES_RULE):
+            raise NamedMachinesRefused(reply.reason)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
         return reply
@@ -524,14 +526,15 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
 
 
-def cancel_placement(request: wire.CancelPlacement, *, unit: str = "") -> wire.Ok:
+def cancel_placement(request: wire.CancelPlacement, *, unit: str = "") -> wire.Ok | wire.DispatchStatus:
+    """Cancel a placement. A DispatchStatus answer keeps an AWS claim current until its provider settles."""
     try:
         reply = _query(request)
     except wire.AdmissionUnavailable as error:
         if (line := replaced_line(error.reason, unit)) is not None:
             raise RunReplaced(line) from error
         raise
-    if isinstance(reply, wire.Ok):
+    if isinstance(reply, (wire.Ok, wire.DispatchStatus)):
         return reply
     raise wire.AdmissionUnavailable("invalid cancellation answer")
 
@@ -807,6 +810,10 @@ def _leave_queue() -> bool:
 
 class RunReplaced(wire.AdmissionUnavailable):
     """A newer run of the unit took the place of this run."""
+
+
+class NamedMachinesRefused(wire.AdmissionUnavailable):
+    """The queue refused the named machines of a caller that is not a showrunner (List 845)."""
 
 
 def replaced_line(reason: str, unit: str) -> str | None:
@@ -2470,8 +2477,11 @@ def main(argv: list[str] | None = None) -> int:
                 + str(output.elapsed_seconds()) + "\n")
         return 75
     except (_QueueUnreachable, wire.AdmissionUnavailable, ValueError, OSError) as error:
-        if isinstance(error, RunReplaced):
+        if isinstance(error, (RunReplaced, NamedMachinesRefused)):
             reason = error.reason
+            if isinstance(error, NamedMachinesRefused) and not args.pinned_refusals:
+                # The refusal handler already printed this line.
+                return 2
         elif isinstance(error, wire.AdmissionUnavailable):
             reason = f"admission service unavailable: {error.reason}"
             if args.command == "place-step" and not args.pinned_refusals:

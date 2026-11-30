@@ -18,15 +18,37 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
-from scripts.review_links.browser_test_support import STATUS_PAGES, firefox_probe_results, status_configuration
+from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
+from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
+                                                       firefox_until_complete, shared_firefox, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
                             current_session=staff.StaffId("session-owner"))
+
+
+class CodeBlockTests(unittest.TestCase):
+    def test_fenced_code_ends_at_its_first_closing_line(self) -> None:
+        for line_end in ("\n", "\r\n"):
+            with self.subTest(line_end=line_end):
+                code = "  printf x" + line_end * 2
+                adjacent = line_end.join(("```sh", "```", "```sh", code, "```"))
+                self.assertIsNone(page_frame.CODE_BLOCK.fullmatch(adjacent))
+                self.assertEqual(page_frame.render_code_blocks(adjacent, self.fail),
+                                 page_frame.copy_code_block("") + page_frame.copy_code_block(code))
+
+    def test_one_fence_fullmatches_with_lf_and_crlf(self) -> None:
+        for line_end in ("\n", "\r\n"):
+            for code in ("", "  printf x" + line_end + "printf y  " + line_end):
+                with self.subTest(line_end=line_end, code=code):
+                    lines = ("```sh", code, "```") if code else ("```sh", "```")
+                    match = page_frame.CODE_BLOCK.fullmatch(line_end.join(lines))
+                    if match is None:
+                        self.fail("The code fence must match the complete text.")
+                    self.assertEqual(page_frame.code_block_html(match), page_frame.copy_code_block(code))
 
 
 class PageStatusTests(unittest.TestCase):
@@ -51,9 +73,34 @@ class PageStatusTests(unittest.TestCase):
                 source = (scripts / path).read_text(encoding='utf-8')
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
+    def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
+        from scripts.review_links import (accounts_page, change_browser, images, investigations_page, list_page,
+                                          new_item_dialog, page_version, review_page)
+        pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
+            ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
+            ("change browser", change_browser.VERSION_PARTS, change_browser.SCRIPT_VERSION),
+            ("images", images.VERSION_PARTS, images.SCRIPT_VERSION),
+            ("investigations", investigations_page.VERSION_PARTS, investigations_page.SCRIPT_VERSION),
+            ("list", list_page.VERSION_PARTS, list_page.SCRIPT_VERSION),
+            ("review", review_page.VERSION_PARTS, review_page.SCRIPT_VERSION))
+        for _, parts, version in pages:
+            self.assertEqual(page_version.script_version(*parts), version)
+        shared = {"New item SCRIPT": new_item_dialog.SCRIPT, "New item STYLE": new_item_dialog.STYLE,
+                  "New item PAGE_STATE_STYLE": new_item_dialog.PAGE_STATE_STYLE, "STYLE": page_frame.STYLE,
+                  "REFRESH_SCRIPT": page_frame.REFRESH_SCRIPT, "HEADING_STYLE": page_frame.HEADING_STYLE,
+                  "OWNER_STYLE": page_frame.OWNER_STYLE, "PAGE_SCRIPT_ERRORS": page_frame.PAGE_SCRIPT_ERRORS,
+                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS}
+        for name, part in shared.items():
+            index = page_version.SHARED_PARTS.index(part)
+            changed = (*page_version.SHARED_PARTS[:index], part + "//", *page_version.SHARED_PARTS[index + 1:])
+            with self.subTest(part=name), patch.object(page_version, "SHARED_PARTS", changed):
+                for page, parts, version in pages:
+                    self.assertNotEqual(page_version.script_version(*parts), version, page)
+
     def test_page_owner_uses_current_name_and_parent_chain(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
+        _ = write_config_fixture(root / "review_links.conf")
         _ = config.write_text("page.list.owner=owner\nowner.default=default\n", encoding="utf-8")
         document = root / "remote" / "production.md"
         live = staff.LiveDoc("natedev", document)
@@ -69,7 +116,9 @@ class PageStatusTests(unittest.TestCase):
         self.assertEqual(review_submissions.page_owner("list", settings, replace(rows, rows=(parent, default, wrapped))), parent)
         self.assertEqual(review_submissions.page_owner("list", settings, replace(rows, rows=(parent, default))), default)
         self.assertEqual(review_submissions.page_owner("images", settings, rows), default)
-        with (patch.object(staff, "local_snapshot", return_value=rows),
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        with (patch.object(staff, "local_snapshot", return_value=replace(rows, rows=(*rows.rows, producer))),
               patch.dict(os.environ, {"CONF_DIR": str(root)}),
               patch.object(subprocess, "Popen", side_effect=AssertionError("The owner launched a process."))):
             page = serve.owned_document(b'<html><head></head><body><main><h1>The List</h1></main></body></html>', "list")
@@ -80,7 +129,7 @@ class PageStatusTests(unittest.TestCase):
                       + page_frame.HEADING_MEASURE.encode() + b'</main>', page)
         self.assertIn(page_frame.HEADING_STYLE.encode(), page)
         self.assertIn(b'class="staff-name" data-color-text="role.showrunner"', page)
-        self.assertIn(b'aria-label="New item for Current &amp; name" title="New item for Current &amp; name"', page)
+        self.assertIn(b'aria-label="New item" title="New item"', page)
         self.assertEqual(page.count(b'<dialog id="review-new-item"'), 1)
         self.assertEqual(page_frame.with_owner(page, "list", owner, rows, lambda: self.fail("The dialog already exists.")), page)
 
@@ -680,13 +729,17 @@ class PageStatusTests(unittest.TestCase):
   document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
   document.querySelector('#geographies').textContent='Geography';
   const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  // The page measures the frozen top in its resize listener. A slow frame can apply the new frame width after two frames.
+  const resized=()=>new Promise(resolve=>addEventListener('resize',resolve,{once:true}));
   const frozen=document.querySelector('.page-top'), regions=document.querySelector('nav.regions');
   const banner=document.querySelector('[data-page-status]');
   for(const state of ['Live','Late']){
    for(const width of [1440,320]){
+    const sized=resized();
     frameElement.style.width=width+'px';
     banner.dataset.state=state;
     scrollTo({top:2000,behavior:'instant'});
+    await sized;
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
@@ -701,9 +754,11 @@ class PageStatusTests(unittest.TestCase):
   spacer.style.height='400px';
   quotas.before(spacer);
   for(const width of [1440,440]){
+   const sized=resized();
    frameElement.style.width=width+'px';
    history.replaceState(null,'',location.pathname);
    scrollTo({top:0,behavior:'instant'});
+   await sized;
    await painted();
    location.hash='prices-quotas';
    await painted();
@@ -809,6 +864,7 @@ class PageStatusTests(unittest.TestCase):
     def test_accounts_shows_the_configured_owner_and_names_the_route(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
+        _ = write_config_fixture(root / "review_links.conf")
         document = root / "production.md"
         showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
                                     current_session=staff.StaffId("session-showrunner"),
@@ -820,12 +876,13 @@ class PageStatusTests(unittest.TestCase):
         rows = staff.StaffSnapshot((unit, showrunner, producer))
         content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
         cases = (
-            ("unit", unit, rows, unit, showrunner, "role.unit-director"),
-            ("showrunner", showrunner, rows, showrunner, showrunner, "role.showrunner"),
-            ("producer", producer, rows, producer, producer, "role.producer"),
-            ("inactive unit", unit, replace(rows, pending_retire=(unit.id,)), showrunner, showrunner, "role.showrunner"),
+            ("unit", unit, rows, unit, showrunner, "role.unit-director", "New item for accounts"),
+            ("showrunner", showrunner, rows, showrunner, showrunner, "role.showrunner", "New item for natedev"),
+            ("producer", producer, rows, producer, producer, "role.producer", "New item for producer"),
+            ("inactive unit", unit, replace(rows, pending_retire=(unit.id,)), showrunner, showrunner,
+             "role.showrunner", "New item"),
         )
-        for case, configured, members, shown, route, color in cases:
+        for case, configured, members, shown, route, color, label in cases:
             with self.subTest(case=case):
                 _ = config.write_text(f"page.accounts.owner={configured.id}\n", encoding="utf-8")
                 settings = conf.read(config)
@@ -836,7 +893,6 @@ class PageStatusTests(unittest.TestCase):
                 self.assertIn('data-page-owner="accounts"', page)
                 self.assertRegex(page, r'<span class="page-owner-name"><span class="staff-name" ' +
                                  rf'data-color-text="{re.escape(color)}" [^>]+>{shown.name}</span></span>')
-                label = f"New item for {route.name}"
                 self.assertIn(f'aria-label="{label}" title="{label}"', page)
 
         _ = config.write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")
@@ -845,6 +901,28 @@ class PageStatusTests(unittest.TestCase):
             page = serve.owned_document(content, "accounts")
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
+
+    def test_accounts_moves_action_sits_between_the_owner_and_new_item(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(root / "review_links.conf")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("session-showrunner"),
+                                    doc=staff.LiveDoc("natedev", root / "production.md"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "accounts", staff.ReportsTo(showrunner.id),
+                              current_session=staff.StaffId("session-unit"), unit_type=staff.UnitDetails("direct"))
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        _ = (root / "console.conf").write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")
+        content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, showrunner, producer))),
+              patch.dict(os.environ, {"CONF_DIR": str(root)})):
+            page = serve.owned_document(content, "accounts", accounts_page.page_actions()).decode()
+        owner = page.index('class="page-owner-name"')
+        action = page.index('data-page-action="accounts-moves"')
+        self.assertLess(owner, action)
+        self.assertLess(action, page.index("data-owner-new"))
+        self.assertIn('aria-label="Moves" title="Moves" aria-haspopup="dialog" aria-controls="accounts-moves-dialog"', page)
+        self.assertIn("lucide-arrow-right-left", page)
 
     def test_each_page_uses_the_same_states_and_retains_the_last_good_read(self) -> None:
         for page, *_ in STATUS_PAGES:
@@ -877,6 +955,20 @@ class PageStatusTests(unittest.TestCase):
 '''
                 done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
+
+    def test_save_timeout_words_name_only_a_timeout(self) -> None:
+        source = "function pageRequestSeconds(){return 7;}\n" + page_frame.SAVE_TIMEOUT_SCRIPT + r"""
+const words='No answer in 7 s. The save can still finish.';
+const results=[
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'))===words,
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'),3)==='No answer in 3 s. The save can still finish.',
+ saveTimeoutWords(new TypeError('NetworkError when attempting to fetch resource.'))==='',
+ saveTimeoutWords(new DOMException('The operation was aborted.','AbortError'))===''];
+console.log(results.every(Boolean) ? 'PASS' : JSON.stringify(results));
+"""
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
 
     def test_invalid_initial_facts_report_failed_without_an_unhandled_rejection(self) -> None:
         markup = page_frame.title("AWS", "aws")
@@ -1017,20 +1109,32 @@ def without_frozen_top(page: bytes) -> bytes:
 
 
 def firefox_screenshot(page: bytes, width: int, height: int) -> bytes:
-    """Load one page in a headless Firefox window and return its PNG."""
-    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary:
-        root = Path(temporary)
-        (root / "profile").mkdir()
-        document = root / "page.html"
-        _ = document.write_bytes(page)
-        run = run_process_group(["firefox", "--headless", "--no-remote", "--profile", str(root / "profile"),
-                                 "--window-size", f"{width},{height}", "--screenshot", str(root / "page.png"),
-                                 document.as_uri()],
-                                timeout=45,
-                                env={**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)})
-        if run.returncode:
-            raise AssertionError(run.stderr)
-        return (root / "page.png").read_bytes()
+    """Load one page in a clean tab of the shared Firefox and return its PNG at the load event."""
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            _ = self.wfile.write(page)
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            destination = f"http://127.0.0.1:{server.server_port}/"
+            browser = shared_firefox()
+            with browser.page(destination, width, height):
+                browser.wait_for_load(destination)
+                browser.screenshot(Path(temporary) / "page.png")
+        finally:
+            server.shutdown()
+            thread.join(TEST_HANG_GUARD_SECS)
+        return (Path(temporary) / "page.png").read_bytes()
 
 
 def assert_component_states(case: unittest.TestCase, markup: str) -> None:
@@ -1160,22 +1264,16 @@ async function newItemOver(under,description){
  check(under.open,description+' stays open under New item.');
  return captures.at(-1);
 }
+async function capturedDocument(capture){
+ const bytes=Uint8Array.from(atob(capture.document_gzip),char=>char.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return new DOMParser().parseFromString(await new Response(stream).text(),'text/html');
+}
 async function closeNewItem(under,description){
  newItem().querySelector('[data-cancel]').click();
  await painted();
  check(!newItem().open && under.open && under.contains(document.activeElement),
   'Closing New item leaves '+description+' open with the focus in it.');
-}
-// The screenshot service loads the address and takes the picture at the load event.
-async function opensAgain(place,ready,description){
- const frame=document.createElement('iframe');
- frame.style.cssText='border:0;width:'+innerWidth+'px;height:'+innerHeight+'px';
- const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
- frame.src=place;document.body.append(frame);
- await loaded;
- check(ready(frame.contentDocument),'The screenshot address opens '+description+' by the load event.');
- check(!frame.contentWindow.location.hash.includes('console-window'),'The page removes the window name from its address.');
- frame.remove();
 }
 async function report(){await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 '''
@@ -1221,24 +1319,22 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory(prefix='page-window-') as temporary, \
-            ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         thread.start()
         url = f'http://127.0.0.1:{server.server_port}/'
         try:
-            # Each browser takes its screenshot after the load event, and /complete holds that event for the results.
-            profile, shot = Path(temporary) / 'profile', Path(temporary) / 'page.png'
-            profile.mkdir()
-            command = (['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run',
-                        f'--user-data-dir={profile}', '--window-size=1440,900', f'--screenshot={shot}', url]
-                       if browser == 'chrome' else
-                       ['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                        '--window-size', '1440,900', '--screenshot', str(shot), url])
-            done = subprocess.run(command, capture_output=True, text=True, timeout=60)
-            if done.returncode or not complete.is_set():
-                raise AssertionError(f'{browser} did not report the window probe: {done.stderr}')
+            if browser == 'firefox':
+                # The shared Firefox keeps the tab open until the probe posts its results.
+                if not firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60):
+                    raise AssertionError('firefox did not report the window probe')
+            else:
+                # The module's Chrome returns after the load event, and /complete holds that event for the results.
+                _ = chrome_page_dom('google-chrome', url, (1440, 900))
+                if not complete.is_set():
+                    raise AssertionError(f'{browser} did not report the window probe')
         finally:
+            complete.set()
             server.shutdown()
             thread.join(TEST_HANG_GUARD_SECS)
     return results
@@ -1303,10 +1399,12 @@ class PageWindowTests(unittest.TestCase):
    'The copy in the window has no plate and no ring around its controls.');
   check(pressNewItem('over the picture')!==null,'The press reaches New item.');
   const capture=await newItemOver(picture,'the picture');
-  check(capture.place===location.pathname+'#console-window='+encodeURIComponent('/fixture/picture.svg'),
-   'The screenshot address names the open picture: '+capture.place);
+  const copy=await capturedDocument(capture);
+  const zoom=copy.querySelector('dialog[data-image-zoom-dialog][open][data-capture-modal]');
+  check(zoom?.querySelector('img').getAttribute('src')==='/fixture/picture.svg',
+   'The snapshot keeps the open picture.');
+  check(!copy.querySelector('#review-new-item,[data-new-item-draft]'),'The snapshot omits New item.');
   await closeNewItem(picture,'the picture');
-  await opensAgain(capture.place,doc=>doc.querySelector('[data-image-zoom-dialog]')?.open===true,'the picture');
  }catch(error){failures.push(String(error));}
  await report();
 })();''')
@@ -1321,7 +1419,8 @@ class PageWindowTests(unittest.TestCase):
   await until(()=>captures.length>0,'the first New item screenshot request');
   const dialog=newItem();
   check(dialog.open && onTop(dialog),'New item opens.');
-  check(captures[0].place===location.pathname,'With no other window open the screenshot address is the page.');
+  const snapshot=await capturedDocument(captures[0]);
+  check(!snapshot.querySelector('dialog[open]'),'The snapshot omits New item.');
   const copy=pressNewItem('over New item');
   check(copy!==null && dialog.contains(copy),'The New item button over New item belongs to its window.');
   await painted();

@@ -639,7 +639,8 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
     if purpose == ProgramPurpose.BATCH and isinstance(estimate, ConfiguredFirstPeak):
         first = config.program_first_peaks.get(name)
         if first is None:
-            raise QueuePlaceRefused(f"no first peak for {name} in build_admission.conf [memory]; {conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
+            raise QueuePlaceRefused(
+                f"{conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
         estimate = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
     cleanup_program_starts(config)
     cleanup_queue_place_folders()

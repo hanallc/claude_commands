@@ -7,31 +7,38 @@ a worker adds its unit (`demo-impl`); a session with no staff row takes its work
 A name gets `-2`, `-3` and so on only while a live session holds the plain name (user decision 2,
 2026-11-15).
 
-The name, not the conversation, keeps the folder: a new conversation of the same member uses the
-same folder, so a unit's run folder stays in place. `.session.json` in the folder names the owner
-and the latest session id. `<root>/.id/<session id>` is a link to the folder name, so a hook finds
-its session's folder with one readlink.
+The same staff member can reuse its folder for a new conversation. This keeps the unit's run folder in place.
+The record in `.holds` names the owner and the latest session ID. The index links a session ID to a folder name.
+The launcher checks the folder record before it uses an index link.
 
-A launcher that knows the member makes the folder first and starts Claude Code with TMPDIR set to
-it and CLAUDE_SESSION_FOLDER set to its name; the session-start hook then adopts that folder.
+The launcher sets TMPDIR and CLAUDE_SESSION_FOLDER before Claude Code starts.
+The lock stays in `.holds` when a session folder is removed. Staff admission protects background workers.
+The SessionStart hook records the session ID for that folder.
 
-Until the session root exists (before the nixos lines are live), sessions keep the former root,
-/tmp/claude/session/<session id>.
+The SessionStart hook skips setup when the session root is absent.
 """
 
 from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
-from collections.abc import Generator
+import sys
+import time
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
+from uuid import uuid4
+
+from scripts.lib import atomic_file, conf
 
 if TYPE_CHECKING:
+    from scripts.message import session_records
     from scripts.production import staff
 
 ROOT_ENV = "SESSION_TEMP_ROOT"
@@ -40,9 +47,11 @@ FORMER_ROOT_ENV = "SESSION_FORMER_ROOT"
 FORMER_ROOT = Path("/tmp/claude/session")
 # Set by a launcher to the folder name it made; read by the session-start hook.
 FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
-RECORD = ".session.json"
+LEGACY_RECORD = ".session.json"
+LEGACY_RECORDS_MOVED = ".legacy-records-synced"
 INDEX = ".id"
 LOCK = ".lock"
+HOLDS = ".holds"
 # The run root in a session folder (scripts/lib/unit_runs.py); no other folder takes this name.
 RUN = "run"
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -60,21 +69,33 @@ class Member:
 class FolderRecord(TypedDict):
     owner: str
     session_id: str
+    staff_owner: NotRequired[Literal[True]]
 
 
-def configured_root() -> Path:
+class FolderOwner(Enum):
+    LOOK_UP_SESSION = "look up the session's staff member"
+    UNSTAFFED = "use the working folder"
+
+
+@dataclass(frozen=True)
+class ClaudeLaunch:
+    """The arguments and folder identity for one Claude launch."""
+
+    arguments: list[str]
+    session_id: str
+
+
+def configured_root(environment: Mapping[str, str] = os.environ) -> Path:
     """The session root from the environment or build_folders.conf, not yet checked."""
-    from_environment = os.environ.get(ROOT_ENV)
+    from_environment = environment.get(ROOT_ENV) or os.environ.get(ROOT_ENV)
     if from_environment:
         return Path(from_environment)
-    from scripts.lib import conf
-
     return Path(conf.read_or_repository("build_folders").text("roots.session")).expanduser()
 
 
-def session_root() -> Path | None:
+def session_root(environment: Mapping[str, str] = os.environ) -> Path | None:
     """The session root when it can take folders, else None (the former root applies)."""
-    root = configured_root()
+    root = configured_root(environment)
     return root if root.is_dir() and os.access(root, os.W_OK | os.X_OK) else None
 
 
@@ -115,31 +136,61 @@ def member_of(session_id: str) -> Member | None:
     return member_for(row, record) if row is not None else None
 
 
-def held_by_another(record: FolderRecord | None, session_id: str) -> bool:
-    """Whether a live session other than this one holds the folder; unknown counts as live."""
-    if record is None or not record["session_id"] or record["session_id"] == session_id:
-        return False
-    from scripts.message import session_records
+def record_path(folder: Path) -> Path:
+    return folder.parent / HOLDS / f"{folder.name}.json"
 
+
+class FolderRecordRead(Enum):
+    ABSENT = "the folder record is absent"
+    UNREADABLE = "the folder record cannot be read"
+
+
+def _read_record_at(path: Path, *, directory: int | None = None) -> FolderRecord | FolderRecordRead:
     try:
-        observed = session_records.session_liveness(record["session_id"])
-    except (OSError, ValueError):
-        return True
-    return not isinstance(observed, session_records.SessionNotLive)
-
-
-def read_record(folder: Path) -> FolderRecord | None:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return FolderRecordRead.ABSENT
+    except OSError:
+        return FolderRecordRead.UNREADABLE
     try:
-        raw = cast(object, json.loads((folder / RECORD).read_text(encoding="utf-8")))
+        with os.fdopen(fd, encoding="utf-8") as source:
+            raw = cast(object, json.load(source))
     except (OSError, ValueError):
-        return None
+        return FolderRecordRead.UNREADABLE
     if not isinstance(raw, dict):
-        return None
+        return FolderRecordRead.UNREADABLE
     fields = cast(dict[str, object], raw)
     owner, session_id = fields.get("owner"), fields.get("session_id")
     if not isinstance(owner, str) or not isinstance(session_id, str):
-        return None
-    return FolderRecord(owner=owner, session_id=session_id)
+        return FolderRecordRead.UNREADABLE
+    record = FolderRecord(owner=owner, session_id=session_id)
+    if fields.get("staff_owner") is True:
+        record["staff_owner"] = True
+    return record
+
+
+def read_record_at(path: Path, *, directory: int | None = None) -> FolderRecord | None:
+    record = _read_record_at(path, directory=directory)
+    return None if isinstance(record, FolderRecordRead) else record
+
+
+def read_record(folder: Path) -> FolderRecord | None:
+    record = _read_record_at(record_path(folder))
+    if record is FolderRecordRead.ABSENT:
+        return read_record_at(folder / LEGACY_RECORD)
+    return None if isinstance(record, FolderRecordRead) else record
+
+
+def _staff_owned(record: FolderRecord) -> bool:
+    return record["owner"] != record["session_id"] or record.get("staff_owner", False)
+
+
+def staff_folder_record(owner: str, session_id: str) -> FolderRecord:
+    """Record staff ownership when the owner and session IDs also match."""
+    record = FolderRecord(owner=owner, session_id=session_id)
+    if owner == session_id:
+        record["staff_owner"] = True
+    return record
 
 
 # A session folder and its record; None when the folder has no readable record (it still is a session folder).
@@ -154,26 +205,57 @@ def session_folders(root: Path) -> list[SessionFolder]:
 
 
 def write_record(folder: Path, record: FolderRecord) -> None:
-    temporary = folder / f"{RECORD}.{os.getpid()}"
-    _ = temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
-    os.replace(temporary, folder / RECORD)
+    name = record_path(folder).name
+    temporary = f".{name}.{os.getpid()}"
+    holds = _open_holds(folder.parent, create=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=holds)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                _ = output.write(json.dumps(record) + "\n")
+            os.replace(temporary, name, src_dir_fd=holds, dst_dir_fd=holds)
+        except BaseException:
+            os.unlink(temporary, dir_fd=holds)
+            raise
+    finally:
+        os.close(holds)
 
 
 @contextmanager
-def root_lock(root: Path) -> Generator[None]:
+def root_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
+    """Acquire the root lock before the configured or caller deadline."""
+    seconds = conf.read_or_repository("build_folders").value(
+        "session.lock_wait_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+    stop = min(deadline, time.monotonic() + seconds)
     with (root / LOCK).open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = stop - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for the session root lock") from None
+                time.sleep(min(0.025, remaining))
         yield
 
 
 def folder_for(root: Path, session_id: str) -> Path | None:
-    """The folder the index names for this session, when it still exists."""
+    """Read the folder path from the index. The record establishes ownership."""
     try:
         name = os.readlink(root / INDEX / session_id)
     except OSError:
         return None
     folder = root / name
-    return folder if "/" not in name and folder.is_dir() else None
+    return folder if not name.startswith(".") and Path(name).name == name and not folder.is_symlink() and folder.is_dir() else None
+
+
+def _indexed_folder(root: Path, session_id: str) -> Path | None:
+    """Use an index link only when the folder names this session."""
+    folder = folder_for(root, session_id)
+    record = read_record(folder) if folder is not None else None
+    return folder if record is not None and record["session_id"] == session_id else None
 
 
 def link(root: Path, session_id: str, folder: Path) -> None:
@@ -185,72 +267,395 @@ def link(root: Path, session_id: str, folder: Path) -> None:
     os.replace(temporary, index / session_id)
 
 
-def select_folder(root: Path, base: str, session_id: str) -> Path:
-    """Return the first available folder name without changing any records."""
+class FolderHold(Enum):
+    BUSY = "another process holds the folder"
+    ABSENT = "the folder has no lock file"
+
+
+def _open_holds(root: Path, *, create: bool) -> int:
+    directory = root / HOLDS
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _sync_moved_record(folder: Path) -> None:
+    holds = _open_holds(folder.parent, create=False)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(record_path(folder).name, flags, dir_fd=holds)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(holds)
+    finally:
+        os.close(holds)
+    atomic_file.sync_folder(folder.parent)
+
+
+def _session_runs(session_id: str, registry: session_records.RegistryRead | None = None, *,
+                  deadline: float = math.inf) -> bool:
+    """Unknown liveness counts as running: a shared folder is worse than a new name."""
+    from scripts.message import session_records
+
+    state = session_records.session_liveness(session_id, registry, deadline=deadline)
+    return not isinstance(state, session_records.SessionNotLive)
+
+
+def _reserve_indexed_running_sessions(root: Path) -> None:
+    """Reserve the indexed name of a running session whose legacy folder disappeared before the scan."""
+    from scripts.message import session_records
+
+    try:
+        with os.scandir(root / INDEX) as entries:
+            links = [entry.name for entry in entries if entry.is_symlink() and SESSION_ID.fullmatch(entry.name)]
+    except FileNotFoundError:
+        return
+    registry: session_records.RegistryRead | None = None
+    for session_id in links:
+        try:
+            name = os.readlink(root / INDEX / session_id)
+        except OSError:
+            continue
+        folder = root / name
+        if (name.startswith(".") or Path(name).name != name or os.path.lexists(folder)
+                or _read_record_at(record_path(folder)) is not FolderRecordRead.ABSENT):
+            continue
+        registry = session_records.read_registry() if registry is None else registry
+        if _session_runs(session_id, registry):
+            write_record(folder, FolderRecord(owner=session_id, session_id=session_id))
+
+
+def _move_legacy_records(root: Path) -> None:
+    """Move legacy records once per root. Hold the root lock."""
+    if (root / HOLDS / LEGACY_RECORDS_MOVED).is_file():
+        return
+    complete = True
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            folder = Path(entry.path)
+            legacy = folder / LEGACY_RECORD
+            record = _read_record_at(legacy)
+            if record is FolderRecordRead.ABSENT:
+                continue
+            current = _read_record_at(record_path(folder))
+            if record is FolderRecordRead.UNREADABLE or current is FolderRecordRead.UNREADABLE:
+                complete = False
+                continue
+            if current is FolderRecordRead.ABSENT:
+                write_record(folder, record)
+            _sync_moved_record(folder)
+            try:
+                legacy.unlink(missing_ok=True)
+            except OSError:
+                complete = False
+    if not complete:
+        return
+    _reserve_indexed_running_sessions(root)
+    holds = _open_holds(root, create=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        os.close(os.open(LEGACY_RECORDS_MOVED, flags, 0o600, dir_fd=holds))
+    finally:
+        os.close(holds)
+
+
+@contextmanager
+def selection_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
+    """Hold the root lock and move legacy records before selecting a folder."""
+    with root_lock(root, deadline=deadline):
+        _move_legacy_records(root)
+        yield
+
+
+def _take_hold(folder: Path, *, create: bool) -> int | FolderHold:
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    try:
+        holds = _open_holds(folder.parent, create=create)
+        try:
+            fd = os.open(f"{folder.name}.lock", flags, 0o600, dir_fd=holds)
+        finally:
+            os.close(holds)
+    except FileNotFoundError:
+        if create:
+            raise
+        return FolderHold.ABSENT
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return FolderHold.BUSY
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _check_selection_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise TimeoutError("timed out selecting a session folder")
+
+
+def _folder_candidates(root: Path, base: str, *, deadline: float = math.inf) -> Generator[Path]:
     number = 1
     while True:
+        _check_selection_deadline(deadline)
         folder = root / (base if number == 1 else f"{base}-{number}")
-        if not os.path.lexists(folder):
-            return folder
-        if not folder.is_symlink() and folder.is_dir() and not held_by_another(read_record(folder), session_id):
-            return folder
+        if not os.path.lexists(folder) or (not folder.is_symlink() and folder.is_dir()):
+            yield folder
         number += 1
 
 
-def claim(root: Path, owner: str, base: str, session_id: str) -> Path:
-    """Create or take over the selected folder. Hold the root lock."""
-    folder = select_folder(root, base, session_id)
-    if not os.path.lexists(folder):
-        folder.mkdir(mode=0o700)
-    elif folder.is_symlink() or not folder.is_dir():
-        raise FileExistsError(f"{folder}: selected session folder changed")
-    record = FolderRecord(owner=owner, session_id=session_id)
-    if read_record(folder) != record:
+class FolderSelection(Enum):
+    CALLER = "choose a folder for the caller"
+    SESSION_MOVE = "preserve the recorded session"
+
+
+def _claim_allowed(folder: Path, claimant: FolderRecord, hold: int | FolderHold,
+                   selection: FolderSelection = FolderSelection.CALLER) -> bool:
+    if hold is FolderHold.BUSY:
+        return False
+    record = _read_record_at(record_path(folder))
+    current = record is not FolderRecordRead.ABSENT
+    if not current:
+        record = _read_record_at(folder / LEGACY_RECORD)
+    if isinstance(record, FolderRecordRead):
+        return record is FolderRecordRead.ABSENT
+    if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
+        return False
+    if not current or hold is FolderHold.ABSENT or selection is FolderSelection.SESSION_MOVE:
+        return record["session_id"] == claimant["session_id"] or (
+            current and hold is FolderHold.ABSENT and _reservation_ended(folder, record))
+    return True
+
+
+def _reservation_ended(folder: Path, record: FolderRecord) -> bool:
+    """A record without a lock file (a mover or cutover reservation) ends with its folder and its session."""
+    return not os.path.lexists(folder) and not _session_runs(record["session_id"])
+
+
+def select_folder(root: Path, base: str, claimant: FolderRecord, *,
+                  selection: FolderSelection = FolderSelection.CALLER) -> Path:
+    """Return an available folder name without creating a folder or lock file."""
+    for folder in _folder_candidates(root, base):
+        hold = _take_hold(folder, create=False)
+        if isinstance(hold, int):
+            os.close(hold)
+        if _claim_allowed(folder, claimant, hold, selection):
+            return folder
+    raise AssertionError("folder candidates ended")
+
+
+def _recorded_session_runs(folder: Path, deadline: float) -> bool:
+    """A background session runs without its folder lock, so the registry decides."""
+    record = read_record(folder)
+    return record is not None and _session_runs(record["session_id"], deadline=deadline)
+
+
+def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
+    if read_record_at(record_path(folder)) != record:
         write_record(folder, record)
-    return folder
+    session_id = record["session_id"]
+    if folder_for(root, session_id) != folder:
+        link(root, session_id, folder)
 
 
-def launch_folder(member: Member, session_id: str = "") -> Path | None:
-    """The member's folder for a launch, made when absent; None before the session root exists."""
-    root = session_root()
-    if root is None:
-        return None
+def _unheld_folder(root: Path, member: Member | None, session_id: str, cwd: str = "") -> Path:
+    """Find or create a folder for a caller without a Claude launch."""
     with root_lock(root):
-        folder = claim(root, member.id, folder_name(member, session_id), session_id)
-        if session_id:
-            link(root, session_id, folder)
+        indexed = _indexed_folder(root, session_id)
+        if indexed is not None:
+            return indexed
+        _move_legacy_records(root)
+        claimant = (staff_folder_record(member.id, session_id) if member is not None
+                    else FolderRecord(owner=session_id, session_id=session_id))
+        folder = select_folder(root, folder_name(member, session_id, cwd), claimant)
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if read_record(folder) is None:
+            hold = _take_hold(folder, create=True)
+            if not isinstance(hold, int):
+                raise OSError(f"{folder}: the folder is held")
+            os.close(hold)
+        _save_folder(root, folder, claimant)
+        return folder
+
+
+def launch_folder(member: Member, session_id: str) -> Path | None:
+    """Make the member's folder for callers that do not start Claude."""
+    root = session_root()
+    return _unheld_folder(root, member, session_id) if root is not None else None
+
+
+def _environment_folder(root: Path, environment: Mapping[str, str]) -> Path | None:
+    """Check that TMPDIR and CLAUDE_SESSION_FOLDER name the same folder."""
+    name, temporary = environment.get(FOLDER_ENV, ""), environment.get("TMPDIR", "")
+    if not name or name.startswith(".") or Path(name).name != name or not temporary:
+        return None
+    folder = root / name
+    if Path(temporary) != folder or folder.is_symlink() or not folder.is_dir():
+        return None
     return folder
 
 
-def adopted(root: Path) -> Path | None:
-    """The folder a launcher made for this session: TMPDIR names it and FOLDER_ENV matches."""
-    name, temporary = os.environ.get(FOLDER_ENV, ""), os.environ.get("TMPDIR", "")
-    if not name or not temporary or Path(temporary) != root / name or read_record(root / name) is None:
-        return None
-    return root / name
+def record_session_start(session_id: str, environment: Mapping[str, str] = os.environ) -> None:
+    """Record the session ID in the folder that Claude already holds."""
+    root = session_root(environment)
+    if root is None:
+        raise OSError("the session root is unavailable")
+    with root_lock(root):
+        folder = _environment_folder(root, environment)
+        if folder is None or (record := read_record(folder)) is None:
+            raise OSError("the launch folder is unavailable")
+        updated = (staff_folder_record(record["owner"], session_id) if _staff_owned(record)
+                   else FolderRecord(owner=session_id, session_id=session_id))
+        _save_folder(root, folder, updated)
+
+
+@dataclass(frozen=True)
+class PendingWorkerFolder:
+    """Reserve a fresh worker's folder until staff publishes its identity."""
+
+    folder: Path
+    launch_id: str
+
+    def publish(self, staff_id: str, session_id: str) -> None:
+        root = self.folder.parent
+        try:
+            with root_lock(root):
+                if self.folder.is_symlink():
+                    return
+                record = read_record(self.folder)
+                if record is not None and _staff_owned(record) and record["owner"] == self.launch_id:
+                    _save_folder(root, self.folder, staff_folder_record(staff_id, session_id))
+        except OSError as error:
+            print(f"session folder: {error}", file=sys.stderr)
+
+
+def claude_launch(arguments: Sequence[str]) -> ClaudeLaunch:
+    """Keep resume options and give a new conversation its session ID."""
+    from scripts.herdr.pane_launch import RESUME_FLAGS, parse_claude_flags
+
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    parsed = parse_claude_flags(options)
+    explicit = parsed.value(frozenset({"--session-id"}))
+    if explicit:
+        return ClaudeLaunch(list(arguments), explicit)
+    fork = "--fork-session" in options
+    resume = parsed.value(RESUME_FLAGS)
+    if resume and not fork and SESSION_ID.fullmatch(resume):
+        return ClaudeLaunch(list(arguments), resume)
+    identity = str(uuid4())
+    if not fork and (RESUME_FLAGS.intersection(parsed.values) or {"--continue", "-c"}.intersection(options)):
+        return ClaudeLaunch(list(arguments), identity)
+    return ClaudeLaunch(["--session-id", identity, *arguments], identity)
+
+
+def claude_starts_session(arguments: Sequence[str]) -> bool:
+    """Exclude Claude queries and maintenance commands from folder selection."""
+    if not arguments:
+        return True
+    if arguments[0] in {"agents", "auth", "login", "logs", "queue", "stop", "update"}:
+        return False
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    return not any(option in ("--version", "--help") for option in options)
+
+
+class ClaudeLaunchEnvironment(dict[str, str]):
+    """The Claude environment and descriptors to pass to its process."""
+
+    def __init__(self, environment: Mapping[str, str], pass_fds: tuple[int, ...] = ()) -> None:
+        super().__init__(environment)
+        self.pass_fds: tuple[int, ...] = pass_fds
+
+
+def _launch_candidates(root: Path, owner: Member | None, session_id: str, cwd: Path,
+                       environment: Mapping[str, str], deadline: float) -> Generator[Path]:
+    indexed = folder_for(root, session_id)
+    if indexed is not None:
+        record = read_record(indexed)
+        if record is not None and record["session_id"] == session_id:
+            yield indexed
+    inherited = _environment_folder(root, environment)
+    if inherited is not None and inherited != indexed:
+        record = read_record(inherited)
+        if record is not None and (record["session_id"] == session_id or
+                                   (owner is not None and record["owner"] == owner.id)):
+            yield inherited
+    base = folder_name(owner, session_id, str(cwd))
+    for folder in _folder_candidates(root, base, deadline=deadline):
+        if folder != indexed and folder != inherited:
+            yield folder
+
+
+def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
+                    member: Member | FolderOwner, deadline: float) -> ClaudeLaunchEnvironment:
+    session_id = launch.session_id
+    if not SESSION_ID.fullmatch(session_id):
+        raise ValueError("invalid session ID")
+    owner = member_of(session_id) if member is FolderOwner.LOOK_UP_SESSION else member
+    resolved_member = owner if isinstance(owner, Member) else None
+    claimant = (staff_folder_record(resolved_member.id, session_id) if resolved_member is not None
+                else FolderRecord(owner=session_id, session_id=session_id))
+    with selection_lock(root, deadline=deadline):
+        for folder in _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline):
+            _check_selection_deadline(deadline)
+            hold = _take_hold(folder, create=False)
+            if not _claim_allowed(folder, claimant, hold) or _recorded_session_runs(folder, deadline):
+                if isinstance(hold, int):
+                    os.close(hold)
+                continue
+            if hold is FolderHold.ABSENT:
+                hold = _take_hold(folder, create=True)
+            if not isinstance(hold, int):
+                continue
+            try:
+                folder.mkdir(mode=0o700, exist_ok=True)
+                os.set_inheritable(hold, True)
+                _save_folder(root, folder, claimant)
+                return ClaudeLaunchEnvironment({**environment, "TMPDIR": str(folder), FOLDER_ENV: folder.name},
+                                               (hold,))
+            except BaseException:
+                os.close(hold)
+                raise
+    raise AssertionError("folder candidates ended")
+
+
+@contextmanager
+def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path, *,
+                   member: Member | FolderOwner = FolderOwner.LOOK_UP_SESSION,
+                   deadline: float = math.inf) -> Generator[ClaudeLaunchEnvironment]:
+    """Hold the folder across exec. Pass its descriptor to a subprocess when needed."""
+    if FOLDER_ENV in environment:
+        fallback = {key: value for key, value in environment.items() if key not in ("TMPDIR", FOLDER_ENV)}
+    else:
+        fallback = environment
+    prepared = ClaudeLaunchEnvironment(fallback)
+    try:
+        root = configured_root(environment)
+        if root.exists():
+            prepared = _prepare_launch(root, launch, environment, cwd, member, deadline)
+    except (OSError, ValueError) as error:
+        print(f"session folder: {error}", file=sys.stderr)
+    try:
+        yield prepared
+    finally:
+        for fd in prepared.pass_fds:
+            os.close(fd)
 
 
 def session_folder(session_id: str, cwd: str = "") -> Path | None:
-    """Find or make this session's folder; None until the session root exists."""
+    """Find or make the caller's folder."""
     root = session_root()
     if root is None:
         return None
-    found = folder_for(root, session_id)
-    if found is not None:
-        return found
-    with root_lock(root):
-        launched = adopted(root)
-        if launched is not None:
-            record = read_record(launched)
-            holder = record["owner"] if record is not None else session_id
-            write_record(launched, FolderRecord(owner=holder, session_id=session_id))
-            folder = launched
-        else:
-            owner = member_of(session_id)
-            folder = claim(root, owner.id if owner is not None else session_id,
-                           folder_name(owner, session_id, cwd), session_id)
-        link(root, session_id, folder)
-    return folder
+    inherited = _environment_folder(root, os.environ)
+    record = read_record(inherited) if inherited is not None else None
+    if record is not None and record["session_id"] == session_id:
+        return inherited
+    return _unheld_folder(root, member_of(session_id), session_id, cwd)
 
 
 def caller_folder() -> Path | None:
@@ -260,20 +665,33 @@ def caller_folder() -> Path | None:
 
 
 def restore(session_id: str) -> None:
-    """Make this session's folder again when something removed it; an error changes nothing."""
+    """Restore a missing folder for this session."""
     try:
         root = session_root()
         index = root / INDEX / session_id if root is not None else None
         if root is not None and index is not None and os.path.lexists(index):
-            if folder_for(root, session_id) is None:
-                with root_lock(root):
-                    folder = root / os.readlink(index)
-                    if folder.parent == root and not os.path.lexists(folder):
-                        owner = member_of(session_id)
-                        folder.mkdir(mode=0o700)
-                        write_record(folder, FolderRecord(owner=owner.id if owner is not None else session_id,
-                                                          session_id=session_id))
-            return
+            if _indexed_folder(root, session_id) is not None:
+                return
+            with root_lock(root):
+                name = os.readlink(index)
+                folder = root / name
+                if name and not name.startswith(".") and Path(name).name == name:
+                    if not os.path.lexists(folder):
+                        path = record_path(folder)
+                        if os.path.lexists(path):
+                            record = read_record_at(path)
+                            if record is not None and record["session_id"] == session_id:
+                                folder.mkdir(mode=0o700)
+                                return
+                        else:
+                            owner = member_of(session_id)
+                            record = (staff_folder_record(owner.id, session_id) if owner is not None
+                                      else FolderRecord(owner=session_id, session_id=session_id))
+                            folder.mkdir(mode=0o700)
+                            write_record(folder, record)
+                            return
+                    if _indexed_folder(root, session_id) is not None:
+                        return
         folder = former_folder(session_id)
         if not os.path.lexists(folder):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)

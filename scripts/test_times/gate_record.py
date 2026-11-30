@@ -626,14 +626,11 @@ def gate_folder_status(root: Path) -> list[GateFolderStatus]:
 def main(argv: Sequence[str] | None = None) -> int:
     import argparse
 
-    from scripts.lib.build_folders import configured_gate_root
-
     parser = argparse.ArgumentParser(description="Read suite folders and their gate outcomes.")
-    _ = parser.add_argument("root", nargs="?", type=Path, help="suite parent (default: the configured gate root)")
+    _ = parser.add_argument("root", type=Path, help="suite parent")
     args = parser.parse_args(argv)
     try:
-        root = cast(Path | None, args.root)
-        for status in gate_folder_status(configured_gate_root() if root is None else root):
+        for status in gate_folder_status(cast(Path, args.root)):
             print(json.dumps(status))
     except (OSError, ValueError) as error:
         print(f"gate folder status: {error}", file=sys.stderr)
@@ -663,6 +660,42 @@ class ReadGateTimeLimit:
 READ_GATE_TIME_LIMIT: Final = ReadGateTimeLimit()
 
 
+class _GateHistoryMedian:
+    """Take the median of the selected wall times at their stored precision."""
+
+    def __init__(self) -> None:
+        self.walls: list[float] = []
+
+    def step(self, wall_s: float) -> None:
+        self.walls.append(float(wall_s))
+
+    def finalize(self) -> float:
+        return statistics.median(self.walls)
+
+
+# The indexer copies the run's start time and ID into each module row.
+_TARGETED_GATE_HISTORY_SQL = """WITH RECURSIVE requested AS MATERIALIZED (
+    SELECT key AS position, json_extract(value, '$[0]') AS suite, json_extract(value, '$[1]') AS module
+    FROM json_each(:keys)
+), history(position, median) AS (
+    VALUES (-1, 0.0)
+    UNION ALL
+    SELECT requested.position, (
+        SELECT gate_history_median(wall_s) FROM (
+            SELECT m.wall_s FROM gate_modules AS m
+            CROSS JOIN gate_runs AS r ON r.id = m.run_id
+            WHERE m.suite = requested.suite AND m.module = requested.module
+              AND m.status = 0 AND m.restart = '' AND m.wall_s > 0
+              AND r.vcpus = :vcpus AND r.status = 0 AND r.aborted = 0 AND r.selection != 'reused'
+            ORDER BY m.started_at DESC, m.run_id DESC, m.attempt DESC LIMIT :count
+        )
+    )
+    FROM history JOIN requested ON requested.position = history.position + 1
+    WHERE history.median IS NOT NULL
+)
+SELECT position, median FROM history WHERE position >= 0"""
+
+
 def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequence[str],
                        jobs: int, targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
     """Use passing records from the same vCPU count and the configured history size.
@@ -672,7 +705,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     A full run counts only when it ran test modules: a run of the type check alone is shorter.
     """
     factor = conf.read("gate").number("gate_time_limit_factor")
-    count = conf.read("test_times").whole("top_runs")
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
     if not targeted:
         walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
             """SELECT wall_s FROM gate_runs
@@ -682,23 +715,46 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
         if walls:
             return GateTimeLimit(factor * statistics.median(walls))
         return NoGateTimeLimit(f"no passing full gate history for {vcpus} vCPUs at {jobs} jobs")
+    names = [path.removeprefix("scripts/") for path in modules]
+    keys = [name.split("/", 1) for name in names]
+    # SQLite accepts a float result. The type stub permits only int here.
+    connection.create_aggregate("gate_history_median", 1, _GateHistoryMedian)  # pyright: ignore[reportArgumentType]
+    rows = dict(cast(list[tuple[int, float | None]], connection.execute(
+        _TARGETED_GATE_HISTORY_SQL, {"vcpus": vcpus, "count": count, "keys": json.dumps(keys)}).fetchall()))
     medians: list[float] = []
-    for path in modules:
-        name = path.removeprefix("scripts/")
-        suite, module = name.split("/", 1)
-        walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
-            """SELECT m.wall_s FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
-               WHERE r.vcpus = ? AND r.status = 0 AND r.aborted = 0
-                 AND r.selection != 'reused' AND m.status = 0 AND m.restart = ''
-                 AND m.suite = ? AND m.module = ? AND m.wall_s > 0
-               ORDER BY r.started_at DESC, r.id DESC, m.attempt DESC LIMIT ?""",
-            (vcpus, suite, module, count)).fetchall())]
-        if not walls:
+    for position, name in enumerate(names):
+        median = rows[position]
+        if median is None:
             return NoGateTimeLimit(f"no passing module history for {name} on {vcpus} vCPUs")
-        medians.append(statistics.median(walls))
+        medians.append(median)
     if medians:
         return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs))
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
+
+
+_MODULE_SECONDS_SQL = """SELECT requested.suite || '/' || requested.module, (
+    SELECT gate_history_median(wall_s) FROM (
+        SELECT m.wall_s FROM gate_modules AS m
+        WHERE m.suite = requested.suite AND m.module = requested.module
+          AND m.status = 0 AND m.restart = '' AND m.wall_s > 0 AND m.src LIKE :source
+        ORDER BY m.started_at DESC, m.run_id DESC, m.attempt DESC LIMIT :count
+    )
+)
+FROM (SELECT json_extract(value, '$[0]') AS suite, json_extract(value, '$[1]') AS module FROM json_each(:keys)) AS requested"""
+
+
+def module_seconds(connection: sqlite3.Connection, modules: Sequence[str], place: str) -> dict[str, float]:
+    """Give each module its median passing wall time from the runs of one build log place.
+
+    The gate starts the slowest recorded module first. A module with no passing history is absent.
+    """
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
+    keys = [path.removeprefix("scripts/").split("/", 1) for path in modules]
+    # SQLite accepts a float result. The type stub permits only int here.
+    connection.create_aggregate("gate_history_median", 1, _GateHistoryMedian)  # pyright: ignore[reportArgumentType]
+    rows = cast(list[tuple[str, float | None]], connection.execute(
+        _MODULE_SECONDS_SQL, {"source": f"{place}/%", "count": count, "keys": json.dumps(keys)}).fetchall())
+    return {key: seconds for key, seconds in rows if seconds is not None}
 
 
 if __name__ == "__main__":
