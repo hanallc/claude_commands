@@ -291,8 +291,8 @@ STATE_TONES = {the_list.ItemState.WAITING_FOR_NATE: "warning", the_list.ItemStat
                the_list.ItemState.DONE: "room", the_list.ItemState.SCHEDULED: "scheduled"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
-TOP_ITEM_MARK = ('<span class="list-top-mark" role="img" aria-label="Top priority" title="Top priority">'
-                 + TOP_FLAG + '</span>')
+TOP_ITEM_MARK_LABEL = 'role="img" aria-label="Top priority" title="Top priority"'
+TOP_ITEM_MARK = f'<span class="list-top-mark" {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span>'
 
 
 def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: the_list.ListItem) -> TopPriorityMark:
@@ -655,8 +655,9 @@ def titled_item_link(entry: ListRecord, *, overlay: bool = False) -> str:
     link = item_link(entry.keeper, item.number)
     if item.state is the_list.ItemState.CLOSED:
         link += "&reveal=1"
-    action = 'data-list-linked-card aria-haspopup="dialog"' if overlay else 'data-record-jump'
-    return (f'<a class="list-top-link" {action} href="{html.escape(link)}">'
+    action = ('data-list-linked-card aria-haspopup="dialog"' if overlay
+              else 'class="list-top-link" data-record-jump')
+    return (f'<a {action} href="{html.escape(link)}">'
             f'#{item.number} {html.escape(item.title)}</a>')
 
 
@@ -1340,7 +1341,7 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
         linked = linked_records.get((the_list.list_folder_identity(entry.keeper), number))
         if linked is None:
             href = html.escape(item_link(entry.keeper, number))
-            rows.append(f'<li><a class="list-top-link" data-list-linked-card aria-haspopup="dialog" href="{href}">'
+            rows.append(f'<li><a data-list-linked-card aria-haspopup="dialog" href="{href}">'
                         + f'#{number} not found</a></li>')
             continue
         state = linked.item.state
@@ -2931,7 +2932,7 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
-    + '<a class="list-top-link" data-record-jump></a><div class="list-top-next"></div></div>'
+    + '<a data-record-jump></a><div class="list-top-next"></div></div>'
     + '<div class="list-top-meta"><small></small></div>')
 
 
@@ -3126,7 +3127,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers)
                + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'
-               + '<template data-top-item-mark>' + TOP_ITEM_MARK + '</template>'
+               + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + '<div data-list-count role="status" aria-live="polite"></div>'
@@ -3328,7 +3329,7 @@ scrollbar-width:thin;scrollbar-color:var(--ink-3) transparent}
 [data-linked-items]>ul>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:start;justify-items:start;padding-inline-end:8px}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
-a.list-top-link{color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
+a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
 .list-actions{position:relative}
@@ -3936,7 +3937,8 @@ function showPriorityBand(producer,next){
 function previewPriorityBand(item){
  const band=content.querySelector('[data-top-item-band]').content.firstElementChild.cloneNode(true);
  band.dataset.topBand='staff:'+item.dataset.producer;
- const link=band.querySelector('.list-top-link');
+ const link=band.querySelector('[data-record-jump]');
+ link.classList.add('list-top-link');
  const title=item.querySelector('[data-label="Item"] strong').textContent;
  const number=item.dataset.number,keeper=item.dataset.key.split('/')[0];
  link.href='#'+new URLSearchParams({item:keeper+'/L'+number});
@@ -3962,8 +3964,11 @@ function syncPriorityRows(rows,topNumber){
   const mark=row.querySelector('.list-top-mark');
   if(row.dataset.number!==topNumber || closedKeys.has(row.dataset.key)) mark?.remove();
   else if(!mark){
-   row.querySelector('[data-label="Item"] strong').before(
-    content.querySelector('[data-top-item-mark]').content.cloneNode(true));
+   const flag=content.querySelector('[data-top-item-mark]')?.content.firstElementChild?.cloneNode(true);
+   if(flag){
+    flag.classList.add('list-top-mark');
+    row.querySelector('[data-label="Item"] strong')?.before(flag);
+   }
   }
   syncPriorityButton(row,recordDetails(row)?.querySelector('[data-feedback-form]'));
  }
@@ -5702,14 +5707,13 @@ function bindFeedbackForm(form,view=tableView){
      if(!clearsAwaitingSnapshot.has(key)){
       const closed=closedKeys.has(key) && item.dataset.questionItem===undefined;
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
-      const controls=stale && !closed ? form : recordDetails(active);
+      const controls=stale && !closed ? form : (recordDetails(active) ?? form);
       if(closed){
        delete form.dataset.sending;
        controls.querySelectorAll('button').forEach(button=>button.disabled=true);
       }else setCardSubmitting(form,false,controls);
-      const activeForm=controls.closest('[data-feedback-form]') ?? controls.querySelector('[data-feedback-form]') ?? form;
-      syncPriorityButton(active,activeForm);
-      activeForm.syncRepair?.();
+      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
+      (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale){
       if(retiredDraft) identity(fresh);
