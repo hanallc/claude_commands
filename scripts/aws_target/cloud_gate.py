@@ -10,6 +10,7 @@ import ast
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -315,7 +316,9 @@ class _GateAttemptCliTimings:
                     # CPython list append is atomic across the parallel price readers.
                     self._pending.append(ledger.GateAwsCliCall(arguments[5], arguments[6], started_at, ended_at))
 
-        return AwsCli(api.profile, api.region, api.timeout_s, execute)
+        timed = copy(api)
+        timed.execute = execute
+        return timed
 
     def append(self, row: dict[str, object]) -> None:
         # Only the worker removes calls. Keep calls that complete during this append.
