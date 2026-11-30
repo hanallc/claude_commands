@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 from urllib.parse import quote
 
 
+from scripts.agents import worker_lifecycle
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
@@ -656,7 +657,7 @@ def local_hold(target: str) -> OffOnPurpose | MachineInUse:
         if not any(isinstance(found, target_config.LocalTarget) for found in target_config.read_targets(
                 selected=target, purpose=target_config.RegistryRead.PLACEMENT)):
             return MACHINE_IN_USE
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
     except (ConfigError, OSError, UnicodeError, ValueError):
         return MACHINE_IN_USE
     if not holds.in_force:
@@ -2592,6 +2593,9 @@ class ClaimReleaseRefused:
     idle_only: bool = False
 
 
+CLAIM_RELEASE_DEADLINE_EXPIRED = "the claim release deadline expired"
+
+
 def mirror_diagnostic_text(value: str, limit: int) -> str:
     """Redact and shorten journal text."""
     from scripts.aws_target.admin_secrets import redact
@@ -2644,8 +2648,17 @@ def release_exact_claims(
     watched_claim: HeldClaim | None = None, watched_idle: bool = False,
     expected_owner: claim_state.ClaimProcessOwner | None = None,
 ) -> ClaimsReleased | ClaimReleaseRefused:
-    """Release the claims that pid holds under identity, after their remote start fence settles."""
-    with nullcontext() if provider_lock_held else locked(paths.lock):
+    """Release the claims that pid holds under identity, after their remote start fence settles.
+
+    A provider lock wait past release_deadline raises OperationDeadlineExpired.
+    """
+    lock_deadline = (release_deadline.expires_at if isinstance(release_deadline, claim_state.ClaimReleaseDeadline)
+                     else worker_lifecycle.NO_LOCK_DEADLINE)
+
+    def provider_lock() -> AbstractContextManager[None]:
+        return nullcontext() if provider_lock_held else locked(paths.lock, deadline=lock_deadline)
+
+    with provider_lock():
         if paths.platform == "macos":
             try:
                 reservation = claim_state.read_retired_mac_reservation(paths, identity)
@@ -2696,7 +2709,7 @@ def release_exact_claims(
 
                 scope_key = claim_state.claim_fence_scope_key(path, record)
                 if isinstance(remote_work, EndStoppedWork):
-                    with nullcontext() if provider_lock_held else locked(paths.lock):
+                    with provider_lock():
                         current = read_run(path)
                         if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
                             return ClaimReleaseRefused("the exact claim changed before cleanup")
@@ -2755,9 +2768,9 @@ def release_exact_claims(
                         return ClaimReleaseRefused(reason)
                 if not isinstance(observed.result, offload.LeftoversEnded):
                     return ClaimReleaseRefused("the remote work of the claim has not ended")
-            with nullcontext() if provider_lock_held else locked(paths.lock):
+            with provider_lock():
                 if isinstance(release_deadline, claim_state.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
-                    return ClaimReleaseRefused("the claim release deadline expired")
+                    return ClaimReleaseRefused(CLAIM_RELEASE_DEADLINE_EXPIRED)
                 # The watcher can update its fields during cleanup.
                 current = read_run(path)
                 if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
@@ -2776,8 +2789,12 @@ def release_exact_claims(
                     claim_state.record_wait_removal(paths, identity, path)
                 else:
                     path.unlink(missing_ok=True)
-    with nullcontext() if provider_lock_held else locked(paths.lock):
-        block_present = not isinstance(read_block(paths.block), NoMacBlock)
+    try:
+        with provider_lock():
+            block_present = not isinstance(read_block(paths.block), NoMacBlock)
+    except worker_lifecycle.OperationDeadlineExpired:
+        # The claims are gone, so the watcher reads the block itself.
+        block_present = True
     if block_present:
         start_watcher(paths)
     return ClaimsReleased(len(owned), tuple(transfers), fence_missing=fence_missing)
@@ -2825,9 +2842,12 @@ def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held
         raise ValueError("the claim release deadline must be finite")
     release_deadline = (claim_state.ClaimReleaseDeadline(deadline) if deadline is not None
                         else conf.UseConfiguredValue.CURRENT)
-    released = release_exact_claims(paths, args.pid, claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt),
-                                    args.settings, provider_lock_held=provider_lock_held, finish_wait=finish_wait,
-                                    release_deadline=release_deadline)
+    try:
+        released = release_exact_claims(paths, args.pid, claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt),
+                                        args.settings, provider_lock_held=provider_lock_held, finish_wait=finish_wait,
+                                        release_deadline=release_deadline)
+    except worker_lifecycle.OperationDeadlineExpired:
+        released = ClaimReleaseRefused(CLAIM_RELEASE_DEADLINE_EXPIRED)
     if isinstance(released, ClaimReleaseRefused):
         print(f"cannot release: {released.reason}", file=sys.stderr)
         return 12

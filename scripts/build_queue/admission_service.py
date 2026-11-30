@@ -22,6 +22,8 @@ from importlib import import_module
 import math
 import os
 from pathlib import Path
+from queue import SimpleQueue
+import re
 import select
 import shlex
 import socket
@@ -43,10 +45,12 @@ from scripts.lib import conf, inotify
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
+from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
+from scripts.build_queue import named_machines
 from scripts.build_queue import placement
 from scripts.build_queue import step_estimator
 from scripts.build_queue import progress_profile as progress
@@ -167,7 +171,8 @@ def _aws_call_limit() -> float:
 
 
 class CloudGateProvider(Protocol):
-    def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
+    def availability(self, *, mode: SuiteMode
+                     ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
     def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
 
@@ -177,19 +182,26 @@ def scaler_provider() -> CloudGateProvider:
     return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate")))
 
 
-def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+# The scaler gives no answer yet when a cost file changes during its spending check.
+type ScalerEligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
+
+
+def scaler_availability(mode: SuiteMode) -> ScalerEligibility:
     try:
         result = scaler_provider().availability(mode=mode)
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
-    return placement.AllowedHost() if isinstance(result, placement.Available) else placement.TemporaryExclusion(result.reason)
+    if isinstance(result, placement.Available):
+        return placement.AllowedHost()
+    # A cost file that changed during the spending check gives no answer yet.
+    return result if isinstance(result, placement.EvidenceNeeded) else placement.TemporaryExclusion(result.reason)
 
 
 class ScalerReader(Protocol):
-    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
+    def read(self, mode: SuiteMode) -> ScalerEligibility: ...
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
+                 ) -> Future[ScalerEligibility]: ...
 
     def close(self) -> None: ...
 
@@ -197,17 +209,17 @@ class ScalerReader(Protocol):
 class InProcessScalerReader:
     """Read AWS availability and check AWS spending on the calling thread."""
 
-    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+    def read(self, mode: SuiteMode) -> ScalerEligibility:
         return scaler_availability(mode)
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
+                 ) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending
 
         _ = wake
 
-        answer: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+        answer: Future[ScalerEligibility] = Future()
         answer.set_result(aws_gate_spending(bindings, now))
         return answer
 
@@ -220,7 +232,7 @@ class SpendingAnswer:
     """One AWS spending check for the AWS grants that the service held when the check started."""
     bindings: tuple[gate_dispatch.GateDispatchBinding, ...]
     started_at: float
-    eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
+    eligibility: Future[ScalerEligibility]
 
 
 @dataclass(frozen=True)
@@ -233,7 +245,7 @@ class ScalerReading:
     """One AWS availability reading that every scaler key of the same target and gate mode shares."""
     started_at: float
     finished_at: float
-    eligibility: placement.AllowedHost | placement.TemporaryExclusion
+    eligibility: ScalerEligibility
 
 
 class GuestSettlementProvider(Protocol):
@@ -341,18 +353,17 @@ class RetryAfterAvailability:
     reason: str
 
 
-def confirmed_guest_run(assignment: placement.PlacementAssignment,
-                        evidence: execution_identity.ExecutionEvidence) -> records.ConfirmedGuestRun | None:
+def confirms_guest_run(assignment: placement.PlacementAssignment,
+                       evidence: execution_identity.ExecutionEvidence) -> bool:
     """Use execution evidence that matches the assigned guest and attempt."""
     destination = assignment.destination
     if (destination.target != "mac-linux" or destination.provider != "ssh"
             or not assignment.attempt or not isinstance(evidence, execution_identity.ObservedExecution)):
-        return None
+        return False
     identity = evidence.identity
-    matches = (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
-               if isinstance(identity, execution_identity.ProcessExecution)
-               else (identity.target, identity.attempt) == (destination.target, assignment.attempt))
-    return {"target": destination.target, "attempt": assignment.attempt} if matches else None
+    return (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
+            if isinstance(identity, execution_identity.ProcessExecution)
+            else (identity.target, identity.attempt) == (destination.target, assignment.attempt))
 
 
 @dataclass(frozen=True)
@@ -416,6 +427,28 @@ class ReadingAlertDelivery:
     thread: threading.Thread
 
 
+@dataclass(frozen=True)
+class SourceAlert:
+    key: str
+    message: str
+
+    @property
+    def prefix(self) -> str:
+        return self.key.rpartition(":")[0] + ":"
+
+
+@dataclass(frozen=True)
+class SourceAlertClear:
+    prefix: str
+    observed_at: float
+
+
+@dataclass
+class SourceAlertJob:
+    entry: SourceAlert | SourceAlertClear
+    future: Future[bool] | None = None
+
+
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
@@ -461,14 +494,14 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 
 
-def send_admission_alert(recipient: str, message: str) -> bool:
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -495,6 +528,188 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
     finally:
         if not delivered:
             outage_alerts.release(claimed)
+
+
+def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], bool],
+                           now: Callable[[], float] = time.time) -> bool:
+    """Claim and send the source alert."""
+    try:
+        claimed = outage_alerts.claim(alert.key)
+        if isinstance(claimed, outage_alerts.AlertClaim):
+            try:
+                if not send("bob", source_refusal_delivery_message(alert.message)):
+                    return False
+                outage_alerts.delivered(claimed, sent_at=now())
+                return True
+            finally:
+                outage_alerts.release(claimed)
+        return isinstance(claimed, outage_alerts.AlertDelivered)
+    except (OSError, ValueError) as error:
+        print(f"memory admission: source refusal alert failed: {error}", file=sys.stderr)
+        return False
+
+
+class AdmissionAlertSender:
+    """Run ledger operations in submission order outside the admission loop."""
+
+    def __init__(self) -> None:
+        self.pending: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self.thread: threading.Thread | None = None
+        self.closed: threading.Event = threading.Event()
+        self.wake_lock: threading.Lock = threading.Lock()
+
+    def submit[T](self, action: Callable[[], T]) -> Future[T]:
+        result: Future[T] = Future()
+
+        def complete() -> None:
+            try:
+                result.set_result(action())
+            except Exception as error:
+                result.set_exception(error)
+                print(f"memory admission: alert operation failed: {error}", file=sys.stderr)
+
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._send, name="admission-alerts", daemon=True)
+            self.thread.start()
+        self.pending.put(complete)
+        return result
+
+    def _send(self) -> None:
+        while (action := self.pending.get()) is not None and not self.closed.is_set():
+            action()
+
+    def wake(self, descriptor: int) -> None:
+        with self.wake_lock:
+            if not self.closed.is_set():
+                try:
+                    os.eventfd_write(descriptor, 1)
+                except BlockingIOError:
+                    pass
+
+    def close(self) -> None:
+        with self.wake_lock:
+            self.closed.set()
+        self.pending.put(None)
+
+
+def clear_source_refusal(prefix: str, observed_at: float) -> bool:
+    try:
+        _ = outage_alerts.clear_prefix(prefix, observed_at, delivered_only=True)
+        return True
+    except (OSError, ValueError) as error:
+        print(f"memory admission: cannot clear source refusal alert: {error}", file=sys.stderr)
+        return False
+
+
+@dataclass(frozen=True)
+class SourceLocation:
+    repository: str
+    folder: str
+
+    @property
+    def alert_prefix(self) -> str:
+        return source_alert_prefix(self.folder)
+
+    def alert_key(self, given: str, program: str) -> str:
+        cause = json.dumps((given, program))
+        return self.alert_prefix + hashlib.sha256(cause.encode()).hexdigest()
+
+
+def source_alert_prefix(folder: str) -> str:
+    location = json.dumps(os.path.normpath(folder) if folder else "")
+    return "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":"
+
+
+def start_source_refusal_alert(alert: SourceAlert) -> None:
+    """Send a Mac source alert from outside the feed loop."""
+    try:
+        threading.Thread(target=partial(deliver_source_refusal, send=send_admission_alert), args=(alert,),
+                         name="admission-source-refusal", daemon=True).start()
+    except RuntimeError as error:
+        print(f"memory admission: cannot start source refusal alert: {error}", file=sys.stderr)
+
+
+def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str,
+                           command: str, process: str, parent: str) -> str:
+    at = datetime.fromtimestamp(observed_at, user_zone()).strftime("%H:%M %Z")
+    return ("Build queue refused a run with no named source.\n"
+            f"Time: {at}. Machine: {machine}.\n"
+            "Given: not resolved.\n"
+            f"Repository: {source.repository}. Folder: {source.folder}.\n"
+            f"Command: {command}.\nProcess: {process}. Parent: {parent}.\n"
+            "Later refusals of this cause send no message until a run from this folder starts with a named source.")
+
+
+def source_refusal_delivery_message(message: str) -> str:
+    """Fill a missing repository name on the alert sender."""
+    match = re.search(r"(?m)^Repository: (.*?)\. Folder: (.*)\.$", message)
+    if match is None:
+        return message
+    name, folder = match[1], match[2]
+    if name and name != store.UNKNOWN_IDENTITY and not Path(name).is_absolute():
+        return message
+    if folder:
+        try:
+            name = repository.repo_name(folder) or store.UNKNOWN_IDENTITY
+        except (OSError, RuntimeError, ValueError):
+            name = store.UNKNOWN_IDENTITY
+    return message[:match.start(1)] + (name or store.UNKNOWN_IDENTITY) + message[match.end(1):]
+
+
+def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> SourceLocation:
+    profile = request.profile
+    identity = profile.repository
+    repo = (identity.name or profile.repo or identity.key
+            if isinstance(identity, records.RepositoryIdentity) else profile.repo)
+    if isinstance(request, wire.PlacementRequest):
+        repo = repo or request.constraints.repository
+    return SourceLocation(repo, source_folder(request))
+
+
+def source_folder(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> str:
+    folder = request.identity.folder or request.profile.worktree
+    if isinstance(request, wire.AdmitRequest):
+        folder = request.cwd or folder
+    elif isinstance(request, wire.PlacementRequest) and isinstance(request.local, wire.LocalAdmissionContext):
+        folder = request.local.cwd or folder
+    return resolved_source_folder(folder) if folder else ""
+
+
+def resolved_source_folder(folder: str) -> str:
+    try:
+        return str(Path(folder).resolve())
+    except (OSError, RuntimeError):
+        return os.path.abspath(folder)
+
+
+def source_program(argv0: str) -> str:
+    """Show only a program name."""
+    name = Path(argv0).name
+    return name if re.fullmatch(r"[\w.+-]+", name) else "unavailable"
+
+
+def source_command_text(args: tuple[str, ...] | str) -> str:
+    """Show only the program name."""
+    if isinstance(args, str):
+        return source_observed_program(args)
+    return source_program(args[0]) if args else "unavailable"
+
+
+def source_observed_program(command: str) -> str:
+    """Read only the program name from a process command."""
+    try:
+        return source_program(shlex.split(command)[0])
+    except (IndexError, ValueError):
+        return "unavailable"
+
+
+def source_process_text(proc: Path, pid: int) -> str:
+    """Show the process ID and program reported by procfs."""
+    try:
+        program = source_program(read_proc_text(proc / str(pid) / "cmdline").partition("\0")[0])
+    except OSError:
+        program = "unavailable"
+    return f"{pid} {program}"
 
 
 @contextmanager
@@ -852,7 +1067,7 @@ def gate_worktree_repository_name(worktree: str) -> str | records.UnknownReposit
 def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
     """Resolve the Git repository for a gate with a legacy program profile."""
     if step in records.REPOSITORY_GATE_STEPS and Path(repository_name).is_absolute() and Path(worktree).is_absolute():
-        name = gate_worktree_repository_name(worktree)
+        name = gate_worktree_repository_name(resolved_source_folder(worktree))
         if isinstance(name, str):
             return name
     return repository_name
@@ -885,6 +1100,20 @@ class ReplayEntry:
     undo_anchor: QueueAnchor | NoQueueUndoAnchor = NoQueueUndoAnchor()
 
 
+@dataclass(frozen=True)
+class ClientReplayEntry(ReplayEntry):
+    """Identify a client reply that has the shape of an old clear."""
+
+
+def legacy_source_alert_clear(key: str, entry: ReplayEntry) -> SourceAlertClear | None:
+    if (type(entry) is ReplayEntry and isinstance(entry.reply, wire.Ok)
+            and isinstance(entry.ended_at, (int, float)) and not entry.reservation
+            and isinstance(entry.undo_anchor, NoQueueUndoAnchor)
+            and re.fullmatch(r"source-refused:[0-9a-f]{64}:", key)):
+        return SourceAlertClear(key, float(entry.ended_at))
+    return None
+
+
 class ReplayLedger(dict[str, ReplayEntry]):
     """Index live replies and expiry without scanning ended replies each pass."""
 
@@ -900,6 +1129,8 @@ class ReplayLedger(dict[str, ReplayEntry]):
     def __setitem__(self, key: str, entry: ReplayEntry) -> None:
         if self.get(key) is entry:
             return
+        if legacy_source_alert_clear(key, entry) is not None:
+            entry = ClientReplayEntry(entry.reply, entry.ended_at, entry.reservation, entry.undo_anchor)
         super().__setitem__(key, entry)
         self.revision += 1
         if isinstance(entry.ended_at, LiveGrant):
@@ -1007,6 +1238,17 @@ def queue_anchor_at(order: list[str], index: int) -> QueueAnchor:
     return QueueRowAnchor(order[index - 1]) if index else QueueHeadAnchor()
 
 
+def numbered_kept(held: tuple[records.HeldPlace, ...], line: records.QueueMoveLine | records.QueueMoveUnavailable
+                  ) -> tuple[records.HeldPlace, ...]:
+    """Number each kept place by its place in the move line, the same numbers the waiting rows use."""
+    if not isinstance(line, records.QueueMoveLine):
+        return held
+    positions = {member.row_id: index for index, member in enumerate(line.order(), 1)}
+    numbered = [replace(place, position=positions[records.kept_id(place)]) for place in held
+                if records.kept_id(place) in positions]
+    return tuple(sorted(numbered, key=lambda place: place.position))
+
+
 def pinned_order(order: list[str], pins: QueuePins) -> list[str]:
     """Follow the pinned rows after each row in the main order."""
     if not pins:
@@ -1055,14 +1297,14 @@ class MacOutageFence:
 class ServiceState:
     reservations: dict[str, ReservationRecord]
     places: dict[str, WaiterPlace]
-    ledger: dict[str, ReplayEntry]
+    ledger: dict[str, ClientReplayEntry | ReplayEntry]
     spacing: records.StartSpacing
     priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
     build_history_generation: int = 0
 
     run_places: dict[str, wire.RunPlace] = field(default_factory=dict)
     caller_versions: dict[str, str] = field(default_factory=dict)
-    lifecycle_outbox: tuple[PendingAdmission | PendingLeft, ...] = ()
+    lifecycle_outbox: tuple[PendingAdmission | PendingLeft | SourceAlert | SourceAlertClear, ...] = ()
     placement_requests: dict[str, wire.PlacementRequest] = field(default_factory=dict)
     assignments: dict[str, records.SavedPlacementAssignment] = field(default_factory=dict)
     current_assignments: dict[str, str] = field(default_factory=dict)
@@ -2509,7 +2751,8 @@ class AdmissionServer:
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
-                 scaler_reader: ScalerReader | None = None) -> None:
+                 scaler_reader: ScalerReader | None = None,
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -2523,6 +2766,9 @@ class AdmissionServer:
         self.job_start_reader: Callable[[wire.Owner], records.CiJobStart] = (job_start_reader if job_start_reader is not None
             else lambda owner: ci_job_start.read_queue_job_start(owner.pid, owner.start_time, proc.path))
         self.fault: Callable[[str], None] = fault
+        # List 845: a request that names machines needs a showrunner session on the peer's process chain.
+        self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
+            else lambda pid: named_machines.local_caller_role(pid, proc.path))
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -2585,13 +2831,16 @@ class AdmissionServer:
         self.last_policy: records.AdmissionPolicy | NoPass = NoPass()
         self.last_cloud_waiters: tuple[WaitingAdmission, ...] = ()
         # The natedev hold of each held local waiter at the last pass.
-        self.local_holds: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        self.local_holds: dict[str, records.HomeHeld | records.ReadingUnavailable] = {}
+        self.alerts: AdmissionAlertSender = AdmissionAlertSender()
+        self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
         self.capture_launch_gate: offload.CaptureLaunchGate = offload.CaptureLaunchGate()
         self.closing: threading.Event = self.capture_launch_gate.closed
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.reading_alert_needs_clear: bool = True
         self.outage_alert_needs_clear: bool = True
         self.listener_started_at: float = float("inf")
@@ -2715,7 +2964,11 @@ class AdmissionServer:
                     self.lost_move_ids.add(place.move_id)
             self.reservations, self.places = state.reservations, state.places
             self.queue_pins = state.queue_pins
-            self.ledger = ReplayLedger(state.ledger)
+            for key, entry in state.ledger.items():
+                if (pending := legacy_source_alert_clear(key, entry)) is not None:
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
+                else:
+                    self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
             self.spacing, self.priority = state.spacing, state.priority
             self.bumps = state.bumps
@@ -2723,7 +2976,14 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
-            self.lifecycle_outbox = state.lifecycle_outbox
+            for pending in state.lifecycle_outbox:
+                if isinstance(pending, SourceAlert):
+                    message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", pending.message, count=1)
+                    self.source_alert_jobs.append(SourceAlertJob(replace(pending, message=message)))
+                elif isinstance(pending, SourceAlertClear):
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
+                else:
+                    self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
@@ -2826,6 +3086,17 @@ class AdmissionServer:
         return self._inputs_with_current_slots(inputs, ordered)
 
     def persist(self) -> None:
+        if self.stopped:
+            return
+        pending_alerts: list[SourceAlertJob] = []
+        for job in self.source_alert_jobs:
+            future = job.future
+            if future is not None and future.done():
+                if future.exception() is None and future.result():
+                    continue
+                job.future = None
+            pending_alerts.append(job)
+        self.source_alert_jobs = pending_alerts
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -2852,7 +3123,8 @@ class AdmissionServer:
                 self.bumps = replace(self.bumps, moves={episode: move for episode, move in self.bumps.moves.items()
                                                        if episode in active})
         state = ServiceState(self.reservations, self.places, self.ledger, self.spacing, self.priority,
-            self.build_history_generation, self.run_places, self.caller_versions, self.lifecycle_outbox,
+            self.build_history_generation, self.run_places, self.caller_versions,
+            (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
@@ -2895,7 +3167,30 @@ class AdmissionServer:
                 self._persisted = encoded
                 self.fault("after_state_write")
         self.durable_encodings = encodings
+        self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _submit_source_alert_jobs(self) -> None:
+        folders: set[str] = set()
+        for job in self.source_alert_jobs:
+            pending = job.entry
+            if pending.prefix in folders:
+                continue
+            folders.add(pending.prefix)
+            # Persist this entry's completion before starting the next entry for the folder.
+            if job.future is not None:
+                continue
+            if isinstance(pending, SourceAlert):
+                action = partial(deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
+            else:
+                action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
+            future = self.alerts.submit(action)
+            job.future = future
+            future.add_done_callback(self._wake_for_source_alert)
+
+    def _wake_for_source_alert(self, job: Future[bool]) -> None:
+        if job.exception() is None and job.result():
+            self.alerts.wake(self.priority_events)
 
     def _unwatch(self, descriptor: int) -> None:
         _ = self.watchers.pop(descriptor, None)
@@ -2959,7 +3254,7 @@ class AdmissionServer:
                     or isinstance(watch, ScopeWatch) and watch.episode not in self.reservations):
                 self._unwatch(descriptor)
 
-    def _local_hold_reasons(self) -> dict[str, records.NatedevHeld | records.ReadingUnavailable]:
+    def _local_hold_reasons(self) -> dict[str, records.HomeHeld | records.ReadingUnavailable]:
         """Hold each local waiter that a natedev hold applies to, at each pass."""
         if self.host != "natedev":
             return {}
@@ -2972,14 +3267,14 @@ class AdmissionServer:
 
         try:
             directory = build_hold.holder_directory()
-            holds = build_hold.natedev_holds(directory)
+            holds = build_hold.home_holds(directory)
         except OSError as error:
             # The enforcer stays the guard for other local steps while the hold state is unreadable.
             return {episode: records.ReadingUnavailable(f"natedev hold state is unreadable: {error}")
                     for episode, item in waiting.items() if isinstance(item.request, ServiceEstimatedAdmission)}
         if not holds.in_force:
             return {}
-        reasons: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        reasons: dict[str, records.HomeHeld | records.ReadingUnavailable] = {}
         own_keys: dict[OwningSession | NoOwningSession, str] = {}
         for episode, item in waiting.items():
             request = item.request
@@ -3000,7 +3295,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.NatedevHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3062,9 +3357,31 @@ class AdmissionServer:
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
+        rows = self._saved_rows(ranked)
+        return [rows[row_id] for row_id in self._queue_ids(rows) if row_id in rows]
+
+    def _full_queue_ids(self) -> list[str]:
+        """Return the full order of waiting ids and kept place ids."""
+        return self._queue_ids(self._saved_rows(self._ranked_waiters()))
+
+    def _saved_rows(self, ranked: list[tuple[Path, records.RankedWaiter]]
+                    ) -> dict[str, tuple[Path, records.RankedWaiter]]:
         saved = {place.move_id for place in self.places.values() if place.move_id}
-        rows = {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
-        return [rows[row_id] for row_id in pinned_order(list(rows), self.queue_pins)]
+        return {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
+
+    def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
+        """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
+        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows.values()),
+                                                gate.waiter_order, self.priority)
+        kept_ids = [records.kept_id(place) for place in kept]
+        order: list[str] = []
+        placed = 0
+        for row_id, count in zip(rows, counts, strict=True):
+            order.extend(kept_ids[placed:max(placed, count)])
+            placed = max(placed, count)
+            order.append(row_id)
+        order.extend(kept_ids[placed:])
+        return pinned_order(order, self.queue_pins)
 
     def _visible_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]]
                              ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3105,13 +3422,18 @@ class AdmissionServer:
 
     def _current_move_line(self, rows: list[tuple[Path, records.RankedWaiter]],
                            movable: set[str]) -> records.QueueMoveLine:
-        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows), gate.waiter_order, self.priority)
+        shown = {row.get("move_id", ""): row for _, row in rows}
+        held = {records.kept_id(place): place for place in self.held_places}
         members: list[records.QueueMoveMember] = []
-        for (_, row), count in zip(rows, counts, strict=True):
-            row_id = row.get("move_id")
-            assert row_id
-            members.append(records.QueueMoveMember(row_id, movable=row_id in movable, kept_before=count))
-        return self._revise_move_line(tuple(members), tuple(place.failed_run for place in kept))
+        kept: list[records.HeldPlace] = []
+        # A kept place moves like a waiting step; it has no owner to check (List 835).
+        for row_id in self._full_queue_ids():
+            if row_id in held:
+                kept.append(held[row_id])
+            elif row_id in shown:
+                members.append(records.QueueMoveMember(row_id, movable=row_id in movable, kept_before=len(kept)))
+        return self._revise_move_line(tuple(members), tuple(place.failed_run for place in kept),
+                                      tuple(records.QueueMoveMember(records.kept_id(place)) for place in kept))
 
     def _hidden_speculative_waits(self) -> set[str]:
         # A speculative copy still waits for placement while its parent holds local memory.
@@ -3140,21 +3462,28 @@ class AdmissionServer:
                      or any(candidate.destination.target == "mac-linux"
                             for candidate in candidates.get(records.waiter_owner(row), ())))]
 
-    def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...],
-                          kept_runs: tuple[str, ...]) -> records.QueueMoveLine:
-        if members != self.move_line.members or kept_runs != self.move_line.kept_runs:
-            self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs)
+    def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...], kept_runs: tuple[str, ...],
+                          kept: tuple[records.QueueMoveMember, ...]) -> records.QueueMoveLine:
+        if (members != self.move_line.members or kept_runs != self.move_line.kept_runs
+                or kept != self.move_line.kept):
+            self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs, kept=kept)
         return self.move_line
 
     def _movable_wait_ids(self, *, check_owners: bool = False) -> set[str]:
+        """A waiting row of a natedev caller can move, whichever host it waits for (List 836)."""
         movable = {waiting.row.get("move_id", "") for episode, waiting in self.waiters.items()
             if episode not in self.current_assignments and waiting.row.get("move_id")
             and (not check_owners or
                 self.proc.owner_start(waiting.request.owner.pid) == LiveOwnerIdentity(waiting.request.owner.start_time))
-            and ((request := self.placement_requests.get(episode)) is None
-                 or (request.owner.host == self.host
-                     and isinstance(self._local_placement_eligibility(request),
-                                    (placement.AllowedHost, placement.EvidenceNeeded))))}
+            and ((request := self.placement_requests.get(episode)) is None or request.owner.host == self.host)}
+        # A wait for another host only has no local waiter. Its place still moves.
+        for request in self.placement_requests.values():
+            if (request.episode in self.waiters or request.owner.host != self.host
+                    or not self._placement_waiting(request)):
+                continue
+            place = self.places.get(_place_key(request.owner, request.since))
+            if place is not None and place.episode == request.episode and place.move_id:
+                movable.add(place.move_id)
         if self.lost_move_ids:
             movable.difference_update(self.lost_move_ids)
         return movable
@@ -3314,12 +3643,14 @@ class AdmissionServer:
                 named = tuple(dict.fromkeys((*line.machines, *machines)))
                 self.run_places[key] = replace(current, unit_place=replace(line, machines=named))
         elif self._run_alive(run):
-            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit)
+            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit,
+                                session_id=request.identity.session_id, folder=request.identity.folder)
             job = records.run_job_name(request.identity.job, request.identity.verify)
-            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines)
+            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines,
+                                                    place.move_id)
 
     def _take_place(self, new: wire.RunPlace, repository: str, job: str,
-                    machines: tuple[str, ...]) -> wire.RunPlace:
+                    machines: tuple[str, ...], wait_id: str = "") -> wire.RunPlace:
         """Rules 13 and 20: a new run takes the oldest place of the waiting run and the held place of its key."""
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
@@ -3329,6 +3660,9 @@ class AdmissionServer:
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
+        for kept in held:
+            # The new wait stands where the kept place stood, a moved place included (List 835).
+            self._hand_queue_id(records.kept_id(kept), wait_id)
         self.held_places = tuple(kept for kept in self.held_places if kept not in held)
         took_place: status_wire.TookPlace = "failed" if held else "waiting" if waiting else ""
         line = status_wire.UnitPlace(repository, job, machines,
@@ -3486,10 +3820,15 @@ class AdmissionServer:
             and isinstance(line.first_status, status_wire.NoFirstStatus) else "failed")
         step_key = (line.failed_step or line.first_step) if end == "failed" else ""
         failed_step = step_key.split("\t", 2)[1] if "\t" in step_key else step_key
+        kept_ids = [records.kept_id(kept) for kept in same]
+        move_id = kept_ids[0] if kept_ids else uuid.uuid4().hex
+        for other in kept_ids[1:]:
+            self._depart_queue_id(other)
         held = records.HeldPlace(ended.unit, line.repository, line.job,
             min((ended.since, *(kept.since for kept in same))), now, now + limits.time_limit_seconds,
             records.run_owner(ended.run.pid, ended.run.start_time),
-            line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step)
+            line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step,
+            move_id=move_id, session_id=ended.session_id, folder=ended.folder)
         self.held_places = (*(kept for kept in self.held_places if kept not in same), held)
 
     def _end_held_places(self, now: float) -> None:
@@ -3497,6 +3836,8 @@ class AdmissionServer:
         ended = [held for held in self.held_places if held.ends_at <= now]
         if not ended:
             return
+        for held in ended:
+            self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(held for held in self.held_places if held not in ended)
         for held in ended:
             gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
@@ -3988,7 +4329,8 @@ class AdmissionServer:
         try:
             with target_config.command_configuration():
                 result = self._pass(configuration)
-                self._answer_parked_placements()
+                if not self.stopped:
+                    self._answer_parked_placements()
                 return result
         finally:
             _PASS_PROVIDER_CONFIGURATION.reset(token)
@@ -4009,12 +4351,15 @@ class AdmissionServer:
         self.configuration = configuration
         self.pass_stale = False
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
+            if self._reload_for_unusable_configuration(self.configuration):
+                return self.configuration
             self.local_hold_holders.clear()
             self.provider_hold_holders.clear()
             self.reading_hold = NoReadingHold()
             self.next_pass = self.next_config_watch_retry
-            self.next_source_check = (self.clock.monotonic() + self.last_usable_configuration.source_check_seconds
-                                      if isinstance(self.last_usable_configuration, records.MemoryConfig) else float("inf"))
+            last_config = self.last_usable_configuration
+            self.next_source_check = (min(self.next_source_check, self.clock.monotonic() + last_config.source_check_seconds)
+                                      if isinstance(last_config, records.MemoryConfig) else float("inf"))
             self.last_inputs = self.last_result = self.last_policy = NoPass()
             self.published = NoPass()
             self.last_diagnostics = ()
@@ -4401,6 +4746,7 @@ class AdmissionServer:
         remote: list[records.RunningStep] = []
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
+        now = self.clock.now()
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
@@ -4428,32 +4774,45 @@ class AdmissionServer:
                 continue
             identity = request.identity
             guest = assignment.destination.target == "mac-linux"
+            permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
-                        and isinstance(saved.permission, placement.PermissionConsumed))
-            confirmed = confirmed_guest_run(assignment, evidence) if consumed else None
-            if (consumed and assignment.destination.target == "mac-linux"
-                    and isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)):
-                confirmed = records.ConfirmedGuestRun(target=assignment.destination.target, attempt=assignment.attempt)
+                        and isinstance(permission, placement.PermissionConsumed))
+            consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
             # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
             scaler = assignment.destination.provider == "scaler"
             sidecar = (Path(local.sidecar) if (guest or scaler) and consumed
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
             counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
-            use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
+            reported_vcpus: int | records.GuestCpuCountUnavailable = records.GuestCpuCountUnavailable()
+            if sidecar is None:
+                use = remote_use.NOT_READ
+            elif guest:
+                use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
+            else:
+                use = remote_use.read(sidecar)
             if isinstance(request.run, wire.RunIdentity):
                 remote_runs.add((request.run.pid, request.run.start_time))
+            confirmed = None
+            if consumed and guest and (isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
+                                       or confirms_guest_run(assignment, evidence)):
+                attempt = assignment.attempt
+                memory = (records.read_guest_memory(sidecar, attempt, now) if sidecar is not None
+                          else records.GuestMemoryUnavailable())
+                vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
+                         else records.GuestCpuCountUnavailable())
+                confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
             remote.append(records.RunningStep(identity.session_id, identity.name, identity.step or request.profile.step,
                 identity.folder or request.profile.worktree, 0, records.RemoteMemoryUnavailable("remote memory is unavailable"),
-                pid=pid, started_at=saved.permission.consumed_at if isinstance(saved.permission, placement.PermissionConsumed) else 0,
+                pid=pid, started_at=consumed_at,
                 unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target if guest or identity.gate_targets is not None else "",
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
-                confirmed_guest_run=confirmed, counter=counter, remote_use=use,
+                confirmed_guest=confirmed, counter=counter, remote_use=use,
                 route=request.route if guest or identity.gate_targets is not None else records.DIRECT_CARGO,
                 job=identity.job if guest or identity.gate_targets is not None else GATE_JOB_NOT_RECORDED,
                 gate_targets=identity.gate_targets,
@@ -4541,7 +4900,7 @@ class AdmissionServer:
             reason = held_reasons.get(owner, records.ReadyForAdmission())
             if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
                 holder = self.local_hold_holders.get(request.episode)
-                reason = records.NatedevHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
+                reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),
                 row.get("step", ""), row.get("folder", ""), row["since"], row["need"],
                 reason, row.get("unit", ""), route=records.waiter_route(row),
@@ -4559,7 +4918,7 @@ class AdmissionServer:
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
-                          held_places=reading.number_held_places(self.held_places, gate.waiter_order, self.priority))
+                          held_places=numbered_kept(self.held_places, move_line))
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         occupancy = self._local_occupancy(self.last_inputs)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
@@ -4660,7 +5019,7 @@ class AdmissionServer:
             first_launch = float(consumed_at)
         self.places[key] = replace(place, lost_launch_at=first_launch)
         self.lost_move_ids.add(place.move_id)
-        order = [row["move_id"] for _, row in self._full_queue_order(self._ranked_waiters()) if "move_id" in row]
+        order = self._full_queue_ids()
         index = order.index(place.move_id)
         rank = (first_launch, place.since, place.owner.pid)
         earlier = {item.move_id for item in self.places.values() if item.move_id and isinstance(item.lost_launch_at, float)
@@ -4673,6 +5032,17 @@ class AdmissionServer:
             self.queue_pins = pins
             self.move_line = replace(self.move_line, revision=uuid.uuid4().hex)
 
+    def _hand_queue_id(self, kept_id: str, wait_id: str) -> None:
+        """Give the kept place's pin and its followers' anchors to the wait that took the place."""
+        pins = {pin.row_id: pin.anchor for pin in self.queue_pins}
+        if not wait_id or wait_id in pins:
+            self._depart_queue_id(kept_id)
+            return
+        kept_anchor, taker = QueueRowAnchor(kept_id), QueueRowAnchor(wait_id)
+        self._set_queue_pins(tuple(QueuePin(wait_id if member == kept_id else member,
+                                            taker if anchor == kept_anchor else anchor)
+                                   for member, anchor in pins.items()))
+
     def _depart_queue_id(self, row_id: str) -> None:
         self.lost_move_ids.discard(row_id)
         if not self.queue_pins:
@@ -4683,7 +5053,7 @@ class AdmissionServer:
         if anchor is None:
             if departed not in pins.values():
                 return
-            order = [row.get("move_id", "") for _, row in self._full_queue_order(self._ranked_waiters())]
+            order = self._full_queue_ids()
             index = order.index(row_id)
             anchor = queue_anchor_at(order, index)
         self._set_queue_pins(tuple(QueuePin(member, anchor if previous == departed else previous)
@@ -4890,6 +5260,7 @@ class AdmissionServer:
                 self.ledger[request.episode] = ReplayEntry(reply, LiveGrant())
                 self._watch_owner(request.owner)
             self._save_place(request, waiting.row)
+            self._stage_source_refusal_clear(request, now)
             if isinstance(admission, wire.LaunchAdmitted):
                 self._end_move(waiting)
             replies.append(reply)
@@ -5475,7 +5846,7 @@ class AdmissionServer:
 
         destination = key.destination
         if destination.provider == "local":
-            holds = build_hold.natedev_holds(build_hold.holder_directory())
+            holds = build_hold.home_holds(build_hold.holder_directory())
             owner = key.local_hold_owner
             lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
                        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host
@@ -6108,6 +6479,33 @@ done
                  and _placement_history_applies(saved, request))
             for saved in self.assignments.values())
 
+    def _forget_waiting_placement(self, request: wire.PlacementRequest) -> None:
+        self._end_placement_rank(request)
+        del self.placement_requests[request.episode]
+        _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.prerequisites.pop(request.episode, None)
+        _ = self.placement_eligibility.pop(request.episode, None)
+        self._remove_waiter(self.waiters.get(request.episode), claim_disposition=WaiterClaimDisposition.RETURN)
+
+    def _retire_previous_verify_wait(self, request: wire.PlacementRequest) -> None:
+        """End the earlier wait when the same Verify coordinator asks for its next step."""
+        verify = request.identity.verify
+        if not isinstance(verify, records.VerifyCall) or not isinstance(request.purpose, placement.NormalStep):
+            return
+        place = self.places.get(_place_key(request.owner, request.since))
+        if place is None or (previous := self.placement_requests.get(place.episode)) is None:
+            return
+        # A copied Verify step can omit its run identity.
+        matches_run = (previous.run == request.run or isinstance(previous.run, wire.NoRun)
+                       or isinstance(request.run, wire.NoRun))
+        earlier = previous.identity.verify
+        if (previous.owner == request.owner and matches_run
+                and isinstance(previous.purpose, placement.NormalStep)
+                and isinstance(earlier, records.VerifyCall) and (earlier.verb, earlier.call) == (verify.verb, verify.call)
+                and self._placement_waiting(previous)):
+            # A failed placement client can leave a wait after its step ends.
+            self._forget_waiting_placement(previous)
+
     def _placement_admission(self, request: wire.PlacementRequest) -> wire.AdmitRequest | wire.LaunchRequest:
         identity = request.identity
         owner = wire.Owner(request.owner.pid, request.owner.start_time)
@@ -6482,7 +6880,12 @@ done
             return None
         # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
         lifetime = self._waiting_pass_interval() + _aws_call_limit()
-        return answer.eligibility.result() if now - answer.started_at < lifetime else None
+        if now - answer.started_at >= lifetime:
+            return None
+        eligibility = answer.eligibility.result()
+        # A cost file changed during the check: a new check starts after one waiting pass, and later targets wait
+        # for its answer up to the AWS call limit.
+        return None if isinstance(eligibility, placement.EvidenceNeeded) else eligibility
 
     def _wake_loop(self) -> None:
         """Make a pass due from another thread."""
@@ -7210,7 +7613,8 @@ done
                        and claim.session == assignment.session and claim.host == destination.host
                        and claim.generation == evidence.generation for claim in evidence.claims):
                 return self._placement_status(assignment, "the exact claim is not adopted")
-        saved = replace(saved, permission=placement.PermissionConsumed(self.clock.now()), provider=reference,
+        observed_at = self.clock.now()
+        saved = replace(saved, permission=placement.PermissionConsumed(observed_at), provider=reference,
                         holder=request.holder, guest_proof_required=is_mac_linux_guest(destination) and request.guest_proof_required)
         self.assignments[key] = saved
         # A speculative copy repeats a step of the run, so it is not a step of its own.
@@ -7219,6 +7623,8 @@ done
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())
+        if destination.provider != "local":
+            self._stage_source_refusal_clear(submitted, observed_at)
         self._schedule_pass()
         self.persist()
         if destination.target == mac_linux.TARGET:
@@ -7742,11 +8148,7 @@ done
                     else:
                         self._close_placement(saved, "cancelled", placement.DoNotRetry(request.reason), persist_change=False)
                 elif saved is None:
-                    self._end_placement_rank(submitted)
-                    _ = self.placement_requests.pop(request.episode, None)
-                    _ = self.placement_request_digests.pop(request.episode, None)
-                    self._remove_waiter(self.waiters.get(request.episode),
-                                        claim_disposition=WaiterClaimDisposition.RETURN)
+                    self._forget_waiting_placement(submitted)
                 elif _holds_scaler_slot(saved) and not self._cancel_aws_claim(saved, request.reason):
                     self._schedule_pass()
                     self.persist()
@@ -7771,9 +8173,6 @@ done
             if self._replaced(request.run):
                 return [wire.Refused(status_wire.REPLACED_REASON)]
             previous = self.placement_requests.get(request.episode)
-            identity = self._placement_identity(request)
-            members = records.queue_staff() if identity.session_id else records.NO_STAFF_LOOKUP
-            request = replace(request, identity=self._named_identity(identity, members=members))
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
                     pending = self.pending_coordinators.get(request.owner)
@@ -7791,6 +8190,11 @@ done
             if previous is not None and (previous.owner != request.owner or previous.since != request.since
                     or previous.run != request.run or previous.purpose != request.purpose):
                 return [wire.Refused("placement episode changed its owner, start, run or purpose")]
+            identity = self._source_identity(replace(request, identity=self._placement_identity(request)))
+            if isinstance(identity, wire.Refused):
+                self.persist()
+                return [identity]
+            request = replace(request, identity=identity)
             if previous is not None:
                 request = replace(request, constraints=episode_constraints(previous.constraints, request.constraints))
             elif (isinstance(folder := request.constraints.cargo_folder, placement.CargoFolder)
@@ -7800,6 +8204,8 @@ done
                 except (OSError, ValueError) as error:
                     return [wire.Refused(f"cannot resolve the Cargo folder: {error}")]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            if previous is None:
+                self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
             if self._needs_mac_linux_state(request):
                 setup = self._prepare_mac_linux_state()
@@ -7819,6 +8225,8 @@ done
                 self.parked_placements.append(ParkedPlacement(request, connection))
                 return []
             _ = self.run_pass()
+            if self.stopped:
+                return []
             return [self._placement_reply(request,
                 self.local_hold_holders.get(request.episode, placement.ResourceHolderUnknown()))]
         assignment = request.assignment
@@ -7919,7 +8327,7 @@ done
             confirmed = (current
                          and isinstance(saved.state, placement.CurrentAssignment)
                          and isinstance(saved.permission, placement.PermissionConsumed)
-                         and confirmed_guest_run(assignment, evidence) is not None)
+                         and confirms_guest_run(assignment, evidence))
             if (isinstance(evidence, execution_identity.ObservedExecution)
                     and isinstance(evidence.identity, execution_identity.GuestExecution)):
                 if confirmed:
@@ -7971,6 +8379,14 @@ done
         if not self.pass_stale:
             self._publish_replies(self._project_replies(self._queue_order()))
         return [self._placement_status(assignment, check_lifetime=False)]
+
+    def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
+        """Refuse named machines unless the peer's process chain proves a showrunner session."""
+        if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
+            return ""
+        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        role = self.caller_role(pid)
+        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
 
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
@@ -8060,6 +8476,84 @@ done
         caller = self._stored_caller(identity.session_id, identity.name, identity.unit, members=members)
         return replace(identity, name=caller.name, unit=caller.unit)
 
+    def _source_environment(self, owner: wire.Owner | placement.SubmittingOwner) -> dict[str, str]:
+        """Read only the source fields of the live submitting process."""
+        if isinstance(owner, placement.SubmittingOwner) and owner.host != self.host:
+            return {}
+        process = self.proc.owner_process(owner.pid)
+        if not isinstance(process, gate.ProcessIdentity) or process.start != owner.start_time:
+            return {}
+        try:
+            parts = read_proc_text(self.proc.path / str(owner.pid) / "environ").split("\0")
+        except OSError:
+            return {}
+        return {key: value for part in parts for key, _, value in (part.partition("="),)
+                if key in ("BUILDLOG_OWNER_STAFF_ID", "CLAUDE_SESSION_NAME") and value}
+
+    def _source_identity(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest
+                         ) -> wire.Identity | wire.Refused:
+        supplied = request.identity
+        members = records.queue_staff() if supplied.session_id else records.NO_STAFF_LOOKUP
+        identity = self._named_identity(supplied, members=members)
+        if identity.name != codec.UNKNOWN_CALLER:
+            return identity
+        environment = self._source_environment(request.owner)
+        staff_id = environment.get("BUILDLOG_OWNER_STAFF_ID", "")
+        exported_name = environment.get("CLAUDE_SESSION_NAME", "")
+        caller = records.queue_caller("", staff_id, exported_name, "",
+                                      members=records.queue_staff() if staff_id else records.NO_STAFF_LOOKUP,
+                                      unit=identity.unit)
+        if codec.public_queue_text(caller.name):
+            return replace(identity, session_id=caller.session_id or identity.session_id, name=caller.name, unit=caller.unit)
+        name = exported_name or supplied.name
+        if identity.session_id:
+            value, given = identity.session_id, f"session id {identity.session_id!r}"
+        elif staff_id:
+            value, given = staff_id, f"staff id {staff_id!r}"
+        elif name and name != codec.UNKNOWN_CALLER:
+            value, given = name, f"name {name!r}"
+        else:
+            value, given = "", ""
+        reason = "Refused: this request names no source. "
+        reason += (f"The {given} resolves to no staff row and no session name. "
+                   + "Run it from a named session, or set CLAUDE_SESSION_NAME." if given
+                   else "It gives no session id, staff id or name.")
+        source = source_location(request)
+        command = (request.argv if isinstance(request, wire.AdmitRequest)
+                   else request.constraints.command if isinstance(request, wire.PlacementRequest)
+                   else (request.profile.step,))
+        alert = SourceAlert(source.alert_key(value, command[0] if command else ""),
+                            self._source_refusal_message(request, source, source_command_text(command)))
+        prefix = alert.prefix
+        for job in reversed(self.source_alert_jobs):
+            if job.entry == alert:
+                return wire.Refused(reason)
+            if isinstance(job.entry, SourceAlertClear) and job.entry.prefix == prefix:
+                break
+        self.source_alert_jobs.append(SourceAlertJob(alert))
+        return wire.Refused(reason)
+
+    def _source_refusal_message(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
+                                source: SourceLocation, command: str) -> str:
+        owner = request.owner
+        machine = owner.host if isinstance(owner, placement.SubmittingOwner) else self.host
+        process, parent = f"{owner.pid} unavailable", "unavailable"
+        if machine == self.host:
+            reading = self.proc.owner_process(owner.pid)
+            if isinstance(reading, gate.ProcessIdentity) and reading.start == owner.start_time:
+                process = source_process_text(self.proc.path, owner.pid)
+                parent = source_process_text(self.proc.path, reading.parent)
+        return source_refusal_message(source, observed_at=self.clock.now(), machine=machine,
+                                      command=command, process=process, parent=parent)
+
+    def _stage_source_refusal_clear(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
+                                    observed_at: float) -> None:
+        """Save the clear with the grant before the sender can run it."""
+        if not codec.public_queue_text(request.identity.name):
+            return
+        pending = SourceAlertClear(source_alert_prefix(source_folder(request)), observed_at)
+        self.source_alert_jobs.append(SourceAlertJob(pending))
+
     @staticmethod
     def _placement_identity(request: wire.PlacementRequest) -> wire.Identity:
         identity = request.identity
@@ -8070,11 +8564,15 @@ done
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:
+        if self.stopped:
+            return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
         try:
-            return self._handle_request(request, connection)
+            replies = self._handle_request(request, connection)
+            return [] if self.stopped else replies
         finally:
-            self._log_request_timing(request, started, cpu_started)
+            if not self.stopped:
+                self._log_request_timing(request, started, cpu_started)
 
     def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float) -> None:
         wall = self.clock.monotonic() - started
@@ -8101,7 +8599,7 @@ done
     def _handle_request(self, request: wire.Request, connection: Connection | NoConnection
                         ) -> list[wire.Reply]:
         uid = peer_uid(connection)
-        refusal = self._authorize(request, uid)
+        refusal = self._authorize(request, uid) or self._named_machine_refusal(request, connection)
         if refusal:
             return [wire.Refused(refusal)]
         if isinstance(request, status_wire.PlacementStatusRequest):
@@ -8142,7 +8640,7 @@ done
             configuration = self._take_configuration()
             if isinstance(configuration, gate.UnusableAdmissionConfiguration):
                 _ = self._run_pass(configuration)
-                return [wire.Refused(configuration.reason)]
+                return [] if self.stopped else [wire.Refused(configuration.reason)]
             request = self._service_estimate(request, configuration)
             self.input_event_count += 1
             self.pending_configuration = configuration
@@ -8162,6 +8660,8 @@ done
                         self.last_result = gate.admission_pass(self.last_inputs, self.last_inputs.now, self.last_policy)
                     self.pass_stale = False
                     self._publish_replies(self._project_replies(ordered))
+            if self.stopped or self._reload_for_unusable_configuration(self.configuration):
+                return []
             if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
                 return [wire.Refused(self.configuration.reason)]
             if (not isinstance(self.last_inputs, records.QueueInputs)
@@ -8196,8 +8696,13 @@ done
             if isinstance(request, wire.AdmitRequest) and self._replaced(request.run):
                 return self._mutation_reply(key, wire.Refused(status_wire.REPLACED_REASON))
             if not isinstance(request, ServiceEstimatedAdmission):
-                members = records.queue_staff() if request.identity.session_id else records.NO_STAFF_LOOKUP
-                request = replace(request, identity=self._named_identity(request.identity, members=members))
+                identity = request.identity
+                if isinstance(request, wire.AdmitRequest) and not identity.session_id and isinstance(request.session, OwningSession):
+                    identity = replace(identity, session_id=request.session.session_id)
+                identity = self._source_identity(replace(request, identity=identity))
+                if isinstance(identity, wire.Refused):
+                    return self._mutation_reply(key, identity)
+                request = replace(request, identity=identity)
             if (isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
                     and isinstance(group := request.place.group, status_wire.CloudGroup)):
                 if (refused := self._register_cloud_group(request.place, group, request.identity)) is not None:
@@ -8205,6 +8710,10 @@ done
             self._pending_replies[key] = []
             place_key = _place_key(request.owner, request.since)
             row = self._row(request, self.places.get(place_key, records.NoWaiter()))
+            if "move_id" not in row and not (isinstance(request, wire.AdmitRequest)
+                                             and isinstance(request.place, wire.CloudPlace)):
+                # The run place hands a kept place's move to this id (List 835).
+                row["move_id"] = uuid.uuid4().hex
             place = waiter_place(row, key)
             self._run_place(request, place, (self.host,))
             previous = self.waiters.get(key)
@@ -8282,7 +8791,7 @@ done
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden)
-        result = self._move_destination(request, line, [row.get("move_id", "") for _, row in full_order])
+        result = self._move_destination(request, line, self._full_queue_ids())
         if isinstance(result, wire.QueueMoveConflict):
             return self._mutation_reply(key, result)
         reply, undo_anchor = result
@@ -8307,8 +8816,7 @@ done
         ordered = [row for row, _ in pairs]
         waiting = tuple(step for _, step in pairs)
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
-        reading = replace(reading,
-                          held_places=reading.number_held_places(reading.held_places, gate.waiter_order, self.priority))
+        reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
         wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
                           if records.waiter_owner(row) in published.wait_positions}
         view = wire.ViewReply(reading)
@@ -8319,7 +8827,7 @@ done
                           full_order: list[str]) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
         changed = wire.QueueMoveConflict(line, "The queue changed. Try the move again.")
         unavailable = wire.QueueMoveConflict(line, "Undo not available")
-        by_id = {member.row_id: member for member in line.members}
+        by_id = {member.row_id: member for member in line.order()}
         row_id = request.row_id
         moving = by_id.get(row_id)
         undo = isinstance(request, wire.QueueUndoRequest)
@@ -8351,8 +8859,16 @@ done
             destination = QueueHeadAnchor() if place == 0 else drop
 
         self._move_pin(row_id, destination, full_order, full_index, previous_anchor, after_lost_runs=True)
-        updated = self._revise_move_line(tuple(by_id[member] for member in full_order if member in by_id), line.kept_runs)
-        new_index = next(index for index, member in enumerate(updated.members) if member.row_id == row_id)
+        kept_runs = dict(zip((member.row_id for member in line.kept), line.kept_runs, strict=True))
+        members: list[records.QueueMoveMember] = []
+        kept: list[records.QueueMoveMember] = []
+        for member in full_order:
+            if member in kept_runs:
+                kept.append(by_id[member])
+            elif member in by_id:
+                members.append(replace(by_id[member], kept_before=len(kept)))
+        updated = self._revise_move_line(tuple(members), tuple(kept_runs[member.row_id] for member in kept), tuple(kept))
+        new_index = next(index for index, member in enumerate(updated.order()) if member.row_id == row_id)
         return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1), previous_anchor
 
     def _move_pin(self, row_id: str, destination: wire.QueueDrop | QueueAnchor, order: list[str],
@@ -8410,7 +8926,7 @@ done
 
     def _finish_priority_roster(self) -> None:
         pending = self.pending_priority
-        if not isinstance(pending, PendingPriorityRoster) or not pending.result.done():
+        if self.stopped or not isinstance(pending, PendingPriorityRoster) or not pending.result.done():
             return
         self.pending_priority = NoPendingPriorityRoster()
         self._complete_queue_change(pending.change,
@@ -8418,7 +8934,7 @@ done
         self._continue_queue_changes()
 
     def _continue_queue_changes(self) -> None:
-        while self.queue_changes and isinstance(self.pending_priority, NoPendingPriorityRoster):
+        while not self.stopped and self.queue_changes and isinstance(self.pending_priority, NoPendingPriorityRoster):
             change = self.queue_changes.popleft()
             self._complete_queue_change(change,
                 lambda: self._submit_queue_change(change.request, NO_CONNECTION))
@@ -8434,6 +8950,8 @@ done
                 if connection.socket.fileno() >= 0:
                     self._refuse_connection(connection, str(error))
         else:
+            if self.stopped:
+                return
             self._reply_to_queue_change(change, replies)
 
     def _reply_to_queue_change(self, change: OrderedQueueChange, replies: list[wire.Reply]) -> None:
@@ -8509,7 +9027,11 @@ done
         self.priority = records.QueuePriority(entries, transition)
         return ""
 
-    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | str:
+    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | records.HeldPlace | str:
+        # A kept place takes a bump for its unit, as a waiting step does (List 835).
+        for held in self.held_places:
+            if records.kept_id(held) == step_key:
+                return held if held.unit == unit else "the step no longer belongs to this unit"
         # The saved place keeps the same key while a live waiter reconnects.
         for place in self.places.values():
             if not place.move_id or place.move_id != step_key:
@@ -8588,7 +9110,7 @@ done
             self._close_connection(waiting.connection)
 
     def _send(self, connection: Connection, reply: wire.Reply) -> None:
-        if connection.finished:
+        if self.stopped or connection.finished:
             return
         connection.sending += self.reply_bytes(reply, version=connection.version)
         connection.finished = not (isinstance(reply, (wire.Wait, wire.BuildHistoryReply))
@@ -8677,6 +9199,8 @@ done
         self.parked_placements = [item for item in self.parked_placements if item.connection is not connection]
 
     def _disconnect(self, connection: Connection) -> None:
+        if self.stopped:
+            return
         detached = self._detach_admission(connection)
         self._close_connection(connection)
         if detached:
@@ -8709,6 +9233,8 @@ done
         return changed
 
     def _refuse_connection(self, connection: Connection, reason: str) -> None:
+        if self.stopped:
+            return
         self._drop_deferred_requests(connection)
         connection.received = b""
         connection.sending = b""
@@ -8735,16 +9261,21 @@ done
             if persist_change:
                 self.persist()
 
-    def _read_request(self, connection: Connection) -> None:
+    def _refuse_oversized_request(self, limit: int) -> None:
         config = (self.configuration if isinstance(self.pending_configuration, NoPass)
                   else self.pending_configuration)
+        if isinstance(self.last_usable_configuration, NoPass) and isinstance(config, gate.UnusableAdmissionConfiguration):
+            if self._reload_for_unusable_configuration(config):
+                return
+            raise ValueError(config.reason)
+        raise ValueError(f"admission request exceeds {limit} bytes")
+
+    def _read_request(self, connection: Connection) -> None:
         last = self.last_usable_configuration
         request_limit = last.request_max_bytes if isinstance(last, records.MemoryConfig) else wire.CLEANUP_REQUEST_MAX_BYTES
         limit = max(request_limit, wire.CLEANUP_REQUEST_MAX_BYTES)
-        reason = (config.reason if isinstance(config, gate.UnusableAdmissionConfiguration) and isinstance(last, NoPass)
-                  else f"admission request exceeds {limit} bytes")
         if len(connection.received) > limit:
-            raise ValueError(reason)
+            return self._refuse_oversized_request(limit)
         while not connection.finished:
             chunk = connection.socket.recv(min(65536, limit + 1 - len(connection.received)))
             if not chunk:
@@ -8752,7 +9283,7 @@ done
                 return
             connection.received += chunk
             if len(connection.received) > limit:
-                raise ValueError(reason)
+                return self._refuse_oversized_request(limit)
             if b"\n" in connection.received:
                 line, _, tail = connection.received.partition(b"\n")
                 if tail:
@@ -8760,7 +9291,7 @@ done
                 connection.version, request = wire.parse_request_envelope(line)
                 cleanup = isinstance(request, (wire.ReleaseRequest, wire.TokenWaitRequest))
                 if len(line) + 1 > (wire.CLEANUP_REQUEST_MAX_BYTES if cleanup else request_limit):
-                    raise ValueError(reason)
+                    return self._refuse_oversized_request(limit)
                 if not isinstance(request, wire.BuildHistoryRequest):
                     if not (isinstance(connection.request, NoRequest) or _refreshes(connection.request, request)):
                         raise ValueError("one request for admission per connection")
@@ -8785,10 +9316,12 @@ done
                 raise ValueError(f"admission request exceeds {request_limit} bytes")
 
     def _connection_event(self, connection: Connection, events: int) -> None:
+        if self.stopped:
+            return
         try:
             if events & select.EPOLLIN and not connection.finished:
                 self._read_request(connection)
-                if connection.socket.fileno() < 0:
+                if self.stopped or connection.socket.fileno() < 0:
                     return
             # Send the reply before a later admission pass can delay it.
             if connection.sending and events & (select.EPOLLIN | select.EPOLLOUT):
@@ -8826,33 +9359,54 @@ done
         except FileNotFoundError:
             return SourceMissing()
 
-    def _check_sources(self) -> None:
-        configuration = self.last_usable_configuration
+    def _record_source_changes(self) -> bool:
         if len(sys.modules) != self.source_module_count:
-            # A function-level import loads its module after start. Watch it from the first check after it loads.
+            # Watch modules from the first check after they load.
             self.source_module_count = len(sys.modules)
             for path in self._source_paths() - self.sources.keys():
                 self.sources[path] = self._stamp(path)
         current = {path: self._stamp(path) for path in self.sources}
+        changed_paths = sorted(path for path, stamp in current.items() if self.sources[path] != stamp)
+        if not changed_paths:
+            return False
+        self.changed_sources.update(changed_paths)
+        changed = ", ".join(map(str, changed_paths))
         now = self.clock.monotonic()
-        if current != self.sources:
-            changed_paths = sorted(path for path, stamp in current.items() if self.sources[path] != stamp)
-            self.changed_sources.update(changed_paths)
-            changed = ", ".join(map(str, changed_paths))
-            print(f"memory admission: source watch detected changes at monotonic {now:.3f} in {changed}",
-                  file=sys.stderr)
-            self.sources = current
-            self.source_change_at = now
-        elif (isinstance(configuration, records.MemoryConfig)
-              and not isinstance(self.source_change_at, SourcesUnchanged)
-              and now - self.source_change_at >= configuration.source_settle_seconds):
-            self.persist()
-            self.replace_in_place = self.inherited_listener
-            action = "reload" if self.replace_in_place else "stop"
-            print(f"memory admission: source watch will {action} after the changes settled", file=sys.stderr)
-            _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
-                    else "STOPPING=1")
-            self.stopped = True
+        print(f"memory admission: source watch detected changes at monotonic {now:.3f} in {changed}",
+              file=sys.stderr)
+        self.sources = current
+        self.source_change_at = now
+        return True
+
+    def _stop_for_source_change(self, *, configuration_unusable: bool = False) -> None:
+        self.persist()
+        self.replace_in_place = self.inherited_listener
+        action = "reload" if self.replace_in_place else "stop"
+        timing = ("without waiting for changes to settle because the configuration is unusable"
+                  if configuration_unusable else "after the changes settled")
+        print(f"memory admission: source watch will {action} {timing}", file=sys.stderr)
+        _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
+                else "STOPPING=1")
+        self.stopped = True
+
+    def _reload_for_unusable_configuration(self,
+            configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration) -> bool:
+        if not isinstance(configuration, gate.UnusableAdmissionConfiguration):
+            return False
+        _ = self._record_source_changes()
+        if not self.changed_sources:
+            return False
+        self._stop_for_source_change(configuration_unusable=True)
+        return True
+
+    def _check_sources(self) -> None:
+        configuration = self.last_usable_configuration
+        changed = self._record_source_changes()
+        now = self.clock.monotonic()
+        if (not changed and isinstance(configuration, records.MemoryConfig)
+                and not isinstance(self.source_change_at, SourcesUnchanged)
+                and now - self.source_change_at >= configuration.source_settle_seconds):
+            self._stop_for_source_change()
         self.next_source_check = (now + configuration.source_check_seconds
                                   if isinstance(configuration, records.MemoryConfig) else float("inf"))
 
@@ -8919,6 +9473,8 @@ done
             print(f"memory admission: cannot clear outage alert: {error}", file=sys.stderr)
 
     def run_once(self, timeout: float = 0) -> None:
+        if self.stopped:
+            return
         self.start()
         now = self.clock.monotonic()
         # While steps wait, the effective pass interval is the larger of the waiting interval and the minimum pass gap.
@@ -8934,6 +9490,8 @@ done
             self.input_event_count += 1
         if any(descriptor == self.priority_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.priority_events)
+            if any(job.future is not None and job.future.done() for job in self.source_alert_jobs):
+                self.persist()
         if any(descriptor == self.reading_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.reading_events)
             self._schedule_pass()
@@ -8951,6 +9509,8 @@ done
                     for reply in self.handle_request(pending.request, connection):
                         if not connection.sending:
                             self._send(connection, reply)
+                    if self.stopped:
+                        return
         configuration_changed = (any(descriptor == self.config_events for descriptor, _events in ready)
                                  and self._configuration_changed())
         if self.clock.monotonic() >= self.next_config_watch_retry:
@@ -8971,11 +9531,15 @@ done
             self._receive_requests(connections, listener_ready)
         finally:
             self.receiving_requests = False
+        if self.stopped:
+            return
         for descriptor, events in ready:
             connection_ready = connections.get(descriptor)
             watch = watches.get(descriptor)
             if connection_ready is not None and self.connections.get(descriptor) is connection_ready.connection:
                 self._connection_event(connection_ready.connection, events & ~select.EPOLLIN)
+                if self.stopped:
+                    return
             elif watch is not None and self.watchers.get(descriptor) is watch:
                 if isinstance(watch, ScopeWatch):
                     try:
@@ -8996,12 +9560,15 @@ done
                 self._prune_watches()
                 self._schedule_pass()
         self._finish_priority_roster()
-        if self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
+        if not self.stopped and self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
             _ = self.run_pass()
+        if self.stopped:
+            return
         if self.clock.monotonic() >= self.next_source_check:
             self._check_sources()
-        self._check_outage_alert()
-        _notify("WATCHDOG=1")
+        if not self.stopped:
+            self._check_outage_alert()
+            _notify("WATCHDOG=1")
 
     def _receive_requests(self, ready: dict[int, ConnectionReadiness], listener_ready: bool) -> None:
         readable = [(descriptor, connection) for descriptor, connection in self.connections.items()
@@ -9022,6 +9589,8 @@ done
         for descriptor, connection in readable:
             if self.connections.get(descriptor) is connection and not connection.finished:
                 self._connection_event(connection, select.EPOLLIN)
+                if self.stopped:
+                    return
 
     def start_reader(self) -> None:
         """Start the reader when a usable configuration exists."""
@@ -9056,6 +9625,7 @@ done
             self.closed = True
             recoveries = tuple(self.mac_disk_recoveries.values())
         self.stopped = True
+        self.alerts.close()
         for worker in self.host_targets.values():
             worker.close()
         self.scaler_reader.close()
@@ -9073,6 +9643,7 @@ done
             self.pending_priority.thread.join()
         self.reading_alert_send.finish()
         self.settlement_alert_send.finish()
+        self.source_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)

@@ -86,7 +86,7 @@ class CliFixture(unittest.TestCase):
         self.doc = self.checkout / "different-document.md"
         _ = self.doc.write_text(
             "# Demo\n\n- **Merge branch:** demo\n"
-            + f"- **Log:** log.md\n- **User zone:** {ZONE.key}\n",
+            + f"- **User zone:** {ZONE.key}\n",
             encoding="utf-8",
         )
         helper = self.root / "tool.py"

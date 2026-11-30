@@ -2,8 +2,7 @@
 # Resolves which agent (codex|claude) the ~/.zshrc CLI aliases — merge,
 # code — should run, then runs it.
 #
-# Family, model, and effort assignments live in the global registry,
-# ~/.claude/config/models.conf, via scripts/agents/models_config.sh.
+# models.conf selects the family. cli.conf supplies the model and effort.
 #
 # Usage:
 #   cli_agent.sh                    # no skill invocation -> launch agent's interactive REPL
@@ -65,22 +64,22 @@ cli_agent_run() {
             models_agent_environment
             program="$(_agents_program claude)" || return 1
             if [[ -z "$invocation" ]]; then
-                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}"
+                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}"
             fi
-            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}" -- "/$invocation"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}" -- "/$invocation"
             ;;
     esac
 }
 
 case "${1:-}" in
     --status)
-        cli_agent_print_status
+        _models_registry_scope --launch cli_agent_print_status
         ;;
     --set)
         echo "ERROR: --set has been removed; use /default_models to edit CLI assignments." >&2
         exit 1
         ;;
     *)
-        cli_agent_run "$@"
+        _models_registry_scope --launch cli_agent_run "$@"
         ;;
 esac

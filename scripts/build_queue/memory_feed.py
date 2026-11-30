@@ -57,9 +57,9 @@ from scripts.build_queue import cloud_progress, limits_view, person_actions, pla
 from scripts.build_targets import targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_client, admission_protocol as wire, head_facts, kill_action, queue_view
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.queue_lines import age, blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -776,18 +776,6 @@ def step_target_notes(step: admission_records.WaitingStep | admission_records.Ru
     return gate_placement_notes(step) or target_notes(step.route, routes, step.step, step.folder, step.package)
 
 
-def confirmed_guest_run(step: admission_records.RunningStep) -> ConfirmedGuestRun | None:
-    """Read the guest's confirmed attempt from the queue record."""
-    recorded: object = getattr(step, "confirmed_guest_run", None)
-    if not isinstance(recorded, dict):
-        return None
-    fields = cast(dict[str, object], recorded)
-    attempt = fields.get("attempt")
-    if fields.get("target") == MAC_LINUX_TARGET and isinstance(attempt, str) and attempt:
-        return {"target": MAC_LINUX_TARGET, "attempt": attempt}
-    return None
-
-
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
     """Name the scaler target that holds the started step."""
     if step.started_at <= 0 or not step.assignment_host:
@@ -848,12 +836,14 @@ def staff_unit(identity: unit_labels.UnitLabels, *, missing: Literal["", "—"] 
 
 def page_owner_labels(identity: unit_labels.UnitLabels, *, ci_label: str = "",
                       unit: UnitCell = "", caller: str = "") -> PageOwnerLabels:
-    """Show the resolved owner and unit, or the CI label."""
+    """Show the resolved owner and unit. Keep the CI label for the tooltip."""
     runner = unit_labels.Runner.UNKNOWN if ci_label else identity.runner
     showrunner = "—" if identity.owner_text == "—" else public_queue_text(identity.owner_text)
-    fields: PageOwnerLabels = {"showrunner": "" if ci_label else showrunner,
+    if ci_label:
+        showrunner = codec.ci_showrunner(conf.read_or_repository("build_admission").text("ci_label"))
+    fields: PageOwnerLabels = {"showrunner": showrunner,
             "unit": "" if ci_label else unit, "ci_label": ci_label, "runner": runner,
-            "owner_text": codec.select_queue_name(caller, ci_label, showrunner),
+            "owner_text": codec.select_queue_name(caller, showrunner),
             "worker": public_queue_text(identity.session) if runner is unit_labels.Runner.WORKER else ""}
     if caller:
         fields["caller"] = caller
@@ -967,6 +957,7 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kill_ref: NotRequired[str]
+    read_at: NotRequired[float]
     machine: NotRequired[str]
     vcpus: NotRequired[int | queue_view.UnknownCpuCount]
     tokens: NotRequired[int]
@@ -1200,18 +1191,31 @@ class HeldPlaceRow(TypedDict):
     kept_until: str
     ended: admission_records.HeldPlaceEnd
     match_rule: str
+    # The move member of the kept place (List 835). The page draws its handle from it.
+    move: NotRequired[admission_records.QueueMoveMember]
+    # The Verify and Step cells of the kept run, in the form of a run row.
+    verify: str
+    step: str
 
 
-def held_place_row(place: admission_records.HeldPlace, zone: tzinfo) -> HeldPlaceRow:
+def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: StepNames,
+                   move: admission_records.QueueMoveMember | None = None) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
-    return {"kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
-            "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
-            "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
-            "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
-            "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
+    verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
+    step = build_row_step(place.failed_step, "", "", "", names)
+    row: HeldPlaceRow = {
+        "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
+        "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
+        "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+        "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
+        "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
+        "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
+    if move is not None:
+        row["move"] = move
+    return row
 
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
@@ -1609,20 +1613,10 @@ def external_ci_owners(readings: Sequence[admission_records.UnownedSliceMemory],
     return owners
 
 
-def job_age(started_at: float, now: float) -> str:
-    minutes = max(0, int((now - started_at) / 60 + 0.5))
-    if minutes < 1:
-        return "under 1 min"
-    if minutes < 60:
-        return f"{minutes} min"
-    hours = minutes // 60
-    return f"{hours} h {minutes % 60} min" if hours < 48 else f"{hours // 24} days"
-
-
 def job_start_text(job_start: admission_records.JobStart, now: float, zone: tzinfo) -> str:
     """Show when the GitHub job of a CI step started, in the user zone, and its age."""
     started = targets.clock(datetime.fromtimestamp(job_start.started_at, UTC), zone)
-    return f"{started} · {job_age(job_start.started_at, now)} ago"
+    return f"{started} · {queue_view.duration_text(now - job_start.started_at)} ago"
 
 
 def row_progress(steps: Sequence[admission_records.RunningStep], token_stage: str, *,
@@ -1719,7 +1713,7 @@ def step_page_owner(step: admission_records.RunningStep | admission_records.Wait
     """Use the caller name and current staff labels."""
     if ci_label:
         identity = feed_step_labels(step, labels, runners)
-        return StepPageOwner(replace(identity, showrunner="", unit=""), ci_label)
+        return StepPageOwner(identity)
     machine = admission_records.execution_host(step, local_host) if isinstance(step, admission_records.RunningStep) else local_host
     member = members.labels_for(step.session_id, machine, Path(step.folder))
     caller = codec.resolve_queue_caller(
@@ -1834,11 +1828,16 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                                 kind=QueueKind.MAC, what=what)
     shown_step = title_step if what else recorded_step(verb, names)
     ci = build.origin is queue_view.MacBuildOrigin.CI
+    observed_name = build.source_name if placed_step is None and not source_folder else ""
+    if observed_name:
+        identity = unit_labels.UnitLabels("")
     unit = staff_unit(identity, missing="—")
-    caller = "" if label or public_queue_text(identity.owner_text) else codec.select_queue_name(
-        public_owner_name(identity.session, build.session))
+    caller = observed_name or ("" if label or public_queue_text(identity.owner_text) else codec.select_queue_name(
+        public_owner_name(identity.session, build.session)))
     if ci:
         who = QueueKind.CI.value
+    elif observed_name:
+        who = observed_name
     elif verify_source_missing:
         who = ""
     else:
@@ -1933,7 +1932,7 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return admission_records.run_limit_text(reason)
         case admission_records.EstimateExpired():
             return "memory"
-        case admission_records.NatedevHeld():
+        case admission_records.HomeHeld():
             return "build hold"
         case admission_records.ReadingUnavailable() | admission_records.PressureUnavailable():
             return "memory"
@@ -3807,7 +3806,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             {"pid": member.pid, "program": leftover_program(member.pid, member.program)} for member in activity.members]
         if not scope_members:
             scope_members = [{"pid": step.pid, "program": leftover_program(step.pid, activity.program)}]
-        leftovers.append({"owner": owner, "age": queue_view.leftover_age(age(activity.started_at, explanation.now))
+        leftovers.append({"owner": owner, "age": queue_view.duration_text(explanation.now - activity.started_at)
                           if activity.started_at else "not recorded", "used": gib(memory.bytes), "members": scope_members})
     tokens = token_pool(captured.available, configuration.stevie_program)
     memory_paused = tokens["kind"] == "TokenPool" and tokens["paused"]
@@ -3918,6 +3917,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     remote_groups: set[str] = set()
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
+    memory_now = time.time()
     for entry in explanation.running:
         step = entry.step
         memory = step.measured
@@ -3931,11 +3931,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         name, detail = "", identity.unit
         state = ""
         if isinstance(memory, admission_records.RemoteMemoryUnavailable):
-            guest = confirmed_guest_run(step)
+            guest = step.confirmed_guest
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
-            key = f"{MAC_LINUX_TARGET}:{guest['attempt']}" if guest else admission_records.execution_group(step, entry.owner)
+            key = f"{MAC_LINUX_TARGET}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
             job = NotGateStep() if guest_gate and not isinstance(step.job, StepJob) else local_job(step)
@@ -3952,21 +3952,27 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             folder = RunFolderNotReported()
             if (guest and isinstance(evidence, execution_identity.ObservedExecution)
                     and isinstance(execution := evidence.identity, execution_identity.GuestExecution)
-                    and execution.attempt == guest["attempt"]):
+                    and execution.attempt == guest.attempt):
                 folder = run_folder(execution.folder, execution.home)
+            row_used = admission_records.RunUseUnavailable(memory.reason) if guest_gate else remote_used(step, memory.reason)
+            row_vcpus: int | queue_view.UnknownCpuCount = queue_view.UnknownCpuCount()
+            if guest and isinstance(guest.vcpus, int):
+                row_vcpus = guest.vcpus
+            elif (not guest_gate and isinstance(step.remote_use, remote_use.RemoteUse)
+                  and isinstance(step.remote_use.vcpus, int)):
+                row_vcpus = step.remote_use.vcpus
             remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
                           or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
-                "pid": remote_pid(step), "detail": owner.labels.unit, "used": remote_used(step, memory.reason),
+                "pid": remote_pid(step), "detail": owner.labels.unit, "used": row_used,
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
                 "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
-                "vcpus": step.remote_use.vcpus if isinstance(step.remote_use, remote_use.RemoteUse)
-                    and isinstance(step.remote_use.vcpus, int) else queue_view.UnknownCpuCount(),
+                "vcpus": row_vcpus,
                 **call_notes(step.verify, step.step),
                 **job_notes(job, names, step=step.step, verify=step.verify,
                             ci=step.unit in ci_runners)}
@@ -3981,11 +3987,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if step.mac_placement:
                 remote_row = {**remote_row, **move_fields(moves.get(step.mac_placement.partition("/")[0]), members, zone)}
             if guest:
-                remote_row["guest_run"] = guest
+                remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
+                sample = guest.memory
+                if (isinstance(sample, admission_records.ConfirmedGuestMemory)
+                        and admission_records.guest_memory_fresh(sample.read_at, memory_now)):
+                    remote_row["used"] = gib(sample.resident_bytes)
+                    remote_row["read_at"] = sample.read_at
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
+                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
+                    remote_row["read_at"] = step.remote_use.at
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
@@ -4026,7 +4039,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row: RunRow = {**row_labels, **job_notes(NotGateStep(), names, kind=kind),
                        "showrunner": "", "unit": "", "state": state, "pid": (step.run.pid if isinstance(step.run, LiveBuildRun) else step.pid), "detail": detail, "used": gib(memory.bytes),
                        "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                       "age": queue_view.leftover_age(age(step.started_at, explanation.now)) if step.started_at else "not recorded",
+                       "age": queue_view.duration_text(explanation.now - step.started_at) if step.started_at else "not recorded",
                        "progress": row_progress((step,), progress.TOKEN_WAIT_REASON, memory_paused=memory_paused),
                        "queued": False, "keep_text": description, "group": "", "parts": []}
         if (isinstance(memory, admission_records.UnownedSliceMemory) and isinstance(memory.activity, ScopeProcesses)
@@ -4080,6 +4093,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
+    kept_members = ({member.row_id: member for member in move_line.kept}
+                    if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
     positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
@@ -4091,7 +4106,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         targets = waiter.placement_targets
         target_text = " or ".join(targets)
-        if isinstance(cause, admission_records.NatedevHeld):
+        if isinstance(cause, admission_records.HomeHeld):
             reason = reason_phrase(waiter.reason, waiting)
         elif targets:
             reason = f"waiting for {target_text}"
@@ -4136,11 +4151,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
-                        "fits": not targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
                                 and need <= captured.signed_room, "place": waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
-                        "why": "target" if targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)
                                 else wait_why(waiter.reason),
                         **local_call_notes(waiter),
                         **notes,
@@ -4257,7 +4272,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 "progress": cloud_row_progress(cloud.counter),
                 "stale": isinstance(information.update, queue_view.CloudUpdateLate)
                          and not isinstance(cloud.wait, wire.CloudSlotWait),
-                "late_age": queue_view.cloud_update_age(information.update.seconds)
+                "late_age": queue_view.duration_text(information.update.seconds)
                     if isinstance(information.update, queue_view.CloudUpdateLate)
                     and not isinstance(cloud.wait, wire.CloudSlotWait) else "",
                 **job_notes(job, names, step=cloud.identity.step, verify=cloud.identity.verify)}
@@ -4350,7 +4365,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone) for place in held_places],
+        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)))
+                        for place in held_places],
         "priority_text": head_facts.priority_text(explanation.priority),
         "queued_priority_units": queued_priority_units,
         "bump_notices": bump_notices(admission, zone, bump_progress),
@@ -4409,6 +4425,24 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 
+def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
+    """Report each Mac script without a named source through the shared ledger."""
+    if reading.error:
+        return
+    for build in reading.builds:
+        script = build.script_source
+        if script is None:
+            continue
+        source = admission_service.SourceLocation(build.repository, build.folder)
+        command = admission_service.source_command_text(build.command)
+        process = f"{build.pid} {admission_service.source_observed_program(build.command)}"
+        parent = f"{script.parent_pid} {admission_service.source_observed_program(script.parent_command)}"
+        message = admission_service.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
+            command=command, process=process, parent=parent)
+        admission_service.start_source_refusal_alert(
+            admission_service.SourceAlert(source.alert_key("", script.program), message))
+
+
 def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
@@ -4455,8 +4489,9 @@ def main(argv: Sequence[str]) -> int:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()
                 if not args.once:
-                    # A one-time proof run reads the Mac but sends no alert.
-                    notify_unplaced_mac_runs(queue_view.read_mac_builds(), notified_mac_runs)
+                    mac_reading = queue_view.read_mac_builds()
+                    notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
+                    notify_mac_script_sources(mac_reading)
                 next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.
@@ -4476,6 +4511,13 @@ def main(argv: Sequence[str]) -> int:
             else:
                 payload = {**last_good, "read_error": str(error), "error_at": time.time()}
                 _ = payload.pop("build_limits", None)
+                payload["walk"] = last_good["walk"].copy()
+                for index, row in enumerate(payload["walk"]):
+                    if ("counted" in row and row.get("guest_run") and "read_at" in row
+                            and not admission_records.guest_memory_fresh(row["read_at"], payload["error_at"])):
+                        expired: RunRow = {**row, "used": admission_records.RunUseUnavailable("remote memory is unavailable")}
+                        _ = expired.pop("read_at")
+                        payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
         if args.once:
             return 0

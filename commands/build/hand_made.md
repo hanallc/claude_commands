@@ -147,4 +147,5 @@ Known gap: the check reads command words, not the value rules of each tool, so i
 3. A `/nix/store` folder with a link to a file outside the store.
 4. On another machine, a folder that exists there but not on natedev.
 
-The check settings are in the `[cli.hand_made]` section of `~/.claude/config/models.conf`.
+The `hand_made.*` keys in `config/cli.conf` set the check limits and model.
+The `hand_made.output_tail_bytes` key limits the output that the offline check keeps.

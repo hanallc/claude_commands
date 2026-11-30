@@ -182,7 +182,6 @@ class RegistrationFixture(unittest.TestCase):
         _ = self.doc.write_text("\n".join((
             "# Production — example", "", "## Production Context", "",
             "- **Merge branch:** `production`",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles", "- **Updates:** every 15 minutes",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
         )), encoding="utf-8")
@@ -313,7 +312,8 @@ class RegistrationFixture(unittest.TestCase):
         if fixed is not None:
             return fixed.id
         matches = [row for row in record.find(kind="showrunner") if row.name == name]
-        owner = matches[0] if matches else fixture_member("showrunner", name=name)
+        owner = matches[0] if matches else fixture_member(
+            "showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document_for(name)))
         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), self.document_for(name)))
         if not reference or reference == "showrunner":
             return owner.id

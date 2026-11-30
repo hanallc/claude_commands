@@ -88,6 +88,12 @@ Use one short evidence line for each fact. Keep designs, detailed reasons, and n
 An ETA gives the estimated time for the whole item.
 Use `Mon D HH:MM ZONE` or a date. Estimate the time for each working item. Update the estimate when facts change.
 Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
+
+Move an item to Delivered only with this command:
+`the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
+Write one short sentence for each fact.
+The script adds the time and writes the status and the next step. You cannot change them after Delivered.
+Without a real use, leave out `--proof`. The item stays Working with "Live, not proved yet".
 Use `No time yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
@@ -161,7 +167,9 @@ Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
 
-Follow the messaging rules in AGENTS.md. See `commands/message.md` for review holds and `--urgent`.
+Follow the messaging rules in AGENTS.md.
+Normal messages arrive in groups. Read the file section named in the delivery notice.
+See `commands/message.md` for delivery times and `--urgent`.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.

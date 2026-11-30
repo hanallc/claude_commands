@@ -19,7 +19,7 @@ import os
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -37,6 +37,10 @@ class NoEnvrc(NamedTuple):
 
 class Refused(NamedTuple):
     reason: str
+
+    @override
+    def __str__(self) -> str:
+        return self.reason
 
 
 def _remaining_timeout(cap: float) -> float:
@@ -264,6 +268,15 @@ def _load_envrc(directory: Path, envrc: Path, environment: dict[str, str], comma
     return Loaded(environment, envrc)
 
 
+def caller_claude_program(program: str) -> str:
+    """Resolve the caller's override with its current PATH."""
+    from scripts.lib.agent_program import resolve_program
+
+    override = os.environ.get("CLAUDE_BIN")
+    tool = "claude"
+    return resolve_program(tool, override=override) if override else program
+
+
 def main(arguments: list[str]) -> int:
     if len(arguments) == 2 and arguments[0] == "ensure" and arguments[1]:
         outcome = ensure(Path(arguments[1]))
@@ -275,10 +288,24 @@ def main(arguments: list[str]) -> int:
 
         print(json.dumps(outcome.env))
         return 0
-    if len(arguments) >= 2 and arguments[0] == "exec":
-        return _exec_in_environment(arguments[1:])
-    print("nix_env: usage: nix_env.py ensure DIR | exec ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
+    if len(arguments) >= 2:
+        if arguments[0] == "exec":
+            return _exec_in_environment(arguments[1:])
+        if arguments[0] == "exec-claude":
+            return _exec_claude(arguments[1:])
+    print("nix_env: usage: nix_env.py ensure DIR | {exec,exec-claude} ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
     return 2
+
+
+def _load_exec_environment() -> dict[str, str] | Refused:
+    outcome = ensure(Path.cwd())
+    if isinstance(outcome, Refused):
+        return outcome
+    if isinstance(outcome, Loaded):
+        outcome.env["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
+    else:
+        _ = outcome.env.pop("NIX_ENV_ENVRC", None)
+    return outcome.env
 
 
 def _exec_in_environment(arguments: list[str]) -> int:
@@ -302,23 +329,64 @@ def _exec_in_environment(arguments: list[str]) -> int:
     try:
         for number in previous_handlers:
             _ = signal.signal(number, end_setup)
-        outcome = ensure(Path.cwd())
-        if isinstance(outcome, Refused):
-            print(outcome.reason, file=sys.stderr)
+        environment = _load_exec_environment()
+        if isinstance(environment, Refused):
+            print(environment.reason, file=sys.stderr)
             return 1
-        if isinstance(outcome, Loaded):
-            outcome.env["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
-        else:
-            _ = outcome.env.pop("NIX_ENV_ENVRC", None)
         if verify_reexec:
-            outcome.env.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
-        os.execvpe(str(program), arguments, agent_environment(outcome.env))
+            environment.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
+        os.execvpe(str(program), arguments, agent_environment(environment))
     except OSError as error:
         print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
         return 1
     finally:
         for number, handler in previous_handlers.items():
             _ = signal.signal(number, handler)
+
+
+def _exec_claude(options: list[str]) -> int:
+    from scripts.lib import session_folder
+    from scripts.lib.agent_program import resolve_program
+    from scripts.lib.operation_environment import agent_environment
+
+    member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
+    prepared = options[0] == "--prepared"
+    if prepared:
+        options = options[1:]
+        if len(options) >= 3 and options[0] == "--member":
+            member = session_folder.Member(options[1], options[2])
+            options = options[3:]
+        if len(options) < 2 or options[0] != "--":
+            print("nix_env: --prepared requires -- PROGRAM [ARGS...]", file=sys.stderr)
+            return 2
+        options = options[1:]
+        if options[0] == "claude":
+            try:
+                options[0] = caller_claude_program(options[0])
+            except OSError as error:
+                print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+                return 1
+    program, *options = options
+    if not Path(program).is_absolute() and not (prepared and program == "claude"):
+        print("nix_env: exec requires an absolute program path", file=sys.stderr)
+        return 2
+    environment = dict(os.environ) if prepared else _load_exec_environment()
+    if isinstance(environment, Refused):
+        print(environment.reason, file=sys.stderr)
+        return 1
+    try:
+        environment = agent_environment(environment)
+        if program == "claude":
+            program = resolve_program(program, environment=environment)
+        if session_folder.claude_starts_session(options):
+            launch = session_folder.claude_launch(options)
+            with session_folder.prepare_launch(launch, environment, Path.cwd(), member=member) as folder:
+                os.execvpe(program, [program, *launch.arguments], folder)
+        else:
+            os.execvpe(program, [program, *options], environment)
+    except OSError as error:
+        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

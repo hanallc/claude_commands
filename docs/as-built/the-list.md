@@ -18,18 +18,51 @@ An open follow-up puts the item under Producer answering.
 The producer starts work in Working.
 After testing, the producer sets Repaired and records one line on how to check the result.
 Needs me shows those instructions with **Works** and **Not fixed**.
-**Works** sets Delivered.
+**Works** sets Delivered and writes the fixed Done status.
+How is the repair instruction. When is the time the item became Repaired. Proof is the time nate pressed Works.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
 
 Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.
 The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
-Review files the List report before it saves the verdict.
+Review files a **Does not work** report before it saves the verdict.
+Review files on the item that holds the review key.
+If no item holds the key, Review uses the `Item` cell when it names an open item.
+If the cell has no open item, Review uses an open report for the same change or creates an item.
+When Review adds a report to an item, it keeps the New, Working, and Closed states.
+An item in any other state moves to Working.
+A retry updates the Change report with the same source key.
 If List filing fails, the user can submit the verdict again.
-The source key identifies one List report across retries.
+The current review key identifies the report across retries.
+A change review row stores its primary List item number in its Item cell.
+The change review writer saves the row key in that item's `reviews` field.
+A List link assigns a change review row key to one item.
+The same List write removes that key from other items.
+Report filing keeps existing review links on their items.
+When a Review action files on the new holder, it updates the saved `Item` cell.
+A join records that it moved the List links for an old key.
+Publication can then reuse a link added after the join.
+The link can point to an open or Closed item.
+The saved Item can be Closed.
+The item in the `Item` cell records the user's verdict words in its log.
+An item with a report for another source keeps that report.
+A report for the same row stays on its original item.
+When a join moves a change row, it updates the review key used for its reports and verdicts.
+It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+Plain log notes keep their old text.
+Each report keeps its original evidence key in storage.
+If a join drops a duplicate row, it uses the holder of the retained row's original key.
+If the retained row's original key has no holder, the joined row has no holder.
+The retained row keeps its own `Item` cell.
+The join skips unreadable List records with no known link to the joined rows.
+If an unreadable item names any joined row in its review links, the join stops before it saves any changes.
+The add request ID follows the row through a join.
+The `unlink` command can remove the review key from the item in the `Item` cell.
+The backfill reports proposed item links without writing files.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
-A failed validation shows the validator's words under **Validation result** in the List details.
+A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
+The item with the report shows its reply regardless of the review link location.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

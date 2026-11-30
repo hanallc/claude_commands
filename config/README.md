@@ -37,6 +37,9 @@
 6. **Comments and limits.** Put a comment above each key to describe what it controls.
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
+   Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
+   Use `# text: <form>` to state the form of a text value. Its reader checks the form; `conf.py` does not.
+   A text value that looks like a number, such as a color or an account ID, needs this line directly above it.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -56,6 +59,7 @@
     Keep runtime state outside `config/`.
 11. **Model registry.** Keep the sections, parser, and `/default_models` for `config/models.conf`.
     The catalog sync and the publisher use the sections.
+    The CLI task rows live in `config/cli.conf`.
 12. **Blank lines.** Put one blank line between a key row and the next comment or `[section]` line.
 
 ## Live values
@@ -85,12 +89,38 @@ It commits the value on main and pulls main on the Mac.
 
 ## accounts.conf
 
+`trust.folders` lists the folders to trust in Claude homes.
+`accounts.py` reads the list before a trust or setup operation.
+Separate paths with a colon. Use absolute paths or paths that start with `~`.
+Leave the value empty for no folders.
+
 `login_sitting_first` sets the first sitting and its time zone offset.
 `login_sitting_interval_days` sets the number of days between sittings.
 Each sitting selects the account with the earliest unreported login end.
 `login_safety_margin_days` sets the number of days before a login end that requires a safety reminder.
 Only the safety reminder can name more than one account.
 `login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
+
+## session_retries.conf
+
+`registry_reads` counts the initial read and all retries.
+`registry_delay_seconds` sets the delay between reads.
+`scripts/message/session_records.py` reads both keys for each registry operation.
+
+## agent_notes.conf
+
+`job.interval_seconds` records the job interval. The systemd timer sets the schedule.
+`job.timeout_seconds` limits each job pass.
+The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
+The `mac_usage` keys set the Mac usage intervals.
+The `vault` and `watchdog` keys control the work inside those parts.
+The job reads the current settings on each pass.
+
+## herdr_upkeep.conf
+
+`job.interval_seconds` sets the minimum time after a successful run before the next run.
+`job.timeout_seconds` limits one upkeep run.
+`scripts/maintenance/herdr_upkeep.py` reads both keys on each pass.
 
 ## waits.conf
 
@@ -124,6 +154,9 @@ an agent family; `[<function>.<family>]` maps each subtask to an
 `agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
 allowed efforts. Omit `:effort` to use the agent CLI's default.
 
+Each `[section]` line comes before the comment of its first key block.
+A registry write adds the first row of a section below that comment.
+
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,
 then publish a `config(models): …` commit containing only this path to origin.
@@ -153,6 +186,14 @@ For example, `opus=4.7:1m` sets a window of one million tokens for Opus 4.7 and 
 Use a finite positive window in tokens. The hook skips windows that it cannot parse.
 The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
+
+## cli.conf
+
+Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
+Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
+`[assignments]` in `models.conf` selects the active family.
+`/default_models` publishes CLI rows through the `/tune` publisher.
+Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
 ## codex_daemon.conf
 
@@ -725,7 +766,10 @@ The scan runs in series if the setting is unusable.
 `slow_test_s` sets the minimum gate test time retained in the build log.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
-`top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
+`slowest.claude_commands.runs` limits the runs used to rank each gate module.
+`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
+`slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.

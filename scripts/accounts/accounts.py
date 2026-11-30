@@ -24,7 +24,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tomllib
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
@@ -49,7 +48,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, transcripts  # noqa: E402
+from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.lib.user_zone import user_zone
@@ -898,28 +897,15 @@ def read_json_object(path: Path | io.StringIO) -> dict[str, object]:
     return cast(dict[str, object], decoded)
 
 
-def trust_settings_file() -> Path:
-    return REPOSITORY_ROOT / "config" / "accounts.toml"
-
-
-def _accounts_settings_section(document: dict[str, object], name: str) -> dict[str, object]:
-    section = document.get(name)
-    if not isinstance(section, dict):
-        print(f"accounts: anomaly: {trust_settings_file()}: expected [{name}] section", file=sys.stderr)
-        return {}
-    return cast(dict[str, object], section)
-
-
-def _trusted_folders(document: dict[str, object]) -> tuple[str, ...]:
+def _trusted_folders(folders: str) -> tuple[str, ...]:
     """Resolve the configured project paths for this machine."""
-    folders = _accounts_settings_section(document, "trust").get("folders", [])
-    if not isinstance(folders, list):
-        print("accounts: anomaly: trust.folders must be a list", file=sys.stderr)
+    if not folders:
         return ()
     result: list[str] = []
-    for folder in cast(list[object], folders):
-        if isinstance(folder, str) and Path(folder).expanduser().is_absolute():
-            result.append(str(Path(folder).expanduser().absolute()))
+    for folder in folders.split(":"):
+        path = Path(folder).expanduser()
+        if path.is_absolute():
+            result.append(str(path))
         else:
             print("accounts: anomaly: trust folder is not an absolute path", file=sys.stderr)
     return tuple(dict.fromkeys(result))
@@ -973,12 +959,11 @@ class TrustConfiguration:
 
 def trust_configuration() -> TrustConfiguration:
     """Read and validate all trust settings before any home mutation or lock."""
-    path = trust_settings_file()
     try:
-        document = cast(dict[str, object], tomllib.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as error:
-        raise AccountsError(f"accounts: {path}: {error}") from error
-    return TrustConfiguration(_trusted_folders(document))
+        folders = conf.read("accounts").value("trust.folders", str, allow_blank=True)
+    except conf.Unusable as error:
+        raise AccountsError(f"accounts: {error}") from error
+    return TrustConfiguration(_trusted_folders(folders))
 
 
 def _change_trust_file(home: Path, path: Path,
@@ -1665,11 +1650,13 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     account_config = read_account_settings(account_config)
     if arguments[:1] == ["update"]:
         return _update_codex(arguments, account_config=account_config)
+    override = os.environ.get("CODEX_BIN", "")
+    program = _launch_program("codex", os.environ, override=override) if override else ""
     selected_label = role_account("workers").label if label == "workers" else label
     target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
     environment["CODEX_HOME"] = str(target.home)
-    return _exec_agent("codex", _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
+    return _exec_agent("codex", program or _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
 
 
 @dataclass(frozen=True)
@@ -1785,8 +1772,8 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
     program = _launch_program("claude", environment)
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
-        arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
-        return _exec_agent("claude", str(SCRIPTS / "lib" / "py"), arguments, environment)
+        return _exec_program("claude", str(SCRIPTS / "lib" / "py"),
+            [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments], environment)
     arguments = models_registry.claude_arguments(arguments, environment)
     return _exec_agent("claude", program, arguments, models_registry.agent_environment(environment))
 
@@ -1816,7 +1803,17 @@ def _launch_program(tool: Literal["claude", "codex"], environment: Mapping[str, 
         raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 
 
-def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str], environment: dict[str, str]) -> int:
+def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                environment: dict[str, str]) -> int:
+    if tool == "claude" and session_folder.claude_starts_session(arguments):
+        launch = session_folder.claude_launch(arguments)
+        with session_folder.prepare_launch(launch, environment, Path.cwd()) as folder:
+            return _exec_program(tool, program, launch.arguments, folder)
+    return _exec_program(tool, program, arguments, environment)
+
+
+def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                  environment: dict[str, str]) -> int:
     try:
         os.execvpe(program, [program, *arguments], environment)
     except OSError as error:
@@ -5164,6 +5161,7 @@ class AccountUsageRateInputs:
 
     now: datetime
     lookback: timedelta
+    last_rise_reach: timedelta
     rows: Mapping[str, StatusRow]
     history: run_out.AccountReadingHistory
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
@@ -5190,6 +5188,7 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
         for row in rows
     }
     return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
+                                  timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")),
                                   {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
                                   arrivals)
 
@@ -5227,7 +5226,8 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
     current, reset = weekly_rate_reading(row)
     if isinstance(reset, note_file.NoResetKnown) and isinstance(row.stored_weekly_reset, datetime):
         reset = row.stored_weekly_reset
-    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.history.weekly,
+    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback,
+                                   last_rise_reach=inputs.last_rise_reach, histories=inputs.history.weekly,
                                    current_reset=reset, arrivals=inputs.arrivals[label])
 
 

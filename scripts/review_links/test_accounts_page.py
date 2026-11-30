@@ -234,15 +234,15 @@ class MovesBoardTests(unittest.TestCase):
         refusal = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
             moves.MemberMoveFailed(AT, timedelta(), "Fixture target refused.", "claude1"), moves.MoveMemberKind.REQUEST)
         refused = replace(move, batch_id="e" * 32, members=(refusal,))
-        board = accounts_page.moves_board((refused,), AT, timezone.utc, 75)
+        self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75), "")
+        board = accounts_page.moves_dialog((refused,), timezone.utc, 75)
         self.assertIn("The retry did not start. Try again.", board)
         self.assertNotIn("Fixture target refused.", board)
         self.assertNotIn("All 1 units", board)
         self.assertNotIn('class="mv-bar"', board)
         self.assertNotIn("0 of 1 moved", board)
         self.assertNotIn("1 failed", board)
-        archive = accounts_page.moves_board((move, refused), AT, timezone.utc, 75)
-        earlier = archive.split("Earlier moves", 1)[1]
+        earlier = accounts_page.moves_dialog((move, refused), timezone.utc, 75).split("Earlier moves", 1)[1]
         self.assertIn("The retry did not start. Try again.", earlier)
         self.assertNotIn("Fixture target refused.", earlier)
         self.assertNotIn("0 of 1 moved", earlier)
@@ -300,8 +300,8 @@ class MovesBoardTests(unittest.TestCase):
         _ = path.write_text(json.dumps(record), encoding="utf-8")
         saved = moves.read_tracked_move(move.batch_id).progress
         with redirect_stderr(io.StringIO()) as errors:
-            board = accounts_page.moves_board((saved,), AT, timezone.utc, 75)
-            earlier = accounts_page.moves_board((move_progress_fixture(), saved), AT, timezone.utc, 75)
+            board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+            earlier = accounts_page.moves_dialog((move_progress_fixture(), saved), timezone.utc, 75)
         self.assertIn("Earlier moves", earlier)
         self.assertEqual(errors.getvalue(), "")
         for row, (reason, _, _) in zip(saved.members, cases):
@@ -342,8 +342,10 @@ class MovesBoardTests(unittest.TestCase):
         automatic = replace(earlier, batch_id="b" * 32, group="units", target="claude4",
                             initiator=moves.MoveInitiator.AUTOMATIC, reason="claude3 at 0%")
         zone = ZoneInfo("America/Los_Angeles")
-        board = accounts_page.moves_board((finished, earlier, automatic), AT, zone, 75)
-        self.assertIn("<summary>Earlier moves</summary>", board)
+        self.assertEqual(accounts_page.moves_board((finished, earlier, automatic), AT, zone, 75), "")
+        board = accounts_page.moves_dialog((finished, earlier, automatic), zone, 75)
+        self.assertIn('<table aria-label="Earlier moves">', board)
+        self.assertIn('id="accounts-moves-dialog"', board)
         self.assertIn("units → claude1", board)
         self.assertIn('<td class="right">1 min</td>', board)
         self.assertIn("producers → claude2", board)
@@ -354,6 +356,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn(">Now:", board)
         self.assertNotIn(">Next:", board)
         self.assertEqual(accounts_page.moves_board((), AT, zone, 75), "")
+        self.assertIn("No earlier moves.", accounts_page.moves_dialog((), zone, 75))
 
 
 MENU_SETUP = '''<script>
@@ -514,9 +517,11 @@ class AccountsPageTests(unittest.TestCase):
         self.assertLess(page.index(b'aria-label="Moves"'), page.index(b'aria-label="Accounts"'))
         self.assertIn(b"The move ended it after 1 min 15 s and moved lfo.", page)
         self.assertNotIn(b'<summary>Earlier moves</summary>', page)
+        self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
+        self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_refresh_shows_only_the_move_sections_with_content(self) -> None:
+    def test_refresh_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
         move = move_progress_fixture()
         active = replace(move, members=move.members[2:])
         finished = replace(move, members=move.members[:1])
@@ -535,9 +540,9 @@ window.fetch=(path,options)=>path===location.pathname
         probe = """<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const card=()=>document.querySelector('.mv-card');
+ const card=()=>document.querySelector('[data-accounts] .mv-card');
  const current=()=>document.querySelector('.mv-current');
- const earlier=()=>document.querySelector('.mv-earlier');
+ const earlier=()=>document.querySelector('#accounts-moves-dialog [data-moves-history] table');
  const refresh=index=>new Promise((resolve,reject)=>{
   movePage=index;
   const view=document.querySelector('[data-accounts]');
@@ -550,15 +555,14 @@ window.fetch=(path,options)=>path===location.pathname
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  });
  try{
-  check(!card(),'hide the Moves card when there are no moves');
+  check(!card() && !earlier(),'hide the Moves card when there are no moves');
   await refresh(1);
   check(card() && current() && !earlier(),'show progress for the first move');
   await refresh(2);
-  check(card() && !current() && earlier()?.open &&
-   earlier().querySelector('tbody').rows.length===1,'show the completed move in Earlier moves');
-  earlier().open=false;
+  check(!card() && earlier()?.querySelector('tbody').rows.length===1,
+   'remove the card and show the completed move in the Moves dialog');
   await refresh(3);
-  check(current() && earlier() && !earlier().open,'show the next move and keep Earlier moves closed');
+  check(current() && earlier()?.querySelector('tbody').rows.length===1,'show the next move and keep the earlier one');
   await refresh(1);
   check(current() && !earlier(),'remove Earlier moves when its records are gone');
   await refresh(0);
@@ -2208,6 +2212,12 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(orders["next"], [3, 1, 0, 2])
         self.assertEqual(orders["next-reverse"], [0, 1, 3, 2])
 
+    def test_last_rise_rate_names_its_longer_span(self) -> None:
+        usage = run_out.ObservedUsage(1, timedelta(minutes=90), AT - timedelta(minutes=90), AT)
+        title = accounts_page._usage_rate_title(run_out.LastStepRate(usage), ZoneInfo("America/New_York"))  # pyright: ignore[reportPrivateUsage]
+        span = "readings from Sun 11-15 08:30 EST to Sun 11-15 10:00 EST."
+        self.assertEqual(title, f"No rise in the last hour. Since the last rise: {span}")
+
     def test_weekly_forecast_columns_use_recent_history_for_both_tools(self) -> None:
         lookback = 50
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
@@ -3823,7 +3833,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertIs(refused.initiator, moves.MoveInitiator.CONSOLE)
             reason = "Another move is in progress. Try again when it ends."
             self.assertEqual(second_log.read_text(), reason + "\n")
-            card = accounts_page.moves_board((refused,), AT, timezone.utc)
+            card = accounts_page.moves_dialog((refused,), timezone.utc)
             self.assertIn(reason, card)
 
     def test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route(self) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
@@ -41,6 +42,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, Self, TextIO, TypedDict, cast, final, override
+from uuid import UUID
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
@@ -65,7 +67,7 @@ from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
 from scripts.whoami import agent_accounts
 from scripts.whoami import usage_store
-from scripts.whoami.account_test_support import create_claude_account, stored_room
+from scripts.whoami.account_test_support import FABLE_LIMIT, create_claude_account, stored_room
 from scripts.whoami import quota_alert
 from scripts.whoami import run_out
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -148,6 +150,14 @@ class AccountsConfigurationTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_notes_directory_cache()
         self.addCleanup(clear_notes_directory_cache)
+
+    def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        row = conf.settings((root / "config/accounts.conf").read_text(encoding="utf-8"))["trust.folders"]
+        temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(temporary / "accounts.conf", f"trust.folders={row.value}\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(temporary), "HOME": str(temporary)}):
+            self.assertEqual(accounts.trust_configuration().folders, (str(temporary / "worktrees"),))
 
     def test_each_accounts_key_has_a_typed_reader_and_parses(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -332,8 +342,10 @@ class AccountsTests(unittest.TestCase):
         notes = self.root / "notes"
         _ = notes.mkdir()
         (self.home / "sessions").mkdir()
+        (self.root / "session").mkdir()
         environment = {
             "AGENT_NOTES_DIR": str(notes),
+            "SESSION_TEMP_ROOT": str(self.root / "session"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
             "PATH": os.defpath,
@@ -352,7 +364,7 @@ class AccountsTests(unittest.TestCase):
         _ = counts_cache.write_text(json.dumps({"machine": remote.other_machine(),
             "at": datetime.now(timezone.utc).isoformat(), "accounts": {}}))
         _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
-        self.trust_config = accounts.trust_settings_file()
+        self.trust_config = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "quota_alert.json"))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.root / "pace.jsonl"))
         self.live = {}
@@ -2125,7 +2137,10 @@ class AccountsTests(unittest.TestCase):
             with patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", "claude2", "--probe"), (0, "", ""))
         launch.assert_called_once()
-        self.assertEqual(launch.call_args.args[:2], (str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--probe"]))
+        program, arguments, _ = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+        self.assertEqual(program, str(self.home / ".local/bin/claude"))
+        self.assertEqual(UUID(arguments[2]).version, 4)
+        self.assertEqual(arguments, [program, "--session-id", arguments[2], "--probe"])
         self.assertNotIn("CLAUDE_PROBE_SESSION", cast(dict[str, str], launch.call_args.args[2]))
 
     def test_legacy_exec_alias_selects_the_numbered_configuration(self) -> None:
@@ -2241,6 +2256,8 @@ class AccountsTests(unittest.TestCase):
             expected = dict(os.environ)
             expected.update(named_environment(accounts.account_dir("claude2")))
             del expected["CLAUDE_CODE_OAUTH_TOKEN"]
+            folder = self.root / "session" / Path.cwd().name
+            expected.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
             self.assertEqual(self.run_cli("exec", "claude2", "--resume", "same-id"), (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "same-id"], expected)
 
@@ -2684,6 +2701,8 @@ class AccountsTests(unittest.TestCase):
         self.login_directory("claude3", "unit@example.invalid")
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "inherited", "UNCHANGED": "value"}), patch.object(os, "execvpe") as launch:
             environment = {**os.environ, **named_environment(accounts.account_dir("claude3"))}
+            folder = self.root / "session" / Path.cwd().name
+            environment.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
             result = self.run_cli("exec", "claude3", "--resume", "conversation id", "-p", "a prompt")
         self.assertEqual(result, (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "conversation id", "-p", "a prompt"], environment)
@@ -2744,7 +2763,15 @@ class AccountsTests(unittest.TestCase):
                 self.assertIn("not logged in", "\n".join(accounts.check("claude3")))
                 with patch.object(os, "execvpe") as launch:
                     self.assertEqual(self.run_cli("exec", "claude3"), (0, "", ""))
-                launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude")], {**os.environ, **named_environment(accounts.account_dir("claude3"))})
+                program, arguments, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual(program, str(self.home / ".local/bin/claude"))
+                self.assertEqual(UUID(arguments[2]).version, 4)
+                self.assertEqual(arguments, [program, "--session-id", arguments[2]])
+                folder = Path(environment["TMPDIR"])
+                self.assertEqual(folder.parent, self.root / "session")
+                self.assertEqual(environment, {**os.environ, **named_environment(accounts.account_dir("claude3")),
+                                                "TMPDIR": str(folder), "CLAUDE_SESSION_FOLDER": folder.name})
+                launch.assert_called_once()
 
     def test_exec_allows_login_before_a_new_label_has_a_note(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
@@ -2864,12 +2891,18 @@ class AccountsTests(unittest.TestCase):
     def test_probe_exec_finds_the_installed_claude_with_a_service_path(self) -> None:
         self.login_directory("claude2", "main@example.invalid")
         program = str(self.home / ".local/bin/claude")
+        session_root = self.root / "session"
         with (patch.dict(os.environ, {"PATH": str(self.root / "empty-path")}),
               patch.object(os, "execvpe") as launch):
             self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
-        self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
+        arguments = cast(list[str], launch.call_args.args[1])
+        self.assertEqual(UUID(arguments[2]).version, 4)
+        self.assertEqual(launch.call_args.args[:2], (program, [program, "--session-id", arguments[2], "-p", "hello"]))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude2")))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_PROBE_SESSION"], "1")
+        environment = cast(dict[str, str], launch.call_args.args[2])
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
@@ -3643,34 +3676,30 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_trust_and_seed_read_one_validated_configuration_before_home_locks(self) -> None:
         self.write_main_config()
-        read = Path.read_text
+        write_account_settings(self.trust_config)
+        no_folders = self.trust_config.read_bytes()
         flock = fcntl.flock
         for arguments in (("trust",), ("setup", "claude2")):
             with self.subTest(arguments=arguments):
                 write_account_settings(self.trust_config, folders=("~/worktrees",))
-                reads: list[Path] = []
-
-                def read_settings(
-                    path: Path, encoding: str | None = None, errors: str | None = None,
-                    newline: str | None = None,
-                ) -> str:
-                    if path == self.trust_config:
-                        reads.append(path)
-                    return read(path, encoding=encoding, errors=errors, newline=newline)
 
                 def change_settings_after_validation(descriptor: int, operation: int) -> None:
-                    self.assertEqual(reads, [self.trust_config])
-                    _ = self.trust_config.write_text("[trust]\nfolders = []\n")
+                    read_settings.assert_called_once_with()
+                    _ = self.trust_config.write_bytes(no_folders)
                     flock(descriptor, operation)
 
-                with (patch.object(Path, "read_text", new=read_settings),
+                with (patch.object(accounts, "trust_configuration", wraps=accounts.trust_configuration) as read_settings,
                       patch.object(fcntl, "flock", side_effect=change_settings_after_validation)):
                     code, _output, error = self.run_cli(*arguments)
                 self.assertEqual(code, 0, error)
-                self.assertEqual(reads, [self.trust_config])
+                read_settings.assert_called_once_with()
                 seeded = self.home / ".claude2/.claude.json" if arguments[0] == "setup" else self.home / ".claude.json"
                 projects = cast(dict[str, object], accounts.read_json_object(seeded)["projects"])
                 self.assertEqual(projects[str(self.home / "worktrees")], {"hasTrustDialogAccepted": True})
+
+    def test_an_empty_trust_value_selects_no_folders(self) -> None:
+        write_account_settings(self.trust_config)
+        self.assertEqual(accounts.trust_configuration().folders, ())
 
 
     def test_trust_holds_one_publication_lock_through_preparation_and_sync(self) -> None:
@@ -8820,12 +8849,12 @@ _ = sys.stdin.read()
             _ = agent_accounts.workers_home()
         self.assertEqual(str(refused.exception), message)
 
-    def test_trust_skips_a_relative_folder_and_continues_with_the_other_folders(self) -> None:
+    def test_trust_skips_relative_and_empty_parts_and_keeps_the_other_folders(self) -> None:
         paths = self.write_trust_fixture()
-        write_account_settings(self.trust_config, folders=("relative", "~/worktrees"))
+        write_account_settings(self.trust_config, folders=("relative", "", "~/worktrees"))
         code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
-        self.assertIn("anomaly", error)
+        self.assertEqual(error.splitlines(), ["accounts: anomaly: trust folder is not an absolute path"] * 2)
         for path in paths:
             saved = cast(dict[str, object], json.loads(path.read_text()))
             projects = cast(dict[str, dict[str, object]], saved["projects"])
@@ -8914,6 +8943,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
         config.mkdir()
+        write_session_retries_fixture(config)
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                      config / "accounts.conf")
         for name in ("detached_runs.conf", "postmaster.conf"):
@@ -10279,8 +10309,7 @@ class PickerTests(unittest.TestCase):
         assert general is not None
         usage: dict[str, object] = {
             "seven_day": {"utilization": 100 - general["left"], "resets_at": general["resets"]},
-            "limits": {"weekly_scoped": {"percent": 100 - left, "is_active": True,
-                                        "resets_at": (self.now + timedelta(days=2)).isoformat()}},
+            "limits": [{**FABLE_LIMIT, "percent": 100 - left, "resets_at": (self.now + timedelta(days=2)).isoformat()}],
         }
         report = agent_accounts.Report("Claude", email=identity.login,
             quotas=agent_accounts.claude_usage_quotas(usage), weekly_fable=agent_accounts.claude_fable_weekly(usage))
@@ -10289,8 +10318,7 @@ class PickerTests(unittest.TestCase):
     def test_fable_usage_survives_store_and_timer_round_trips(self) -> None:
         payload: dict[str, object] = {
             "seven_day": {"utilization": 75, "resets_at": (self.now + timedelta(days=3)).isoformat()},
-            "limits": {"weekly_scoped": {"percent": 100, "is_active": True,
-                                        "resets_at": (self.now + timedelta(days=1)).isoformat()}},
+            "limits": [{**FABLE_LIMIT, "percent": 100, "resets_at": (self.now + timedelta(days=1)).isoformat()}],
         }
         look_up = usage_store.key("Claude", "first@example.invalid")
         report = agent_accounts.Report("Claude", email="first@example.invalid",

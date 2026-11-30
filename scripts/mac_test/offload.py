@@ -87,6 +87,7 @@ from scripts.mac_test.eligibility import (
     step_kind as step_kind,
 )
 from scripts.lib import build_folders
+from scripts.lib import free_space
 
 
 # Version the mirrored repository's development shell exports on the Mac.
@@ -2051,8 +2052,9 @@ def mirror_target(repository: KnownRepository, target: str, slot: int) -> str:
 
 
 _MAC_DISK_PROBE = (
-    'free_gib=$(df -g "$HOME" | awk \'NR == 2 {print $4}\')\n'
-    'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
+    "free_bytes=$(" + free_space.important_usage_shell('"$HOME"') + ")\n"
+    + 'free_gib=$(awk -v bytes="$free_bytes" \'BEGIN { if (bytes ~ /^[0-9]+$/) print bytes / 1073741824 }\')\n'
+    + 'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
 )
 
 
@@ -3160,13 +3162,15 @@ def return_fix(
 def report_fix(result: FixResult) -> None:
     if isinstance(result, fix_return.FixApplied):
         count = len(result.changed) + len(result.removed)
-        print(f"mac_test: the Mac fix pass passed; wrote {count} file{'s' if count != 1 else ''} into the worktree")
+        files = f"{count} file{'s' if count != 1 else ''}"
+        print(f"mac_test: the Mac fix pass wrote {files} into the worktree and could not write the fixes below"
+              if result.withheld else f"mac_test: the Mac fix pass passed; wrote {files} into the worktree")
     elif isinstance(result, fix_return.FixNone):
         print("mac_test: the Mac fix pass passed and changed no file")
     elif isinstance(result, (fix_return.FixRefused, fix_return.FixFailed)):
         print(f"mac_test: the Mac fix pass passed, but no file was written: {result.reason}; natedev repairs the tree")
-    for line in fix_return.withheld_lines(result):
-        print(f"mac_test: {line}")
+    for line in fix_return.withheld_lines(result, "mac_test: "):
+        print(line)
 
 
 def extended_regex_literal(text: str) -> str:
@@ -3582,6 +3586,7 @@ def claimed_run(
     evidence.unresolved_count = UnresolvedLeftoverCount()
     evidence.evidence_at = 0.0
     try:
+        copies.precheck_copy_owner(request.owner)
         probe = probe_mac(controller, config, repository, request.target, request.slot)
         if isinstance(probe, (UnavailableProbe, UnresolvedSlotStartup)):
             write_backoff(time.time() + config.unreachable_backoff_s, request.target)
@@ -3596,6 +3601,7 @@ def claimed_run(
         if isinstance(copied, TreeCopyFailed):
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
         copy_seconds = elapsed_seconds(copy_started)
+        copies.register_remote(request_mirror(config, request, repository))
         identity = controller.claim_identity
         native_verdict = (NativeMacVerdictChannel(
             start_fence_relative(identity, request.target, scope_key=controller.claim_scope_key),
@@ -3616,7 +3622,6 @@ def claimed_run(
             else f"running on the Mac (macOS, host {probe.hostname})"
         )
         print(f"mac_test: {running}; tree copied in {copy_seconds:.1f} s", flush=True)
-        copies.register_remote(request_mirror(config, request, repository))
         routed_mac_command = isinstance(request.placement, AssignedOffloadRequest)
         if isinstance(request.placement, AssignedOffloadRequest):
             from scripts.build_queue import admission_client, admission_protocol as wire

@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
-from typing import cast
+from typing import cast, override
 import unittest
 from unittest import mock
 from scripts.build_queue.admission_test_support import caller_admission
@@ -16,6 +16,17 @@ from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, w
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
 from scripts.mac_test.offload_test_support import HANA_COMMAND_PATTERN, SelectorEvent, write_mac_target_registry
 from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
+
+
+SETTLE_RECEIVED_FENCE = r'''
+        settle=${remote##*$'\nexec 8<&-\n'}
+        tail=$'\nexit "$dispatch_status"\n) 2>&1'
+        if [[ $settle == "$remote" || $settle != *"$tail" ]]; then
+            printf 'The fixture run has no fence settlement command.\n' >&2
+            exit 99
+        fi
+        /bin/bash -c "${settle%"$tail"}"
+'''
 
 
 class RunnerFenceCommandTests(unittest.TestCase):
@@ -32,6 +43,16 @@ class RunnerFenceCommandTests(unittest.TestCase):
 
 
 class OffloadCommandTests(SeededCleanupFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        stub = self.bin_directory / "command-stub"
+        source = stub.read_text()
+        # Execute the received fence command with the fake verdict.
+        start = source.index("        # The startup hook gives the settle start")
+        end = source.index("\nSETTLE_FENCE\n", start) + len("\nSETTLE_FENCE\n")
+        _ = stub.write_text(source[:start] + SETTLE_RECEIVED_FENCE + source[end:])
+
     def test_fence_holder_diagnostic_preserves_the_test_verdict(self) -> None:
         stream = offload.ProcessController.stream_mac_run
 

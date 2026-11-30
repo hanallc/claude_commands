@@ -53,6 +53,9 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   Unknown conversation evidence prints one anomaly line and permits a guarded launch.
   Saved entries remain eligible after an intentional stop or when `flags_read` is false.
   The shared launch path checks the selected terminal before it sends keys.
+- A restore follows a recorded folder move to the new folder.
+  A missing launch folder refuses that pane: the launch prints one line with the folder and starts nothing.
+  A row whose worktree was removed starts no pane.
 - Restore reuses a retained shell when its terminal and folder match.
   A replacement uses the saved account and the current staff identity, name, and folder.
   A saved pane without a staff row uses its saved identity, account, and folder.
@@ -136,7 +139,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 ## Restore services
 
 `scripts/maintenance/herdr_upkeep.py` restores admitted producers through the shared resume path.
-`config/herdr_upkeep.toml` sets a 120-second interval and a 60-second run limit.
+`config/herdr_upkeep.conf` sets a 120-second interval and a 60-second run limit.
 
 Each upkeep run uses this order:
 

@@ -347,7 +347,7 @@ elif name == 'cargo':
         override_fixture_settings(conf.path('cloud_gate'),
             'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
         holder = build_hold.Holder('fixture holder', datetime.now(UTC), 'fixture', build_hold.UnknownReleaseEta(), 'fixture')
-        holds = build_hold.NatedevHolds((holder,))
+        holds = build_hold.HomeHolds((holder,))
         attempt = 'f' * 64
 
         def service(folder: Path, _directory: Path, _settings: Path, _execute: Callable[[Sequence[str]], int]) -> int:
@@ -367,7 +367,7 @@ elif name == 'cargo':
         with (mock.patch.object(trial, 'checked', return_value='a' * 40),
               mock.patch.object(trial, 'export_source', return_value=self.root),
               mock.patch.object(trial, 'preflight', return_value={}),
-              mock.patch.object(build_hold, 'natedev_holds', return_value=holds),
+              mock.patch.object(build_hold, 'home_holds', return_value=holds),
               mock.patch.object(build_targets, 'caller_waits_on_hold', side_effect=[True, False, False]),
               mock.patch.object(gate, 'local_release_waiter'),
               mock.patch.object(gate, 'gate_reservation') as admission,

@@ -41,6 +41,7 @@ from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.agents import worker_lifecycle
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import write_config_fixture as write_config_fixture
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
@@ -48,7 +49,7 @@ from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, SuiteMode
 from scripts.message.unit_labels import UnitLabels
-from scripts.lib import atomic_file, conf, process_start
+from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import (
@@ -421,13 +422,12 @@ class ManualSpendingReader(service.InProcessScalerReader):
     """Hold each AWS spending check until the test gives its answer."""
 
     def __init__(self) -> None:
-        self.checks: list[tuple[tuple[gate_dispatch.GateDispatchBinding, ...],
-                                Future[placement.AllowedHost | placement.TemporaryExclusion]]] = []
+        self.checks: list[tuple[tuple[gate_dispatch.GateDispatchBinding, ...], Future[service.ScalerEligibility]]] = []
 
     @override
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
-        check: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+                 ) -> Future[service.ScalerEligibility]:
+        check: Future[service.ScalerEligibility] = Future()
         check.add_done_callback(lambda _done: wake())
         self.checks.append((bindings, check))
         return check
@@ -512,6 +512,60 @@ class AwsGatePlacementTests(unittest.TestCase):
                     _ = fixture.run_pass()
                     key = fixture.server.current_assignments[request.episode]
                     self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
+
+    def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
+        """A changed cost file gives no answer: one new check each waiting pass; natedev waits to the AWS call limit."""
+        changed = placement.EvidenceNeeded("Cost files changed during the spending check")
+        for files in ("still", "always changing"):
+            with self.subTest(files=files), PlacementFixture() as fixture, mock.patch.dict(
+                    os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+                fixture.configure(cloud_gate_slots=2)
+                reader = ManualSpendingReader()
+                fixture.server.scaler_reader = reader
+                request = aws_gate_request(fixture)
+                _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n# range: 1..\napi_timeout_s=30\n")
+                scaler, = request.constraints.candidates
+                local = local_candidate(fixture)
+                request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                                  constraints=replace(request.constraints, candidates=(scaler, local)))
+                _ = read_aws_gate_evidence(fixture, request)
+                interval = fixture.server._waiting_pass_interval()  # pyright: ignore[reportPrivateUsage]
+                self.assertGreater(interval, 0)
+
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+                waited = 0.0
+                while waited + interval < 30:
+                    _, check = reader.checks[-1]
+                    check.set_result(changed)
+                    # The answer wakes the loop, but no new check starts before one waiting pass.
+                    for _ in range(3):
+                        _ = fixture.run_pass()
+                    self.assertTrue(reader.checks[-1][1].done())
+                    self.assertEqual(fixture.server.current_assignments, {})
+                    self.assertNotIn(request.episode, fixture.server.reservations)
+                    eligibility = {choice.destination: choice.eligibility
+                                   for choice in fixture.server.placement_eligibility[request.episode]}
+                    self.assertNotIsInstance(eligibility[scaler.destination], placement.TemporaryExclusion)
+                    fixture.clock.advance(interval)
+                    waited += interval
+                    _ = fixture.run_pass()
+                    if files == "still":
+                        break
+                if files == "still":
+                    self.assertEqual(len(reader.checks), 2)
+                    _, check = reader.checks[-1]
+                    check.set_result(ALLOWED_HOST)
+                    expected = scaler.destination
+                else:
+                    self.assertEqual(len(reader.checks), int(waited / interval) + 1)
+                    _, check = reader.checks[-1]
+                    check.set_result(changed)
+                    fixture.clock.advance(30 - waited)
+                    expected = local.destination
+                _ = fixture.run_pass()
+                key = fixture.server.current_assignments[request.episode]
+                self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
 
     def test_the_spending_child_gives_the_answer_of_the_service_process(self) -> None:
         from scripts.build_queue.scaler_reading import SPENDING_UNAVAILABLE, ScalerChild, aws_gate_spending
@@ -1721,7 +1775,7 @@ class PlacementTests(unittest.TestCase):
                 reply, = fixture.server.handle_request(wire.ViewRequest())
                 assert isinstance(reply, wire.ViewReply)
                 pending, = (row for row in reply.reading.view.running if row.assignment_target == "mac-linux")
-                self.assertEqual((pending.confirmed_guest_run, pending.mac_placement), (None, ""))
+                self.assertEqual((pending.confirmed_guest, pending.mac_placement), (None, ""))
 
                 accepted_at = fixture.clock.now()
                 _ = fixture.server.handle_request(wire.ExecutionReport("guest-running", assignment, claim, execution))
@@ -1733,7 +1787,7 @@ class PlacementTests(unittest.TestCase):
                 running, = (row for row in decoded.reading.view.running if row.assignment_target == "mac-linux")
                 self.assertEqual((running.pid, running.execution, running.placement_candidates),
                                  (700001, execution, (placement.CandidateEligibility(guest.destination, ALLOWED_HOST),)))
-                self.assertEqual(running.confirmed_guest_run, {"target": "mac-linux", "attempt": assignment.attempt})
+                self.assertEqual(running.confirmed_guest, records.ConfirmedGuest(assignment.attempt))
                 self.assertEqual(running.mac_placement, f"{assignment.episode}/{assignment.attempt}")
 
                 fixture.restart()
@@ -1793,7 +1847,7 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.server.handle_request(wire.ViewRequest())
             assert isinstance(view, wire.ViewReply)
             running, = (step for step in view.reading.view.running if step.assignment_target == "mac-linux")
-            self.assertEqual(running.confirmed_guest_run, {"target": "mac-linux", "attempt": assignment.attempt})
+            self.assertEqual(running.confirmed_guest, records.ConfirmedGuest(assignment.attempt))
 
             fixture.clock.advance(1)
             _ = fixture.server.handle_request(replace(report, request_id="guest-start-repeated"))
@@ -1919,7 +1973,7 @@ class PlacementTests(unittest.TestCase):
                 placement.CandidateEligibility(native.destination, ALLOWED_HOST),
                 placement.CandidateEligibility(local.destination,
                     placement.FixedExclusion("the target does not support this command"))))
-            self.assertIsNone(running.confirmed_guest_run)
+            self.assertIsNone(running.confirmed_guest)
             self.assertEqual(running.mac_placement, f"{assignment.episode}/{assignment.attempt}")
 
     def test_blocked_provider_claim_and_cleanup_keep_local_socket_requests_responsive(self) -> None:
@@ -1947,10 +2001,11 @@ class PlacementTests(unittest.TestCase):
                 lock_requested = threading.Event()
                 provider_lock = mac_test.locked
 
-                def observe_lock_request(path: Path) -> AbstractContextManager[None]:
+                def observe_lock_request(path: Path, *, deadline: float = worker_lifecycle.NO_LOCK_DEADLINE,
+                                         ) -> AbstractContextManager[None]:
                     if path == paths.lock:
                         lock_requested.set()
-                    return provider_lock(path)
+                    return provider_lock(path, deadline=deadline)
 
                 def adapter() -> int:
                     args = mac_test.CliArguments()
@@ -4278,7 +4333,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                               deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     self.assertEqual(arguments[0], "ssh")
                     self.assertEqual(arguments[-2], "fixture-box")
-                    self.assertIn('df -g "$HOME"', arguments[-1])
+                    self.assertIn(free_space.IMPORTANT_USAGE_KEY, arguments[-1])
                     self.assertIsInstance(deadline, offload.CommandTimeLimit)
                     return offload.CommandOutput(0, "free_gib=1000\nhost=fixture-box\nrc=0\n", "")
 
@@ -5050,6 +5105,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 destination = first.constraints.candidates[0].destination
                 _ = publish_candidate(fixture, first, placement.TemporaryExclusion("busy"))
                 reply, = fixture.server.handle_request(first)
+                if not first.identity.name:
+                    # A client older than the identity field names no source, so the queue refuses it.
+                    self.assertEqual(reply, wire.Refused(
+                        "Refused: this request names no source. The session id 'submitting-session' resolves to "
+                        + "no staff row and no session name. Run it from a named session, or set CLAUDE_SESSION_NAME."))
+                    continue
                 self.assertIsInstance(reply, wire.PlacementWait)
                 # A land changes the candidate policy, and the newer client sends its command kind.
                 later = replace(first, constraints=replace(first.constraints, command_kind="test", candidates=(
