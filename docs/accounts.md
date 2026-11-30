@@ -729,7 +729,8 @@ An omitted duration or zero moves the group immediately.
 The hold uses the rate shown on the Accounts page. The rate includes usage from all groups on the account.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
-After a weekly reset or an account move, the rate can use the readings since that event.
+The rate includes valid spans before and after a weekly reset. It excludes the refill span.
+After a role moves, the page uses readings since the move for its measured rate.
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
 The Claude expiry push still uses the whole-window rate.

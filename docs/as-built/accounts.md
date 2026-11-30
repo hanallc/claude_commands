@@ -528,7 +528,7 @@ A changed head loses its old hold and notice state.
 `ResolvedHold` keeps the duration and its source.
 The half-point hold uses the selected account's rate from the Accounts page.
 The rate includes usage from all groups on that account.
-It can use partial readings after a weekly reset or an account move.
+It can use partial readings after a role moves to the account.
 It can also use the last known rate from a moved role's prior account.
 The default estimate is 40 minutes when no usable pace exists.
 The duration stays with the started hold rather than changing on each pass.
@@ -815,7 +815,8 @@ When sorting separates those rows, the account details appear at the start of ea
 An account without a role has an empty role cell.
 The page uses the remaining quota from the displayed weekly reading.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
-The page measures from the later of the weekly window start and the newest role selection that changed the account.
+The page measures from the start of the lookback or the latest role move in the lookback.
+The rate includes valid spans before and after a weekly reset.
 The role history sets the time even if the role has no members or the members fail to restart.
 A later member move does not change that time.
 When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
@@ -834,14 +835,13 @@ An unknown prior account supplies no rate.
 The **used / hour** tooltip shows the source of the rate:
 
 - **Whole last hour** lists the first and last readings that count in the lookback.
-- **Partial data** lists the minutes that count since the move or reset. This rate mixes with the last known good rate when available.
+- **Partial data** lists the minutes that count since the move. The page can mix this rate with the last known good rate.
 - **Last known good** lists the prior account, rate, and move time for each role with a known rate.
 
 The weight of the measured rate is the minutes that count divided by the lookback.
 The last known good rate is the sum of the rates on the accounts that recent roles left.
 Each prior rate uses the lookback that ends at the move.
-Its readings must belong to the weekly window that contains the move.
-If that window starts during the lookback, the prior rate uses the valid spans after the reset.
+The prior rate also includes valid spans on both sides of a weekly reset.
 The page carries rates only between accounts of the same tool.
 The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
 An otherwise valid span can end at 100% used.
