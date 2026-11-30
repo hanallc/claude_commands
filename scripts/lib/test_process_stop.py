@@ -1,15 +1,19 @@
 """Check process stops with private process and cgroup records."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
+from io import StringIO
 import os
 from pathlib import Path
 import signal
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
+from typing import cast, override
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, MagicMock, patch
 
-from scripts.lib import process_stop
+from scripts.lib import file_lock, process_stop
 
 
 LEADER = process_stop.ProcessLifetime(701, "11")
@@ -116,3 +120,131 @@ class ProcessStopTests(unittest.TestCase):
                 self.assertTrue(process_stop.slice_has_ended(identity))
                 process_stop.stop_slice(identity, 0, 0)
             self.assertEqual(signals, [(701, signal.SIGTERM)])
+
+    def test_slice_stop_requires_cleanup_of_its_gate_controller(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            cgroups = root / "cgroup"
+            run_slice = cgroups / "builds.slice/builds-detached.slice/builds-detached-fixture.slice"
+            run_slice.mkdir(parents=True)
+            _ = (run_slice / "cgroup.events").write_text("populated 0\n")
+            stat = run_slice.stat()
+            relative = "/" + str(run_slice.relative_to(cgroups))
+            identity: process_stop.RunSliceIdentity = {
+                "path": relative, "unit": run_slice.name, "device": stat.st_dev, "inode": stat.st_ino,
+            }
+            unit = "cloud-gate-" + "a" * 32
+            invocation = "b" * 32
+            operations: list[str] = []
+            active = subprocess.CompletedProcess[str]([], 0,
+                f"LoadState=loaded\nActiveState=active\nInvocationID={invocation}\n", "")
+            gone = subprocess.CompletedProcess[str]([], 1,
+                "LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n", "")
+            collected = False
+
+            def systemctl(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(arguments[:2], ["systemctl", "--user"])
+                self.assertEqual(arguments[-1], unit)
+                self.assertIs(file_lock.probe_existing_exclusive(process_stop.gate_controller_lock(root)),
+                              file_lock.LockAvailability.HELD)
+                operation = arguments[2]
+                operations.append(operation)
+                if operation == "stop":
+                    self.assertEqual(arguments, ["systemctl", "--user", "stop", unit])
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+                return gone if collected else active
+
+            environment = {"XDG_RUNTIME_DIR": str(root), process_stop.DETACHED_SLICE_ENV: run_slice.name,
+                           "INVOCATION_ID": invocation}
+            with (patch.dict(os.environ, environment),
+                  patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                  patch("scripts.lib.process_stop._cgroup_path", return_value=Path(relative) / "step.scope"),
+                  patch.object(subprocess, "run", side_effect=systemctl)):
+                controller = process_stop.GateController.register(unit, 10, root)
+                self.assertEqual(list(process_stop.GateController.pending_in(root)), [controller])
+                worker = {process_stop.GATE_CONTROLLER_ENV: str(controller.record)}
+                with patch.dict(os.environ, worker):
+                    self.assertTrue(process_stop.start_gate_controller())
+                self.assertFalse(process_stop.slice_has_ended(identity))
+                with self.assertRaisesRegex(process_stop.GateControllerStopFailed, f"{unit}: the unit did not end"):
+                    process_stop.stop_slice(identity, 0, 0)
+                self.assertFalse(process_stop.slice_has_ended(identity))
+                with patch.dict(os.environ, worker):
+                    self.assertFalse(process_stop.start_gate_controller())
+                collected = True
+                errors = StringIO()
+                with redirect_stderr(errors):
+                    process_stop.stop_slice(identity, 0, 0)
+                    process_stop.stop_slice(identity, 0, 0)
+                self.assertIn(f"{unit}: AWS cleanup is not confirmed", errors.getvalue())
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(process_stop.GateController.read(controller.record), controller)
+                self.assertEqual(list(process_stop.GateController.pending_in(root)), [])
+                self.assertTrue(process_stop.slice_has_ended(identity))
+
+                confirmed = process_stop.GateController.register(unit, 10, root)
+                self.assertFalse(process_stop.slice_has_ended(identity))
+                with patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(confirmed.record)}):
+                    self.assertTrue(process_stop.start_gate_controller())
+                    process_stop.record_gate_controller_cleanup()
+                process_stop.stop_slice(identity, 0, 0)
+                self.assertTrue(process_stop.slice_has_ended(identity))
+            self.assertEqual(operations, ["show", "stop", "show", "show", "show"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "run slices need Linux")
+class ReleaseSliceTests(unittest.TestCase):
+    cgroups: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    events: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    identity: process_stop.RunSliceIdentity  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        self.cgroups = Path(self.enterContext(TemporaryDirectory())) / "cgroup"
+        run_slice = self.cgroups / "builds.slice/builds-detached.slice/builds-detached-fixture.slice"
+        run_slice.mkdir(parents=True)
+        self.events = run_slice / "cgroup.events"
+        _ = self.events.write_text("populated 0\n")
+        stat = run_slice.stat()
+        self.identity = {"path": "/" + str(run_slice.relative_to(self.cgroups)), "unit": run_slice.name,
+                         "device": stat.st_dev, "inode": stat.st_ino}
+
+    def release(self, returncode: int = 0) -> MagicMock:
+        stopped = subprocess.CompletedProcess[str]([], returncode, "", "fixture unit failed\n")
+        with (patch.object(process_stop, "CGROUP_ROOT", self.cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", self.cgroups),
+              patch.object(subprocess, "run", return_value=stopped) as run):
+            process_stop.release_slice(self.identity)
+        return run
+
+    def test_an_empty_slice_in_the_system_tree_stops_its_unit(self) -> None:
+        self.release().assert_called_once_with(
+            ["systemctl", "--user", "--no-block", "stop", "--", "builds-detached-fixture.slice"],
+            capture_output=True, text=True, check=False, env=ANY)
+
+    def test_slice_release_supplies_the_user_runtime_directory(self) -> None:
+        with patch.dict(os.environ):
+            _ = os.environ.pop("XDG_RUNTIME_DIR", None)
+            stopped = self.release()
+        environment = cast(dict[str, str], stopped.call_args.kwargs.get("env", {}))
+        self.assertEqual(environment.get("XDG_RUNTIME_DIR"), f"/run/user/{os.getuid()}")
+        stopped.assert_called_once_with(
+            ["systemctl", "--user", "--no-block", "stop", "--", "builds-detached-fixture.slice"],
+            capture_output=True, text=True, check=False, env=ANY)
+
+    def test_a_slice_with_a_process_keeps_its_unit(self) -> None:
+        _ = self.events.write_text("populated 1\n")
+        self.release().assert_not_called()
+
+    def test_a_removed_slice_needs_no_stop(self) -> None:
+        self.events.unlink()
+        self.events.parent.rmdir()
+        self.release().assert_not_called()
+
+    def test_a_slice_outside_the_system_tree_needs_no_stop(self) -> None:
+        self.identity["device"] += 1
+        self.release().assert_not_called()
+
+    def test_a_failed_unit_stop_is_an_error(self) -> None:
+        with self.assertRaisesRegex(process_stop.SliceStopFailed, "exited 1: fixture unit failed"):
+            _ = self.release(returncode=1)

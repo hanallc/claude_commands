@@ -163,28 +163,29 @@ __PAGE_FRAME_STYLE__
   padding: 10px 12px; border-radius: 8px;
   background: var(--ink); color: var(--bg); font-size: 0.85rem; line-height: 1.45; }
 .tip :is(dt, dd) { overflow-wrap: anywhere; }
-.tip dt { text-align: left; }
+.tip dt { text-align: left; overflow-wrap: break-word; }
 .tip dd { margin: 0; padding-left: 24px; text-align: right; font-variant-numeric: tabular-nums; }
 .tip .title { font-weight: 700; padding-bottom: 4px; }
 .tip .caption { grid-column: 1 / -1; margin-top: -4px; padding: 0 0 4px; text-align: left; white-space: normal; opacity: 0.7; }
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-.tip:has(dd.call) :is(dt, dd):not(.call, .folder) { white-space: normal; overflow-wrap: anywhere; }
 .tip dd.call > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden; white-space: normal; }
 .tip dd.call span { display: inline-block; width: max-content; max-width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 #tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
-.tip:has(dd.folder) :is(dt, dd):not(.call, .folder) { white-space: normal; overflow-wrap: anywhere; }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
+@media (min-width: 900px) {
+  #tip > .tip:has(dd.folder) { max-width: min(36rem, var(--tip-width, 36rem)); }
+}
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
 #tip.on.scrollable:has(.program-memory) { pointer-events: auto; }
 #tip > .tip:has(.program-memory) { max-height: none; }
-.tip dt, .tip dd { white-space: normal; overflow-wrap: anywhere; }
+.tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
 @media (min-width: 20rem) {
@@ -195,7 +196,7 @@ __PAGE_FRAME_STYLE__
   --program-past: color-mix(in srgb, var(--agents) 72%, var(--bg));
   --program-muted: color-mix(in srgb, var(--bg) 68%, var(--ink));
   --program-rule: color-mix(in srgb, var(--bg) 22%, var(--ink));
-  grid-column: 1 / -1; width: min(344px, calc(100vw - 40px)); padding-left: 0;
+  grid-column: 1 / -1; min-width: min(344px, calc(100vw - 40px)); padding-left: 0;
   text-align: left; white-space: normal; font-size: .75rem;
 }
 .program-memory .program-key { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 4px 0 6px; font-weight: 600; }
@@ -216,7 +217,11 @@ __PAGE_FRAME_STYLE__
 .program-axis { stroke: var(--program-rule); }
 .program-reserve { stroke: var(--program-muted); stroke-dasharray: 4 3; }
 .program-marker { stroke: var(--program-muted); opacity: .65; }
-.program-times { display: flex; justify-content: space-between; width: 69%; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
+@media (min-width: 900px) {
+  #tip > .tip:has(.program-memory) { width: min(36rem, var(--tip-width, 36rem)); max-width: min(36rem, var(--tip-width, 36rem)); }
+  .tip .program-memory { min-width: 0; }
+}
+.program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 .seg-remote { background: var(--remote-memory); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
@@ -345,6 +350,9 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
+   fitWaitNotes sets the room. */
+.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -387,6 +395,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-title > :last-child { flex: none; white-space: pre; }
 .wrow.room::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
+/* A row that keeps the place of a failed run is dim. */
+.wrow.held, .walk-table tr.held { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
 .walk-table thead tr, .walk-table tbody tr.queue-head { height: 30px; }
@@ -2071,7 +2081,9 @@ function stepTooltip(key, data) {
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
-  const runningLocation = [machineField('Runs on', machine), ...folderFields];
+  // A run on an AWS machine names its region below Runs on.
+  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
   const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
@@ -2333,15 +2345,17 @@ function placeTipAt(tip, x, y, fit, anchor) {
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
   fit?.(tip, maxHeight);
-  const folderTip = tip.querySelector(':scope > .tip:has(dd.folder)');
-  if (folderTip) {
+  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, .program-memory)');
+  if (wideTip) {
     tip.style.left = "0px";
-    folderTip.style.zoom = "";
-    const scale = Math.min(1, Math.max(1, clientWidth - 2 * inset) / folderTip.getBoundingClientRect().width);
-    if (scale < 1) folderTip.style.zoom = scale;
-    folderTip.style.maxHeight = `${Math.floor(maxHeight / scale)}px`;
+    wideTip.style.zoom = "";
+    const widthLimit = parseFloat(getComputedStyle(wideTip).maxWidth);
+    const scale = Math.min(1, Math.max(1, widthLimit) / wideTip.getBoundingClientRect().width);
+    if (scale < 1) wideTip.style.zoom = scale;
+    // A tooltip that scrolls as a whole keeps its card at full height.
+    wideTip.style.maxHeight = getComputedStyle(tip).overflowY === "auto" ? "" : `${Math.floor(maxHeight / scale)}px`;
   }
-  const {width: w, height: h} = (folderTip || tip).getBoundingClientRect();
+  const {width: w, height: h} = (wideTip || tip).getBoundingClientRect();
   const rightEdge = clientWidth - w - inset;
   const above = y - h - 14;
   let left = x - w / 2;
@@ -2409,6 +2423,10 @@ function hoverTips(tip, content, fit, getAnchor) {
 }
 // shared:step-tip:end
 const programMemoryMarkup = new WeakMap();
+// A step tooltip with program memory is 36rem wide on a 900 px viewport; its charts fill the 552 px content width.
+const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
+// The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
+const programPlotRight = width => width - 106;
 function programSeconds(ms) { return `${Math.round(ms / 1000)} s`; }
 function programSwatch(series) { return `<span class="program-swatch ${series}" aria-hidden="true"></span>`; }
 function programValues(live, past, amounts, hanaDuration = null) {
@@ -2423,10 +2441,11 @@ function programValues(live, past, amounts, hanaDuration = null) {
     ...(hanaDuration != null ? [['Past hana crate', programSeconds(hanaDuration)]] : []),
   ];
 }
-function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading) {
+function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading, width) {
   const plotTop = bands.length ? 20 : 9;
   const base = bands.length ? 79 : 67;
-  const left = 4, right = 238;
+  const left = 4, right = programPlotRight(width);
+  const labelX = right + 7;
   const x = ms => left + ms / axisEnd * (right - left);
   const y = bytes => base - bytes / memoryMax * (base - plotTop);
   const coords = ([ms, bytes], factor = 1) => [x(ms * factor).toFixed(2), y(bytes).toFixed(2)];
@@ -2450,7 +2469,7 @@ function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, mem
       ? Math.max(7, Math.min(peakY, reserveY - 12))
       : Math.min(base - 1, Math.max(peakY, reserveY + 12));
     peakLabel = dot(peak, peakSeries, peakSeries === 'past' ? 1 : scale, 3) +
-      `<text class="${peakSeries}" x="245" y="${labelY}">${esc(peakReading.text)} peak</text>`;
+      `<text class="${peakSeries}" x="${labelX}" y="${labelY}">${esc(peakReading.text)} peak</text>`;
   }
   let crateBands = '';
   if (bands.length) {
@@ -2460,14 +2479,14 @@ function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, mem
       `<rect class="program-crate" x="${x(start)}" y="1" width="${Math.max(1, x(end) - x(start))}" height="${base - 1}"/>`).join('') +
       `<text class="past" x="${center}" y="9" text-anchor="middle">hana crate</text>`;
   }
-  return `<svg viewBox="0 0 344 ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
+  return `<svg viewBox="0 0 ${width} ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
     ${crateBands}${rule(base, 'axis')}
-    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="245" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
+    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="${labelX}" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
     ${last ? `<line class="program-marker" x1="${x(last[0] * scale)}" x2="${x(last[0] * scale)}" y1="${plotTop}" y2="${base}"/>` : ''}
     ${lines(past, 'past', 1)}${lines(live, 'live', scale)}${peakLabel}${last ? dot(last, 'live', scale, 3.5) : ''}
   </svg>`;
 }
-function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts) {
+function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts, width) {
   const last = live.segments.at(-1)?.at(-1);
   const pastDuration = past?.duration_ms ?? 0;
   const scaled = name === 'Compile' && pastDuration > 0 && live.duration_ms > 0 && !!last;
@@ -2482,12 +2501,14 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
     ...values.map(([label, value]) => field(label, value))].filter(row => row.value);
   return `<dd class="program-memory group"><section class="program-phase">
     <div class="program-heading"><h2>${name}</h2></div>
-    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak)}
-    <div class="program-times"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
+    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak, width)}
+    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
-  if (programMemoryMarkup.has(memory)) return programMemoryMarkup.get(memory);
+  const width = programChartWidth();
+  const cached = programMemoryMarkup.get(memory);
+  if (cached?.width === width) return cached.html;
   const {live, past, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const memoryMax = Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
     live.compile.peak?.[1] ?? 0, live.test.peak?.[1] ?? 0, past?.compile.peak?.[1] ?? 0, past?.test.peak?.[1] ?? 0);
@@ -2496,9 +2517,9 @@ function programMemoryHtml(memory, amounts) {
   ])) + `<dd class="program-memory">
     <div class="program-key"><span>${programSwatch('live')}This run (live)</span><span>${programSwatch('past')}Past run</span></div>
   </dd>` +
-    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile) +
-    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test);
-  programMemoryMarkup.set(memory, html);
+    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile, width) +
+    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test, width);
+  programMemoryMarkup.set(memory, {width, html});
   return html;
 }
 let displayedQueue = null;
@@ -3170,8 +3191,15 @@ function renderReport(report) {
 
 const LABEL_GAP = 6;
 function placeBarLabels(container, limit) {
+  setBarLabels(container, barLabelSizes(container), limit);
+}
+
+function barLabelSizes(container) {
+  return [...container.children].map(label => label.getBoundingClientRect().width);
+}
+
+function setBarLabels(container, sizes, limit) {
   const labels = [...container.children];
-  const sizes = labels.map(label => label.getBoundingClientRect().width);
   let previousEnd = 0;
   labels.forEach((label, index) => {
     const remaining = sizes.slice(index).reduce((sum, size) => sum + size, 0) + LABEL_GAP * (sizes.length - index - 1);
@@ -3523,6 +3551,7 @@ function killView(row, item, outside) {
   if (!status) return {text: "", button: Boolean(offer), title: offer ? "" : unavailable};
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
+    if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
     return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
@@ -3664,14 +3693,24 @@ document.addEventListener("click", event => {
     placeKillDialog(control);
   }
 });
-$("kill-cancel").addEventListener("click", () => $("kill-dialog").close());
-$("kill-dialog").addEventListener("close", () => {
+function endKillConfirmation() {
   const reference = killConfirmation?.reference;
   killConfirmation = null;
   $("outside-queue").style.removeProperty("--kill-space");
   const button = [...document.querySelectorAll("td[data-kill-ref]")].find(cell => cell.dataset.killRef === reference)?.querySelector("button");
   button?.setAttribute("aria-expanded", "false");
   button?.focus({preventScroll: true});
+}
+
+// The close event comes later than the close. The confirmation ends at the close, so a Kill click at once opens a new one.
+function closeKillDialog() {
+  $("kill-dialog").close();
+  endKillConfirmation();
+}
+$("kill-cancel").addEventListener("click", closeKillDialog);
+// This event ends a close that the browser makes, such as Escape. A late event after a new open changes nothing.
+$("kill-dialog").addEventListener("close", () => {
+  if (killConfirmation && !$("kill-dialog").open) endKillConfirmation();
 });
 $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
@@ -3681,7 +3720,7 @@ $("kill-form").addEventListener("submit", async event => {
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
   killItems.set(reference, item);
-  $("kill-dialog").close();
+  closeKillDialog();
   showKillResults();
   let reason = "";
   try {
@@ -3896,10 +3935,12 @@ function fitAxisLabels() {
     for (const label of labels) {
       label.hidden = false;
       label.style.marginLeft = "0px";
-      const rect = label.getBoundingClientRect();
-      const shift = Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
-      label.style.marginLeft = `${shift}px`;
     }
+    const shifts = labels.map(label => {
+      const rect = label.getBoundingClientRect();
+      return Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
+    });
+    labels.forEach((label, index) => label.style.marginLeft = `${shifts[index]}px`);
     const kept = [];
     for (const label of labels) {
       const rect = label.getBoundingClientRect();
@@ -3915,6 +3956,12 @@ function canvasFont(element) {
   return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
 }
 
+// Write a custom property on :root only when it changes, since each change recalculates the style of the whole page.
+function setRootProperty(name, value) {
+  const root = document.documentElement;
+  if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
+}
+
 const MIN_TRACK_WIDTH = 160;
 const TABLE_CAP_GAP = 12;
 const MIN_TABLE_CAP_GAP = 4;
@@ -3925,6 +3972,9 @@ function fitWalkDetails() {
   const track = walk.querySelector(".track");
   if (!latest || !table || !track || document.body.classList.contains("queue-unavailable")) return;
   const root = document.documentElement;
+  // A custom property inherits, so a write on :root recalculates the style of the whole page.
+  // The measure passes write on the chart and the table; :root gets each final value once.
+  const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
   walk.classList.remove("beside", "tight");
   walk.style.minWidth = "";
@@ -3937,7 +3987,7 @@ function fitWalkDetails() {
   function measure(labelWidth) {
     // The table starts half the cap line plus the gap after the cap.
     const neededWidth = tableWidth() + 0.5 + tableCapGap;
-    root.style.setProperty("--amt", labelWidth);
+    chart.style.setProperty("--amt", labelWidth);
     const fullTrackWidth = walk.getBoundingClientRect().right - track.getBoundingClientRect().left;
     const reservedWidth = capFraction > 0
       ? Math.max(0, (neededWidth - fullTrackWidth * (1 - capFraction)) / capFraction)
@@ -3952,15 +4002,24 @@ function fitWalkDetails() {
     context.font = canvasFont(cell);
     return context.measureText(text).width + parseFloat(getComputedStyle(cell).paddingRight);
   }
-  function measureColumn(name, preferred = 0) {
+  function textWidths(name) {
     const rows = name === "step" ? "tr:not(.wait)" : "tr";
     const widths = [...table.querySelectorAll(`${rows} > .${name}`)]
       .map(cell => textWidthWithPadding(cell, cell.textContent));
     if (name === "duration") {
       widths.push(textWidthWithPadding(table.querySelector("th.duration"), STEP_TABLE_HEADERS.waiting));
     }
+    return widths;
+  }
+  // The text widths change only with the tight spacing, so each spacing reads its cells once, before any column write.
+  const columnTexts = new Map();
+  function measureColumns(tight) {
+    if (!columnTexts.has(tight)) columnTexts.set(tight, {duration: textWidths("duration"), step: textWidths("step")});
+    return columnTexts.get(tight);
+  }
+  function setColumn(name, widths, preferred = 0) {
     const width = Math.ceil(Math.max(preferred, ...widths));
-    root.style.setProperty(`--${name}`, `${width}px`);
+    table.style.setProperty(`--${name}`, `${width}px`);
     return width;
   }
   context.font = canvasFont(walk.querySelector(".amounts"));
@@ -3997,8 +4056,9 @@ function fitWalkDetails() {
   root.classList.remove("layout-measuring");
   function layout(tight, label) {
     walk.classList.toggle("tight", tight);
-    measureColumn("duration");
-    const minimum = measureColumn("step");
+    const texts = measureColumns(tight);
+    setColumn("duration", texts.duration);
+    const minimum = setColumn("step", texts.step);
     const fit = measure(label);
     const width = Math.max(minimum, Math.min(preferredStepWidth, minimum + Math.floor(fit.tableSpare)));
     return {tight, label, width, fits: fit.remainingWidth >= minimumTrackWidth};
@@ -4009,8 +4069,9 @@ function fitWalkDetails() {
     if (choice.fits && choice.width >= chosen.width) chosen = choice;
   }
   walk.classList.toggle("tight", chosen.tight);
-  measureColumn("duration");
-  measureColumn("step", chosen.width);
+  const chosenTexts = measureColumns(chosen.tight);
+  setColumn("duration", chosenTexts.duration);
+  setColumn("step", chosenTexts.step, chosen.width);
   let fit = measure(chosen.label);
   // Use the available space for the cap gap before widening the walk.
   if (capFraction > 0 && fit.tableSpare < 0) {
@@ -4026,9 +4087,10 @@ function fitWalkDetails() {
     fit = measure(chosen.label);
   }
   const naturalWidth = tableWidth();
-  root.style.setProperty("--details", `${fit.reservedWidth}px`);
+  setRootProperty("--amt", chosen.label);
+  setRootProperty("--details", `${fit.reservedWidth}px`);
   // The top bar shares the chart scale; in a pane where the chart scrolls sideways it uses the card width.
-  root.style.setProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
+  setRootProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
   walk.classList.add("beside");
   walk.classList.remove("measuring");
   // The chart takes its scale from its own track: the memory bar is hidden when RAM readings disagree.
@@ -4045,26 +4107,34 @@ function fitWalkDetails() {
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
   const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
-  for (const row of walk.querySelectorAll(".wrow[data-tip], .wrow.room")) {
-    const metadata = table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room");
-    if (!metadata) continue;
+  // Each pass reads or writes all rows, so the rows share one style and layout pass.
+  const pairs = [...walk.querySelectorAll(".wrow[data-tip], .wrow.room")].map(row =>
+    [row, table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room")]).filter(([, metadata]) => metadata);
+  const tableBoxLeft = table.getBoundingClientRect().left;
+  const detailWidths = pairs.filter(([row]) => row.classList.contains("cloud-work")).map(([row]) => {
     const detail = row.querySelector(".amounts");
-    if (row.classList.contains("cloud-work"))
-      detail.style.maxWidth = `${Math.max(0, table.getBoundingClientRect().left - detail.getBoundingClientRect().left - tableCapGap)}px`;
+    return [detail, Math.max(0, tableBoxLeft - detail.getBoundingClientRect().left - tableCapGap)];
+  });
+  for (const [detail, width] of detailWidths) detail.style.maxWidth = `${width}px`;
+  for (const [row, metadata] of pairs) {
     row.style.minHeight = "44px";
     metadata.style.height = "";
-    const height = Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height));
-    row.style.minHeight = `${height}px`;
-    metadata.style.height = `${height}px`;
   }
+  const heights = pairs.map(([row, metadata]) =>
+    Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height)));
+  pairs.forEach(([row, metadata], index) => {
+    row.style.minHeight = `${heights[index]}px`;
+    metadata.style.height = `${heights[index]}px`;
+  });
   walk.querySelectorAll(".queue-emphasis").forEach(node => node.remove());
-  for (const row of walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")) {
+  const fields = [...walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")].map(row => {
     const field = document.createElement("div");
     field.className = row.classList.contains("queue-lift") ? "queue-emphasis lift" : "queue-emphasis";
     field.style.top = `${row.offsetTop}px`;
     field.style.height = `${row.offsetHeight}px`;
-    walk.append(field);
-  }
+    return field;
+  });
+  walk.append(...fields);
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
@@ -4097,11 +4167,12 @@ function placeMemoryBars(d) {
     const drawn = Math.min(size, chartEdge - left);
     return box(left, drawn, drawn < size ? `${className} over-cap` : className);
   };
+  // The rows write their labels first and read the label widths together, so all rows share one style and layout pass.
+  const amountContainers = [];
   function placeAmounts(row, amounts) {
     const container = row.querySelector(".amounts");
     container.innerHTML = amounts.map(amount => `<span class="bar-amount ${amount.kind}" data-start="${amount.left}" style="left:${amount.left}px">${esc(amount.text)}</span>`).join("");
-    const limit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
-    placeBarLabels(container, limit);
+    amountContainers.push(container);
   }
   let usedAt = tools, reservedAt = reserveAt;
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
@@ -4162,6 +4233,9 @@ function placeMemoryBars(d) {
     row.querySelector(".track").innerHTML = box(waitAt, drawnWidth, "waitb");
     placeAmounts(row, drawnWidth > 0 ? [{kind: "need-amount", left: waitAt, text: shown.waitReadings.get(waiter).need.text}] : []);
   }
+  const amountLimit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
+  const amountSizes = amountContainers.map(barLabelSizes);
+  amountContainers.forEach((container, index) => setBarLabels(container, amountSizes[index], amountLimit));
   const roomRow = roomTrack.closest(".wrow");
   const placeDivider = (row, top) => row.style.setProperty("--divider-top", `${top - row.getBoundingClientRect().top}px`);
   let dividerTop = Math.round(roomRow.getBoundingClientRect().top);
@@ -4221,9 +4295,30 @@ function cutCapLine() {
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
+// A waiting row's note runs past the label column into free row space. It stops before the first mark on its
+// memory track at the same height, and before the step table. With less room, it ends in an ellipsis as before.
+function fitWaitNotes() {
+  const walk = $("walk");
+  const table = walk.querySelector(".walk-table");
+  const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
+  const notes = [...walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")];
+  for (const note of notes) note.style.removeProperty("--note-room");
+  const rooms = notes.map(note => {
+    const line = note.getBoundingClientRect();
+    const labelRight = note.closest(".row-label").getBoundingClientRect().right;
+    const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
+      .map(mark => mark.getBoundingClientRect())
+      .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
+    const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;
+    return `${Math.floor(Math.max(labelRight, end) - line.left)}px`;
+  });
+  notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
+}
+
 function fitLabels() {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
+  fitWaitNotes();
   cutCapLine();
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.

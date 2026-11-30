@@ -16,14 +16,14 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, cast
 
-from scripts.build_queue.first_step import FirstStepRefused, gate_targets
 from scripts.copies import copies
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, command_program
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.step_report import report as report
 from scripts.message import session_send
-from scripts.production import showrunners, staff
+from scripts.production import production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -36,10 +36,6 @@ class Stop(Exception):
         self.state: str = state
         self.detail: str = detail
         self.message: str = message
-
-
-def report(step: str, state: str, detail: str) -> None:
-    print(f"{step}: {state} — {detail}", flush=True)
 
 
 def tool(name: str, fallback: Path, override: str) -> str:
@@ -168,6 +164,8 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
 
 def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, ...]:
     """Report unavailable placement as a blocked checkpoint."""
+    # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
+    from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
         return gate_targets(command, folder)
     except FirstStepRefused as error:
@@ -436,9 +434,7 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
         if test_passed(result) and (alone or package in flakes):
             note = (f"known flaky tests {', '.join(sorted(tests))}: red in {name}, green alone" if alone
                     else f"known flake {package}: red in batch, green alone")
-            production.log.parent.mkdir(parents=True, exist_ok=True)
-            with production.log.open("a", encoding="utf-8") as ledger:
-                _ = ledger.write(f"- {datetime.now(production.zone):%H:%M %Z}: {note}\n")
+            _ = production_log.append_lines(production.log, (f"- {datetime.now(production.zone):%H:%M %Z}: {note}",))
         else:
             # The rerun decides which names stay red; the first run names them when the rerun names none.
             names = red_names(command, result.stdout + result.stderr) or first_names

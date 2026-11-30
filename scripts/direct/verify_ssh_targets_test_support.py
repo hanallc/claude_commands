@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from dataclasses import dataclass
 import subprocess
+import time
 from unittest import mock
 from typing import Callable, TypedDict, cast, override
 
@@ -17,6 +18,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, caller_
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, GIT_STUB, install_fixed_cargo
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, fake_memory_readings, write_config_fixture
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -165,10 +167,11 @@ def complete(arguments, attempt):
     same_path = any(claim.path in before and claim.record["pid"] == os.getpid() for claim in after)
 
 def capture(arguments, deadline=offload.NO_COMMAND_TIME_LIMIT):
-    if len(arguments) > 2 and arguments[2] == "release":
+    if len(arguments) > 2 and arguments[2] in ("release", "give-back"):
         parsed = mac_test.parser().parse_args(arguments[2:], namespace=mac_test.CliArguments())
-        actions.append("release")
-        return offload.CommandOutput(mac_test.command_release(parsed, mac_test.state_paths(parsed.target)), "", "")
+        actions.append(arguments[2])
+        command = mac_test.command_release if arguments[2] == "release" else mac_test.command_give_back
+        return offload.CommandOutput(command(parsed, mac_test.state_paths(parsed.target)), "", "")
     versions = {("rustc", "-V"): "rustc fixture",
                 ("cargo", "nextest", "--version"): "nextest fixture",
                 ("cargo", "mend", "--version"): "mend fixture"}
@@ -437,6 +440,40 @@ source() {
 
         with mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
             yield
+
+    def assign_mac_before_other_readings(self) -> None:
+        """Hold the mac2 and natedev readings until the step is assigned to mac.
+
+        The placement pass reads each candidate in turn, and a later allowed candidate takes the step from an
+        unread one. A mac reading and a mac2 reading that both land while the pass reads natedev let mac2 take
+        the step, so mac2 reads only after mac has the step. A late mac reading lets natedev take the step.
+        The natedev reading runs on the loop thread and cannot wait, so it reads as not read until then.
+        """
+        server = self.admission.server
+        probe = server.host_probe
+        assigned: list[str] = []
+        late: list[str] = []
+
+        def mac_assigned() -> bool:
+            if not assigned and any(saved.assignment.destination.target == "mac"
+                                    for saved in tuple(server.assignments.values())):
+                assigned.append("mac")
+            return bool(assigned)
+
+        def ordered(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target == "natedev" and not mac_assigned():
+                return placement.HostEvidenceUnavailable(key, server.clock.now(), "not read")
+            if key.destination.target == "mac2" and not late:
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while not mac_assigned():
+                    if time.monotonic() > deadline:
+                        late.append("the step was not assigned to mac before the mac2 reading")
+                        break
+                    time.sleep(0.01)
+            return probe(key)
+
+        server.host_probe = ordered
+        self.addCleanup(lambda: self.assertEqual(late, []))
 
     def configure(self, order: str) -> None:
         _ = (self.root / "build_targets.conf").write_text(

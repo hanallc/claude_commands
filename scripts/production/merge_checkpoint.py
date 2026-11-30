@@ -36,7 +36,7 @@ from uuid import uuid4
 from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
-from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, promotion
+from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
 from scripts.production.showrunners import owner_for
@@ -902,7 +902,7 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
                          ledger: ProductionDocument | None = None) -> str:
     """Append test output and undo an unpublished red checkpoint.
 
-    With a base tip, a red is checked on that tip with main merged; the unit hears only of its own red.
+    With a base tip, check a red on that tip with the tested main merge.
     """
     try:
         return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
@@ -911,7 +911,8 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
         undo_unpushed_merge(production, merge_head, before_merge_tip)
         if not base_tip:
             raise
-        raise base_red_check(production, error, log, base_tip, paths, merge_tests) from error
+        main_commit = tested_main_commit(production, base_tip, merge_head)
+        raise base_red_check(production, error, log, base_tip, paths, merge_tests, main_commit) from error
     except checkpoint_gate.Stop as error:
         if error.step == "red" and error.state == "failed":
             undo_unpushed_merge(production, merge_head, before_merge_tip)
@@ -919,18 +920,18 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
 
 
 def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheckpointTests, log: Path,
-                   base_tip: str, paths: tuple[str, ...], merge_tests: tuple[tuple[str, ...], ...]) -> checkpoint_gate.Stop:
-    """Run the red commands on the base tip with main merged, and return the stop that the red earns.
+                   base_tip: str, paths: tuple[str, ...], merge_tests: tuple[tuple[str, ...], ...],
+                   main_commit: str | None) -> checkpoint_gate.Stop:
+    """Run the red commands on the base tip and classify the red.
 
     Main merges as it did in the tested tree. A main conflict leaves the red as the unit's red.
     """
     checkout = production.checkout
     base = base_tip
-    main = git(checkout, "rev-parse", "-q", "--verify", "refs/remotes/origin/main")
     _ = require_tested_tip(production, base_tip)
     try:
-        if main.returncode == 0:
-            merge_main_commit(production, main.stdout.strip())
+        if main_commit is not None:
+            merge_main_commit(production, main_commit)
         base = good(git(checkout, "rev-parse", "HEAD"), "red")
         split = checkpoint_gate.split_base_red(red, checkpoint_gate.test_steps(production, paths, merge_tests), log,
                                               merge_head=base)
@@ -1039,6 +1040,23 @@ class MainConflict(checkpoint_gate.Stop):
                          "merge origin/main into the merge branch, resolve the conflict, and run the push again")
 
 
+def main_merge_subject(production: ProductionDocument) -> str:
+    return "Merge origin/main into " + production.merge_branch
+
+
+def tested_main_commit(production: ProductionDocument, base_tip: str, tested_tip: str) -> str | None:
+    """Read the latest main merge parent from the tested history above the base."""
+    merges = good(git(production.checkout, "log", "--first-parent", "--merges", "--format=%s%x00%P",
+                      f"{base_tip}..{tested_tip}"), "red")
+    subject = main_merge_subject(production)
+    for merge in merges.splitlines():
+        title, _, parents = merge.partition("\0")
+        tips = parents.split()
+        if title == subject and len(tips) == 2:
+            return tips[1]
+    return None
+
+
 def merge_main_commit(production: ProductionDocument, main_commit: str, *,
                       batch_checkout: ResetBatchCheckout | KeepBatchCheckout = KEEP_BATCH_CHECKOUT) -> None:
     """Integrate the given main commit without fetching another tip."""
@@ -1051,7 +1069,7 @@ def merge_main_commit(production: ProductionDocument, main_commit: str, *,
         raise checkpoint_gate.Stop("push", "failed", failure_detail(preview), "inspect the merge preview")
     require_live_files_clear(checkout, preview.stdout.splitlines()[0], "push")
     merged = run_merge_command(checkout, batch_checkout, "push", main_commit, "--no-ff", "-m",
-                               "Merge origin/main into " + production.merge_branch)
+                               main_merge_subject(production))
     if merged.returncode:
         try:
             conflicts = git(checkout, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
@@ -1456,13 +1474,15 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
     source = integration if integration is not None else checkout
     tip = approved.sha
     with main_push_lock.main_push_lock(source):
-        _ = good(git(source, "fetch", "origin", f"+refs/heads/{merge_branch}:refs/remotes/origin/{merge_branch}"), "promote")
+        # One fetch updates both remote-tracking refs that the checks below read.
+        refspecs = dict.fromkeys((f"+refs/heads/{merge_branch}:refs/remotes/origin/{merge_branch}",
+                                  "+refs/heads/main:refs/remotes/origin/main"))
+        _ = good(git(source, "fetch", "origin", *refspecs), "promote")
         current_branch = good(git(checkout, "branch", "--show-current"), "promote")
         if current_branch != "main":
             raise checkpoint_gate.Stop("promote", "failed", f"{checkout} is on {current_branch}, expected main",
                        "switch the promotion checkout to main and rerun this checkpoint")
         current = good(git(source, "rev-parse", "refs/heads/main"), "promote")
-        _ = good(git(source, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"), "promote")
         require_live_files_clear(source, tip, "promote")
         at_tip = current == tip
         published = good(git(source, "rev-parse", "refs/remotes/origin/main"), "promote")
@@ -1625,6 +1645,8 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
         published = promotion.publish_legacy_main(source, tip, install)
     else:
         published = promotion.publish(approval, source, branch, tip, install)
+    # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
+    gate.record_pushed_main(source, published.sha)
     if not local_only:
         finish_promotion_targets(destinations, source=source, label=label, result=published)
     return published
@@ -1692,12 +1714,10 @@ def record(request: MergeRequest, merge_head: str, tests_green: str) -> None:
                        "the showrunner will repair the review record and rerun")
         if result.stdout.startswith("kept "):
             detail = result.stdout.strip() + "; " + detail
-    parent.log.parent.mkdir(parents=True, exist_ok=True)
-    with parent.log.open("a", encoding="utf-8") as log:
-        suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
-        _ = log.write(f"- {datetime.now(parent.zone):%H:%M %Z}: {request.unit.name} phase {request.phase} "
-                      + f"({request.commit}) merged as {merge_head}; "
-                      + ("gate after push" if request.bump else f"{tests_green} green") + f"; pushed{suffix}\n")
+    suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
+    entry = (f"- {datetime.now(parent.zone):%H:%M %Z}: {recorded}"
+             + ("gate after push" if request.bump else f"{tests_green} green") + f"; pushed{suffix}")
+    _ = production_log.append_lines(parent.log, (entry,))
     checkpoint_gate.report("record", "ok", detail)
 
 
@@ -2835,9 +2855,7 @@ def record_handoff_completion(request: ChildHandoffRequest, merge_head: str, tip
     log = request.production.log
     if log.exists() and entry in log.read_text(encoding="utf-8"):
         return
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a", encoding="utf-8") as output:
-        _ = output.write(f"- {datetime.now(request.production.zone):%H:%M %Z}: {entry}\n")
+    _ = production_log.append_lines(log, (f"- {datetime.now(request.production.zone):%H:%M %Z}: {entry}",))
 
 
 def run_handoff(request: ChildHandoffRequest) -> int:

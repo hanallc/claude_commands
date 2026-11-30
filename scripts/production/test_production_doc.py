@@ -10,36 +10,49 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.production import production_doc, showrunners, staff
+from scripts.production import production_doc, session_staff, showrunners, staff
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, main: Path, integration: Path, branch: str, *, log: str = "production.log") -> None:
+def enrolled_document(doc: Path, main: Path, _integration: Path, branch: str, *, log: str = "production.log") -> None:
     doc.parent.mkdir(parents=True, exist_ok=True)
     _ = doc.write_text(
         f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`\n"
-        + f"- **Repository:** `{main}`\n- **Showrunner checkout:** `{integration}`\n"
+        + f"- **Repository:** `{main}`\n"
         + f"- **Merge branch:** `{branch}`\n- **Log:** `{log}`\n")
 
 
 class ProductionDocumentTests(StaffTestCase):
+    def test_showrunner_folder_uses_git_and_refuses_a_document_outside_git(self) -> None:
+        checkout = self.root / "checkout"
+        nested = checkout / "docs/plans"
+        nested.mkdir(parents=True)
+        _ = self.fixture_git(checkout, "init", "-qb", "main")
+        document = nested / "production.md"
+        _ = document.write_text("# Production\n")
+        link = self.root / "linked-docs"
+        link.symlink_to(nested, target_is_directory=True)
+        self.assertEqual(session_staff.showrunner_folder(link / document.name), checkout)
+        with self.assertRaisesRegex(production_doc.Refusal, "must be in a Git checkout"):
+            _ = session_staff.showrunner_folder(self.root / "other.md")
+
     def test_new_document_keeps_its_explicit_name_before_staff_publication(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
         with document.open("a") as stream:
-            _ = stream.write(f"\n- **Merge branch:** `main`\n"
-                             + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `log.md`\n")
+            _ = stream.write("\n- **Merge branch:** `main`\n- **Log:** `log.md`\n")
         production = production_doc.read_new_production(document, "new-showrunner")
         self.assertEqual((production.name, production.doc, production.checkout, production.log),
                          ("new-showrunner", document, self.root, self.root / "log.md"))
         self.assertIsNone(staff.initial_snapshot().by_path("new-showrunner"))
 
     def test_existing_document_uses_the_same_fields_with_its_staff_name(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
-        _ = document.write_text(f"- **Merge branch:** `release`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `nested/log.md`\n")
+        _ = document.write_text("- **Merge branch:** `release`\n- **Log:** `nested/log.md`\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
         expected = production_doc.Production(document, row.name, "release", self.root,
                                              self.root / "nested/log.md", user_zone(), row)
@@ -48,14 +61,24 @@ class ProductionDocumentTests(StaffTestCase):
         self.assertEqual(production_doc.read_production(row.name, staff.snapshot()), replace(expected, owner=wrapped))
 
     def test_both_readers_refuse_an_absolute_log_path(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
-        _ = document.write_text(f"- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `/outside/log.md`\n")
+        _ = document.write_text("- **Merge branch:** `main`\n- **Log:** `/outside/log.md`\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
         with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
             _ = production_doc.read_new_production(document, row.name)
         with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
             _ = production_doc.read_production(row.name, staff.snapshot())
+
+    def test_old_checkout_field_does_not_select_the_showrunner_folder(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "old-production.md"
+        _ = document.write_text(f"- **Showrunner checkout:** `{self.root / 'old-folder'}`\n"
+                                + "- **Merge branch:** `main`\n- **Log:** `production.log`\n")
+        row = fixture_member("showrunner", name="old", doc=staff.LiveDoc("natedev", document))
+        production = production_doc.read_production(row)
+        self.assertEqual((production.checkout, production.log), (self.root, self.root / "production.log"))
+        self.assertEqual(session_staff.production_session_directory(document), self.root)
 
     def test_enrolled_documents_share_main_and_keep_distinct_live_paths(self) -> None:
         repository = self.root / "main"
@@ -118,26 +141,36 @@ class ProductionDocumentTests(StaffTestCase):
         events = ("PreToolUse", "PostToolUse")
         claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
                   for event in events]
-        codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "command": f"codex-{event}-{tool}"}
+        codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "matcher": tool,
+                  "command": f"codex-{event}-{tool}"}
                  for event in events for tool in ("Bash", "apply_patch")]
 
-        def registrations(entries: list[dict[str, str]], match_field: str) -> str:
+        def registrations(entries: list[dict[str, str]]) -> str:
             return json.dumps({"hooks": {event: [
-                {"matcher": entry[match_field], "hooks": [{"type": "command", "command": entry["command"]}]}
+                {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
                 for entry in entries if entry["event"] == event] for event in events}})
 
-        _ = settings.write_text(registrations(claude, "matcher"))
+        _ = settings.write_text(registrations(claude))
         hooks = codex_home / "hooks.json"
         proof = state / GUARD_READY_FILE
+        installed = registrations(codex)
+        no_matcher = [dict(entry) for entry in codex]
+        del no_matcher[0]["matcher"]
+        wrong_tool = [{**codex[0], "matcher": "apply_patch"}, *codex[1:]]
         with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), patch.object(production_doc, "GUARD_REPOSITORY", repo):
-            for tip, drift, ready in ((revision, False, True), (revision, True, False), (other, False, False)):
-                with self.subTest(revision=tip, drift=drift):
-                    installed = registrations(codex, "tool")
-                    _ = hooks.write_text(installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash ")
-                                         if drift else installed)
+            for case, tip, registry, rows in (
+                ("current", revision, installed, codex),
+                ("command changed", revision, installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash "), codex),
+                ("matcher changed", revision, installed.replace('"matcher": "Bash"', '"matcher": "Bash|Edit"'), codex),
+                ("missing matcher", revision, installed, no_matcher),
+                ("matcher omits tool", revision, registrations(wrong_tool), wrong_tool),
+                ("revision outside main", other, installed, codex),
+            ):
+                with self.subTest(case=case):
+                    _ = hooks.write_text(registry)
                     _ = proof.write_text(json.dumps({"version": 1, "revision": tip, "recorded_at": "2026-11-20T00:00:00Z",
-                                                     "claude": claude, "codex": codex}))
-                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady), ready)
+                                                     "claude": claude, "codex": rows}))
+                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady), case == "current")
 
 
 if __name__ == "__main__":

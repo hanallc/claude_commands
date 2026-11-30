@@ -29,6 +29,7 @@ from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.copies import copies
 from scripts.direct import phase_wait_holder
 from scripts.lib import conf, process_start as process_identity
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS
 from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload
@@ -39,6 +40,12 @@ from scripts.worktree import worktrees
 ORIGIN = "https://github.com/hanallc/claude_commands.git"
 REPOSITORY_KEY = ORIGIN.removesuffix(".git")
 HANA_ORIGIN = "https://fixture.invalid/team/hana.git"
+# A new interpreter has none of the patches of setUp; the forked claim child takes back these two.
+UNPATCHED = (claim_state.submitting_session, copies.remote_registry)
+
+
+def unpatched_child() -> None:
+    claim_state.submitting_session, copies.remote_registry = UNPATCHED
 
 
 @final
@@ -75,7 +82,8 @@ class MacRunTests(unittest.TestCase):
         _ = copies_config.write_text("# range: 5e-324..\ngit_timeout_seconds=5\n")
         _ = (self.root / "build_folders.conf").write_text("# whole: 1..\nnames.repository_key_length=8\n")
         self.enterContext(mock.patch.dict(os.environ, {
-            "CONF_DIR": str(self.root), "COPIES_CONFIG": str(copies_config),
+            "CONF_DIR": str(self.root),
+            "USER_ZONE": "UTC",
             "MAC_TEST_STATE_DIR": str(self.root / "state"),
         }))
         _ = self.enterContext(mock.patch.object(claim_state, "submitting_session", return_value=NoOwningSession()))
@@ -1049,6 +1057,14 @@ sys.exit(71)
     def test_failed_retirement_keeps_the_reservation_and_allows_an_unrelated_claim(self) -> None:
         self.exercise_interrupted_replacement(("unlink-error",))
 
+    def run_claim_child(self, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run the claim child source in a fork, as python -c runs it, in place of a new interpreter."""
+        def main() -> None:
+            exec(compile(script, "<claim child>", "exec"), {"__name__": "__main__"})
+
+        # No other thread is alive at the fork.
+        return forked_main(main, ["-c", *arguments], dict(os.environ), Path.cwd(), timeout=5, prepare=unpatched_child)
+
     def exercise_interrupted_replacement(self, recoveries: tuple[str, ...]) -> None:
         script = """
 import os
@@ -1146,8 +1162,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                 before_permission = recovery in ("release-before-permission", "release-damaged-before-permission")
                 checkpoint = ("release-before-permission" if before_permission
                               else recovery if recovery in ("committed", "legacy-launched") else "retire")
-                child = subprocess.run([sys.executable, "-c", script, checkpoint, str(old_path), *command[2:]],
-                                       capture_output=True, text=True, timeout=5)
+                child = self.run_claim_child(script, checkpoint, str(old_path), *command[2:])
                 if recovery == "committed":
                     self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
                     self.assertFalse(old_path.exists())
@@ -1188,8 +1203,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     with claim_state.locked(self.paths.lock):
                         self.assertEqual(mac_test.live_claims(self.paths), ())
                     self.assertFalse(proof.exists())
-                    child = subprocess.run([sys.executable, "-c", script, "none", str(old_path), *command[2:]],
-                                           capture_output=True, text=True, timeout=5)
+                    child = self.run_claim_child(script, "none", str(old_path), *command[2:])
                     self.assertEqual(child.returncode, 12, child.stdout + child.stderr)
                     self.assertIn("no reservation", child.stderr)
                     self.assertEqual(claim_state.read_claims(self.paths), ())
@@ -1197,13 +1211,11 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                 if recovery in ("release-before-proof-removal", "release-before-claim-removal"):
                     proof = claim_state.retired_mac_reservation_path(self.paths, identity)
                     self.assertTrue(proof.exists())
-                    child = subprocess.run([sys.executable, "-c", script, recovery, str(old_path), *command[2:]],
-                                           capture_output=True, text=True, timeout=5)
+                    child = self.run_claim_child(script, recovery, str(old_path), *command[2:])
                     self.assertEqual(child.returncode, 75, child.stdout + child.stderr)
                     self.assertTrue(old_path.exists())
                     self.assertEqual(proof.exists(), recovery == "release-before-proof-removal")
-                    child = subprocess.run([sys.executable, "-c", script, "none", str(old_path), *command[2:]],
-                                           capture_output=True, text=True, timeout=5)
+                    child = self.run_claim_child(script, "none", str(old_path), *command[2:])
                     self.assertEqual(child.returncode, 12, child.stdout + child.stderr)
                     self.assertIn("no reservation", child.stderr)
                     self.assertFalse(proof.exists())
@@ -1234,8 +1246,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     self.assertIsInstance(inspection.answer, offload.MacClaimNotConfirmed)
                     self.assertEqual(inspector.claim_identity, claim_state.NO_CLAIM_IDENTITY)
                 elif recovery == "second-interruption":
-                    child = subprocess.run([sys.executable, "-c", script, "fresh-write", str(old_path), *command[2:]],
-                                           capture_output=True, text=True, timeout=5)
+                    child = self.run_claim_child(script, "fresh-write", str(old_path), *command[2:])
                     self.assertEqual(child.returncode, 72, child.stdout + child.stderr)
                 if recovery in ("status", "sweep", "release-wait", "release-unreadable",
                                 "waiter-ended", "inspect", "second-interruption"):
@@ -1281,8 +1292,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     if recovery == "release-with-damaged-claim":
                         self.assertEqual(damaged.read_text(), "{")
                         damaged.unlink()
-                    child = subprocess.run([sys.executable, "-c", script, "none", str(old_path), *command[2:]],
-                                           capture_output=True, text=True, timeout=5)
+                    child = self.run_claim_child(script, "none", str(old_path), *command[2:])
                     self.assertEqual(child.returncode, 12, child.stdout + child.stderr)
                     self.assertIn("no reservation", child.stderr)
                     self.assertFalse(proof.exists())

@@ -92,7 +92,8 @@ class VerifyTokenWaitFixture(unittest.TestCase):
 
     def build_fixture(self) -> None:
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         home = self.root / "home"
         home.mkdir()
         _ = copy_helpers(home, *VERIFY_HELPERS)
@@ -247,7 +248,7 @@ esac
             "MAC_IDLE_STATE_DIR": str(self.root / "mac-idle"),
             "VERIFY_MAC_RUNNER": str(self.root / "no-mac-runner"),
             "LINT_CONFIG_READER": str(reader),
-            "LINT_CONFIG_FILE": str(reader), **config_environment(self.root),
+            **config_environment(self.root),
             "UNIT_SESSION_DIR": str(self.root / "session"),
             "TEST_RUNNING": str(self.root / "running"),
             "TEST_RELEASE": str(self.root / "release"),

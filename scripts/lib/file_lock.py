@@ -4,7 +4,7 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -119,17 +119,25 @@ def held_flock_keys(locks: str = PROC_LOCKS) -> dict[str, int]:
     return held
 
 
+def held_flock_pids(keys: Collection[str], locks: str | None = None, *, reads: int = PROC_LOCKS_READS) -> dict[str, int]:
+    """Map held flock keys to pids from up to `reads` table reads; stop when each asked key is seen.
+
+    One read can omit a held lock while another lock ends, so a missing key is read again.
+    None reads the kernel table. A failed read raises OSError.
+    """
+    held: dict[str, int] = {}
+    for _ in range(reads):
+        for key, pid in (held_flock_keys() if locks is None else held_flock_keys(locks)).items():
+            _ = held.setdefault(key, pid)
+        if all(key in held for key in keys):
+            break
+    return held
+
+
 def lock_holder(lock: str, locks: str = PROC_LOCKS, *, reads: int = PROC_LOCKS_READS) -> int | None:
     """Read the flock holder pid; repeat when the kernel omits a holder line."""
     try:
         device = device_key(lock)
+        return held_flock_pids((device,), locks, reads=reads).get(device)
     except OSError:
         return None
-    for _ in range(reads):
-        try:
-            held = held_flock_keys(locks)
-        except OSError:
-            return None
-        if device in held:
-            return held[device]
-    return None

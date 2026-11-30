@@ -96,6 +96,21 @@ fi
 # NUL separates fields so labels and command input keep their original bytes.
 printf '%s\0' "$command" "$claimed" "$input" "$#" "$@" >> "$state/events"
 
+keepalive=0
+if (( ${@[(Ie)ConnectTimeout=7]} && ${@[(Ie)ServerAliveInterval=15]} )); then
+    keepalive=1
+fi
+case "$MAC_RUN_STALL:$command:$remote" in
+    probe:ssh:true|head:ssh:*'rev-parse --verify HEAD')
+        sleep 0.85 ;;
+    bundle:scp:*)
+        if (( keepalive )); then
+            sleep 0.1
+            exit 255
+        fi
+        sleep 0.85 ;;
+esac
+
 case $command in
     systemd-run|scp|curl) exit 0 ;;
     git)
@@ -349,7 +364,6 @@ class MacRunTests(unittest.TestCase):
             **fixture_zsh_environment(),
             "PATH": f"{self.bin_directory}{os.pathsep}{os.environ['PATH']}",
             "PYTHONPATH": str(startup),
-            "COPIES_CONFIG": str(copies_config),
             "MAC_TEST_STATE_DIR": str(self.state_directory),
             **config_environment(self.config_path.parent),
             "MAC_RUN_STUB_STATE": str(self.stub_state),
@@ -759,13 +773,28 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual(fetched, remote_bundle)
         self.assertEqual(destination, fetched)
 
+    def test_stalled_mac_connections_fail_the_run(self) -> None:
+        _ = write_config_fixture(self.config_path, "connect_timeout_s=7\nprobe_timeout_s=0.25\n")
+        _ = write_config_fixture(self.config_path.parent / "mac_gate.conf", "terminate_grace_seconds=0.25\n")
+        for stage, status in (("probe", 3), ("head", 4), ("bundle", 4)):
+            with self.subTest(stage=stage):
+                self.clear_events()
+                result = self.mac_run(extra={"MAC_RUN_STALL": stage}, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                remote = [event for event in self.events() if event["command"] in ("ssh", "scp")]
+                self.assertTrue(remote)
+                for event in remote:
+                    self.assertIn("BatchMode=yes", event["args"])
+                    self.assertIn("ConnectTimeout=7", event["args"])
+                    self.assertIn("ServerAliveInterval=15", event["args"])
+
     def test_bundle_uses_fixture_temp_directory(self) -> None:
         result = self.mac_run()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         copy = next(event for event in self.events() if event["command"] == "scp")
         self.assertTrue(
-            Path(copy["args"][1]).is_relative_to(self.temp_directory), copy
+            Path(copy["args"][-2]).is_relative_to(self.temp_directory), copy
         )
 
     def test_early_failure_releases_claim(self) -> None:

@@ -1,7 +1,8 @@
-"""Measure task CPU at kernel exit events and group it by the last command."""
+"""Measure task CPU at kernel exec and exit events and group each exec stage by its own command."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+import ast
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
 import ctypes
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from pathlib import Path
 import resource
 import select
 import signal
+import sys
 import threading
 import time
 from typing import Never, cast
@@ -180,10 +182,29 @@ class TaskCPU:
     status: int
     processes: int
     execs: int
+    # Processes that the caller's filter left out of the counts and the CPU.
+    left_out: int = 0
+    left_out_cpu_s: float = 0.0
+
+
+def first_import(code: str) -> str:
+    """Return the first module that the code imports outside the standard library, else its first import."""
+    try:
+        nodes = [node for node in ast.walk(ast.parse(code)) if isinstance(node, ast.Import | ast.ImportFrom)]
+    except (SyntaxError, ValueError):
+        return ""
+    names: list[str] = []
+    for node in sorted(nodes, key=lambda node: (node.lineno, node.col_offset)):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif node.module and not node.level and node.module != "__future__":
+            names.append(node.module)
+    outside = (name for name in names if name.partition(".")[0] not in sys.stdlib_module_names)
+    return next(outside, names[0] if names else "")
 
 
 def command_name(arguments: Sequence[str]) -> str:
-    """Keep the program and the script when the program is an interpreter."""
+    """Keep the program and the script when the program is an interpreter, and the first import of python -c."""
     program = Path(arguments[0]).name
     python = program.startswith(("python", "pypy"))
     if not python and program not in {"bash", "sh", "zsh"}:
@@ -198,12 +219,18 @@ def command_name(arguments: Sequence[str]) -> str:
         if argument.startswith("--"):
             continue
         if argument.endswith("c"):
-            return f"{program} -c"
+            module = first_import(next(options, "")) if python else ""
+            return f"{program} -c {module}".rstrip()
         if python and argument.endswith("m"):
             return f"{program} -m {next(options, '')}".rstrip()
         if argument.endswith(("W", "X") if python else ("o", "O")):
             _ = next(options, "")
     return program
+
+
+def schedstat_cpu_s(pid: int) -> float:
+    """Return the CPU seconds that a task has run, exec stages included."""
+    return int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) / 1e9
 
 
 def task_ids(pid: int) -> tuple[int, int]:
@@ -228,8 +255,12 @@ def exec_stage(command: Sequence[str], cwd: Path, environment: dict[str, str],
 
 def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
             pass_fds: Sequence[int] = (), timeout_s: float | None = None,
-            command_rows: bool = True, output_fd: int | None = None) -> TaskCPU:
-    """Trace process events in a process that adopts its orphaned descendants."""
+            command_rows: bool = True, output_fd: int | None = None,
+            leave_out: Callable[[Sequence[str]], bool] | None = None) -> TaskCPU:
+    """Trace process events in a process that adopts its orphaned descendants.
+
+    A process whose exec arguments match leave_out is not in the process, exec, start or CPU counts.
+    """
     limit = measurement_timeout_s() if timeout_s is None else timeout_s
     deadline = time.monotonic() + limit
     leftover_limit = conf.read("test_times").number("module_cost_leftover_s")
@@ -269,20 +300,27 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
     # The initial tracee has no traced creation event.
     processes = 0
     execs = 0
+    left_out: set[int] = set()
+    left_out_processes = 0
+    left_out_cpu_s = 0.0
     totals: dict[str, float] = {}
     starts: dict[str, int] = {}
+    # Task CPU when the current exec stage began, and the processes whose current stage began with an exec.
+    stage_starts: dict[int, float] = {}
+    exec_stages: set[int] = set()
     root_status = 0
     root_or_trace_ended = threading.Event()
     trace_ended_at = math.inf
     failures: list[BaseException] = []
     # Trace creation, exec and exit events. End tracees if the tracer ends.
     options = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 20)
-    if command_rows:
+    # Exit events read the CPU of each task.
+    if command_rows or leave_out is not None:
         options |= 1 << 6
     os.close(reader)
 
     def collect() -> None:
-        nonlocal root_status, processes, execs, trace_ended_at
+        nonlocal root_status, processes, execs, left_out_processes, left_out_cpu_s, trace_ended_at
         try:
             try:
                 try:
@@ -299,6 +337,8 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
                     break
                 if os.WIFEXITED(status) or os.WIFSIGNALED(status):
                     name = commands.pop(pid, "[no command line]")
+                    left_out.discard(pid)
+                    exec_stages.discard(pid)
                     if pid in leaders:
                         leaders.remove(pid)
                         if command_rows:
@@ -316,21 +356,46 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
                         processes += 1
                         leaders.add(pid)
                     commands[pid] = ""
+                    if tgid != pid and tgid in left_out:
+                        left_out.add(pid)
                     if command_rows:
                         inherited = commands.get(tgid if tgid != pid else parent)
                         # A child can outlive its parent before the first stop.
                         arguments = command_arguments(pid) if inherited is None else []
                         commands[pid] = command_name(arguments) if arguments else inherited or "[no command line]"
                 if event == 4:
-                    execs += 1
-                    if command_rows:
-                        arguments = command_arguments(pid)
-                        if arguments:
+                    arguments = command_arguments(pid) if command_rows or leave_out is not None else []
+                    leaves = leave_out is not None and leave_out(arguments)
+                    if command_rows or leave_out is not None:
+                        # The stage that this exec ends keeps its CPU under its own command.
+                        cpu_s = schedstat_cpu_s(pid)
+                        stage_cpu_s = cpu_s - stage_starts.get(pid, 0.0)
+                        stage_starts[pid] = cpu_s
+                        if leaves or pid in left_out:
+                            left_out_cpu_s += stage_cpu_s
+                        else:
+                            name = commands[pid]
+                            totals[name] = totals.get(name, 0.0) + stage_cpu_s
+                            if command_rows and pid in exec_stages and pid in leaders:
+                                starts[name] = starts.get(name, 0) + 1
+                    if leaves:
+                        left_out.add(pid)
+                        left_out_processes += 1
+                        if pid in leaders:
+                            leaders.remove(pid)
+                            processes -= 1
+                    else:
+                        execs += 1
+                        exec_stages.add(pid)
+                        if command_rows and arguments:
                             commands[pid] = command_name(arguments)
                 elif event == 6:
                     name = commands[pid]
-                    cpu_s = int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) / 1e9
-                    totals[name] = totals.get(name, 0.0) + cpu_s
+                    cpu_s = schedstat_cpu_s(pid) - stage_starts.pop(pid, 0.0)
+                    if pid in left_out:
+                        left_out_cpu_s += cpu_s
+                    else:
+                        totals[name] = totals.get(name, 0.0) + cpu_s
                 stopped = os.WSTOPSIG(status)
                 if event == 128 and stopped in (signal.SIGSTOP, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
                     resume(0x4208, pid)
@@ -377,5 +442,5 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     rows = [CommandCPU(name, starts.get(name, 0), cpu) for name, cpu in totals.items()]
     rows.sort(key=lambda row: (-row.cpu_s, row.command))
-    cpu_s = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-    return TaskCPU(rows, cpu_s, root_status, processes, execs)
+    cpu_s = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime - left_out_cpu_s
+    return TaskCPU(rows, max(0.0, cpu_s), root_status, processes, execs, left_out_processes, left_out_cpu_s)

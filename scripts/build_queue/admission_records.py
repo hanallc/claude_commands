@@ -21,6 +21,7 @@ from pathlib import Path
 from scripts.build_queue import execution_identity
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import placement
+from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
@@ -33,6 +34,7 @@ from scripts.build_targets.target_config import LocalRequired, StepRoute
 from scripts.buildlog import parse
 from scripts.buildlog.store import host_name
 from scripts.lib import conf, copy_record
+from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.lib.showrunner_state import state_root
@@ -1361,6 +1363,7 @@ class RunningStep:
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     confirmed_guest_run: ConfirmedGuestRun | None = field(default=None, kw_only=True)
     counter: progress.ProgressCounter | progress.NoCounter = field(default_factory=progress.NoCounter, kw_only=True)
+    remote_use: remote.RemoteUse | remote.NoRemoteUse = field(default=remote.NOT_READ, kw_only=True)
     mac_placement: str = field(default="", kw_only=True)
     package: str | PackageNotRecorded = field(default=PackageNotRecorded(), kw_only=True)
     route: StepRoute = field(default=DIRECT_CARGO, kw_only=True)
@@ -2241,15 +2244,6 @@ class ActiveGate:
 
 
 ACTIVE_GATES: ContextVar[tuple[ActiveGate, ...]] = ContextVar("active_gate_checkouts", default=())
-
-
-COPY_ERROR_STATUS = 2
-
-
-class CopyError(Exception):
-    """An invalid request or an unavailable checkout."""
-
-    exit_code: int = COPY_ERROR_STATUS
 
 
 def checked_owner(owner: str) -> str:

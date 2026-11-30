@@ -39,6 +39,12 @@ The recorder retains failures, retries, SLOW results and tests above `nextest_sl
 Run `python3 ~/.claude/scripts/test_times/module_cost.py --tree <path> <folder>/<file> [<folder>/<file> ...]` for module costs.
 It reports CPU seconds, process starts, successful execs, wall seconds and test status.
 It runs each module once for time and once under `strace` for counts.
+Stderr gets each module's row when that module ends.
+A module whose stage passes the stage limit gets a TIMEOUT row that names the stage and the limit.
+The other modules keep their rows, and the total leaves out the TIMEOUT rows.
+First it compiles the tree's scripts/ once into the `__pycache__` folders beside the sources, as the gate does.
+Test processes read that bytecode and the compiled standard library, and write none.
+Use `--no-bytecode` to measure as the gate did before 2026-11-28: each process compiles each import that has no bytecode in the tree.
 
 Use `--tests N` to show the N tests or fixtures with the most CPU in each module.
 These rows come from the time run.
@@ -50,10 +56,11 @@ Their CPU does not belong to a test row.
 Both runs use `module_run.py`, so each process count includes one extra supervisor process.
 This changes the process baseline by one process and no execs.
 
-Use `--commands N` to add a run that measures CPU at kernel task exit events on Linux.
-The command table groups tasks by the last program.
+Use `--commands N` to add a run that measures CPU at kernel task exec and exit events on Linux.
+The command table groups the CPU of each exec stage by the program of that stage.
 For Python and shells, the group also names the script or Python module.
 A task without an exec keeps its parent's command.
+A process that ends with an exec counts one start for each program it runs.
 The table counts process starts and includes each thread's CPU.
 `unassigned` shows the run's child CPU less the CPU of all command rows, including rows below the limit.
 The number keeps its sign.

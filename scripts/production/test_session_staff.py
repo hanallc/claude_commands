@@ -38,7 +38,6 @@ class StatusDiscoveryTests(StaffTestCase):
         checkout = fixture.doc.parents[1]
         write_text_atomic(fixture.doc, "# Production\n"
                           + f"- **Repository:** `{checkout}`\n"
-                          + f"- **Showrunner checkout:** `{checkout}`\n"
                           + "- **Merge branch:** `merge-from-git`\n"
                           + "- **Log:** `production.log`\n")
         retired = replace(fixture.unit, worktree=staff.RemovedWorktree("natedev", fixture.worktree))
@@ -262,6 +261,21 @@ class StatusDiscoveryTests(StaffTestCase):
             with self.subTest(observations=observations):
                 report = labels.group_labeled_sessions(observations, record=record, sources=sources)
                 self.assertEqual(report.checked_unit("show", row.name), labels.UnknownUnit("process info denied"))
+
+    def test_unassigned_pane_is_reported_and_does_not_hide_the_absence_of_any_unit(self) -> None:
+        row = unit_membership("show", "unit")
+        place = labels.Place("agents", "w16:p8BX")
+        reason = "pid 765588: Codex launch identity is unavailable; pane is starting"
+        stray = labels.LabeledSession("", labels.ClaudeUnknown(reason), place, identity=labels.UnprovedPaneIdentity(frozenset()))
+        with labels.anomalies() as lines:
+            report = labels.group_labeled_sessions((stray,), record=staff.snapshot(), sources=labels.MemberSources(()))
+        self.assertEqual(report.unassigned_panes, (labels.UnassignedPaneObservation(place, reason),))
+        self.assertEqual(lines, [f"anomaly: {labels.place_text(place)}: cannot assign the pane to a unit: {reason}"])
+        self.assertEqual(report.failures, ())
+        self.assertIsInstance(report.checked_unit("show", row.name), labels.ProvedAbsentUnit)
+        self.assertEqual(report.reported_unit("show", row.name), labels.UnknownUnit(reason))
+        unreadable = replace(report, unreadable_pane_lists=(labels.UnreadablePaneList("agents", "pane list unreadable"),))
+        self.assertEqual(unreadable.checked_unit("show", row.name), labels.UnknownUnit("pane list unreadable"))
 
     def test_denied_thread_read_reports_only_when_the_pane_holds_staff(self) -> None:
         row = unit_membership("show", "unit")

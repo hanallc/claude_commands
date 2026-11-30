@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.checkout_test_support import copy_test_runner
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout, suppress
 import ctypes
 import errno
 import fcntl
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -19,17 +20,60 @@ import sys
 import tempfile
 import threading
 import time
-from typing import cast
+from typing import TextIO, cast, override
 import unittest
 from unittest import mock
 
+from scripts.lib import build_folders
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.test_times import module_cost, task_cpu
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 class ModuleCostTests(unittest.TestCase):
+    config: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / "config"
+        self.config = folder / "test_times.conf"
+        _ = write_config_fixture(self.config, "# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n")
+        _ = config_environment(folder)
+        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
+        # A test's TMPDIR stands in for the gate root, so each module folder stays in that TMPDIR.
+        _ = self.enterContext(mock.patch.object(build_folders, "configured_gate_root",
+                                                side_effect=build_folders.inherited_temporary_parent))
+
+    def test_a_module_folder_under_a_session_caller_is_a_test_runs_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            session, gate, tree = base / "session", base / "gate", base / "tree"
+            caller = session / "caller"
+            for folder in (caller, gate, tree):
+                folder.mkdir(parents=True)
+            result = base / "test-runs-parent"
+            script = base / "test_runs_parent.py"
+            # The module pops its own session root, so the caller's session root is protected again.
+            _ = script.write_text(
+                "import os, sys\n"
+                + f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+                + "from pathlib import Path\n"
+                + "from scripts.lib import build_folders\n"
+                + f"os.environ['SESSION_TEMP_ROOT'] = {str(session)!r}\n"
+                + f"parent = build_folders.test_runs_parent(Path({str(tree)!r}))\n"
+                + f"_ = Path({str(result)!r}).write_text(str(parent))\n", encoding="utf-8")
+            with (mock.patch.dict(os.environ, {"TMPDIR": str(caller)}),
+                  mock.patch.object(build_folders, "configured_gate_root", return_value=gate),
+                  mock.patch.object(module_cost, "runner_command", return_value=[sys.executable, str(script)]),
+                  redirect_stderr(io.StringIO()) as stderr,
+                  redirect_stdout(io.StringIO()) as stdout):
+                status = module_cost.main(["--tree", str(tree), "fixture/test_parent.py"])
+            self.assertEqual(status, 0, stdout.getvalue() + stderr.getvalue())
+            self.assertTrue(Path(result.read_text()).is_relative_to(gate), result.read_text())
+            self.assertEqual(list(caller.iterdir()), [])
+
     def test_reads_task_ids_without_decoding_the_task_name(self) -> None:
         samples = [
             (b"Name:\tworker\nTgid:\t401\nPid:\t402\nPPid:\t202\n", (401, 202)),
@@ -61,6 +105,20 @@ class ModuleCostTests(unittest.TestCase):
         for arguments, expected in samples:
             with self.subTest(arguments=arguments):
                 self.assertEqual(task_cpu.command_name(arguments), expected)
+
+    def test_python_code_text_shows_its_first_import_outside_the_standard_library(self) -> None:
+        samples = [
+            ("from scripts.build_queue.queue_place import main; raise SystemExit(main())",
+             "python3 -c scripts.build_queue.queue_place"),
+            ("from __future__ import annotations\nimport sys\nfrom scripts.lib import conf", "python3 -c scripts.lib"),
+            ("import os, signal; signal.pause()", "python3 -c os"),
+            ("from . import sibling", "python3 -c"),
+            ("raise SystemExit(", "python3 -c"),
+        ]
+        for code, expected in samples:
+            with self.subTest(code=code):
+                self.assertEqual(task_cpu.command_name(["python3", "-c", code]), expected)
+        self.assertEqual(task_cpu.command_name(["bash", "-c", "python3 -c 'import os'"]), "bash -c")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_command_leftover_limit_names_and_stops_a_live_orphan(self) -> None:
@@ -213,6 +271,40 @@ os.waitpid(pid, 0)
                 self.assertIn("timed out after 0.5 s", failures[0])
                 self.assertIn(f"{sys.executable} {script}", failures[0])
                 self.assertEqual(list(tree.iterdir()), [script])
+
+    def test_a_stage_past_its_limit_keeps_the_rows_of_the_other_modules(self) -> None:
+        conditions = {
+            "time": "True",
+            "trace": "'TEST_TIMES_OUT' not in os.environ",
+        }
+        for stage, condition in conditions.items():
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
+                tree = Path(temporary)
+                paused, passing = tree / "paused_stage.py", tree / "passing.py"
+                _ = paused.write_text("import os, signal\n" + f"if {condition}:\n    signal.pause()\n", encoding="utf-8")
+                _ = passing.write_text("", encoding="utf-8")
+
+                def command(_tree: Path, module: str) -> list[str]:
+                    return [sys.executable, str(paused if module.endswith("test_pause.py") else passing)]
+
+                errors, output = io.StringIO(), io.StringIO()
+                with (mock.patch.dict(os.environ, {"TMPDIR": temporary}),
+                      mock.patch.object(module_cost, "runner_command", side_effect=command),
+                      mock.patch.object(task_cpu, "measurement_timeout_s", return_value=0.5),
+                      redirect_stderr(errors),
+                      redirect_stdout(output)):
+                    status = module_cost.main(["--tree", temporary, "fixture/test_pause.py", "fixture/test_pass.py"])
+                timeout = f"TIMEOUT ({stage} stage passed the 0.5 s limit)"
+                self.assertEqual(status, 1, errors.getvalue())
+                rows = {line.split()[0]: line for line in output.getvalue().splitlines() if line.startswith("fixture/")}
+                self.assertIn(timeout, rows["fixture/test_pause.py"], output.getvalue())
+                self.assertIn("PASS", rows["fixture/test_pass.py"], output.getvalue())
+                self.assertIn("The total leaves out the modules that passed the stage limit: 1.", output.getvalue())
+                # The row of the paused module is written before the next module starts.
+                progress = errors.getvalue()
+                self.assertLess(progress.index(f"fixture/test_pause.py: ended: -, -, -, -, {timeout}"),
+                                progress.index("fixture/test_pass.py: starting time run"), progress)
+                self.assertIn("fixture/test_pass.py: ended: ", progress)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_time_deadline_includes_a_stall_before_exec(self) -> None:
@@ -458,15 +550,38 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             self.assertEqual(result.si_status, 0)
 
     def test_replay_caps_snapshot_bytes_and_prints_one_notice(self) -> None:
-        limit = module_cost.OUTPUT_REPLAY_LIMIT_BYTES
-        prefix = "a" * (limit - 2) + "é"
-        stream = io.StringIO()
-        with module_cost.child_output(stream) as output:
-            _ = output.write(prefix + "discard this suffix\n")
-            output.flush()
-        replay, notice = stream.getvalue().splitlines()
-        self.assertTrue(replay == prefix, "The replay changed or exceeded the byte limit")
-        self.assertEqual(notice, f"module_cost: output truncated after {limit} bytes")
+        def produce(text: str) -> int:
+            def start(request: object, timeout_s: float, stdout: TextIO, stderr: TextIO) -> int:
+                del request, timeout_s
+                for stream in (stdout, stderr):
+                    _ = stream.write(text + "discard this suffix\n")
+                    stream.flush()
+                return 0
+            with mock.patch.object(module_cost, "start_supervisor", start):
+                return module_cost.main(["--tree", ".", "fixture/test_pause.py"])
+
+        for limit in (1_048_576, 129):
+            with self.subTest(limit=limit):
+                _ = write_config_fixture(self.config, f"module_cost.max_output_replay_bytes={limit}\n")
+                prefix = "a" * (limit - 2) + "é"
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(produce(prefix), 0)
+                for stream in (stdout, stderr):
+                    replay, notice = stream.getvalue().splitlines()
+                    self.assertTrue(replay == prefix, "The replay changed or exceeded the byte limit")
+                    self.assertEqual(notice, f"module_cost: output truncated after {limit} bytes")
+
+    def test_unusable_replay_limit_refuses_before_starting_the_supervisor(self) -> None:
+        _ = write_config_fixture(self.config, "module_cost.max_output_replay_bytes=0\n")
+        errors = io.StringIO()
+        with (mock.patch.object(module_cost, "start_supervisor", return_value=0) as start,
+              redirect_stderr(errors)):
+            status = module_cost.main(["--tree", ".", "fixture/test_pause.py"])
+        self.assertEqual(status, 1)
+        self.assertIn("module_cost.max_output_replay_bytes", errors.getvalue())
+        self.assertIn("no usable committed value", errors.getvalue())
+        start.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_deferred_reaper_preserves_a_callers_child_after_another_reaper_collects_the_supervisor(self) -> None:
@@ -740,7 +855,8 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                     self.assertEqual(counts.status, 0)
                     self.assertEqual(counts.processes, 2)
                     self.assertEqual(counts.execs, 2)
-                    self.assertEqual(sum(row.starts for row in counts.commands), 3 if command_rows else 0)
+                    # The fork, the failed exec child, starts.py and the python -c that replaces it are four starts.
+                    self.assertEqual(sum(row.starts for row in counts.commands), 4 if command_rows else 0)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_failed_trace_attachment_reaps_the_child_before_the_next_module(self) -> None:
@@ -837,6 +953,39 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         self.assertGreater(float(rows[0][-2]), float(rows[1][-2]))
         self.assertGreater(float(rows[0][-1]), 0)
 
+    def test_modules_read_the_tree_bytecode_compiled_once_as_in_a_gate(self) -> None:
+        self.assert_bytecode_run([], "self.assertNotIn('PYTHONPYCACHEPREFIX', os.environ)\n"
+                                 + "        self.assertEqual(cached.parent, pathlib.Path(__file__).with_name('__pycache__'))\n"
+                                 + "        self.assertTrue(cached.is_file())\n")
+
+    def test_no_bytecode_leaves_each_process_to_compile_its_imports(self) -> None:
+        self.assert_bytecode_run(["--no-bytecode"], "self.assertNotIn('PYTHONPYCACHEPREFIX', os.environ)\n"
+                                 + "        self.assertFalse(cached.is_file())\n")
+
+    def assert_bytecode_run(self, options: list[str], checks: str) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            self.enterContext(mock.patch.dict(os.environ, {
+                "PYTHONPATH": os.pathsep.join((str(tree / "scripts/lib/python_startup"), os.environ.get("PYTHONPATH", ""))),
+                "PYTHONPYCACHEPREFIX": str(tree / "inherited-bytecode"),
+            }))
+            copy_test_runner(tree)
+            folder = tree / "scripts" / "fixture"
+            folder.mkdir(parents=True)
+            _ = (folder / "product.py").write_text("VALUE = 1\n", encoding="utf-8")
+            # Test processes write no bytecode, so the file exists only when module_cost compiled the tree first.
+            _ = (folder / "test_bytecode.py").write_text(
+                "import importlib.util, os, pathlib, unittest\n"
+                + "class Bytecode(unittest.TestCase):\n"
+                + "    def test_product_bytecode(self):\n"
+                + "        cached = pathlib.Path(importlib.util.cache_from_source(str(pathlib.Path(__file__).with_name('product.py'))))\n"
+                + "        self.assertEqual(os.environ['PYTHONDONTWRITEBYTECODE'], '1')\n"
+                + "        " + checks, encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = module_cost.main([*options, "--tree", str(tree), "fixture/test_bytecode.py"])
+        self.assertEqual(status, 0, output.getvalue())
+
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_ends_a_detached_child_and_keeps_the_module_status(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -915,6 +1064,71 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
         light_row = next(line for line in commands if str(light) in line)
         self.assertGreater(float(commands[0].split()[-1]), float(light_row.split()[-1]))
         self.assertRegex(commands[-1], r"^unassigned [+-]\d+\.\d+ CPU s$")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux is required")
+    def test_a_caller_pythonpath_does_not_reach_the_module(self) -> None:
+        # As in a gate: a caller's startup hook on PYTHONPATH can select another checkout for a test child.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            tree, hook, marker = base / "tree", base / "caller-startup", base / "caller-hook-ran"
+            hook.mkdir()
+            _ = (hook / "sitecustomize.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+            self.enterContext(mock.patch.dict(os.environ, {"PYTHONPATH": str(hook)}))
+            copy_test_runner(tree)
+            folder = tree / "scripts" / "fixture"
+            folder.mkdir(parents=True)
+            _ = (folder / "test_plain.py").write_text(
+                "import unittest\nclass Plain(unittest.TestCase):\n    def test_plain(self):\n        pass\n",
+                encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as output:
+                status = module_cost.main(["--tree", str(tree), "fixture/test_plain.py"])
+            self.assertEqual(status, 0, output.getvalue())
+            self.assertFalse(marker.exists(), "The caller's startup hook ran in the measured module")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux is required")
+    def test_counts_leave_out_only_the_exact_direct_scope_check(self) -> None:
+        # The exact sitecustomize deadline check is left out; a busctl call with other arguments stays in the counts.
+        scope = "/org/freedesktop/systemd1/unit/claude_2ddirect_2dtest_2d" + "0" * 32 + "_2escope"
+        check = [*module_cost.SCOPE_CHECK_START, scope, *module_cost.SCOPE_CHECK_END]
+        other = [*check[:-1], "Result"]
+        program = shutil.which("true")
+        assert program is not None
+        _ = adopt_descendants()
+        counts: list[task_cpu.TaskCPU] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            for calls in ([check, other], [other]):
+                script = tree / "calls.py"
+                _ = script.write_text("import subprocess\n" + "".join(
+                    f"subprocess.run({call!r}, executable={program!r}, check=False)\n" for call in calls))
+                counts.append(task_cpu.measure([sys.executable, str(script)], cwd=tree, environment=dict(os.environ),
+                                               leave_out=module_cost.is_direct_scope_check))
+        with_check, without_check = counts
+        self.assertEqual((with_check.left_out, without_check.left_out), (1, 0))
+        self.assertEqual((with_check.processes, with_check.execs), (without_check.processes, without_check.execs))
+        self.assertEqual([row.starts for row in with_check.commands if row.command == "busctl"], [1])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux is required")
+    def test_each_exec_stage_keeps_its_cpu_under_its_own_command(self) -> None:
+        # A Python script that ends with an exec of another program keeps its own CPU and start in its own row.
+        program = shutil.which("true")
+        assert program is not None
+        _ = adopt_descendants()
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            script = tree / "burn_then_exec.py"
+            _ = script.write_text(
+                "import os, time\n"
+                + "end = time.process_time() + 0.3\n"
+                + "while time.process_time() < end: pass\n"
+                + f"os.execv({program!r}, ['true'])\n")
+            measured = task_cpu.measure([sys.executable, str(script)], cwd=tree, environment=dict(os.environ))
+        rows = {row.command: row for row in measured.commands}
+        python = rows[task_cpu.command_name([sys.executable, str(script)])]
+        self.assertGreaterEqual(python.cpu_s, 0.25)
+        self.assertEqual(python.starts, 1)
+        self.assertEqual(rows["true"].starts, 1)
+        self.assertLess(rows["true"].cpu_s, python.cpu_s)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_reports_costs_for_a_module_that_starts_two_children(self) -> None:

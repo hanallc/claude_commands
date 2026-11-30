@@ -139,8 +139,8 @@ Otherwise, they require a switch log entry for the active generation.
 The system profile must name a generation that resolves to the active store path.
 The profile link must precede the active system link.
 The newest log entry for that generation must be a switch to that store path.
-Its timestamp must follow the change to the active system link.
-The log records whole seconds, so an entry in the activation second cannot confirm the order.
+A log timestamp in whole seconds must fall in the activation second or a later second.
+A log timestamp with fractional seconds must be strictly later than the activation timestamp.
 The probe checks the links twice to detect changes during the read.
 The probe separates live metadata from the log before checking the revision.
 An older switch can share the active store path.

@@ -6,6 +6,7 @@ from scripts.build_queue import admission_records, admission_service, execution_
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
+import functools
 import json
 import io
 from html import unescape
@@ -25,15 +26,16 @@ import subprocess
 import sys
 import textwrap
 import tempfile
+import threading
 import time
 import unittest
-from typing import Literal, cast, override
+from typing import IO, ClassVar, Literal, cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import config as aws_config, hana_result, ledger
 from scripts.aws_target.hana_generation import HanaHostGeneration
-from scripts.aws_target.ledger_test_support import install_cost_settings, numeric_settings, text_setting
+from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
 from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, parse, store
 from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
@@ -54,7 +56,7 @@ from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, 
 from scripts.herdr import herdr
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
-from scripts.lib import atomic_file, build_folders, conf, test_hang_guard
+from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_group import run_process_group
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
@@ -88,6 +90,12 @@ def needs_all_page_proof_views(repo: Path) -> bool:
     return isinstance(lease, dict) and cast(dict[str, object], lease).get("work") == "test-nightly"
 
 
+@functools.cache
+def node_executable() -> str:
+    """Find node once for the module. Each glob of /nix/store costs about 15 ms of CPU."""
+    return shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+
+
 class FeedStopped(Exception):
     """The fixture stops the feed after its recorded cycles."""
 
@@ -105,7 +113,7 @@ PRIVATE_AWS_FIELDS = {
 def write_aws_cost_fixture(root: Path, *, unknown_unit: str = "", instant: int = AWS_COST_TIME,
                            first_job: StepJob | GateJobNotRecorded | None = AWS_COST_JOB) -> ledger.CostLedger:
     """Save a bill, three finished runs, and the latest fixed costs."""
-    settings = root / "aws_target.conf"
+    settings = account_fixture_path(root)
     install_cost_settings(settings)
     text_setting(settings, "notification_recipient", PRIVATE_AWS_FIELDS["recipient"])
     _ = (root / "build_steps.conf").write_text(
@@ -292,7 +300,11 @@ def write_outside_detached_fixture(root: Path) -> Path:
     _ = (proc / str(pid) / "cmdline").write_text("/bin/python3\0/fixture/verify_cache_test.py\0")
     _ = (proc / str(pid) / "cgroup").write_text(f"0::/{scope.relative_to(root / 'cgroup')}\n")
     _ = (proc / str(pid) / "environ").write_text("BUILDLOG_OWNER_STAFF_ID=builds\0")
-    write_scope(scope, members=(pid,))
+    runner = 8113
+    write_process(proc, runner, parent=pid)
+    _ = (proc / str(runner) / "cmdline").write_text("/bin/python3\0-m\0unittest\0test_verify_cache\0")
+    _ = (proc / str(runner) / "cgroup").write_text(f"0::/{scope.relative_to(root / 'cgroup')}\n")
+    write_scope(scope, members=(pid, runner))
     _ = (scope / "cpu.stat").write_text("usage_usec 151500000\n")
     return scope
 
@@ -346,7 +358,7 @@ class MemoryFeedTests(unittest.TestCase):
         else:
             write_scope(agent, members=(8100, 8101, 8102, 8105))
         proc = self.root / "proc"
-        _ = (proc / "8102/cmdline").write_text("/bin/bash\0/fixture/verify.sh\0lint\0hana\0")
+        _ = (proc / "8102/cmdline").write_text("/bin/bash\0/fixture/verify.sh\0test\0hana\0")
         _ = (proc / "8105/cmdline").write_text("/bin/python3\0/fixture/scripts/mac_test/offload.py\0run\0")
         for pid in (8102, 8105):
             _ = (proc / str(pid) / "cgroup").write_text(f"0::/{scope.relative_to(self.root / 'cgroup')}\n")
@@ -472,8 +484,29 @@ class MemoryFeedTests(unittest.TestCase):
             self.assertFalse(any(pid == 8102 for pid, _ in cpu.samples))
 
     def test_outside_queue_table_excludes_published_waiters_and_reservations(self) -> None:
-        members = write_outside_queue_fixture(self.root)
+        commands = (
+            ("/bin/ugrep\0fixture", False),
+            ("/fixture/loop.sh", False),
+            ("/bin/python3\0-m\0unittest", True),
+            ("/bin/cargo\0--config\0fixture.toml\0test", True),
+            ("/bin/cargo-tile-real\0test", True),
+            ("/bin/python3\0/fixture/gate.py\0--promote-only\0--merge-branch\0fixture", False),
+            ("/bin/node\0--test", True),
+            ("/bin/cargo\0nextest\0list", False),
+            ("/bin/cargo-nextest\0nextest\0list", False),
+            ("/bin/cargo-nextest\0nextest\0run", True),
+            ("/bin/python3\0-X\0dev\0-m\0unittest", True),
+            ("/bin/node\0--require\0./fixture.cjs\0--import\0./fixture.mjs\0--test", True),
+            ("/bin/node\0--require\0./fixture.cjs\0script.js\0--test", False),
+        )
+        extra = tuple(range(8200, 8200 + len(commands)))
+        members = write_outside_queue_fixture(self.root, siblings=extra)
         set_outside_launcher(self.root)
+        for pid, (command, _) in zip(extra, commands, strict=True):
+            _ = (self.root / f"proc/{pid}/cmdline").write_text(command + "\0")
+        scope = self.root / "cgroup/user/app.slice/app-agents.slice/run-p8100.scope"
+        original_members = (8100, 8101, 8102, 8104, 8105, 8107)
+        write_scope(scope, members=original_members)
         reading = captured_reading()
         waiter: admission_records.Waiter = {"pid": 8105, "start_time": "8105", "need": 1, "since": 100}
         ranked = gate.rank_waiter(waiter, admission_records.NormalOrder())
@@ -504,6 +537,12 @@ class MemoryFeedTests(unittest.TestCase):
                 live.return_value = current
                 self.assertEqual(memory_feed.reading()["outside_queue"], [])
                 self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            write_scope(scope, members=(*original_members, *extra))
+            expected = [pid for pid, (_, is_test) in zip(extra, commands, strict=True) if is_test]
+            self.assertEqual([row["pid"] for row in memory_feed.reading()["outside_queue"]], expected)
+            test_targets = memory_feed.live_outside_kill_targets().values()
+            self.assertEqual({target.candidate.row_pid: target.route for target in test_targets},
+                             dict.fromkeys(expected, route))
 
     def test_outside_queue_reads_each_shared_ancestor_session_once(self) -> None:
         siblings = tuple(range(8200, 8212))
@@ -734,6 +773,13 @@ class MemoryFeedTests(unittest.TestCase):
             detached = next(row for row in rows if row["pid"] == 8112)
             self.assertEqual(detached["owner"], "")
             self.assertNotIn("kill_ref", detached)
+            before_exit = memory_feed.outside_process_table()
+            runner_stat = self.root / "proc/8113/stat"
+            process, fields = runner_stat.read_text().rsplit(") ", 1)
+            _ = runner_stat.write_text(f"{process}) Z{fields[1:]}")
+            with mock.patch.object(memory_feed, "outside_process_table", return_value=before_exit):
+                rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
+            self.assertEqual([row["pid"] for row in rows], [8102])
 
     def test_outside_queue_scans_a_child_after_its_parent_leaves_the_scope(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root, siblings=(8200,)))
@@ -977,11 +1023,14 @@ class MemoryFeedTests(unittest.TestCase):
                              memory_feed.TokenHoldersUnknown(f"unreadable steve journal · {journal_timeout}"))
 
         pool_timeout = subprocess.TimeoutExpired(str(STEVIE), 0.5)
+        # The gate shifts the committed wait, so the reason names the value it reads.
+        pool_seconds = waits.read(waits.OwnWait.STEVIE_POOL).seconds
+        pool_reason = f"Waited {pool_seconds:g} seconds for the Stevie token pool (waits.conf stevie_pool.seconds)."
         with (mock.patch.object(subprocess, "run", side_effect=pool_timeout),
               mock.patch.object(memory_feed, "stevie_output", STEVIE_OUTPUT)):
             self.assertEqual(memory_feed.token_pool(0, STEVIE), {
                 "kind": "TokenPoolUnavailable",
-                "reason": "Waited 0.5 seconds for the Stevie token pool (waits.conf stevie_pool.seconds).",
+                "reason": pool_reason,
             })
 
     def test_the_newest_steve_dump_gives_the_tokens_of_each_process(self) -> None:
@@ -1151,6 +1200,7 @@ class MemoryFeedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         write_private_build_roots(self.root / "build_folders.conf", self.root, FIXTURE_MACHINE)
+        _ = write_config_fixture(self.root / "copies.conf", f"remote_registry={self.root / 'remote-mirrors'}\n")
         self.output = self.root / "page"
         self.configuration = self.root / "memory_feed.conf"
         _ = write_config_fixture(self.root / "build_admission.conf",
@@ -1159,6 +1209,7 @@ class MemoryFeedTests(unittest.TestCase):
             "changes.default=no branch\nchanges.integrate={branch} branch\n"
             + "names.integrate=integrate\nnames.test-affected=test affected\nnames.test=test\n"
             + "names.gate=gate\n")
+        _ = write_config_fixture(self.root / "review_links.conf")
         self.configure()
         self.configure_console()
         _ = (self.root / "mac-builds.json").write_text(json.dumps({"read_at": ADMISSION_NOW, "builds": [], "error": ""}))
@@ -1170,7 +1221,7 @@ class MemoryFeedTests(unittest.TestCase):
             "CONF_DIR": str(self.root),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_TARGETS_STATE_DIR": str(self.root / "target-state"),
-            "AWS_TARGET_CONFIG": str(self.root / "aws_target.conf"),
+            "HOME": str(self.root),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "USER_ZONE": "UTC",
@@ -1297,7 +1348,7 @@ const shownReading = () => ({leftoverReadings: new Map()});
 renderLeftovers({leftovers: []});
 process.stdout.write($("leftover-rows").innerHTML);
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         result = subprocess.run([executable, "-e", javascript], text=True, capture_output=True,
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1376,6 +1427,17 @@ process.stdout.write($("leftover-rows").innerHTML);
         unavailable_tips, _table = self.render_assignment_table(payload)
         self.assertIn("mac-linux: backoff until 15:30 EST", "\n".join(unavailable_tips["waiters"][0]))
 
+    def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
+        aws = placement.TemporaryExclusion("daily_limit")
+        for guest, because in ((placement.TemporaryExclusion("busy"), "mac-linux: busy; hana-aws: daily_limit"),
+                               (placement.AllowedHost(), "hana-aws: daily_limit")):
+            with self.subTest(guest=guest):
+                candidates = tuple(replace(candidate, eligibility=aws) if candidate.destination.target == "hana-aws"
+                                   else candidate for candidate in gate_candidates(guest))
+                row, = self.placement_wait_page("/fixture/claude_commands", candidates)["waiters"]
+                self.assertEqual(row.get("because"), because)
+                self.assertEqual(row.get("targets"), ["natedev", "mac-linux", "hana-aws"])
+
     def test_native_mac_gate_row_keeps_named_targets_and_guest_exclusion(self) -> None:
         base = captured_reading()
         now = base.explanation.now
@@ -1423,7 +1485,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                          ("phases", "mac-linux", "running"))
 
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
             publish_candidate,
         )
@@ -1590,6 +1652,38 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Named targets  claude-aws only", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
 
+    def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
+        from scripts.build_queue import remote_use
+
+        base = captured_reading()
+        now = base.explanation.now
+        candidates = (placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("claude_commands")), placement.AllowedHost()),)
+        step = GatePlacementStep("gate-session", "fixture gate", "test-affected", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
+            execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
+            placement_candidates=candidates)
+        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2"),
+                            (16, 3.0, 4242, "eu-south-2")),
+                           (remote_use.RemoteUse(remote_use.UnknownVcpus(), remote_use.UnknownUse(),
+                                                 remote_use.PidNotReported(), now), (None, None, None, None)),
+                           (remote_use.NOT_READ, (None, None, None, None))):
+            with self.subTest(use=use):
+                running = (replace(step, remote_use=use),)
+                explained = (admission_records.ExplainedRunningStep(running[0], admission_records.AdmissionTimeNotRecorded(),
+                    0, 0, 0, owner="scaler-run"),)
+                reading = replace(base, view=replace(base.view, running=running),
+                                  explanation=replace(base.explanation, running=explained))
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                      mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+                      mock.patch.object(memory_feed, "mac_build_units", return_value={})):
+                    page = memory_feed.reading()
+                (row,) = (row for row in page["walk"] if row.get("scaler_run"))
+                vcpus, used, pid = row.get("vcpus"), row.get("used"), row.get("pid")
+                self.assertEqual((vcpus if isinstance(vcpus, int) else None, used if isinstance(used, float) else None,
+                                  pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
+
     def test_guest_gate_is_starting_just_before_the_start_report_limit(self) -> None:
         page = self.guest_gate_page(unconfirmed_age=FIXTURE_GUEST_START_LIMIT - 0.001)
         pending = next(row for row in page["walk"] if row["pid"] == 8201)
@@ -1631,7 +1725,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertNotIn("guest-attempt", text)
 
         from scripts.build_queue import mac_run
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, adopt_assignment, assignment_for, consume_permission,
             mac_linux_and_natedev_request, publish_candidate,
         )
@@ -1767,7 +1861,7 @@ process.stdout.write(JSON.stringify({
   tools:[tipText('tools',data)],
   table:$("walk").innerHTML}));
 """
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         result = subprocess.run([executable, "-e", javascript], input=json.dumps(payload), text=True,
             capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2700,7 +2794,7 @@ process.stdout.write(JSON.stringify({
 
     def test_restart_replaces_the_served_page_with_configured_timing(self) -> None:
         self.output.mkdir()
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         for seconds, stale in ((0.125, 15), (60.0, 300)):
             with self.subTest(seconds=seconds):
                 self.configure(seconds=seconds)
@@ -2736,7 +2830,7 @@ process.stdout.write(JSON.stringify({
                 assert_status_states(self, page, seconds, payload)
 
     def test_page_proof_removes_chrome_files_after_exit_and_a_killed_child(self) -> None:
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         chrome = self.root / "chrome"
         report = self.root / "chrome-report.json"
         _ = chrome.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r"""
@@ -2781,6 +2875,7 @@ process.stdout.write(JSON.stringify({
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
+                    "PAGE_PROOF_FIXTURE": str(page_proof_fixture()),
                     "CHROME": str(chrome), "CHROME_REPORT": str(report), "CHROME_END": ending}
                 result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
                     str(proof)], env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -2831,7 +2926,7 @@ process.stdout.write(JSON.stringify({
         assert options is not None
         source = Path(memory_feed.__file__).with_name("memory_live.html").read_text(encoding="utf-8")
         loader = source[source.index("async function tick("):source.index("let reportVersion =")]
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         payload = (self.output / "memory.json").read_text()
         script = test_page_frame.PageStatusTests.environment(unescape(options[1])) + page_frame.REFRESH_SCRIPT + loader + f"""
 const data = {payload};
@@ -3472,6 +3567,27 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(row.get("name_parts"), [{"kind": "staff", "text": "panes"}])
         self.assertIn('data-color-text="role.unit-director"', page.get("staff_names", {}).get("panes", ""))
 
+    def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
+        # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
+        live = leftover_step(30, small=True)
+        memory = live.measured
+        assert isinstance(memory, admission_records.UnownedSliceMemory)
+        activity = memory.activity
+        assert isinstance(activity, ScopeProcesses)
+        run = LiveBuildRun(70, "live", 199_000)
+        live = replace(live, session_name="phases", step="between steps", pid=70, run=run,
+                       measured=replace(memory, activity=replace(activity, run=run)))
+        reading = captured_reading(running=(live, leftover_step(45, small=True)))
+        owner = unit_labels.UnitLabels("helper", "hana", "builder")
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(unit_labels, "unit_labels_for", return_value={"fixture": owner})):
+            page = memory_feed.reading()
+        row, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("between_steps")]
+        self.assertEqual((row["pid"], row["name"], row["unit"], row["detail"], row["keep_text"]),
+                         (70, "python3", "builder", "between steps", ""))
+        grouped, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("group")]
+        self.assertEqual([part["pid"] for part in grouped["parts"]], [45])
+
     def test_pressure_failure_names_the_path_without_the_python_error(self) -> None:
         values = memory_feed.read_stalls()
         for value in values.values():
@@ -4110,7 +4226,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(row.get("because"), reason.removeprefix("it ") if reason else "direct cargo command")
 
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
-        from scripts.build_queue.test_placement import PlacementFixture, local_candidate, placement_request, publish_candidate
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
@@ -4188,7 +4304,7 @@ const refresh = createPageRefresh(tick);
                 return memory_feed.reading()
 
     def mac_verify_call_page(self) -> memory_feed.MemoryPage:
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, placement_request, publish_candidate,
         )
 
@@ -5593,6 +5709,46 @@ const refresh = createPageRefresh(tick);
                 unit.unlink()
                 _ = scope.rename(self.root / name)
 
+    def test_detached_walk_skips_unpopulated_subtrees_without_a_memory_charge(self) -> None:
+        builds = self.root / "builds.slice"
+        detached = builds / "builds-detached.slice"
+        scope = detached / "detached-python-tests-20261117T192504-3473301-5b4c.scope"
+        empty = scope / "empty.slice"
+        populated = scope / "populated.scope"
+        missing = scope / "missing.scope"
+        unreadable = scope / "unreadable.scope"
+        retained = scope / "retained.slice"
+        write_scope(detached, anonymous=100)
+        write_scope(scope, members=(101,), anonymous=100)
+        write_scope(empty / "nested.scope")
+        write_scope(empty)
+        write_scope(populated, members=(102,), anonymous=25)
+        write_scope(missing, members=(103,), anonymous=15)
+        write_scope(unreadable, members=(104,), anonymous=5)
+        write_scope(retained / "nested.scope", anonymous=4)
+        write_scope(retained, anonymous=10)
+        for path in (empty, retained, retained / "nested.scope"):
+            _ = (path / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        (missing / "cgroup.events").unlink()
+        read_text = Path.read_text
+
+        def read_events(path: Path) -> str:
+            if path == unreadable / "cgroup.events":
+                raise PermissionError(path)
+            return read_text(path)
+
+        with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read_events),
+              mock.patch.object(memory_feed, "tool_group_children", wraps=memory_feed.tool_group_children) as children,
+              mock.patch.object(memory_feed, "tool_group_members", wraps=memory_feed.tool_group_members) as members):
+            shares = memory_feed.split_tool_groups(builds, set(), set(), set(), ())
+
+        self.assertEqual(shares, {path: memory_feed.ToolGroupRam(python_tests_bytes=amount) for path, amount in (
+            (scope, 45), (populated, 25), (missing, 15), (unreadable, 5), (retained, 6), (retained / "nested.scope", 4),
+        )})
+        for read in (children, members):
+            self.assertNotIn(mock.call(empty), read.call_args_list)
+            self.assertNotIn(mock.call(empty / "nested.scope"), read.call_args_list)
+
     def test_tool_group_split_names_both_byte_counts(self) -> None:
         builds = self.root / "builds.slice"
         detached = builds / "builds-detached.slice"
@@ -6114,7 +6270,7 @@ const refresh = createPageRefresh(tick);
 
     def test_aws_cost_feed_uses_saved_bills_and_box_time(self) -> None:
         _ = write_aws_cost_fixture(self.root)
-        numeric_settings(self.root / "aws_target.conf", {"cost_explorer_interval_seconds": "82800"})
+        numeric_settings(account_fixture_path(self.root), {"cost_explorer_interval_seconds": "82800"})
         with (mock.patch.object(subprocess, "run", side_effect=AssertionError("AWS costs only read saved records")),
               mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records"))):
             costs = aws_costs.read_saved_costs(AWS_COST_TIME)
@@ -6163,7 +6319,7 @@ const refresh = createPageRefresh(tick);
                 root = Path(folder)
                 _ = write_aws_cost_fixture(root, first_job=job)
                 with mock.patch.dict(os.environ, {
-                    "CONF_DIR": str(root), "AWS_TARGET_CONFIG": str(root / "aws_target.conf"),
+                    "CONF_DIR": str(root), "HOME": str(root),
                     "BUILD_TARGETS_STATE_DIR": str(root / "target-state"),
                 }):
                     billed = aws_costs.read_saved_costs(AWS_COST_TIME)["days"][1]
@@ -6192,7 +6348,7 @@ const refresh = createPageRefresh(tick);
 
     def test_aws_cost_feed_uses_the_same_day_amount_as_the_guard(self) -> None:
         book = write_aws_cost_fixture(self.root)
-        settings = aws_config.read_settings(self.root / "aws_target.conf")
+        settings = aws_config.read_settings(account_fixture_path(self.root))
         state = book.priced_snapshot(AWS_COST_TIME)
         guard = ledger.gate_spend_days(state, settings, book.read_bills(), AWS_COST_TIME, reserve=True)
         daily, _ = ledger.spending_periods(tuple(charge for day in guard for charge in day.intervals),
@@ -6208,7 +6364,7 @@ const refresh = createPageRefresh(tick);
         with book.transaction() as state:
             state.reconciliations.append(ledger.CostReconciliation(
                 bill.at, bill.period_start, bill.period_end, bill.actual_usd, "Cost Explorer", Decimal("0.01")))
-        settings = aws_config.read_settings(self.root / "aws_target.conf")
+        settings = aws_config.read_settings(account_fixture_path(self.root))
         priced = book.priced_snapshot(AWS_COST_TIME)
         days = ledger.gate_spend_days(priced, settings, (bill,), AWS_COST_TIME)
         self.assertEqual(aws_costs.daily_charge_totals(days, settings.accounting_zone)[bill.day], Decimal("12.01"))
@@ -6312,7 +6468,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(aws_costs.recorded_unit(value), "")
 
     def test_aws_cost_feed_keeps_the_caps_when_evidence_is_missing(self) -> None:
-        install_cost_settings(self.root / "aws_target.conf")
+        install_cost_settings(account_fixture_path(self.root))
         actual = aws_costs.read_saved_costs(AWS_COST_TIME)
         self.assertEqual(actual, {**aws_costs.empty_costs(AWS_COST_TIME), "limits": {
             "day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"}})
@@ -6386,7 +6542,7 @@ const refresh = createPageRefresh(tick);
     def test_aws_cost_feed_keeps_bill_days_in_utc(self) -> None:
         instant = int(datetime(2026, 2, 1, 2, tzinfo=UTC).timestamp())
         _ = write_aws_cost_fixture(self.root, instant=instant)
-        text_setting(self.root / "aws_target.conf", "accounting_zone", "America/New_York")
+        text_setting(account_fixture_path(self.root), "accounting_zone", "America/New_York")
         actual = aws_costs.read_saved_costs(instant)
         self.assertEqual([(row["day"], row["state"], row["amount_usd"]) for row in actual["days"]], [
             ("2026-02-01", "estimate", "4.00"), ("2026-01-31", "final", "12.00"),
@@ -6412,7 +6568,54 @@ class PageTextTests(unittest.TestCase):
                 self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
+KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
+
+
+def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
+    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab."""
+    names = ("google-chrome-stable", "google-chrome", "chromium")
+    executable = os.environ.get("CHROME") or next((found for name in names if (found := shutil.which(name))), "")
+    if not executable:
+        raise AssertionError("No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.")
+    # Chrome needs a short path for its Unix sockets.
+    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-", dir="/tmp")))
+    temporary = profile / "tmp"
+    temporary.mkdir()
+    chrome = subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                               "--no-first-run", "--disable-extensions", "--disable-background-networking",
+                               "--remote-debugging-port=0", f"--user-data-dir={profile / 'profile'}", "about:blank"],
+                              env={**os.environ, "TMPDIR": str(temporary)}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    errors: IO[str] | None = chrome.stderr
+    assert errors is not None
+    case.addClassCleanup(errors.close)
+    output: list[str] = []
+    for line in errors:
+        output.append(line)
+        if match := re.search(r"DevTools listening on (ws://\S+)", line):
+            break
+    else:
+        _ = chrome.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
+    # Read the rest of stderr until Chrome exits, so a full pipe never blocks Chrome.
+    drain = threading.Thread(target=errors.read, daemon=True)
+    drain.start()
+    case.addClassCleanup(drain.join, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+    case.addClassCleanup(chrome.wait, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+    case.addClassCleanup(chrome.terminate)
+    return match[1]
+
+
 class BuildsPageProofTests(unittest.TestCase):
+    kill_cell_results: ClassVar[dict[str, str] | None] = None
+    chrome_debugger: ClassVar[str] = ""
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.chrome_debugger = shared_chrome_debugger(cls)
+
     def test_only_a_nightly_lease_selects_all_page_proof_views(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory) / "checkout"
@@ -6427,7 +6630,7 @@ class BuildsPageProofTests(unittest.TestCase):
     def run_page_proof(self, *, gate: bool, mode: str | None = None,
                        kill_cell: str = "") -> tuple[Path, dict[str, object]]:
         source = Path(__file__).resolve()
-        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
+        executable = node_executable()
         proof = source.with_name("memory_page_proof.mjs")
         # Chrome needs a short path for its Unix sockets.
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-", dir="/tmp")))
@@ -6436,10 +6639,13 @@ class BuildsPageProofTests(unittest.TestCase):
             command.append(mode)
         if kill_cell:
             command.append(kill_cell)
-        environment = {**os.environ, "PYTHON": sys.executable}
+        environment = {**os.environ, "PYTHON": sys.executable, "PAGE_PROOF_FIXTURE": str(page_proof_fixture()),
+                       "CHROME_DEBUGGER": self.chrome_debugger}
         for setting in ("MEMORY_PAGE_SHOT", "SWAP_BEFORE_PAGE", "STEADY_BASELINE"):
             _ = environment.pop(setting, None)
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
+        _ = write_config_fixture(directory / "review_links.conf")
+        _ = write_config_fixture(directory / "user_zone.conf")
         result = run_process_group(command,
             env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -6474,8 +6680,13 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(list(directory.glob("*.png")), [])
 
     def check_kill_cell(self, cell: str) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--kill-cell", kill_cell=cell)
-        self.assertEqual(verdict.get("cell"), cell)
+        # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.
+        results = BuildsPageProofTests.kill_cell_results
+        if results is None:
+            _, verdict = self.run_page_proof(gate=True, mode="--kill-cell", kill_cell=",".join(KILL_CELLS))
+            results = cast(dict[str, str], verdict.get("cells"))
+            BuildsPageProofTests.kill_cell_results = results
+        self.assertEqual(results.get(cell), "pass", results.get(cell))
 
     def test_failed_kill_read_without_submission_shows_unavailable(self) -> None:
         self.check_kill_cell("A1")
@@ -6561,6 +6772,28 @@ def write_user_slices(user: Path, *, agents: bool = True, guarantee: str = "2147
         _ = (agents_slice / "memory.current").write_text(f"{6 * gib}\n")
         _ = (agents_slice / "memory.stat").write_text(f"anon {5 * gib}\nshmem 0\ninactive_file {gib}\n")
         _ = (agents_slice / "memory.swap.current").write_text(f"{4 * gib}\n")
+
+
+_page_proof_fixture: list[Path] = []
+
+
+def page_proof_fixture() -> Path:
+    """Build the browser proof fixture once for this module; each proof run copies it."""
+    if not _page_proof_fixture:
+        folder = Path(tempfile.mkdtemp(prefix="builds-page-fixture-"))
+        unittest.addModuleCleanup(shutil.rmtree, folder, ignore_errors=True)
+        write_private_build_roots(folder / "build_folders.conf", folder, FIXTURE_MACHINE)
+        _ = write_config_fixture(folder / "review_links.conf")
+        builder = ("import sys; from pathlib import Path; "
+                   "from scripts.build_queue.test_memory_hover import write_page_proof_fixture; "
+                   "write_page_proof_fixture(Path(sys.argv[1]))")
+        result = subprocess.run([sys.executable, "-c", builder, str(folder)], cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "HOME": str(folder), "CONF_DIR": str(folder), "HERDR_BIN": "/nonexistent/herdr"},
+            capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        if result.returncode:
+            raise AssertionError("The browser proof fixture failed:\n" + result.stdout + result.stderr)
+        _page_proof_fixture.append(folder)
+    return _page_proof_fixture[0]
 
 
 def write_browser_fixture(folder: Path) -> None:

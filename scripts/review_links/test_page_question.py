@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import tempfile
@@ -278,8 +279,7 @@ class PageQuestionTests(unittest.TestCase):
                 recovered = self.attempt(first)
                 self.assertEqual(recovered.state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(recovered.attempt_id, attempt.attempt_id)
-                self.assertEqual(recovered.receipt, delivery_state.QuestionSendReceipt("kept" if accepted else "sent",
-                                                                                       "fixture receipt"))
+                self.assertEqual(recovered.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
                 self.assertEqual([question.question_id for question in store.questions(item)], ["Q1"])
 
     def test_stale_job_cannot_replace_the_new_result(self) -> None:
@@ -342,7 +342,7 @@ class PageQuestionTests(unittest.TestCase):
     def test_typed_transport_results_set_the_delivery_state(self) -> None:
         state = delivery_state.QuestionSendState
         cases: tuple[tuple[send_result.Outcome, delivery_state.QuestionSendState], ...] = (
-            ("sent", state.SENT), ("kept", state.SENT), ("queued", state.QUEUED),
+            ("sent", state.SENT), ("kept", state.UNKNOWN), ("queued", state.QUEUED),
             ("failed", state.FAILED), ("refused", state.FAILED), ("skipped", state.SENT),
             ("replaced", state.FAILED), ("held", state.UNKNOWN), ("pending", state.UNKNOWN),
             ("retry", state.UNKNOWN),
@@ -360,7 +360,26 @@ class PageQuestionTests(unittest.TestCase):
                 self.assertNotIn('"resend_requests"', path.read_text())
                 self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
                 if outcome == "skipped":
-                    self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("kept", "fixture receipt"))
+                    self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
+
+    def test_a_refusal_before_transport_fails_and_a_send_without_a_header_stays_unconfirmed(self) -> None:
+        state = delivery_state.QuestionSendState
+
+        def send(recipient: staff.StaffId, message: str, key: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            return change_page.console_words_outcome("session:fixture", "fixture", message, key, recipient)
+
+        for code, expected in ((2, state.FAILED), (1, state.UNKNOWN)):
+            stopped = subprocess.CompletedProcess([], code, "", "send.py: the roster entry cannot receive messages")
+            with (self.subTest(code=code), patch.object(change_page, "alert_delivery_failures"),
+                  patch.object(change_page, "send_question", side_effect=send),
+                  patch.object(subprocess, "run", return_value=stopped)):
+                delivery = self.ask(f"image-exit-{code}")
+                change_page.deliver(delivery, self.status)
+                result = self.attempt(delivery)
+                self.assertEqual(result.state, expected)
+                self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
+                path = self.status.path(delivery.page, delivery.row)
+                self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
 
     def test_an_empty_question_does_not_write_or_claim(self) -> None:
         with self.assertRaisesRegex(question_record.AnswerRefused, 'Enter a question first'):

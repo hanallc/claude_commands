@@ -80,13 +80,12 @@ class CliFixture(unittest.TestCase):
         self.env.update(cast(dict[str, str], json.loads((self.root / "environment.json").read_text())))
 
     def build_fixture(self) -> None:
-        self.checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(self.checkout)], check=True, capture_output=True)
         _ = (self.checkout / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         self.write_lock()
         self.doc = self.checkout / "different-document.md"
         _ = self.doc.write_text(
             "# Demo\n\n- **Merge branch:** demo\n"
-            + f"- **Showrunner checkout:** {self.checkout}\n"
             + f"- **Log:** log.md\n- **User zone:** {ZONE.key}\n",
             encoding="utf-8",
         )

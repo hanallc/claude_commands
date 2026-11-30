@@ -425,6 +425,8 @@ The daily `--nightly` run checks all of `scripts`, including hooks.
 The queue reservation and the runner governor use separate configuration keys.
 Gate startup checks recovery records for dead gate processes across checkouts.
 Checkpoint runs use the default SIGTERM disposition so the next gate can recover their rollback records.
+During an assigned AWS run, the gate reports settlement for the exact claim before SIGTERM or SIGINT ends the gate.
+The AWS route keeps the checkpoint rollback record available for recovery.
 Other gate modes run cleanup before SIGTERM exits when the default handler is active.
 The cleanup scope covers suite setup and any CPU pool that the caller opens separately.
 The gate preserves an existing SIGTERM handler.
@@ -659,6 +661,7 @@ The parent assigns each path to the slice with the lowest total text length.
 `affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
+The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
 The selector runs serially with one configured process, too few misses, or an OS error during pool startup.
 The pool needs at least twice the configured process count in misses.
 If a worker exits before it sends its complete list, the parent extracts that slice from the saved source text.
@@ -934,7 +937,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 - **Rerun alone.** After all parallel jobs end, each failed test module runs once more, alone.
   Jobs killed at the module time limit and `types` do not run again.
   The gate also excludes jobs that trigger a tripwire, including the live config guard.
-  If more than `RERUN_LIMIT` (8) ordinary failures qualify, those failures do not run again; one line reports the count.
+  The gate reads `rerun.max_failed_modules` from `config/gate.conf` at start. The shipped value is 8.
+  If more failures qualify, the gate reports the count and skips ordinary reruns.
   Memory stops use their separate retry count even when ordinary failures exceed this limit.
   Each rerun uses the same launch, cleanup, arguments, environment, scope prefix, memory sampling, and time limit.
   A pass replaces the first failure and prints `Rerun alone: <suite>/<module> passed (first run exit N, X s)`.
@@ -965,8 +969,12 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.
-- **Cleanup.** When a job's leader exits, the runner kills its process group to stop leaked children.
-  Every exit kills and reaps running groups before removing the temporary root.
+- **Cleanup.** When a job's leader exits, the runner kills its process group to stop remaining children.
+  The gate uses one deadline to reap the leader and check for live group members after SIGKILL.
+  On Linux, the gate checks each member's pidfd. The pidfd becomes readable when all threads in the process exit.
+  The gate removes a group from the recovery record after it confirms that no live members remain.
+  If the gate cannot confirm that the group stopped, it keeps the group in the recovery record.
+  Every exit stops running groups before it removes the temporary root.
   `build_folders.temporary_build_folder` removes the private root after success, failure, TERM, HUP, or INT. It never kills a process outside its own groups.
 - **Report.** Each suite shows `OK` or `RED` and its wall time.
   Failed modules show their exit codes and full output; basedpyright shows its verdict and output.
@@ -1547,7 +1555,7 @@ The lint judgment tests call `run_lint_judgment`, `run_lint_held_sequence`, and 
 `FirstJudgmentRepairTests` calls `first_judgment_permits_repair` with a private log.
 Real verifier cases retain status 1 and signal-status coverage because the hold-stop path depends on status.
 A retry-deadline check retains its real routing path when a direct call would miss a removed consumer check.
-The measurement method and module costs remain in [Verify test cost](../plans/natedev-verify-test-cost.md).
+See [Verify test cost](verify-test-cost.md) for the measurement method and module costs.
 Compare paired runs under the same load; isolated wall-time changes do not prove a CPU improvement.
 
 Each fixture that reaches repository setup provides a root `Cargo.toml` at its temporary Git top level.

@@ -36,7 +36,7 @@ import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
 from scripts.agents import detached_runs, pane_record, shutdown_record, worker_lifecycle
-from scripts.herdr import herdr_types, pane_launch, pass_notices
+from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import worker_panes
@@ -49,7 +49,7 @@ from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
-from scripts.production import display_cells, session_staff, staff, worker_admission
+from scripts.production import display_cells, holds, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
 
@@ -2345,7 +2345,7 @@ def _waiting_on_done(row: staff.StaffRow, detached: session_state.RunningDetache
     if not pending:
         return False
     passed = worker_panes.worker_pass(row, run, record=record)
-    return (passed.get("status") != "canceled"
+    return (passed.get("status") in ("active", "refused")
             and pending.get("instance") == passed.get("instance_id")
             and pending.get("stage") == pass_recorder.dispatch_delivery(passed).completion_id)
 
@@ -2531,19 +2531,33 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             except (OSError, ValueError, ProductionPathsError, staff.StaffRefused, staff.StaffUnreadable) as error:
                 print(error, file=sys.stderr)
                 return ExitCode.REFUSED
-        needs_team = False
-        if not enrolled and not name and role in ("impl", "fix", "review", "test"):
+        default_roles: tuple[WorkerRole, ...] = ("impl", "fix", "review", "test")
+        filled_team_roles: list[Path] = []
+        if not enrolled and not name and role in default_roles:
             needs_team = not any(isinstance(worker_panes.dispatch_role(row), str) for row in rows)
-        if needs_team:
             names = {row.name for row in rows}
-            for default_role in ("impl", "fix", "review", "test"):
-                if default_role in names or default_role == role:
+            team = staff.record_path().parent / "deferred-team" / parent
+            for default_role in default_roles:
+                marker = team / default_role
+                deferred = marker.is_file()
+                if default_role == role or default_role in names:
+                    if deferred:
+                        filled_team_roles.append(marker)
+                    continue
+                if not deferred and not needs_team:
+                    continue
+                if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, default_role, None)):
+                    team.mkdir(parents=True, exist_ok=True)
+                    marker.touch()
+                    print(f"worker.py: {default_role}: {held.refusal()}", file=sys.stderr)
                     continue
                 before = rows_before_launch()
                 with redirect_stderr(io.StringIO()) as diagnostics:
                     result = worker_panes.start_or_resume(parent, WorkerName.parse(default_role), default_role)
                 if isinstance(result, worker_panes.OpenWorker):
                     arm_launch_cleanup(cleanup, before, result)
+                    if deferred:
+                        filled_team_roles.append(marker)
                     print(diagnostics.getvalue(), end="", file=sys.stderr)
                     continue
                 with ExitStack() as failed:
@@ -2620,6 +2634,13 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             new_pass_instance_id=new_pass_instance_id, notices=notices, availability=availability)
         if result is DispatchSubmission.SUBMITTED:
             _ = cleanup.pop_all()
+            for marker in filled_team_roles:
+                if marker.name == role and chosen.value != role:
+                    continue
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f"warning: cannot remove {marker}: {error}", file=sys.stderr)
         return result
 
 
@@ -2800,6 +2821,9 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
                                                      ids=receipt.runs, membership=record)
     if not released.count:
         return _refuse_answer(name, "the ended pass has no verified finished run to forward", ExitCode.UNCERTAIN)
+    # The notice record imports send, so load it only on this path.
+    from scripts.herdr import pass_notices
+
     for key in released.notice_keys:
         _ = after_unlock.callback(pass_notices.retry_result, run, instance, key)
     if released.notice_keys:
@@ -2846,12 +2870,72 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
         return _submit_answer(parent, row, run, record, hold, passed, active.instance_id, delivery.completion_id, text)
 
 
+END_WITHOUT_DONE = "The director ended the pass after the worker pane became unavailable."
+
+
+def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
+                                     passed: dict[str, object], delivery: pass_recorder.DispatchDelivery,
+                                     receipt: DispatchWaitingForRuns | DispatchAwaitingReply) -> None:
+    directory = run / detached_runs.DETACHED_RUNS_DIR
+    if detached_runs.live_runs(directory, row.name, identity=row.id):
+        raise ValueError("a detached run is live")
+    if isinstance(receipt, DispatchWaitingForRuns) and receipt.reap_required:
+        raise ValueError(CompletionRecovery.WAITING_ON_REAP.value)
+    instance = pass_recorder.string(passed.get("instance_id"))
+    slot = pass_recorder.record_slot(passed)
+    started = passed.get("started_at")
+    active = progress_history.active_dispatch(row.id, run)
+    if (not isinstance(active, progress_history.ActiveDispatch) or active.instance_id != instance
+            or not slot or not delivery.reply_file or not isinstance(started, (int, float))):
+        raise ValueError("the open pass or its reply path is unavailable")
+    results, _ = detached_runs.worker_results(directory, row, since=started,
+                                               pane_dispatch_id=instance, include_legacy_pass=True)
+    if not receipt.runs or any(run_id not in results or results[run_id].run["status"] != "finished"
+                               or Path(results[run_id].run["session_dir"]).resolve() != run.resolve()
+                               for run_id in receipt.runs):
+        raise ValueError("a detached run result is unavailable")
+    staff.require_stopped(row.id)
+    artifacts = CompletionArtifacts(director, run)
+    reply = Path(delivery.reply_file)
+    saved = ""
+    with suppress(FileNotFoundError):
+        saved = artifacts.read(reply)
+    sections = [saved.rstrip()] if saved else []
+    saved_lines = saved.splitlines()
+    results_saved = END_WITHOUT_DONE in saved_lines
+    for run_id in receipt.runs:
+        marker = f"Detached run: {run_id}"
+        if not results_saved or marker not in saved_lines:
+            result = results[run_id].run
+            sections.append(marker + "\n" + detached_runs.result_message(result, detached_runs.command_result(result)).rstrip())
+    if not results_saved:
+        sections.append(END_WITHOUT_DONE)
+    artifacts.reply(reply, "\n\n".join(sections))
+    stopped = progress_history.stop_dispatch(run, slot, instance, row, director.id, run_id="", reason=END_WITHOUT_DONE)
+    if isinstance(stopped, progress_history.StopDispatchRefused):
+        raise ValueError(stopped.value)
+
+
+def _record_results_as_stopped_reply(director: staff.StaffRow, run: Path, passed: dict[str, object],
+                                     delivery: pass_recorder.DispatchDelivery,
+                                     completion: progress_history.HookCompletion) -> None:
+    reply = Path(delivery.reply_file)
+    saved = CompletionArtifacts(director, run).read(reply)
+    if END_WITHOUT_DONE not in saved.splitlines():
+        raise ValueError("the saved detached run results are unavailable")
+    progress_history.save_hook_completion(run, pass_recorder.string(passed.get("instance_id")), replace(
+        completion, reply_file=str(reply), stopped_reply=progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE))
+    print(f"Saved detached run results in {reply}.")
+
+
 def _end_refusal(row: staff.StaffRow, record: staff.StaffSnapshot, reason: str | CompletionRecovery) -> str:
     """Name the next step when an open pass waits on a DONE."""
     text = reason if isinstance(reason, str) else reason.value
     owner = record.parent_of(row)
-    if reason is not CompletionRecovery.WAITING_ON_REPLY or owner is None or not isinstance(
-            progress_history.active_dispatch(row.id, worker_panes.worker_run(row, record=record)), progress_history.ActiveDispatch):
+    if (reason is not CompletionRecovery.WAITING_ON_REPLY or owner is None
+            or not isinstance(worker_panes.observe_worker(owner.id, row, record), worker_panes.OpenWorker)
+            or not isinstance(progress_history.active_dispatch(row.id, worker_panes.worker_run(row, record=record)),
+                              progress_history.ActiveDispatch)):
         return text
     return f"{text}. Run worker.py answer {row.name} --text TEXT from the {owner.name} session to ask the worker for the DONE."
 
@@ -2883,12 +2967,23 @@ def end(parent: StaffId, name: WorkerName, *,
             delivery = pass_recorder.dispatch_delivery(passed)
             completion = progress_history.hook_completion(passed)
             try:
+                receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
+                           if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
+                if (isinstance(completion, progress_history.NoHookCompletion)
+                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns))
+                        and isinstance(worker_panes.observe_worker(parent, row, record),
+                                       (worker_panes.StoppedWorker, worker_panes.ClosedWorker))):
+                    _stop_pass_with_finished_results(row, director, run, passed, delivery, receipt)
+                    passed = worker_panes.worker_pass(row, run, record=record)
+                    completion = progress_history.hook_completion(passed)
+                if (passed.get("status") == "canceled" and isinstance(completion, progress_history.HookCompletion)
+                        and completion.outcome == "stopped" and completion.details == (END_WITHOUT_DONE,)
+                        and completion.stopped_reply is not progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE):
+                    _record_results_as_stopped_reply(director, run, passed, delivery, completion)
                 unfinished = isinstance(completion, progress_history.HookCompletion) and not completion.finished
                 canceled_without_hook = (passed.get("status") == "canceled"
                                          and isinstance(completion, progress_history.NoHookCompletion))
-                if unfinished or canceled_without_hook or (passed.get("status") in ("active", "refused") and delivery.line and isinstance(
-                        dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True),
-                        DispatchComplete)):
+                if unfinished or canceled_without_hook or isinstance(receipt, DispatchComplete):
                     recovery = _completion_notices().recover_completion(row, director, run, hold, record=record)
                     instance = passed.get("instance_id")
                     delivered_stop = (recovery is CompletionRecovery.WAITING_ON_REPLY
@@ -3173,12 +3268,13 @@ def _restore_worker_pane(parent: StaffId, row: staff.StaffRow, hold: worker_pane
 
 @dataclass(frozen=True)
 class ParkedRestoreRequest:
-    """Apply a restore account and report panes that its reap opens."""
+    """Apply the restore account and report the reap's worker start results."""
 
     workers: frozenset[StaffId]
     account: worker_panes.ConfiguredWorkerAccount | worker_panes.DestinationWorkerAccount | accounts.AccountSelection
     started_panes: dict[StaffId, str]
     codex: herdr.CodexConversations | herdr.CodexLaunchRead
+    held_workers: dict[StaffId, holds.Hold] = field(default_factory=dict)
 
 
 class RestoreFromRunEvent(Enum):
@@ -3213,13 +3309,21 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
         return False
     request = _parked_restore_request.get()
-    if not isinstance(request, ParkedRestoreRequest) or row.id not in request.workers:
+    restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
+    account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
+    if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
+        if restore_request is None:
+            print(f"{row.name}: {held.refusal()}", file=sys.stderr)
+        else:
+            restore_request.held_workers[row.id] = held
+        return False
+    if restore_request is None:
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
     else:
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,
-                                      account=request.account, codex=request.codex)
+                                      account=account, codex=restore_request.codex)
         if isinstance(result, worker_panes.OpenWorker):
-            request.started_panes[row.id] = result.pane
+            restore_request.started_panes[row.id] = result.pane
     return startup_result(WorkerName.parse(row.name), result) == ExitCode.OK
 
 
@@ -3350,6 +3454,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         for previous in states:
             state = previous
             name = previous.row.name
+            if (held := request.held_workers.get(state.row.id)) is not None and state.row.id not in reaped_panes:
+                reason = held.refusal()
+                failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                continue
             if isinstance(previous, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                 failed(previous.row, previous.reason)
                 continue
@@ -3527,15 +3635,21 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if plan.detached:
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")
-                        elif report is None:
-                            print(f"{name}: not resumed: no-worker mode")
-                        else:
+                        elif isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "No-worker mode keeps this worker stopped"
+                        else:
+                            print(f"{name}: not resumed: no-worker mode")
                         continue
                     resume = _resume_launcher
                     if not isinstance(state, worker_panes.OpenWorker):
+                        role = worker_panes.dispatch_role(state.row)
+                        if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, state.row),
+                                                           launch_account):
+                            reason = held.refusal()
+                            failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                            continue
                         before = rows_before_launch()
-                        result = worker_panes.start_or_resume(parent, worker_name, worker_panes.dispatch_role(state.row),
+                        result = worker_panes.start_or_resume(parent, worker_name, role,
                             account=launch_account, lock=hold, runs=runs, codex=codex, selection=selection)
                         arm_launch_cleanup(cleanup, before, result)
                         if not isinstance(result, worker_panes.OpenWorker):
@@ -3695,7 +3809,6 @@ class WorkerDispatchRecord:
     timestamp: float
 
 
-WORKER_HISTORY_BYTES = 64 * 1024
 type WorkerHistoryTargets = dict[bytes, staff.StaffRow]
 
 
@@ -3704,10 +3817,11 @@ def _worker_history_events(path: Path, wanted: WorkerHistoryTargets, *,
     identity_pattern = re.compile(rb'"worker_id"\s*:\s*"([^"\\]*)"')
     bad_line_reported = False
     try:
+        limit = 0 if complete else conf.read("production").value("worker.history_bytes", conf.file_byte_count)
         with path.open("rb") as history:
-            offset = 0 if complete else max(0, history.seek(0, os.SEEK_END) - WORKER_HISTORY_BYTES)
+            offset = 0 if complete else max(0, history.seek(0, os.SEEK_END) - limit)
             _ = history.seek(offset - 1 if offset else 0)
-            tail = history.read() if complete else history.read(WORKER_HISTORY_BYTES + bool(offset))
+            tail = history.read() if complete else history.read(limit + bool(offset))
         if offset:
             boundary, tail = tail[:1], tail[1:]
             if boundary != b"\n":
@@ -3731,7 +3845,7 @@ def _worker_history_events(path: Path, wanted: WorkerHistoryTargets, *,
                     yield entry
     except FileNotFoundError:
         pass
-    except OSError as error:
+    except (OSError, conf.Unusable) as error:
         print(f"anomaly: {path}: {error}", file=sys.stderr)
 
 
@@ -4092,9 +4206,13 @@ def main(arguments: list[str] | None = None) -> int:
     _ = finishing.add_argument("--lock-fd", type=int, default=-1)
     _ = finishing.add_argument("--started-fd", type=int, default=-1)
     args = parser.parse_args(arguments, namespace=Arguments())
-    if args.command in ("add", "assign") and quota_state.no_worker_mode():
-        print(f"worker.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
-        return ExitCode.REFUSED
+    if args.command in ("add", "assign"):
+        if quota_state.no_worker_mode():
+            print(f"worker.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
+            return ExitCode.REFUSED
+        if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, cast(WorkerRole, args.role), None)):
+            print(f"worker.py: {held.refusal()}", file=sys.stderr)
+            return ExitCode.REFUSED
     try:
         if args.command == "finish-dispatch":
             return finish_dispatch(StaffId(args.parent), StaffId(args.worker_id), Path(args.session_dir),

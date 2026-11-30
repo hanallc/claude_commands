@@ -83,9 +83,35 @@ A custom branch without the former suffix stays unchanged.
 A message timeout keeps that recipient pending and does not prevent later messages or movement.
 The command removes completed notice state.
 
-An explicit `unit_move.py move-folder` command keeps its stop, move, and resume behavior.
-The command refuses `--to-doc` for a unit.
-See `unit-rename.md` for the live rename behavior.
+Use `unit_move.py move-folder` to move a checkout without a rename.
+See `unit-rename.md` for a unit folder move.
+
+## Showrunner folder move
+
+Use `unit_move.py move-folder --unit <staff id> --to <path>` for a linked showrunner checkout.
+The destination is `~/worktrees/<repo>/<name>/worktree`.
+The command refuses an enrolled showrunner because it launches from the main checkout.
+The command also refuses run paths inside the old checkout.
+The command finds the old checkout from the production document path in staff.
+
+1. Stop the native session through the shared restart code.
+2. Disable the timers that match the showrunner by name or target.
+3. Rename the Claude transcript and session temp folders to the project name for the new checkout.
+4. Prepare to rebind the admission receipt if it exists.
+5. Move the linked checkout with Git.
+6. Publish the new document path through `staff.set_doc`.
+7. Complete the admission receipt rebind if one was prepared.
+8. Resume the same native session on the same account.
+9. Restore the prior timer state.
+
+The production document moves with the checkout and keeps the same bytes.
+The command preserves the files and links in the showrunner state folder.
+The command preserves the timer configuration.
+The shared restart code finds the launch folder from the document path in staff.
+The old checkout path is absent after a successful move.
+On failure, the command restores the checkout, project folders, and records.
+The command then resumes the session in the old folder.
+The command reports the records it restores.
 
 ## Workers
 
@@ -97,7 +123,7 @@ An unavailable display produces one anomaly line after the staff rename.
 ## Scope and tests
 
 Timers and stores retain their staff IDs during a rename.
-The command edits no document fields, plan headers, prose, marks, or history.
+A rename preserves document text, plan headers, prose, marks, and history.
 Membership comes from staff parent relationships.
 Folder-only moves use `unit_move.py move-folder --unit <staff id> --to <path>`.
 

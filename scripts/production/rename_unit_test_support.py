@@ -21,7 +21,7 @@ from unittest import mock
 from scripts.herdr import fake_herdr
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.rename_test_support import bind_staff_fixture
+from scripts.production.bind_staff_test_support import bind_staff_fixture
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, StaffTestCase
 from scripts.production import staff, unit_config, fake_unit_host
 from scripts.lib.atomic_file import write_text_atomic
@@ -107,7 +107,6 @@ class UnitRenameFixture(StaffTestCase):
             "RENAME_UNIT_STOP_WAIT": "0", "RENAME_UNIT_LIVE_WAIT": "0",
             "DESIGN_ROLES_STATE": str(self.root / "state/astra/design-roles"),
             "DESIGN_OWNERSHIP_STATE": str(self.root / "state/astra/design-ownership"),
-            "SHOWRUNNERS_CONFIG": str(config / "showrunners.json"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
             "PHASE_TABLE_VAULT": str(self.root / "vault/showrunners"),
@@ -157,7 +156,7 @@ class UnitRenameFixture(StaffTestCase):
     def production_doc(self) -> str:
         return "\n".join([
             "# Production — demo", "", "## Production Context", "", "- **Merge branch:** `demo`",
-            f"- **Showrunner checkout:** `{self.checkout}`", "- **Log:** `production.log`",
+            "- **Log:** `production.log`",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
             "## Hub files", "", "| File | Owner unit | Other units that touch it |", "| --- | --- | --- |",
             "| `docs/alpha-unit.md` | alpha | beta (after alpha Phase 2) |",
@@ -386,7 +385,6 @@ class FolderRenameFixture(StaffTestCase):
             "# Folder production\n"
             + f"- **Repository:** `{self.checkout}`\n"
             + "- **Merge branch:** `main`\n"
-            + f"- **Showrunner checkout:** `{self.checkout}`\n"
             + "- **Log:** `production.log`\n")
         with (self.checkout / ".git/info/exclude").open("a") as excludes:
             _ = excludes.write("\n/production.md\n")

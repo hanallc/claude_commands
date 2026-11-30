@@ -491,6 +491,14 @@ def _result_notice_type(outcome: TurnOutcome, reply: str, delivery: pass_recorde
     return outcome
 
 
+def _clear_pending_done(run: Path, row: staff.StaffRow, instance: str,
+                        delivery: pass_recorder.DispatchDelivery) -> None:
+    path = worker.pending_done_path(run, row.id)
+    pending = worker_lifecycle.read_json_object(path)
+    if pending.get("instance") == instance and pending.get("stage") == (delivery.completion_id or instance):
+        path.unlink(missing_ok=True)
+
+
 def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
                        instance: str, delivery: pass_recorder.DispatchDelivery,
                        completion: progress_history.HookCompletion,
@@ -529,8 +537,11 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
                                notice_type=_result_notice_type(outcome, reply, delivery),
                                defer_notice=not isinstance(pane, worker.CloseCompletedPane))
     if outcome != TurnOutcome.LATE_DONE and passed.get("status") in ("active", "refused"):
-        progress_history.complete_dispatch(run, str(passed.get("team_slot", row.name)), instance,
+        slot = str(passed.get("team_slot", row.name))
+        progress_history.complete_dispatch(run, slot, instance,
                                            status="completed" if outcome == TurnOutcome.DONE else "error")
+        if outcome == TurnOutcome.DONE and progress_history.dispatch_completed(run, slot, instance):
+            _clear_pending_done(run, row, instance, delivery)
     after_pass_recorded()
     if isinstance(pane, worker.KeepCompletedPane):
         return decision
@@ -646,7 +657,8 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     if stopped:
         _defer_stopped_diagnostics(hold, run, row.id)
     elif isinstance(pane, worker.CloseCompletedPane):
-        _ = pass_notices.deliver_diagnostics(run, instance)
+        hold.defer_until_unlock((run, instance, "completion diagnostics"),
+                                lambda: _deliver_completion_diagnostics(run, instance))
     if closed and completion.recording_done:
         progress_history.save_hook_completion(run, instance, replace(completion, finished=True))
         pending = worker.pending_done_path(run, row.id)
@@ -662,10 +674,21 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     return outcome
 
 
+def _deliver_completion_diagnostics(run: Path, instance: str) -> None:
+    _ = pass_notices.deliver_diagnostics(run, instance)
+
+
 def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery) -> None:
     shutdown_record.forget([str(row.id)])
     if delivery.actions.end_worker:
         _ = staff.retire(row.id)
+
+
+def _retry_saved_done_notice(run: Path, name: str, instance: str) -> None:
+    try:
+        pass_notices.retry_result(run, instance, TurnOutcome.DONE)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        unit_runs.report_anomaly(" ".join(f"anomaly: {name}: pass notice retry failed: {error}".splitlines()))
 
 
 def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
@@ -678,11 +701,16 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     instance = str(passed.get("instance_id", ""))
     if not instance:
         return worker.CompletionRecovery.NO_PENDING_NOTICE
-    stopped = progress_history.hook_completion(passed)
-    if isinstance(stopped, progress_history.HookCompletion) and stopped.outcome == TurnOutcome.STOPPED:
+    saved = progress_history.hook_completion(passed)
+    delivery = pass_recorder.dispatch_delivery(passed)
+    saved_done = (isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.DONE
+                  and passed.get("status") == "completed")
+    if saved_done:
+        _clear_pending_done(run, row, instance, delivery)
+    if isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.STOPPED:
         if passed.get("status") == "canceled":
             receipt = progress_history.stopped_pass_receipt(run, passed)
-            recovered = _record_stopped_reply(row, parent, run, receipt, stopped)
+            recovered = _record_stopped_reply(row, parent, run, receipt, saved)
             if isinstance(recovered, worker.DispatchEvidenceUnknown):
                 raise ValueError(recovered.reason)
             if recovered == StoppedReplyRecovery.WAITING_ON_RUNS:
@@ -696,7 +724,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                     return wait
             if recovered == StoppedReplyRecovery.WAITING_ON_REAP:
                 return worker.CompletionRecovery.WAITING_ON_REAP
-            completion = recovered if isinstance(recovered, progress_history.HookCompletion) else stopped
+            completion = recovered if isinstance(recovered, progress_history.HookCompletion) else saved
             close = isinstance(pane, worker.CloseCompletedPane)
             _ = _stopped_notice(row, parent, run, passed, completion, defer_notice=not close).send_notice()
             if close and isinstance(recovered, progress_history.HookCompletion):
@@ -704,7 +732,6 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                 return _finalize_stopped(row, parent, run, instance, pass_recorder.dispatch_delivery(passed),
                                          receipt, completion, state, hold, pane)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
-    delivery = pass_recorder.dispatch_delivery(passed)
     event = WorkerEvent(str(row.current_session), EventKind.RUN_FINISHED)
     completion = _recover_pass(event, row, parent, run, passed, delivery, require_transcript=True)
     if isinstance(completion, worker.DispatchEvidenceUnknown):
@@ -732,6 +759,8 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                                    worker_panes.WorkerNotObserved.CURRENT, pane=pane, lock=hold)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     state = worker_panes.observe_worker(parent.id, row, record)
+    if saved_done and isinstance(pane, worker.ReuseCompletedPane) and isinstance(state, worker_panes.OpenWorker):
+        _retry_saved_done_notice(run, row.name, instance)
     if completion.finished:
         if isinstance(pane, worker.CloseCompletedPane) and isinstance(state, worker_panes.ClosedWorker):
             _remove_completed_restart(row, delivery)
@@ -803,6 +832,43 @@ class WorkerByThread(Enum):
     LOOKUP = "resolve the worker from the hook thread"
 
 
+class ResultWaitTarget(Enum):
+    CURRENT = "the event has not selected a pane for a wait"
+
+
+@dataclass(frozen=True)
+class ResultInputWait:
+    pane: worker_panes.OpenWorker
+    run: Path
+    instance: str
+    stage: str
+
+
+def _wait_for_result_input(target: ResultInputWait) -> bool:
+    """Wait without the worker lock or the result delivery lock."""
+    pane = target.pane.pane
+    client = herdr.Herdr(herdr.shared_session())
+    timeout = conf.read("send").number("delivery_timeout")
+    deadline = time.monotonic() + timeout
+    try:
+        readiness = client.readiness(pane)
+        if readiness["agent_status"] is herdr.AgentStatus.WORKING:
+            if isinstance(client.wait_turn_end(pane, int(timeout * 1000)), herdr.WaitTimedOut):
+                return False
+            readiness = client.readiness(pane)
+        if not readiness["agent_status"].idle:
+            return False
+        if readiness["interactive_ready"]:
+            return True
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return False
+        ready = client.wait_for_prompt_input(pane, remaining_ms)
+        return isinstance(ready, herdr.PromptInputReady) and ready.idle
+    except (OSError, subprocess.SubprocessError, herdr_types.HerdrFailure):
+        return False
+
+
 def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP) -> TurnOutcome:
     """Send the decided notice after releasing the worker lock."""
     return _handle_event(event, owner)
@@ -810,9 +876,17 @@ def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = Worker
 
 def _handle_event(event: WorkerEvent, owner: staff.StaffId | WorkerByThread, *,
                   result_pass: str = "", retry_run: Path | worker_panes.HolderRun = worker_panes.HolderRun.CURRENT,
+                  pane_wait: detached_runs.CompletionPaneWait = detached_runs.CompletionPaneWait.ALLOW,
                   ) -> TurnOutcome:
     try:
-        decision = _handle_locked(event, owner, result_pass=result_pass, retry_run=retry_run)
+        decision = _handle_locked(event, owner, result_pass=result_pass, retry_run=retry_run, pane_wait=pane_wait)
+        if isinstance(decision, ResultInputWait):
+            target = decision
+            decision = (_handle_locked(event, target.pane.row.id, result_pass=result_pass, result_target=target)
+                        if _wait_for_result_input(target) else TurnOutcome.RETRY_EVIDENCE)
+            assert not isinstance(decision, ResultInputWait)
+            if event.kind == EventKind.TURN_END and decision is not TurnOutcome.SUBMITTED:
+                detached_runs.resume_pending_worker_results(target.run, target.pane.row.id)
         if isinstance(decision, TurnDecision):
             return decision.send_notice() or decision.outcome
     except recorder_state.OldRecorderState as error:
@@ -1449,7 +1523,9 @@ def _stale_done_detail(reply: str, expected: str) -> str:
 def _handle_locked(event: WorkerEvent,
                    owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP, *, result_pass: str = "",
                    retry_run: Path | worker_panes.HolderRun = worker_panes.HolderRun.CURRENT,
-                   ) -> TurnOutcome | TurnDecision:
+                   result_target: ResultInputWait | ResultWaitTarget = ResultWaitTarget.CURRENT,
+                   pane_wait: detached_runs.CompletionPaneWait = detached_runs.CompletionPaneWait.ALLOW,
+                   ) -> TurnOutcome | TurnDecision | ResultInputWait:
     """Recover completion records under the worker lock."""
     record = staff.snapshot()
     row = (record.by_current_session(event.thread_id) if isinstance(owner, WorkerByThread)
@@ -1464,8 +1540,9 @@ def _handle_locked(event: WorkerEvent,
     parent = record.parent_of(row)
     if parent is None:
         return _ignored(event, "the worker has no parent", row.name)
+    ready_now = pane_wait == detached_runs.CompletionPaneWait.READY_NOW
     with ExitStack() as after_unlock, worker_panes.worker_lock(
-            parent.id, staff.WorkerName.parse(row.name), blocking=True) as hold:
+            parent.id, staff.WorkerName.parse(row.name), blocking=not ready_now) as hold:
         if isinstance(hold, worker_panes.Kept):
             if event.kind == EventKind.RUN_FINISHED:
                 return TurnOutcome.RETRY_EVIDENCE
@@ -1495,6 +1572,17 @@ def _handle_locked(event: WorkerEvent,
             return TurnOutcome.IGNORED
         marker = _done_marker(event.reply) if event.kind == EventKind.TURN_END else ""
         stage = delivery.completion_id or instance
+        state = None
+        if isinstance(result_target, ResultInputWait):
+            original = result_target.pane
+            if ((run, instance, stage) != (result_target.run, result_target.instance, result_target.stage)
+                    or (row.current_session, row.parent, row.name) !=
+                       (original.row.current_session, original.row.parent, original.row.name)):
+                return TurnOutcome.RETRY_EVIDENCE
+            state = worker_panes.observe_worker(parent.id, row, record)
+            if (not isinstance(state, worker_panes.OpenWorker) or not state.status.idle
+                    or (state.pane, state.terminal) != (original.pane, original.terminal)):
+                return TurnOutcome.RETRY_EVIDENCE
         pending_path = worker.pending_done_path(run, row.id)
         pending = worker_lifecycle.read_json_object(pending_path)
         needs_verification = pending.get("instance") == instance and pending.get("stage") == stage
@@ -1530,9 +1618,10 @@ def _handle_locked(event: WorkerEvent,
                 excluded = instance if notice_handled_here and directory == run else ""
                 pass_notices.retry(directory, exclude_instance=excluded)
 
-        _ = after_unlock.callback(retry_notices)
-        for directory in dict.fromkeys(directory for directory, _ in archived_stops):
-            _defer_stopped_diagnostics(hold, directory, row.id)
+        if not ready_now:
+            _ = after_unlock.callback(retry_notices)
+            for directory in dict.fromkeys(directory for directory, _ in archived_stops):
+                _defer_stopped_diagnostics(hold, directory, row.id)
         late: TurnOutcome | NoLateDone = NoLateDone.UNRECORDED
         if event.kind == EventKind.TURN_END and not isinstance(event.native_stop, dict) and marker != stage:
             late = _recover_replaced_stops(event, row, parent, run, instance, marker, archived_stops, after_unlock)
@@ -1560,10 +1649,10 @@ def _handle_locked(event: WorkerEvent,
         stopped = progress_history.hook_completion(passed)
         recorded_stop = isinstance(stopped, progress_history.HookCompletion) and stopped.outcome == TurnOutcome.STOPPED
         require_transcript = event.kind == EventKind.RUN_FINISHED or isinstance(event.native_stop, dict)
-        state = None
         receipt = None
         if instance and not recorded_stop:
-            state = worker_panes.observe_worker(parent.id, row, record)
+            if state is None:
+                state = worker_panes.observe_worker(parent.id, row, record)
             receipt = _recover_pass(event, row, parent, run, passed, delivery,
                                     require_transcript=require_transcript, notice_positions=notice_positions)
         verified_done = (isinstance(receipt, progress_history.HookCompletion)
@@ -1592,22 +1681,38 @@ def _handle_locked(event: WorkerEvent,
         if needs_verification and isinstance(receipt, (worker.DispatchEvidenceUnknown, worker.DispatchNotSubmitted)):
             return TurnOutcome.RETRY_EVIDENCE
         if not verified_done and event.kind in (EventKind.TURN_END, EventKind.RUN_FINISHED):
-            worker_input = (detached_runs.WorkerResultInput.TURN_ENDED if event.kind == EventKind.TURN_END
-                            else detached_runs.WorkerResultInput.TYPE)
+            if ready_now or isinstance(result_target, ResultInputWait):
+                worker_input = detached_runs.WorkerResultInput.TYPE
+            elif event.kind == EventKind.TURN_END or needs_verification:
+                worker_input = detached_runs.WorkerResultInput.TURN_ENDED
+            else:
+                worker_input = detached_runs.WorkerResultInput.WAIT_FOR_READINESS
             parked = progress_history.parked_worker_pass(passed)
-            resume = (lambda: worker.restore_parked_worker(row, parent.id, hold)) if parked else detached_runs.ParkedWorkerDelivery.DEFER
+            resume = ((lambda: worker.restore_parked_worker(row, parent.id, hold))
+                      if parked and not ready_now else detached_runs.ParkedWorkerDelivery.DEFER)
             replay = detached_runs.submit_finished_worker_result(
-                run, row, worker_input=worker_input, resume_parked=resume, input_lock=hold)
+                run, row, worker_input=worker_input, resume_parked=resume, input_lock=hold, pane_wait=pane_wait)
             if isinstance(replay, detached_runs.ConfirmedPaneResult):
                 if replay.ownership is detached_runs.ResultPassOwnership.CURRENT:
                     if parked and not worker.clear_result_park(row, worker_panes.ParkWaitingPass(
                             run, instance, delivery.completion_id)):
                         return TurnOutcome.RETRY_EVIDENCE
                 return TurnOutcome.SUBMITTED
+            if replay is detached_runs.WorkerResultReplay.WAIT_FOR_INPUT:
+                if state is None:
+                    state = worker_panes.observe_worker(parent.id, row, record)
+                if isinstance(state, worker_panes.OpenWorker):
+                    return ResultInputWait(state, run, instance, stage)
+                if event.kind == EventKind.TURN_END:
+                    hold.defer_until_unlock((run, "resume pending results"),
+                                            lambda: detached_runs.resume_pending_worker_results(run, row.id))
+                return TurnOutcome.RETRY_EVIDENCE
             if replay in (detached_runs.WorkerResultReplay.RETRY, detached_runs.WorkerResultReplay.DUPLICATE):
                 return TurnOutcome.RETRY_EVIDENCE
         if not instance:
             return ignore_turn("no active dispatch or recoverable completion exists")
+        if ready_now:
+            return TurnOutcome.RETRY_EVIDENCE
         if isinstance(stopped, progress_history.HookCompletion) and recorded_stop:
             if passed.get("status") == "canceled":
                 receipt = progress_history.stopped_pass_receipt(run, passed)
@@ -1830,9 +1935,11 @@ def completion_close_pending(owner: staff.StaffId, run: Path | worker_panes.Hold
     return not (completion.pane_closed if completion.outcome == TurnOutcome.STOPPED else completion.finished)
 
 
-def run_finished(owner: staff.StaffId, result_pass: str = "") -> detached_runs.CompletionReplay:
+def run_finished(owner: staff.StaffId, result_pass: str = "",
+                 pane_wait: detached_runs.CompletionPaneWait = detached_runs.CompletionPaneWait.ALLOW,
+                 ) -> detached_runs.CompletionReplay:
     """Keep the run completion available when the transcript is unavailable."""
-    outcome = _handle_event(WorkerEvent("", EventKind.RUN_FINISHED), owner, result_pass=result_pass)
+    outcome = _handle_event(WorkerEvent("", EventKind.RUN_FINISHED), owner, result_pass=result_pass, pane_wait=pane_wait)
     if outcome in (TurnOutcome.UNCERTAIN, TurnOutcome.RETRY_EVIDENCE, TurnOutcome.SUBMITTED,
                    TurnOutcome.WAITING_ON_RUNS, TurnOutcome.WAITING_ON_REPLY, TurnOutcome.WAITING_ON_REAP):
         return detached_runs.CompletionReplay.RETRY

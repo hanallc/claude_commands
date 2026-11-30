@@ -13,10 +13,14 @@ import unittest
 import fcntl
 
 import io
+import importlib.util
 import json
 import os
+import py_compile
 from pathlib import Path
 import re
+import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -25,7 +29,7 @@ from textwrap import dedent
 import time
 from collections.abc import Generator, Sequence
 from typing import cast, final, override
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
@@ -34,13 +38,13 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, scratch
+from scripts.lib import build_folders, conf, process_group, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
-    GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, gate_job_for_command,
+    GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
 )
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.process_start import Gone
+from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
@@ -48,6 +52,7 @@ from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
 )
+from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.production.test_gate_default_placement import placed
 
@@ -60,6 +65,16 @@ class GateModuleOwnerTests(unittest.TestCase):
                 environment = gate.test_module_environment(Path(temporary), {"PATH": os.defpath, **inherited})
                 self.assertEqual({name: environment[name] for name in admission_records.OWNER_VARIABLES
                                   if environment.get(name)}, owner)
+
+    def test_a_module_gets_private_roots_over_inherited_live_roots(self) -> None:
+        live = {"SHOWRUNNER_STATE_DIR": str(Path.home() / ".local/state/showrunner"),
+                "SESSION_TEMP_ROOT": "/session"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).absolute()
+            environment = gate.test_module_environment(root, {"PATH": os.defpath, **live})
+            self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
+            self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
+            self.assertFalse((root / "showrunner-state").exists())
 
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -78,56 +93,141 @@ class GateModuleOwnerTests(unittest.TestCase):
         self.assertFalse(child.keys() & (environment.keys() - {"PATH"}))
 
 
-GATE_EVENTS = ".git/gate-events"
+# A tree of five processes: this Python, a child that one of its threads starts, and a shell with two children.
+PROCESS_TREE_FIXTURE = """
+import subprocess, sys, threading, time
+started = threading.Event()
+def worker():
+    _ = subprocess.Popen(["sleep", "60"])
+    started.set()
+    time.sleep(60)
+threading.Thread(target=worker, daemon=True).start()
+_ = started.wait(60)
+_ = subprocess.Popen(["sh", "-c", 'sleep 60 & sleep 60 & : > "$1"; wait', "sh", sys.argv[1]])
+time.sleep(60)
+"""
 
 
-def record_gate_event(source: Path, event: str) -> None:
-    with (source / GATE_EVENTS).open("a") as log:
-        _ = log.write(f"{event}\n")
-
-
-def run_affected_gate_fixture(status: int | None, detail: str, *, folder_cleanup_error: str) -> int:
-    """Run the gate in the child that receives the handoff."""
-    source = Path.cwd()
-    path = source / ".git" / "assignment.json"
-    assert os.environ["BUILDLOG_PLACEMENT_FILE"] == str(path)
-    assignment = admission_wire.read_assignment(path).assignment
-    identity = build_hold.ProcessIdentity(assignment.owner.pid, assignment.owner.start_time)
-    reply = admission_wire.PlacementStatusReply(admission_wire.KnownPlacementStatus(
-        assignment, placement.CurrentAssignment(), placement.NoProviderClaim()))
-
+@unittest.skipUnless(Path("/proc/self/task").is_dir(), "The process tree reads /proc")
+class GateProcessTreeTests(unittest.TestCase):
     @contextmanager
-    def run_folder() -> Generator[Path]:
+    def ready_process_tree(self, fixture: subprocess.Popen[bytes] | subprocess.Popen[str],
+                           ready: Path) -> Generator[None]:
         try:
-            yield source
+            wait_until(lambda: ready.exists() or process_group.group_leader_has_exited(fixture),
+                       ready.parent, processes=(fixture,))
+            self.assertFalse(process_group.group_leader_has_exited(fixture), "The fixture exited before readiness.")
+            yield
         finally:
-            if folder_cleanup_error:
-                raise PermissionError(folder_cleanup_error)
+            process_group.stop_process_group(fixture)
 
-    def run(args: gate.GateArguments, mode: gate.SuiteMode, target: gate.GateTarget) -> int:
-        record_gate_event(source, "guest")
-        assert args.prepared_copy
-        assert mode is gate.SuiteMode.TARGETED
-        if status is None:
-            return 0
-        assert target == gate.MacLinuxAssignment(assignment)
-        if status == GATE_PRELAUNCH_REFUSED_STATUS:
-            raise gate.MacLinuxTookNoRun(detail)
-        raise gate.GateSettlementPending(detail)
+    def test_the_children_walk_finds_the_same_tree_as_the_full_scan(self) -> None:
+        self.assertTrue(gate._children_files_exist())  # pyright: ignore[reportPrivateUsage]
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "ready"
+            fixture = subprocess.Popen([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)], start_new_session=True)
+            with self.ready_process_tree(fixture, ready):
+                roots = {os.getpid(), fixture.pid}
+                walked = gate.process_tree(roots)
+                with mock.patch.object(gate, "_children_files_exist", return_value=False):
+                    scanned = gate.process_tree(roots)
+                self.assertEqual(walked, scanned)
+                self.assertEqual(len(walked[fixture.pid]), 5)
+                self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
+                self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
 
-    with (mock.patch.object(build_hold, "caller_processes", return_value=frozenset({identity})),
-          mock.patch.object(gate, "gate_job_from_process",
-                            return_value=gate_job_for_command(("gate.py", *sys.argv[1:]))),
-          mock.patch.object(admission_client, "placement_status", return_value=reply),
-          mock.patch.object(gate, "test_run_folder", side_effect=run_folder),
-          mock.patch.object(gate, "run_tests_only", side_effect=run) as suite):
-        code = gate.main()
-    if status is None:
-        suite.assert_not_called()
-    else:
-        suite.assert_called_once()
-    record_gate_event(source, "child finished")
-    return code
+    def test_readiness_failure_stops_the_children_of_an_exited_fixture(self) -> None:
+        command = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=sys.stdin)
+print(child.pid, flush=True)
+sys.exit(7)
+"""
+        read_fd, write_fd = os.pipe()
+        with tempfile.TemporaryDirectory() as temporary, os.fdopen(write_fd, "wb"), os.fdopen(read_fd, "rb") as stdin:
+            fixture = subprocess.Popen([sys.executable, "-c", command], stdin=stdin, stdout=subprocess.PIPE,
+                                       text=True, start_new_session=True)
+            self.addCleanup(process_group.stop_process_group, fixture)
+            assert fixture.stdout is not None
+            self.assertTrue(select.select([fixture.stdout], [], [], 10)[0], "The fixture did not report the child PID.")
+            descriptor = os.pidfd_open(int(cast(str, fixture.stdout.readline())))
+            try:
+                self.assertFalse(select.select([descriptor], [], [], 0)[0], "The fixture child already exited.")
+                with self.assertRaisesRegex(AssertionError, "The fixture exited before readiness"), \
+                     self.ready_process_tree(fixture, Path(temporary) / "ready"):
+                    self.fail("The fixture did not reach readiness.")
+                self.assertEqual(fixture.returncode, 7)
+                self.assertTrue(select.select([descriptor], [], [], 3)[0], "The fixture child survived cleanup.")
+            finally:
+                os.close(descriptor)
+
+
+class GateBytecodeTests(unittest.TestCase):
+    def test_compile_writes_hash_checked_files_beside_the_sources_and_skips_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            (repo / "scripts/lib").mkdir(parents=True)
+            source, test = repo / "scripts/lib/helper.py", repo / "scripts/lib/test_helper.py"
+            _ = source.write_text("VALUE = 1\n")
+            _ = test.write_text("VALUE = 2\n")
+            previous = sys.pycache_prefix
+            with mock.patch.object(sys, "pycache_prefix", str(Path(temporary) / "inherited")):
+                gate.compile_bytecode(repo)
+                self.assertEqual(sys.pycache_prefix, str(Path(temporary) / "inherited"))
+            self.assertEqual(sys.pycache_prefix, previous)
+            self.assertFalse((Path(temporary) / "inherited").exists())
+            compiled = source.parent / "__pycache__" / f"helper.{sys.implementation.cache_tag}.pyc"
+            # Flags 3 mark a file that checks the hash of its source at each import.
+            self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
+            self.assertEqual(list(repo.rglob("*.pyc")), [compiled])
+
+    def test_a_second_compile_keeps_current_files_and_compiles_changed_and_stale_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            (repo / "scripts/lib").mkdir(parents=True)
+            sources = {name: repo / f"scripts/lib/{name}.py" for name in ("unchanged", "changed", "timestamp", "magic")}
+            for name, source in sources.items():
+                _ = source.write_text(f"NAME = {name!r}\n")
+            gate.compile_bytecode(repo)
+            compiled = {name: Path(importlib.util.cache_from_source(str(source))) for name, source in sources.items()}
+            _ = sources["changed"].write_text("NAME = 'changed again'\n")
+            _ = py_compile.compile(str(sources["timestamp"]), str(compiled["timestamp"]), doraise=True,
+                                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+            magic = compiled["magic"].read_bytes()
+            _ = compiled["magic"].write_bytes(bytes(4) + magic[4:])
+            before = {name: compiled[name].stat() for name in sources}
+            gate.compile_bytecode(repo)
+            after = {name: compiled[name].stat() for name in sources}
+            self.assertEqual((after["unchanged"].st_ino, after["unchanged"].st_ctime_ns),
+                             (before["unchanged"].st_ino, before["unchanged"].st_ctime_ns))
+            for name in ("changed", "timestamp", "magic"):
+                with self.subTest(source=name):
+                    self.assertNotEqual(after[name].st_ino, before[name].st_ino)
+                    header = compiled[name].read_bytes()[:16]
+                    self.assertEqual(header[:4], importlib.util.MAGIC_NUMBER)
+                    # Flags 3 mark a file that checks the hash of its source at each import.
+                    self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
+                    self.assertEqual(header[8:], importlib.util.source_hash(sources[name].read_bytes()))
+
+    def test_compile_writes_nothing_in_a_git_checkout_that_does_not_ignore_bytecode(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "scripts/lib").mkdir(parents=True)
+            _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
+            _ = (repo / ".gitignore").write_text("__pycache__/\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual([path.name for path in repo.rglob("*.pyc")], [f"helper.{sys.implementation.cache_tag}.pyc"])
+
+    def test_compile_writes_nothing_without_a_git_command(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"PATH": temporary}):
+            repo = Path(temporary)
+            (repo / "scripts/lib").mkdir(parents=True)
+            _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
+            gate.compile_bytecode(repo)
+            self.assertEqual(list(repo.rglob("__pycache__")), [])
 
 
 class DirectGatePlacementTests(unittest.TestCase):
@@ -170,7 +270,7 @@ class DirectGatePlacementTests(unittest.TestCase):
         # Keep the fixture launcher out of the placement source key.
         _ = (source / ".git/info/exclude").write_text(f"/{script}\n")
         _ = (source / script).write_text(dedent(f"""\
-            from scripts.production.test_gate import run_affected_gate_fixture
+            from scripts.production.gate_handoff_test_support import run_affected_gate_fixture
 
             raise SystemExit(run_affected_gate_fixture(
                 {status!r}, {detail!r}, folder_cleanup_error={folder_cleanup_error!r}))
@@ -487,8 +587,11 @@ class MergeGateCheckpointTests(MergeGateFixture):
     def install_rollback_prepare_hook(self, body: str) -> Path:
         hook = self.checkout / ".git/hooks/reference-transaction"
         marker = self.checkout / ".git/rollback-prepare"
-        self.write(hook, f'''#!{sys.executable}
-import sys
+        # Git runs the hook for each phase of each ref update; sh skips the phases the check ignores.
+        program = hook.with_name("reference-transaction.py")
+        self.write(hook, f'#!/bin/sh\n[ "$1" = prepared ] || exit 0\nexec {shlex.quote(sys.executable)} '
+                   + f'{shlex.quote(str(program))} "$@"\n')
+        self.write(program, f'''import sys
 from pathlib import Path
 
 rows = [line.split() for line in sys.stdin]
@@ -1452,22 +1555,166 @@ class GateRecoveryTests(MergeGateFixture):
         ready = self.state / "module-held"
         with mock.patch.dict(os.environ, self.environment):
             records = gate.gate_run_directory(self.checkout)
-        command = [*self.gate_command(), "--tests-only", "--repo", str(self.checkout),
-                   "--module", "hooks/test_first.py"]
-        with subprocess.Popen(command, cwd=self.root, env=self.environment, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            try:
-                wait_until(lambda: ready.exists() or process.poll() is not None, self.state, processes=(process,))
-                self.assertTrue(ready.is_file())
-                self.assertEqual(len(list(records.glob(f"{process.pid}-*.json"))), 1)
-                process.send_signal(signal.SIGTERM)
-                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
-                self.assertEqual(list(records.glob("*.json")), [])
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        member_file = self.state / "child-pid"
+        confirming = self.state / "confirming-member"
+        confirmed = self.state / "member-ended"
+        cases = ("normal", "leader wait")
+        if sys.platform == "linux":
+            cases += ("live member", "live thread")
+        for case in cases:
+            with self.subTest(case=case):
+                ready.unlink(missing_ok=True)
+                confirming.unlink(missing_ok=True)
+                confirmed.unlink(missing_ok=True)
+                environment = self.environment
+                preamble = ""
+                if case == "leader wait":
+                    preamble = dedent('''\
+                        from dataclasses import replace
+                        import resource
+
+                        state = Path(os.environ["GATE_TEST_STATE"])
+                        wait4 = os.wait4
+                        send = gate.signal_gate_group
+                        reap = gate.reap_stopped_gate_jobs
+                        config = gate.admission_records.read_memory_config()
+                        leader = None
+
+                        def stop_group(group, number):
+                            global leader
+                            if number == signal.SIGTERM:
+                                leader = group
+                                (state / "stalled-leader").write_text(str(group))
+                            send(group, number)
+
+                        def wait_for_leader(pid, options):
+                            if pid != leader:
+                                return wait4(pid, options)
+                            assert options == os.WNOHANG
+                            return 0, 0, resource.getrusage(resource.RUSAGE_CHILDREN)
+
+                        def reap_with_stalled_leader(jobs):
+                            try:
+                                reap(jobs)
+                            except gate.GateRefused as error:
+                                (state / "stalled-leader-refusal").write_text(str(error))
+                                raise
+
+                        gate.os.wait4 = wait_for_leader
+                        gate.signal_gate_group = stop_group
+                        gate.reap_stopped_gate_jobs = reap_with_stalled_leader
+                        gate.admission_records.read_memory_config = lambda **options: replace(config, program_stop_seconds=0.1)
+                    ''')
+                elif case in ("live member", "live thread"):
+                    # The normal module supervisor reaps the child before the leader exits.
+                    runner = self.bin / "module-with-live-member"
+                    self.write(runner, f"#!{sys.executable}\n" + dedent(f'''\
+                        import ctypes
+                        import os
+                        from pathlib import Path
+                        import signal
+                        import threading
+                        import time
+
+                        def announce_member():
+                            state = Path(os.environ["GATE_TEST_STATE"])
+                            (state / "child-pid").write_text(str(os.getpid()))
+                            staging = state / "module-held.tmp"
+                            staging.write_text(str(os.getpgrp()))
+                            staging.replace(state / "module-held")
+
+                        if os.fork() == 0:
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                            signal.alarm({TEST_HANG_GUARD_SECS})
+                            if {case == "live thread"}:
+                                def run_thread():
+                                    stat = Path("/proc/self/stat")
+                                    while stat.read_bytes().rsplit(b")", 1)[1].split()[0] != b"Z":
+                                        time.sleep(0.01)
+                                    announce_member()
+                                    signal.pause()
+
+                                threading.Thread(target=run_thread).start()
+                                ctypes.CDLL(None).pthread_exit(None)
+                            announce_member()
+                        signal.alarm({TEST_HANG_GUARD_SECS})
+                        signal.pause()
+                    '''))
+                    runner.chmod(0o700)
+                    environment = {**environment, "GATE_PYTHON": str(runner)}
+                    preamble = dedent('''\
+                        from scripts.direct.wait_for_test_state import wait_until
+                        state = Path(os.environ["GATE_TEST_STATE"])
+                        send = gate.process_group.send_process_group
+                        open_pidfd = os.pidfd_open
+
+                        def send_group(group, number):
+                            if number != signal.SIGKILL or group != int((state / "module-held").read_text()):
+                                send(group, number)
+
+                        def open_member(pid):
+                            descriptor = open_pidfd(pid)
+                            if pid == int((state / "child-pid").read_text()):
+                                (state / "confirming-member").touch()
+                                wait_until(lambda: (state / "member-ended").exists(), state)
+                            return descriptor
+
+                        gate.process_group.send_process_group = send_group
+                        gate.os.pidfd_open = open_member
+                    ''')
+                command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
+                           "--module", "hooks/test_first.py"]
+                with subprocess.Popen(command, cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    member_fd = -1
+                    try:
+                        wait_until(lambda: ready.exists() or process.poll() is not None, self.state, processes=(process,))
+                        self.assertTrue(ready.is_file())
+                        self.assertEqual(len(list(records.glob(f"{process.pid}-*.json"))), 1)
+                        if case in ("live member", "live thread"):
+                            member = int(member_file.read_text())
+                            leader = int(ready.read_text())
+                            member_fd = os.pidfd_open(member)
+                            self.assertEqual(os.getpgid(member), leader)
+                            process.send_signal(signal.SIGTERM)
+                            wait_until(lambda: confirming.exists() or process.poll() is not None,
+                                       self.state, processes=(process,))
+                            if not confirming.is_file():
+                                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                                self.fail(f"The gate exited before checking the member.\n{output}{errors}")
+                            self.assertIsInstance(process_start(leader), Gone)
+                            if case == "live thread":
+                                self.assertIsInstance(process_start(member), Zombie)
+                                self.assertEqual(select.select([member_fd], [], [], 0)[0], [])
+                            else:
+                                self.assertIsInstance(process_start(member), Started)
+                            path, = records.glob(f"{process.pid}-*.json")
+                            saved = cast(dict[str, object], json.loads(path.read_text()))
+                            self.assertIn(str(leader), cast(dict[str, str], saved["groups"]))
+                            signal.pidfd_send_signal(member_fd, signal.SIGKILL)
+                            self.assertTrue(select.select([member_fd], [], [], TEST_HANG_GUARD_SECS)[0])
+                            confirmed.touch()
+                        else:
+                            process.send_signal(signal.SIGTERM)
+                        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
+                        if case == "leader wait":
+                            leader = (self.state / "stalled-leader").read_text()
+                            self.assertIn("module leaders did not stop", (self.state / "stalled-leader-refusal").read_text())
+                            path, = records.glob(f"{process.pid}-*.json")
+                            saved = cast(dict[str, object], json.loads(path.read_text()))
+                            self.assertIn(leader, cast(dict[str, str], saved["groups"]))
+                            path.unlink()
+                        else:
+                            self.assertEqual(list(records.glob("*.json")), [])
+                    finally:
+                        if member_fd >= 0:
+                            with suppress(ProcessLookupError):
+                                signal.pidfd_send_signal(member_fd, signal.SIGKILL)
+                            os.close(member_fd)
+                        if process.poll() is None:
+                            process.kill()
+                            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_recovery_reports_every_refusal_in_its_own_directory(self) -> None:
         directory = self.root / "recovery"

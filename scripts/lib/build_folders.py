@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from scripts.lib import build_folder_lock, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import UseConfiguredValue
+from scripts.lib.path_within import path_within
 
 if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
@@ -552,6 +553,8 @@ def repo_word(repository: Path) -> str:
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise InvalidFolderForm(f"{repository}: cannot read the origin URL") from error
     word = _form_name(location.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
+    if word != word.lower():
+        return word  # A configuration key is lower case, so this word has no alias.
     key = f"repo_word.{word}"
     return _form_name(_settings().values(key).get(key, word))
 
@@ -800,9 +803,7 @@ def repository_git_timeout() -> float:
     """Keep the copies Git deadline when the maker creates a numbered copy."""
     from scripts.lib import conf
 
-    path = os.environ.get("COPIES_CONFIG")
-    settings = conf.read(Path(path).expanduser()) if path else conf.read_or_repository("copies")
-    return settings.number("git_timeout_seconds")
+    return conf.read_or_repository("copies").number("git_timeout_seconds")
 
 
 def repository_key_for(name: str, identity: str) -> str:
@@ -1215,12 +1216,29 @@ class LinuxMount:
 
 
 def _decode_mount_path(value: bytes) -> Path:
+    # The kernel writes each special byte as a backslash and three octal digits.
+    if b"\\" not in value:
+        return Path(os.fsdecode(value))
     return Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), value)))
 
 
+# The last mount table text and its parse. A removal reads the table three times, and the text rarely changes.
+_last_mount_table: tuple[bytes, tuple[LinuxMount, ...]] = (b"", ())
+
+
 def linux_mounts() -> tuple[LinuxMount, ...]:
+    global _last_mount_table
+    table = Path("/proc/self/mountinfo").read_bytes()
+    if table and table == _last_mount_table[0]:
+        return _last_mount_table[1]
+    parsed = _parse_linux_mounts(table)
+    _last_mount_table = (table, parsed)
+    return parsed
+
+
+def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
     mounts: list[LinuxMount] = []
-    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+    for line in table.splitlines():
         fields = line.split()
         if len(fields) < 10 or b"-" not in fields[6:]:
             raise ValueError("invalid Linux mount table entry")
@@ -1239,8 +1257,8 @@ def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
     root = build_root().resolve()
-    if (root.is_relative_to(physical) or physical == Path("/build")
-            or physical.is_relative_to(root / _UNIT_LOCKS) or physical.is_relative_to(root / _CLAIM_LOCKS)):
+    if (path_within(root, physical) or physical == Path("/build")
+            or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
     if physical.parent in (root, Path("/build")):
         try:
@@ -1262,8 +1280,10 @@ def may_remove_folder_tree(*paths: Path) -> bool:
         if Path("/") not in mounts or any(not point.is_absolute() for point in mounts):
             return False
         for path in paths:
-            physical = path.resolve()
-            if path.is_mount() or any(point.is_relative_to(physical) for point in mounts):
+            # A parts prefix gives the is_relative_to answer without a Path for each parent of each mount.
+            physical = path.resolve().parts
+            size = len(physical)
+            if path.is_mount() or any(point.parts[:size] == physical for point in mounts):
                 return False
         return True
     except (OSError, ValueError, RuntimeError):
@@ -2310,6 +2330,7 @@ def _create_build_folder(request: BuildFolderRequest | BuildFolderSpec | _Tempor
                             raise OSError(errno.EIO, f"git repository creation failed: {detail.strip()}", str(path)) from error
                         if made_inode is not None and callable(on_create):
                             on_create(path, made_inode)
+                        _publish_lease(path, directory, {**_read_folder_lease(path, directory), "released": True})
                         return path
                     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
                         if not checkout_ready:
@@ -2683,6 +2704,26 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
         """Read the state of the recorded owner."""
         return _lease_owner_state(self.folder, self.directory, allow_released=allow_released)
 
+    def idle_sidecars(self) -> dict[str, SidecarIdentity]:
+        """Read the sidecars only when the lock is current and no owner holds the lease."""
+        expected = self.sidecar_identities()
+        lease = lease_path(self.folder)
+        if (not expected or not build_folder_lock.parent_current(self.folder, self.directory)
+                or (_folder_exists(lease, self.directory)
+                    and self.owner_state(allow_released=True) is not LeaseOwnerState.ENDED)
+                or expected != self.sidecar_identities()):
+            raise ValueError(f"{self.folder}: the build folder lock is held. Rerun when idle")
+        return expected
+
+    def release_moved_sidecars(self, expected: dict[str, SidecarIdentity]) -> None:
+        """Release the old name or report that cleanup must be retried."""
+        if expected == self.sidecar_identities():
+            _ = self.unlink_matching_sidecars(expected, keep_lock_with_lease=True)
+        if (not build_folder_lock.parent_current(self.folder, self.directory)
+                or any(_folder_exists(self.folder.with_name(self.folder.name + suffix), self.directory)
+                       for suffix in (".lease.json", ".lock"))):
+            raise ValueError(f"{self.folder}: the build folder lock is held. Rerun when idle")
+
     def _source_removed(self) -> bool:
         try:
             return (os.path.samestat(os.fstat(self.directory), self.folder.parent.stat())
@@ -2695,16 +2736,19 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
         _ = self.unlink_matching_sidecars(expected)
 
     def unlink_matching_sidecars(self, expected: dict[str, SidecarIdentity], *,
-                                 reject_parent_links: bool = False) -> set[str]:
+                                 reject_parent_links: bool = False, keep_lock_with_lease: bool = False) -> set[str]:
         """Remove sidecars with matching identities and return their names."""
         removed: set[str] = set()
         lock_name = self.folder.name + ".lock"
         lock_identity = expected.get(lock_name)
         if lock_identity is None:
             return removed
-        for name in (self.folder.name + ".lease.json", lock_name):
+        lease = lease_path(self.folder)
+        for name in (lease.name, lock_name):
             identity = expected.get(name)
             with suppress(OSError):
+                if name == lock_name and keep_lock_with_lease and _folder_exists(lease, self.directory):
+                    break
                 if (identity is not None and self._source_removed()
                         and (not reject_parent_links or not _parent_has_symlink(self.folder.parent))
                         and self._sidecar_identity(name) == identity
@@ -2984,6 +3028,23 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
             lease = UnreservedRemovalFolder()
         except (OSError, ValueError):
             lease = RefusedRemovalLease()
+        yield lease
+
+
+@contextmanager
+def hold_move_name(path: Path, root: Path) -> Generator[HeldFolderRemovalLease | UnreservedRemovalFolder]:
+    """Hold the exact old name. Leave an absent parent absent."""
+    with ExitStack() as locks:
+        try:
+            directory = locks.enter_context(build_folder_lock.open_folder_parent(path, root, create=False))
+        except FileNotFoundError:
+            yield UnreservedRemovalFolder()
+            return
+        lease = _hold_free_lease(path, directory, locks, wait=False, create=True, transient_lock=True)
+        if not isinstance(lease, HeldFolderRemovalLease):
+            raise ValueError(f"{path}: the build folder lock is held. Rerun when idle")
+        if lease.created:
+            _ = locks.callback(_unlink_transient_lock, lease)
         yield lease
 
 

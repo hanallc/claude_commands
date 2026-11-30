@@ -26,17 +26,19 @@ from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Se
 from contextlib import ExitStack, contextmanager, redirect_stderr
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
+from scripts.accounts import role_map
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, models_registry, nix_env, unit_runs
 from scripts.lib.transcripts import uncompressed_path
-from scripts.whoami import quota_state
-from scripts.production import session_staff, staff, worker_admission
+from scripts.whoami import note_file, quota_state
+from scripts.production import holds, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, pane_record, shutdown_record, worker_lifecycle
@@ -435,6 +437,9 @@ class LaunchPolicy:
     settings: models_registry.LaunchSettings
     sandbox: str
     permission: str
+    compact_window: tuple[str, ...] = ()
+    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FreshLaunchConfiguration())
     tools: ToolAccess = ToolAccess.ROLE_DEFAULT
 
 
@@ -783,6 +788,12 @@ def run_state(run: Path) -> dict[str, object]:
     return worker_lifecycle.read_json_object(run / recorder_state.STATE_FILENAME)
 
 
+@dataclass(frozen=True)
+class ParentRuns:
+    pass_candidates: tuple[Path, ...]
+    default_run: Path
+
+
 def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
                            read: Callable[[Path], dict[str, object]] | None = None) -> unit_runs.LauncherRunDirectories:
     """Resolve each worker through the launcher and retain its candidate directories."""
@@ -793,28 +804,36 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     scanned = parent_run_index(record) if scanned is None else scanned
     linked = progress_history.recorded_dispatch_runs()
     read = cache(run_state) if read is None else read
-    parents: dict[StaffId, tuple[list[Path], Path, tuple[Path, ...]]] = {}
+    parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
     for row in workers:
         parent = record.parent_of(row) or row
         if parent.id not in parents:
             held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
-            recorded = (parent.run.path,) if isinstance(parent.run, staff.OpenRun) else ()
             fallback = worker_fallback_run(parent, record=record)
-            runs = [Path(run) for run in _parent_runs(parent, held)]
-            parents[parent.id] = (runs, runs[0] if runs else fallback,
-                                  (*runs, *recorded, fallback))
-        runs, first, shared = parents[parent.id]
+            runs = _parent_runs(parent, held, read=read)
+            parents[parent.id] = (runs, (*runs.pass_candidates, fallback))
+        runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
         try:
-            selected = (_worker_run_in(row, runs, dispatched, first, record=record, read=read) if parent is not row
+            selected = (_worker_run_in(row, runs, dispatched, record=record, read=read) if parent is not row
                         else worker_run(row, record=record, scanned=scanned))
         except recorder_state.OldRecorderState as error:
             print(error, file=sys.stderr)
             # Detached records prove their worker by staff id.
-            selected = first
+            selected = runs.default_run
         found[row.id] = tuple(dict.fromkeys((selected, *shared, *((dispatched,) if dispatched is not None else ()))))
     return unit_runs.LauncherRunDirectories(found, scanned)
+
+
+def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnapshot, *,
+                     scanned: dict[str, list[str]] | None = None) -> tuple[Path, ...]:
+    """Include the primary run and every other run that has a pass for the worker."""
+    selected = replace(record, rows=tuple(member for member in record.rows if member.kind != "worker" or member.id == row.id))
+    read = cache(run_state)
+    directories = worker_run_directories(selected, scanned=scanned, read=read)
+    return (primary, *(run for run in directories.by_worker.get(row.id, ())
+                       if run != primary and _worker_passes_in(row, read(run), record)))
 
 
 def worker_run(member: staff.StaffRow, *,
@@ -831,32 +850,39 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.state_dir() / "staff" / "workers" / member.id
     if scanned is None:
         scanned = parent_run_index(record)
-    runs = [Path(run) for run in _parent_runs(parent, unit_runs.held(str(parent.current_session), record=record, scanned=scanned))]
-    first = runs[0] if runs else worker_fallback_run(parent, record=record)
+    read = cache(run_state)
+    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
+    runs = _parent_runs(parent, held, read=read)
     if member.kind != "worker":
-        return first
+        return runs.default_run
 
     dispatched = progress_history.recorded_dispatch_run(member.id)
     linked = dispatched.directory if isinstance(dispatched, progress_history.RecordedDispatchRun) else None
-    return _worker_run_in(member, runs, linked, first, record=record, read=run_state)
+    return _worker_run_in(member, runs, linked, record=record, read=read)
 
 
-def _parent_runs(parent: staff.StaffRow, held: list[str]) -> list[str]:
-    """Order the parent's open run, its held runs, then a supplied run that it owns."""
-    runs = list(dict.fromkeys((str(parent.run.path), *held))) if isinstance(parent.run, staff.OpenRun) else held
+def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Path], dict[str, object]]) -> ParentRuns:
+    """Choose a run for startup and keep the pass lookup order."""
+    recorded = (parent.run.path,) if isinstance(parent.run, staff.OpenRun) else ()
+    runs = dict.fromkeys((*recorded, *(Path(run) for run in held)))
     if supplied := unit_runs.environ("RUN_DIR"):
-        fields = worker_lifecycle.read_json_object(Path(supplied) / recorder_state.STATE_FILENAME)
+        directory = Path(supplied)
+        fields = read(directory)
         if fields.get(unit_runs.OWNER_FIELD) == parent.id:
-            runs = list(dict.fromkeys((*runs, supplied)))
-    return runs
+            _ = runs.setdefault(directory)
+            if not unit_runs.terminal_run(fields):
+                return ParentRuns(tuple(runs), directory)
+    first = next((run for run in runs if not unit_runs.terminal_run(read(run))),
+                 unit_runs.state_dir() / "staff" / "workers" / parent.id)
+    return ParentRuns(tuple(runs), first)
 
 
-def _worker_run_in(member: staff.StaffRow, runs: Sequence[Path], linked: Path | None, fallback: Path, *,
+def _worker_run_in(member: staff.StaffRow, runs: ParentRuns, linked: Path | None, *,
                    record: staff.StaffSnapshot, read: Callable[[Path], dict[str, object]]) -> Path:
     """Select the parent run or linked run that holds the worker's newest pass."""
-    candidates = dict.fromkeys((*runs, *(() if linked is None else (linked,)), fallback))
+    candidates = dict.fromkeys((*runs.pass_candidates, *(() if linked is None else (linked,)), runs.default_run))
     passes = [(run, passed) for run in candidates if (passed := _pass_in(member, _run_state(run, read), record))]
-    return max(passes, key=lambda item: _pass_started_at(item[1]))[0] if passes else fallback
+    return max(passes, key=lambda item: _pass_started_at(item[1]))[0] if passes else runs.default_run
 
 
 def _run_state(run: Path, read: Callable[[Path], dict[str, object]] = run_state) -> dict[str, object]:
@@ -1287,15 +1313,22 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
     return completion
 
 
-def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned"] = "assigned") -> LaunchPolicy:
-    """Read the role's launch policy; a named family reads that family's row instead of the assigned one."""
-    from scripts.astra import design_roles
+def role_launch_settings(role: WorkerRole, family: Literal["claude", "codex", "assigned"],
+                         configuration: models_registry.LaunchModelConfiguration) -> models_registry.LaunchSettings:
+    """Read the worker model settings from the launch configuration."""
     section, key = ("design_roles", role.removeprefix("astra-")) if role.startswith("astra-") else ("direct", role)
-    settings = models_registry.launch_settings(section, key, family)
+    return models_registry.launch_settings(section, key, family, configuration=configuration)
+
+
+def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned"] = "assigned") -> LaunchPolicy:
+    """Read the launch policy for the selected worker role and family."""
+    from scripts.astra import design_roles
+    configuration = models_registry.launch_snapshot()
+    settings = role_launch_settings(role, family, configuration)
     sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
     if role == "astra-designer":
         sandbox = design_roles.DESIGNER_SANDBOX
-    return _launch_policy(settings, sandbox)
+    return _launch_policy(settings, sandbox, configuration)
 
 
 def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
@@ -1311,6 +1344,19 @@ def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
         return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{role}: {error}")
 
 
+def checked_worker_policy(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None
+                          ) -> CheckedRolePolicy | StartRefused:
+    """Use the saved launch policy if it still applies to this worker role."""
+    saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
+    return saved if saved is not None and saved.role == role else checked_role_policy(role)
+
+
+def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None
+                       ) -> Literal["claude", "codex"] | None:
+    checked = checked_worker_policy(role, existing)
+    return checked.launch.settings.kind if isinstance(checked, CheckedRolePolicy) else None
+
+
 def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
                          ) -> LaunchPolicy | progress_history.ParkedLaunchUnavailable:
     """Use the saved policy only for the same native conversation."""
@@ -1323,13 +1369,13 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
             or saved.thread != row.current_session):
         return progress_history.ParkedLaunchUnavailable.MISSING
     settings = models_registry.LaunchSettings(saved.family, saved.model, saved.effort, saved.service_tier)
-    return LaunchPolicy(settings, saved.sandbox, saved.permission)
+    return replace(_launch_policy(settings, saved.sandbox), permission=saved.permission)
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
     """Use the supplied review settings with fixed read-only Codex access."""
     settings = models_registry.LaunchSettings("codex", model, effort, "")
-    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan")
+    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", ())
 
 
 def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
@@ -1337,9 +1383,14 @@ def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
     return _launch_policy(settings, WORKER_SANDBOX)
 
 
-def _launch_policy(settings: models_registry.LaunchSettings, sandbox: str) -> LaunchPolicy:
+def _launch_policy(settings: models_registry.LaunchSettings, sandbox: str,
+                   configuration: models_registry.LaunchModelConfiguration | None = None) -> LaunchPolicy:
     permission = "plan" if sandbox == READ_ONLY_SANDBOX else "bypassPermissions"
-    return LaunchPolicy(settings, sandbox, permission)
+    if settings.kind == "codex":
+        return LaunchPolicy(settings, sandbox, permission, ())
+    configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
+    window = models_registry.compact_window_arguments("worker", configuration=configuration)
+    return LaunchPolicy(settings, sandbox, permission, tuple(window), configuration)
 
 
 def turn_end_command() -> list[str]:
@@ -1367,6 +1418,7 @@ def _policy_arguments(policy: LaunchPolicy) -> list[str]:
         arguments = ["--model", settings.model, "--permission-mode", policy.permission]
         if settings.effort and settings.effort != "unset":
             arguments += ["--effort", settings.effort]
+        arguments += policy.compact_window
         if policy.tools is ToolAccess.SHOWRUNNER_REVIEW:
             arguments += CLAUDE_REVIEW_ARGUMENTS
     return arguments + _turn_end_arguments(settings.kind)
@@ -1405,6 +1457,76 @@ def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str)
     else:
         launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
+
+
+def _read_launch_role_map() -> role_map.RoleMap:
+    """Read the account routes without updating the cache."""
+    from scripts.accounts import accounts
+
+    if role_map.is_role_map_host():
+        return accounts.read_role_map()
+    try:
+        return role_map.decode_role_map(role_map.ssh_role_map(("role-map-read",)))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        with role_map.stored_role_map():
+            return accounts.read_role_map()
+
+
+def _configured_claude_label(now: datetime, *, workers: bool) -> str:
+    """Read the Claude account that the launcher will use."""
+    from scripts.accounts import accounts
+    from scripts.whoami import account as account_reader, agent_accounts
+
+    routes = _read_launch_role_map() if workers else None
+    if routes is not None:
+        target = routes.workers_claude
+        if isinstance(target, role_map.NamedWorkersClaudeAccount) and now < target.until:
+            return target.label
+    if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
+        identity = accounts.account_identity(Path(configured).expanduser())
+        return identity.label if isinstance(identity, agent_accounts.NumberedAccount) else ""
+    if account_reader.claude_account(accounts.main_config_dir()) is not None:
+        return accounts.home_account_label("claude")
+    with role_map.supplied_role_map(routes if routes is not None else _read_launch_role_map()):
+        return accounts.role_account("showrunner").label
+
+
+def start_hold(
+    launch_kind: Callable[[], Literal["claude", "codex"] | None],
+    account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection
+             = ConfiguredWorkerAccount.CURRENT,
+    *,
+    claude_workers: Callable[[], bool] = lambda: True,
+) -> holds.Hold | None:
+    """Resolve the launch account only when an account hold can apply."""
+    now = datetime.now(timezone.utc)
+    active = holds.in_force(now)
+    if not active:
+        return None
+    if universal := next((hold for hold in active if hold.scope == "workers"), None):
+        return universal
+    kind = launch_kind()
+    if kind is None:
+        return None
+    label = ""
+    if any(hold.scope.startswith("account:") for hold in active):
+        from scripts.accounts import accounts
+
+        try:
+            if isinstance(account, DestinationWorkerAccount):
+                label = note_file.canonical_label(account.label)
+            elif ((kind == "codex" and isinstance(account, accounts.CodexWorkersAccount))
+                    or (kind == "claude" and isinstance(account, accounts.NamedAccount))):
+                label = account.label
+            elif kind == "codex":
+                with role_map.supplied_role_map(_read_launch_role_map()):
+                    label = accounts.role_account("workers").label
+            else:
+                label = _configured_claude_label(now, workers=claude_workers())
+        except (OSError, ValueError):
+            # The launcher reports an account selection failure.
+            pass
+    return holds.blocking(kind, label, datetime.now(timezone.utc))
 
 
 def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection,
@@ -1665,8 +1787,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                                                   or existing.current_session != expected.current_session))):
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "worker lock does not own this worker")
             if isinstance(policy, UseRolePolicy):
-                saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
-                checked = saved if saved is not None and saved.role == role else checked_role_policy(role)
+                checked = checked_worker_policy(role, existing)
                 if isinstance(checked, StartRefused):
                     return checked
                 policy = checked.launch
@@ -1881,6 +2002,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     environment = launch_environment(policy, account, row is not None and not switching)
     if isinstance(environment, StartRefused):
         return environment
+    if isinstance(policy.configuration, models_registry.LaunchModelConfiguration):
+        environment = policy.configuration.environment(environment)
     launch_home = (staff.SessionHome(Path(environment["CODEX_HOME"]))
                    if policy.settings.kind == "codex" else staff.HomeUnknown())
     environment["UNIT_TEAM_ROLE"] = name.value
@@ -2332,8 +2455,13 @@ def main(arguments: list[str] | None = None) -> int:
         if quota_state.no_worker_mode():
             print(f"worker_panes.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
             return ExitCode.REFUSED
+        role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
-        return _result(start_or_resume(owner.id, name, cast(WorkerRole, args.role), account=account))
+        existing = worker_admission.find_worker(record, owner.id, name.value)
+        if held := start_hold(partial(resume_launch_kind, role, existing), account):
+            print(f"worker_panes.py: {held.refusal()}", file=sys.stderr)
+            return ExitCode.REFUSED
+        return _result(start_or_resume(owner.id, name, role, account=account))
     except recorder_state.OldRecorderState as error:
         print(error, file=sys.stderr)
         return ExitCode.UNCERTAIN

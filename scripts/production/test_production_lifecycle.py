@@ -63,8 +63,9 @@ def setUpModule() -> None:
 
 class ProductionReaderTests(StaffTestCase):
     def test_reader_uses_the_staff_name_and_document_from_the_supplied_record(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         doc = self.root / "tool-based-ui-production.md"
-        _ = doc.write_text(f"# Different title\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** production.log\n")
+        _ = doc.write_text("# Different title\n- **Merge branch:** main\n- **Log:** production.log\n")
         row = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), doc))
         record = staff.snapshot()
         with mock.patch.object(staff, "snapshot", side_effect=AssertionError("second staff read")):
@@ -132,7 +133,25 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual(approval["status"], {"kind": "open"})
         self.assertEqual(approval["executor_staff_id"], executor.id)
         self.assertEqual(approval["destinations"], {"live_doc": str(live_doc), "log": str(self.log)})
+        approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
+        original_approval = approval_path.read_bytes()
         _ = self.env.pop("CODEX_THREAD_ID", None)
+        for caller, changes, diagnostic in (
+            (target, {}, "approval must name this production, executor, and both destinations"),
+            (executor, {"destinations": {"live_doc": str(live_doc), "log": str(self.checkout / "other.log")}},
+             "approval must name this production, executor, and both destinations"),
+            (executor, {"window_start": (now.astimezone(UTC) + timedelta(minutes=1)).isoformat()},
+             "requires an open approval within its window"),
+        ):
+            with self.subTest(caller=caller.name, changes=changes):
+                self.env["CLAUDE_CODE_SESSION_ID"] = caller.current_session
+                _ = approval_path.write_text(json.dumps({**approval, **changes}))
+                refused = self.run_lifecycle("move-files", "--production", target.name)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(diagnostic, refused.stdout + refused.stderr)
+                self.assertFalse(live_doc.exists())
+                self.assertEqual(self.log.read_bytes(), original_log)
+        _ = approval_path.write_bytes(original_approval)
         self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
         peer_bytes = b"Document published by another writer.\n"
         link = os.link
@@ -150,9 +169,11 @@ class LifecycleTests(LifecycleFixture):
         moved = self.run_lifecycle("move-files", "--production", target.name)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertEqual(worktrees.read_record(made_path), replace(made, merge_branch=f"{merge_name}-integration"))
-        approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
         saved = cast(dict[str, object], json.loads(approval_path.read_text()))
         self.assertEqual(cast(dict[str, object], saved["status"])["kind"], "closed")
+        retry = self.run_lifecycle("move-files", "--production", target.name)
+        self.assertNotEqual(retry.returncode, 0, retry.stdout)
+        self.assertIn("requires an open approval within its window", retry.stdout + retry.stderr)
         self.assertEqual((self.doc.read_bytes(), self.log.read_bytes(), self.log.stat().st_ino),
                          (original_doc, original_log, inode))
         _ = staff.set_doc(target.id, staff.LiveDoc(remote.local_machine(), live_doc))
@@ -200,10 +221,8 @@ class LifecycleTests(LifecycleFixture):
         _ = self.git("worktree", "add", "-B", "production", str(integration), "production"
                      if self.git("branch", "--list", "production") else "main")
         live = self.doc.with_name(self.doc.stem + LIVE_DOCUMENT_SUFFIX)
-        self.write(live, legacy.replace(
-            f"- **Showrunner checkout:** `{self.checkout}`",
-            f"- **Showrunner checkout:** `{integration}`\n- **Repository:** `{self.checkout}`\n"
-            + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`"))
+        self.write(live, legacy + f"- **Repository:** `{self.checkout}`\n"
+                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
             _ = output.write(f"\n/{live.relative_to(self.checkout).as_posix()}\n/{self.log.name}\n")
         with mock.patch.dict(os.environ, self.env):
@@ -773,6 +792,22 @@ class LifecycleTests(LifecycleFixture):
                 self.assertEqual(registered.returncode, 0, registered.stdout + registered.stderr)
                 self.assertIn("registered", registered.stdout)
 
+    def test_an_existing_showrunner_without_a_receipt_is_told_to_capture_the_inventory(self) -> None:
+        admission = self.state / "showrunner/admission"
+        (admission / "rollout-inventory.json").unlink()
+        (admission / f"{self.owner_id()}.json").unlink()
+        command = f"capture-admission-inventory --staff-id {self.owner_id()}"
+        with mock.patch.object(agents_log, "append"):
+            registered = invoke_cli(update_registration, update_registration.main,
+                ["register", "--production", "example"], self.env, self.checkout, production_state=True)
+        resumed = self.run_lifecycle("load", "--resume")
+        for result in (registered, resumed):
+            self.assert_step(result, "failed")
+            self.assertIn("this showrunner has no admission receipt", result.stdout)
+            self.assertIn(command, result.stdout)
+            self.assertNotIn(GUARD_READY_FILE, result.stdout)
+        self.assertFalse((admission / f"{self.owner_id()}.json").exists())
+
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
         _ = self.git("rm", "--cached", "docs/plans/alpha.md")
         _ = self.git("rm", "docs/plans/beta.md")
@@ -1174,7 +1209,7 @@ esac
         self.running()
         self.production_doc("running", close_out="- Delete the cache")
         self.showrunner("kid", live=True)
-        child_doc = self.root / "kid-production.md"
+        child_doc = self.showrunner_doc("kid")
         self.write(child_doc, "# Production — kid\n\n- **Kind:** style\n")
         parent = self.reports_to("kid", "example")
         child = showrunners.Showrunner(
@@ -1421,9 +1456,8 @@ esac
                     _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed == "protected local branch":
                         _ = self.git("push", "origin", "production")
-                        document = self.root / "peer-production.md"
-                        self.write(document,
-                                   f"- **Showrunner checkout:** `{self.checkout}`\n- **Merge branch:** `alpha-branch`\n")
+                        document = self.checkout / "peer-production.md"
+                        self.write(document, "- **Merge branch:** `alpha-branch`\n")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
                         paths = (self.doc, self.log, self.staff.staff_file,
                                  self.alpha / ".unit.toml", self.beta / ".unit.toml")
@@ -1442,7 +1476,7 @@ esac
                         peer = self.root / "peer"
                         _ = self.git("clone", "-qb", "alpha-branch", str(self.origin), str(peer), cwd=self.root)
                         document = peer / "peer-production.md"
-                        self.write(document, f"- **Showrunner checkout:** `{peer}`\n- **Merge branch:** `alpha-branch`\n")
+                        self.write(document, "- **Merge branch:** `alpha-branch`\n")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
                     if landed == "legacy branch from HEAD":
                         _ = self.doc.write_text(self.doc.read_text().replace("- **Merge branch:** `production`\n", ""))
@@ -1491,7 +1525,7 @@ esac
                         document_bytes, log_bytes = live.read_bytes(), self.log.read_bytes()
 
                         def backup_mirror(_identity: str) -> log_backup.BackupMirror:
-                            return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture")
+                            return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture", lambda: None)
 
                         with mock.patch.dict(os.environ, self.env):
                             self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)
@@ -1822,7 +1856,7 @@ esac
         self.assertNotIn("notifier.sh", self.calls())
         self.assertIn("**Status: PRODUCTION — running.**", self.doc.read_text())
 
-        self.write(self.root / "kid-production.md", "# Kid\n\n- **Kind:** product\n")
+        self.write(self.showrunner_doc("kid"), "# Kid\n\n- **Kind:** product\n")
         explicit_product = self.run_lifecycle("wrap", "--no-ci")
         self.assert_step(explicit_product, "held")
         self.assertIn("children: held — kid still reports to example", explicit_product.stdout)
@@ -1836,8 +1870,7 @@ esac
         _ = self.git("worktree", "add", "-b", "style/main", str(style), "main")
         _ = self.git("worktree", "add", "-b", "style-names", str(unit), "style/main")
         style_doc = style / "docs/kid-production.md"
-        self.write(style_doc, "# Production — kid\n\n- **Kind:** style\n"
-                   + f"- **Showrunner checkout:** `{style}`\n")
+        self.write(style_doc, "# Production — kid\n\n- **Kind:** style\n")
         plan = unit / "docs/style-production/names.md"
         pinned = unit / "docs/style-production/rules/names.md"
         ledger = self.state / "style/ledger.sqlite3"
