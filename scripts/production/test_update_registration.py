@@ -134,7 +134,8 @@ class ProducerQuestionTests(RegistrationFixture):
                 calls: list[tuple[str, str]] = []
                 delivery_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
 
-                def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str) -> None:
+                def sender(recipient: str, name: str, message: str, *, key: str,
+                           recipient_key: str, **_options: bool) -> None:
                     del name
                     self.assertEqual((key, recipient_key), (delivery_key, self.producer.id))
                     calls.append((recipient, message))
@@ -165,7 +166,7 @@ class ProducerQuestionTests(RegistrationFixture):
         calls: list[str] = []
         keys: list[str] = []
 
-        def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str) -> None:
+        def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str, **_options: bool) -> None:
             del name
             alert = "delivery needs attention" in message
             target = runner if alert else self.producer
