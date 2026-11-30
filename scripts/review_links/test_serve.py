@@ -6956,18 +6956,26 @@ addEventListener('DOMContentLoaded', async () => {
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         delivered = threading.Event()
-        replies_seen: set[str] = set()
+        reply_lock = threading.Lock()
+
+        @dataclass(frozen=True)
+        class ReplyPublication:
+            key: object
+            version: object
+            snapshot: review_page.ReviewSnapshot
+            notice_sent: bool
+
+        publications: list[ReplyPublication] = []
+        publication_errors: list[Exception] = []
 
         def see_published(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200:
-                key = str(fields['key'])
-                snapshot = cache.get()
-                self.assertIn(key, snapshot.records)
-                self.assertEqual(snapshot.version, fields['version'])
-                self.assertEqual(snapshot.records[key].state, review_items.ReviewState.WAITING)
-                if key not in replies_seen:
-                    self.assertFalse(delivered.is_set())
-                    replies_seen.add(key)
+                with reply_lock:
+                    try:
+                        publications.append(ReplyPublication(
+                            fields.get('key'), fields.get('version'), cache.get(), delivered.is_set()))
+                    except Exception as error:
+                        publication_errors.append(error)
             respond(active, status, fields)
 
         def message_sent(_recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
@@ -6982,6 +6990,8 @@ addEventListener('DOMContentLoaded', async () => {
             for kind in new_item_dialog.SubmissionKind:
                 with self.subTest(kind=kind):
                     delivered.clear()
+                    publications.clear()
+                    publication_errors.clear()
                     request = case.submission_request(kind, owner.id)
                     evidence = EVIDENCE if kind == new_item_dialog.SubmissionKind.BUG else replace(
                         EVIDENCE, memory=replace(EVIDENCE.memory, free_for_next_gib=None, queue_cap_gib=None))
@@ -7000,6 +7010,15 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(reply.status, 200, reply.body)
                     self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
                     self.finish_new_item_posts()
+                    self.assertEqual(publication_errors, [])
+                    self.assertEqual(len(publications), 2)
+                    self.assertFalse(publications[0].notice_sent)
+                    for publication in publications:
+                        key = str(publication.key)
+                        self.assertRegex(str(publication.version), r'^[0-9a-f]{20}$')
+                        # A concurrent request can publish a new version before this reply.
+                        self.assertIn(key, publication.snapshot.records)
+                        self.assertEqual(publication.snapshot.records[key].state, review_items.ReviewState.WAITING)
                     saved = cast(dict[str, str | int], json.loads(replies[0].body))
                     repeated = cast(dict[str, str | int], json.loads(replies[1].body))
                     self.assertEqual(repeated, saved | {"version": repeated["version"]})
@@ -8862,6 +8881,17 @@ addEventListener('DOMContentLoaded', async () => {
         item, = (row for row in the_list.records(bug.owner) if key in row.reviews)
         return {'label': f'Bug {item.number}',
                 'href': studio_page.PAGE_PATH + list_page.item_link(bug.owner, item.number, only_item=True)}
+
+    def test_a_review_save_report_without_a_manifest_leaves_the_store_absent(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
+        removed_root = self.root / 'removed'
+        empty_cache = review_page.ReviewSnapshotCache(removed_root, start_worker=False)
+        with patch.object(self.server, 'review_cache', empty_cache):
+            status, report = self.review_save_report(form, secrets.token_hex(16), 'The reply was lost.')
+        self.assertEqual((status, report), (403, {'reason': 'Report the save from Review.'}))
+        self.assertFalse(removed_root.exists())
+        self.assertEqual(investigation.records(morty.id), [])
 
     def test_review_refusal_arrives_while_the_bug_store_is_locked(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()

@@ -2942,8 +2942,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def signed_review_save(self, fields: dict[str, list[str]]) -> bool:
         server = cast(ReviewLinksServer, self.server)
         key, token = (fields[field][0] for field in ('row', 'token'))
-        browser = change_page.ReviewBrowser(*change_browser.browser_manifest(
-            change_page.console_folder(server.review_cache.root)))
+        try:
+            browser = change_page.ReviewBrowser(*change_browser.browser_manifest(
+                server.review_cache.root / change_page.CONSOLE_FOLDER))
+        except FileNotFoundError:
+            return False
         return token.isascii() and secrets.compare_digest(token, change_browser.row_token(browser, key))
 
     def review_failure_fields(self, reason: str, key: str | list_page.ListActionRequest,
