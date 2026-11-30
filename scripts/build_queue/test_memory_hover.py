@@ -596,7 +596,8 @@ class MemoryHoverTests(unittest.TestCase):
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
                 "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2, "last_move": move},
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
-                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "kept_until": "22:37 PST"}]}
+                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "verify": "", "step": "",
+                                 "kept_until": "22:37 PST"}]}
         rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('moved:row:fixture-run-0', data),"
             + " tooltipHtml('moved:wait:fixture-wait-0', data)])", data, walk=True))

@@ -2246,7 +2246,7 @@ try {
           queuePostCount = 0;
           queueFixture = {...structuredClone(readings.spacing), move_revision:'fixture-long',
             held_places:[{kind:'held', key:'drag-held', unit:'held',
-              position:held, kept_until:'12:00 UTC', targets:['natedev']}],
+              position:held, verify:'', step:'', kept_until:'12:00 UTC', targets:['natedev']}],
             waiters:Array.from({length:27}, (_, index) => {
               const unit = `drag-${index + 1}`;
               return {...template, key:unit, unit, detail:unit, name:'test affected', title:{unit, step:'test affected'},
