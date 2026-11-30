@@ -1,6 +1,6 @@
 {
   "accounts": {
-    "claude_credit_accounts": 44,
+    "claude_credit_accounts": 45,
     "codex_credit_accounts": 38,
     "login_sitting_interval_days": 25
   },
