@@ -106,11 +106,13 @@ class Reads(unittest.TestCase):
     def test_reads(self):
         _ = (REPOSITORY / "scripts/lib/conf.sh").read_text()
         copy = Path(os.environ["TMPDIR"]) / "home" / ".claude" / "scripts" / "lib"
-        copy.mkdir(parents=True)
         shutil.copy2(REPOSITORY / "scripts/lib/conf_record.sh", copy / "conf_record.sh")
         shutil.copy2(REPOSITORY / "scripts/lib/buildlog_run.sh", copy / "buildlog_run.sh")
         subprocess.run(["cat", str(copy / "conf_record.sh")], check=True, capture_output=True)
 """, encoding="utf-8")
+            # The folder exists before the watch starts. A file in a folder that the watch adds late
+            # counts as read, so a copy into a new folder can be recorded.
+            (module / "home" / ".claude" / "scripts" / "lib").mkdir(parents=True)
             environment = direct_test_fixture_environment(root)
             environment.update({**interpreter_cache_environment(root / "cache"), "HOME": str(root / "home"),
                                 "GATE_PARENT_PID": str(os.getpid()), "PYTHONPATH": str(root)})

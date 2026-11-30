@@ -255,12 +255,13 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     from typing import cast
 
     # Tests mock these functions, so the hook keeps the real ones from install time.
-    open_file, write_file, close_file = os.open, os.write, os.close
+    open_file, write_file, descriptor_status = os.open, os.write, os.fstat
     read_link, current_directory = os.readlink, os.getcwd
     file_status, is_regular, decode = os.stat, stat.S_ISREG, os.fsdecode
     normalize, join = os.path.normpath, os.path.join
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
     written: set[str] = set()
+    state = {"descriptor": -1, "device": -1, "inode": -1}
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
     copy_names = frozenset({"copy_file", "copy_with_bytecode", "copy_config_file_fixture"})
 
@@ -272,12 +273,18 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
         if entry in written:
             return
         written.add(entry)
-        # A kept descriptor can name another file after a fork closes descriptors, so open the log each time.
-        descriptor = open_file(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        # A child can close the kept descriptor and get its number for another file, such as a lock.
+        # So the hook writes only when the number still names its log, and opens the log again if not.
+        # It opens the log once in most processes, because each open runs the other audit hooks.
         try:
-            _ = write_file(descriptor, (entry + "\n").encode("utf-8", "surrogateescape"))
-        finally:
-            close_file(descriptor)
+            status = descriptor_status(state["descriptor"]) if state["descriptor"] >= 0 else None
+        except OSError:
+            status = None
+        if status is None or (status.st_dev, status.st_ino) != (state["device"], state["inode"]):
+            state["descriptor"] = open_file(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            status = descriptor_status(state["descriptor"])
+            state["device"], state["inode"] = status.st_dev, status.st_ino
+        _ = write_file(state["descriptor"], (entry + "\n").encode("utf-8", "surrogateescape"))
 
     def is_file(path: str) -> bool:
         try:
