@@ -15583,7 +15583,7 @@ window.fetch=async(_url,options)=>{
                     waiting = 'document.querySelector("#filter-show-producer-answering")'
                     self.studio_wait(f'{row}.dataset.waitingForAnswer==="true" && {waiting}.dataset.filterCount==="1"')
                     self.studio_click(waiting)
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    self.studio_wait(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}')
 
                     if state is states.WAITING_FOR_NATE:
                         _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
@@ -15592,7 +15592,7 @@ window.fetch=async(_url,options)=>{
                     answers = 'document.querySelector("#filter-show-answers")'
                     self.studio_wait(f'{answers}.dataset.filterCount==="1" && {waiting}.dataset.filterCount==="0"')
                     self.studio_click(answers)
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    self.studio_wait(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}')
                     if not self.studio_evaluate(f'recordIsOpen({row})'):
                         self.studio_click(f'{row}.querySelector(".list-toggle")')
                     self.studio_wait(form)
@@ -15600,7 +15600,7 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
                     self.studio_wait(f'{row}.dataset.unreadAnswer==="false" && {answers}.dataset.filterCount==="0"')
                     self.studio_click(f'document.querySelector("#filter-show-{after_read[state]}")')
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
+                    self.studio_wait(f'!{row}.hidden')
                     saved = the_list.load(MORTY.id, item.id)
                     self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))

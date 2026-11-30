@@ -446,11 +446,12 @@ class MarionetteFirefox(Browser):
         with self.stop_on_error():
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + 30
-            while not port_file.exists():
+            # Firefox makes the file before it writes the port, so an empty file means wait.
+            while not (port := port_file.read_text().strip() if port_file.exists() else "").isdigit():
                 if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
+            address = ("127.0.0.1", int(port))
             self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
