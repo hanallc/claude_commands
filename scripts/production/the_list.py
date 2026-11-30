@@ -5413,6 +5413,9 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
     event = entry.what
     if isinstance(event, ChangeVerdict):
         return replace(entry, what=ChangeVerdict(remap(event.evidence_key), event.words))
+    if isinstance(event, ReviewLinksChanged):
+        # original_question_link reads these keys, so they move with their rows.
+        return replace(entry, what=ReviewLinksChanged(event.action, tuple(map(remap, event.keys))))
     return entry
 
 

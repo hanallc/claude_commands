@@ -2007,8 +2007,7 @@ function macRow(row) {
 function ciRow(row) { return row.ci || !!row.ci_label; }
 // A placed row is the queue row of a run that the queue placed on mac-linux or on a scaler machine.
 // A mac-linux gate consumed the launch permission. An unconfirmed row has no confirmed guest attempt yet.
-function guestRow(row) { return !!row.guest_run || !!row.guest_unconfirmed; }
-function placedRow(row) { return guestRow(row) || !!row.scaler_run; }
+function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run; }
 const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiting"};
 function ownerText(text) {
   const shown = publicText(text || '');
@@ -2168,7 +2167,7 @@ function stepTooltip(key, data) {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
       if (row.failed_modules) rows.push(field('Failed modules', row.failed_modules));
-    } else if (macRow(row) || guestRow(row) && recorded(row.used)) {
+    } else if (macRow(row) || placedRow(row) && recorded(row.used)) {
       rows.push(...groupRows([field('Uses', data.stepReadings.get(row).used.text),
         ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
         field('In queue cap', 'no')]));
@@ -3842,7 +3841,7 @@ function renderWalk(d) {
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.last_move, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, r.scaler_run ? `on ${r.machine}` : "")) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
   const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "moved", "row-action"];
@@ -4238,12 +4237,11 @@ function placeMemoryBars(d) {
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
   for (const row of document.querySelectorAll(".wrow[data-run]")) {
     const run = d.walk.find(run => run.key === row.dataset.run);
-    if (run.scaler_run) continue;
     const amount = shown.stepReadings.get(run);
     let bars = "";
     const amounts = [];
-    if (macRow(run) || guestRow(run)) {
-      if ((run.kind === "mac-build" || guestRow(run)) && recorded(run.used)) {
+    if (macRow(run) || placedRow(run)) {
+      if ((run.kind === "mac-build" || placedRow(run)) && recorded(run.used)) {
         const useWidth = Math.min(row.querySelector(".track").clientWidth, run.used * unit);
         bars = box(0, useWidth, "seg-remote");
         amounts.push({kind: "used-amount", left: 0, text: amount.used.text});
@@ -4272,7 +4270,7 @@ function placeMemoryBars(d) {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
       else if (!recorded(run.used)) row.querySelector(".amounts").textContent =
-        macRow(run) || guestRow(run) ? "Used unavailable" : `Use unavailable: ${run.used.reason}`;
+        macRow(run) || placedRow(run) ? "Used unavailable" : `Use unavailable: ${run.used.reason}`;
     }
   }
   const roomTrack = document.querySelector(".wrow.room .track");
