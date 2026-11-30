@@ -204,7 +204,8 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 _ = (configuration / "build_targets.conf").write_text(
                     f"targets=natedev,{target}\nkind.natedev=local\nplatform.natedev=linux\n"
                     + f"kind.{target}=ssh\nplatform.{target}={'linux' if target == 'aws' else 'macos'}\n"
-                    + f"settings.{target}={'aws_target' if target == 'aws' else 'mac_test'}.conf\n")
+                    + f"settings.{target}={'aws_target' if target == 'aws' else 'mac_test'}.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 claims = root / "mac-state" / "claims"
                 if present:
                     claims.mkdir(parents=True)
@@ -281,7 +282,8 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 _ = (root / "build_targets.conf").write_text(
                     f"targets={'natedev,mac' if ssh_target else 'natedev'}\n"
                     + "kind.natedev=local\nplatform.natedev=linux\n"
-                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 code = (
                     "import sys; from scripts.build_targets import build_targets; "
                     + "sys.argv=['build_targets.py', *sys.argv[1:]]; "
@@ -1725,7 +1727,8 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                                          f"# range: 0.01..300\nhold_sender_timeout_seconds={timeout}\n")
                 if label == "unreadable-timeout":
                     _ = (configuration / "build_targets.conf").write_text(
-                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 sender = [sys.executable, "-c", (program or f"import sys; sys.stderr.write({send_error!r})")
                           + f"; raise SystemExit({send_status})"]
                 sender_arguments = mock.Mock(return_value=sender)

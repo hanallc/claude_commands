@@ -92,7 +92,8 @@ class VerifyTokenWaitFixture(unittest.TestCase):
 
     def build_fixture(self) -> None:
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         home = self.root / "home"
         home.mkdir()
         _ = copy_helpers(home, *VERIFY_HELPERS)

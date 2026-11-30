@@ -1330,7 +1330,8 @@ fi
         self.assertEqual((self.root / 'bundle.forms').read_text(encoding='utf-8').splitlines(), list(forms))
 
     def test_switch_off_returns_local_reason_without_ssh(self) -> None:
-        _ = self.registry.write_text('enabled.mac-linux=off\n', encoding='utf-8')
+        _ = self.registry.write_text('enabled.mac-linux=off\n'
+                                     + "# whole: 1..2147483647\nstall_timeout_seconds=120\n", encoding='utf-8')
         self.assertEqual(self.route(), 'mac-linux is off (build_targets.conf enabled.mac-linux=off)')
         self.assert_guest_clean()
 

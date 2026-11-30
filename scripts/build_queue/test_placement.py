@@ -554,7 +554,8 @@ class AwsGatePlacementTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             request = aws_gate_request(fixture)
             registry = fixture.root / "build_targets.conf"
-            _ = registry.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            _ = registry.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
             with mock.patch("scripts.aws_target.aws_cli.AwsCli.call",
                             side_effect=AssertionError("Admission must make no AWS call")) as aws_call:
@@ -1917,7 +1918,8 @@ class PlacementTests(unittest.TestCase):
                     "MAC_TEST_STATE_DIR": str(fixture.root / "blocked-provider"),
                 }))
                 _ = (fixture.root / "build_targets.conf").write_text(
-                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 request, worktree = mac_claim_request(fixture)
                 _ = publish_candidate(fixture, request)
                 assignment = assignment_for(fixture, request)
@@ -5008,7 +5010,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             repository = fixture.root / "hana"
             (repository / ".git").mkdir(parents=True)
             _ = (fixture.root / "build_targets.conf").write_text(
-                "targets=box\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n")
+                "targets=box\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n"
+                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             _ = write_config_fixture(fixture.root / "box.conf",
                 "offload=on\nhost=fixture-box\nkinds=test,lint,check,doc,build\n", template="mac_test")
             request = placement_request(fixture)
