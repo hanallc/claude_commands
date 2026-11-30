@@ -204,7 +204,7 @@ As built (commits 30f8b4f25b and 85f64814a7, branch `postmaster-nowatch`, on mai
 - An `ActionTemplate` can omit an empty action line; the review.py approval preview omits it too.
 - Tests: `scripts/notify/test_push_texts.py`, `test_pushover.py`, `test_review.py`, `scripts/production/test_gate_suites_types.py`.
 
-### Phase 16 — The AWS refused read push names one short command  · status: tip A sent to linus for bugN (5984f6eb2a, gate green); tip B 6210a6ff1f gate running
+### Phase 16 — The AWS refused read push names one short command  · status: tip A sent to linus for bugN (5984f6eb2a, gate green); tip B 8251737d2b sent to linus for the batch after bugN (gate green)
 
 Item 221, List item 359: nate approved the aws.snapshot_failed text in brain's review (about 11:10 PST Nov 24). It goes live only after the `aws-deploy` command exists on natedev (builds, aws unit).
 
