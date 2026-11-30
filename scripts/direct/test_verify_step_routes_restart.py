@@ -35,7 +35,7 @@ if arguments[:1] == ["check"]:
         result = self.run_verify("check", "sample")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("hold stopped this step", result.stderr)
-        self.assertEqual((self.fixture.root / "compiling-state").read_text(), "on_natedev")
+        self.assertEqual((self.fixture.root / "compiling-state").read_text(), "on_home")
         self.assertEqual(len(self.mac_rows()), 1)
         self.assert_removed()
 

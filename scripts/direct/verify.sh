@@ -1483,7 +1483,7 @@ run_step() {
             if [[ "$CMD" == doc ]]; then
                 BUILDLOG_TREE="${DOC_SOURCE_KEY:-$BUILDLOG_TREE}"
             fi
-            step_state on_natedev
+            step_state on_home
         else
             acquire_token local || { status=$?; rm -f "$step_log"; return "$status"; }
             record_token_wait
@@ -4819,7 +4819,7 @@ buildlog_wait_for_memory() {
         return "$status"
     fi
     record_token_wait
-    step_state on_natedev
+    step_state on_home
 }
 
 # A build hold stops every natedev build, so a step gives the token back while

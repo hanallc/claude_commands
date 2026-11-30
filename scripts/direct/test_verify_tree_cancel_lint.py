@@ -220,7 +220,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         assert real_move is not None
         move.unlink(missing_ok=True)
         arm = (
-            'case "$(cat "$3" 2>/dev/null)" in *on_natedev*)\n'
+            'case "$(cat "$3" 2>/dev/null)" in *on_home*)\n'
             + '    touch "$TEST_CONTROL/cleanup-armed";;\nesac\n'
         ) if on_natedev else ""
         self.write_shell_tool(move, arm +

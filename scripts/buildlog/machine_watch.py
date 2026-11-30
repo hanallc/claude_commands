@@ -282,7 +282,7 @@ def waiting_steps(target: Target) -> int:
     from scripts.build_targets.target_config import LocalTarget
 
     states = step_record.StepState
-    local = (states.ON_NATEDEV, states.LOCAL_NONCOMPILING)
+    local = (states.ON_HOME, states.LOCAL_NONCOMPILING)
     records = step_record.live_records()
     for record in records:
         if (record.state in local and isinstance(target, LocalTarget)

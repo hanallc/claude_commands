@@ -64,8 +64,8 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
         return record
 
     def test_state_file_words_select_the_location_without_changing_the_record(self) -> None:
-        for word, selected in (("waiting_mac", ""), ("on_mac", "mac"), ("on_natedev", "natedev"),
-                               ("on_ssh aws", "aws")):
+        for word, selected in (("waiting_mac", ""), ("on_mac", "mac"), ("on_home", "natedev"),
+                               ("on_natedev", "natedev"), ("on_ssh aws", "aws")):
             with self.subTest(word=word), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 with patch.dict(os.environ, {"VERIFY_STEPS_DIR": folder}):
@@ -76,7 +76,7 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
                     joined = steps.read(original.call_id)
                     self.assertIsInstance(joined, steps.StepRecord)
                     assert isinstance(joined, steps.StepRecord)
-                    self.assertEqual(joined.state.value, word.split()[0])
+                    self.assertEqual(joined.state.value, steps.OLD_STATES.get(word.split()[0], word.split()[0]))
                     self.assertEqual(joined.selected_target, selected)
                     self.assertEqual(joined.runs_on, original.runs_on)
                     self.assertEqual(joined.selection, original.selection)
@@ -115,12 +115,12 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
             self.assertEqual(joined.selection, Pinned("natedev"))
             self.assertEqual(joined.state, steps.StepState.LOCAL_NONCOMPILING)
             self.assertEqual(joined.selected_target, "")
-            with self.subTest(state="on_natedev"):
-                _ = state.write_text("writes_tree on_natedev\n")
+            with self.subTest(state="on_home"):
+                _ = state.write_text("writes_tree on_home\n")
                 compiling = steps.read(original.call_id)
                 self.assertIsInstance(compiling, steps.StepRecord)
                 assert isinstance(compiling, steps.StepRecord)
-                self.assertEqual(compiling.state, steps.StepState.ON_NATEDEV)
+                self.assertEqual(compiling.state, steps.StepState.ON_HOME)
                 self.assertEqual(compiling.selected_target, "natedev")
                 self.assertEqual(compiling.runs_on, steps.NatedevOnly("step writes the tree"))
             _ = state.write_text("local_noncompiling\n")
@@ -197,7 +197,7 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
                 row = cast(dict[str, object], json.loads((root / "ssh.json").read_text()))
                 self.assertEqual(row["eligible_targets"], ["aws", "other"])
                 self.assertEqual(row["selected_target"], "aws")
-                steps.write(replace(current, state=steps.StepState.ON_NATEDEV, selected_target="natedev"))
+                steps.write(replace(current, state=steps.StepState.ON_HOME, selected_target="natedev"))
                 fallback = steps.read("ssh")
                 self.assertIsInstance(fallback, steps.StepRecord)
                 if isinstance(fallback, steps.StepRecord):
@@ -271,7 +271,7 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
             root = Path(folder)
             with patch.dict(os.environ, {"VERIFY_STEPS_DIR": str(root / "steps"), "VERIFY_PROC_ROOT": str(root / "proc")}):
                 record = steps.StepRecord("old", 42, "123", root, "build", steps.WorkspacePackages(),
-                                          steps.NatedevOnly("creates a Linux install"), steps.StepState.ON_NATEDEV, "now")
+                                          steps.NatedevOnly("creates a Linux install"), steps.StepState.ON_HOME, "now")
                 steps.write(record)
                 self.assertEqual(steps.read("old"), steps.StaleRecord("old"))
                 process = root / "proc/42"
@@ -313,9 +313,9 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
                 record = steps.StepRecord("call", 42, "123", Path(folder), "test", steps.NamedPackage("crate"),
                                           steps.NatedevOnly("linux_only"), steps.StepState.WAITING_HOLD, "now")
                 steps.write(record)
-                steps.write(replace(record, state=steps.StepState.ON_NATEDEV))
+                steps.write(replace(record, state=steps.StepState.ON_HOME))
                 self.assertEqual([path.name for path in Path(folder).iterdir()], ["call.json"])
-                self.assertIn('"state": "on_natedev"', (Path(folder) / "call.json").read_text())
+                self.assertIn('"state": "on_home"', (Path(folder) / "call.json").read_text())
 
     def test_stopped_build_is_consumed_once_and_other_calls_or_boots_do_not_match(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

@@ -252,7 +252,7 @@ if finished.exists() and not Path(os.environ["TEST_MAC_EVENTS"]).exists() and (a
         _ = cargo.write_text(source)
 
     def assert_lint_helpers_protected(self) -> None:
-        self.assertEqual((self.fixture.root / "mend-state").read_text(), "on_natedev")
+        self.assertEqual((self.fixture.root / "mend-state").read_text(), "on_home")
         helpers = [cast(dict[str, object], json.loads(line)) for line in
                    (self.fixture.root / "between-steps").read_text().splitlines()]
         self.assertTrue(any(row["args"] == ["+nightly", "fmt", "--version"] for row in helpers))

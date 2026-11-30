@@ -29,7 +29,7 @@ OLD_NAME_STILL_READ = "old saved name, still read"
 ALLOWED_NAMES: Mapping[str, str] = {
     "natedev_only": NAME_WAITS_FOR_NATE,
     "natedev_won": OLD_NAME_STILL_READ,
-    "on_natedev": NAME_WAITS_FOR_NATE,
+    "on_natedev": OLD_NAME_STILL_READ,
     "copy_natedev_s": NAME_WAITS_FOR_NATE,
     "_natedev_hold": NAME_WAITS_FOR_NATE,
     "aws - natedev - console-admin account": "title of a 1Password item",

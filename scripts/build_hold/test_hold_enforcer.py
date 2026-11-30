@@ -779,7 +779,7 @@ class HoldEnforcerTests(unittest.TestCase):
             ("waiting for AWS", ("aws", "natedev"), state.WAITING_SSH, True),
             ("on AWS", ("aws", "natedev"), state.ON_SSH, True),
             ("waiting for natedev", ("mac", "natedev"), state.WAITING_HOLD, False),
-            ("on natedev", ("mac", "natedev"), state.ON_NATEDEV, False),
+            ("on natedev", ("mac", "natedev"), state.ON_HOME, False),
         )
         holders = build_hold.natedev_holds(self.holders).in_force
         for name, targets, step_state, kept in cases:
@@ -1785,7 +1785,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 self.write_step("verify-call", state, 10)
                 decisions = {item.process.identity.pid: item for item in self.decisions()}
                 self.assertIsInstance(decisions[10], hold_enforcer.AllowedBuild)
-                expected = (hold_enforcer.WouldStopBuild if state == step_record.StepState.ON_NATEDEV
+                expected = (hold_enforcer.WouldStopBuild if state == step_record.StepState.ON_HOME
                             else hold_enforcer.AllowedBuild)
                 self.assertIsInstance(decisions[20], expected)
                 self.assertIsInstance(decisions[21], expected)
@@ -1817,7 +1817,7 @@ class HoldEnforcerTests(unittest.TestCase):
             for decision in decisions:
                 if isinstance(decision, hold_enforcer.WouldStopBuild):
                     stopper.stop(decision, table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
-            self.assertEqual(sent, [10, 11] if state == step_record.StepState.ON_NATEDEV else [])
+            self.assertEqual(sent, [10, 11] if state == step_record.StepState.ON_HOME else [])
         self.assertEqual({(row["pid"], row["call_id"], row["action"]) for row in self.rows()},
                          {(10, "call-10", "stopped"), (11, "call-11", "stopped")})
 
@@ -1848,7 +1848,7 @@ class HoldEnforcerTests(unittest.TestCase):
                          environment={"BUILDLOG_CALL_ID": "verify-call"})
         _ = self.process(11, "worker", parent=10, start=11_001, session="other",
                          environment={"BUILDLOG_CALL_ID": "mac-call"})
-        self.write_step("verify-call", step_record.StepState.ON_NATEDEV, 90)
+        self.write_step("verify-call", step_record.StepState.ON_HOME, 90)
         self.write_step("mac-call", step_record.StepState.ON_MAC, 90)
         table = self.table()
         decision = next(item for item in self.decisions() if item.process.identity.pid == 10)
@@ -1870,7 +1870,7 @@ class HoldEnforcerTests(unittest.TestCase):
     def test_sole_holder_keeps_its_on_natedev_record_process(self) -> None:
         _ = self.process(90, "coordinator")
         _ = self.process(10, "worker", session="holder", environment={"BUILDLOG_CALL_ID": "holder-call"})
-        self.write_step("holder-call", step_record.StepState.ON_NATEDEV, 90)
+        self.write_step("holder-call", step_record.StepState.ON_HOME, 90)
         decision, = self.decisions()
         self.assertIsInstance(decision, hold_enforcer.AllowedBuild)
         self.assertEqual(decision.owner, OwningSession("holder"))

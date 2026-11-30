@@ -7319,7 +7319,7 @@ class MoveNowTests(unittest.TestCase):
     def verify_call(self, session: str = "alpha", *, pid: int = 4242, start: str = "123") -> None:
         record = step_record.StepRecord("v20261116T225500-4242-1", pid, start, Path("/w"), "build",
             step_record.NamedPackage("hana"), step_record.NatedevOnly("local"),
-            step_record.StepState.ON_NATEDEV, "2026-11-16T22:55:00+00:00")
+            step_record.StepState.ON_HOME, "2026-11-16T22:55:00+00:00")
         step_record.write(record)
         process = self.root / "proc" / str(pid)
         process.mkdir(parents=True, exist_ok=True)

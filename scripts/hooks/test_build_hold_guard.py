@@ -142,7 +142,7 @@ class BuildHoldGuardTest(TemporaryGuardTest):
         fields[0], fields[19] = "S", "11000"
         _ = (proc / "stat").write_text("10 (verify.sh) " + " ".join(fields))
         os.environ["VERIFY_PROC_ROOT"] = str(proc.parent)
-        for state in ("missing", "waiting_hold", "waiting_mac", "on_mac", "on_natedev", "unreadable"):
+        for state in ("missing", "waiting_hold", "waiting_mac", "on_mac", "on_home", "unreadable"):
             record = directory / "verify-call.json"
             if state == "unreadable":
                 _ = record.write_text("{broken")

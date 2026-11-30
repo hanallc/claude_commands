@@ -169,7 +169,7 @@ class MacIdleTests(NotificationGuardedTestCase):
             self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["waiting"], 0)
             self.assertEqual(self.rows(), [])
 
-            _ = state.write_text("on_natedev\n")
+            _ = state.write_text("on_home\n")
             os.utime(state, (1600, 1600))
             mac_idle.watch_once(self.paths, 1600)
             _ = state.write_text("waiting_mac\n")
@@ -914,7 +914,7 @@ done
 
     def test_disk_exclusion_alerts_without_retrying_the_excluded_call(self) -> None:
         for state in (step_record.StepState.WAITING_HOLD, step_record.StepState.WAITING_MAC,
-                      step_record.StepState.ON_NATEDEV):
+                      step_record.StepState.ON_HOME):
             with self.subTest(state=state):
                 step_record.write(step_record.StepRecord(
                     self.call.call_id, self.call.pid, self.call.start, Path(self.call.repo), "test",
@@ -975,7 +975,7 @@ done
         _ = destination.write_bytes(records[0].read_bytes())
         self.process(record.pid, 1, record.proc_start, ("bash", "verify.sh", "test", "sample"))
         observed_at = datetime.fromisoformat(record.updated).timestamp() + 600
-        for state in ("waiting_hold", "waiting_mac", "on_natedev", "writes_tree on_natedev"):
+        for state in ("waiting_hold", "waiting_mac", "on_home", "writes_tree on_home"):
             with self.subTest(state=state):
                 _ = step_record.state_path(record.call_id).write_text(state + "\n")
                 decoded = step_record.read(record.call_id)
@@ -988,7 +988,7 @@ done
                      mock.patch.object(mac_idle, "push_outage", return_value=True) as push:
                     mac_idle.watch_once(self.paths, observed_at)
                 saved = mac_idle.read_record(self.paths.state / "alert.json")
-                if state == "writes_tree on_natedev":
+                if state == "writes_tree on_home":
                     self.assertEqual((saved["waiting"], saved["cause"]), (0, "free"))
                     self.assertIsNone(mac_idle_alert.alert_line(
                         self.paths.state / "alert.json", observed_at, ZoneInfo("UTC")))
@@ -1008,7 +1008,7 @@ done
                 step_record.write(step_record.StepRecord(
                     self.call.call_id, self.call.pid, self.call.start, Path(self.call.repo), kind,
                     step_record.NamedPackage(self.call.package), step_record.NatedevOnly(reason),
-                    step_record.StepState.ON_NATEDEV, "1970-01-01T00:16:40Z", mac_disk_exclusions=("mac",)))
+                    step_record.StepState.ON_HOME, "1970-01-01T00:16:40Z", mac_disk_exclusions=("mac",)))
                 (self.paths.state / "alert.json").unlink(missing_ok=True)
                 with mock.patch.object(mac_idle, "notify_showrunner", return_value=True) as notify, \
                      mock.patch.object(mac_idle, "push_outage", return_value=True) as push:
@@ -1020,7 +1020,7 @@ done
     def test_disk_alert_clears_when_the_floor_sweep_allows_the_step(self) -> None:
         step_record.write(step_record.StepRecord(
             self.call.call_id, self.call.pid, self.call.start, Path(self.call.repo), "test",
-            step_record.NamedPackage(self.call.package), step_record.NatedevOnly("disk"), step_record.StepState.ON_NATEDEV,
+            step_record.NamedPackage(self.call.package), step_record.NatedevOnly("disk"), step_record.StepState.ON_HOME,
             "1970-01-01T00:16:40Z"))
         with mock.patch.object(mac_idle, "push_outage", return_value=True) as push:
             mac_idle.watch_once(self.paths, 1600)
@@ -1262,7 +1262,7 @@ done
         for allowed, state in ((False, step_record.StepState.WAITING_HOLD),
                                (False, step_record.StepState.WAITING_MAC),
                                (True, step_record.StepState.ON_MAC),
-                               (True, step_record.StepState.ON_NATEDEV)):
+                               (True, step_record.StepState.ON_HOME)):
             with self.subTest(allowed=allowed, state=state):
                 self.step("test", state, allowed)
                 with mock.patch.object(mac_idle, "notify_showrunner") as send:

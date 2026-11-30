@@ -186,7 +186,7 @@ def waiting_calls(paths: MacIdlePaths, live: dict[int, LiveProcess]) -> tuple[Ve
             isinstance(record.runs_on, step_record.NatedevOnly) and record.runs_on.reason == "disk")
         if disk_excluded:
             if record.state not in (step_record.StepState.WAITING_HOLD, step_record.StepState.WAITING_MAC,
-                                    step_record.StepState.ON_NATEDEV):
+                                    step_record.StepState.ON_HOME):
                 continue
         elif (not step_record.mac_eligible(record)
               or record.state not in (step_record.StepState.WAITING_HOLD, step_record.StepState.WAITING_MAC)):

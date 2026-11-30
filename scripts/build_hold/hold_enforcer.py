@@ -980,7 +980,7 @@ def protected_reason(
         if isinstance(record, step_record.StepRecord):
             if process.identity == build_hold.ProcessIdentity(record.pid, record.proc_start):
                 return f"step {call_id} controller stays alive to route the step"
-            if record.state != step_record.StepState.ON_NATEDEV:
+            if record.state != step_record.StepState.ON_HOME:
                 return f"step {call_id} is {record.state.value}"
         # Missing, stale and unreadable records grant no permission.
         return ""

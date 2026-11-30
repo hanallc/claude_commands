@@ -267,7 +267,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 self.assertIn(f"{steps} for it, and nobody turned it off.", self.texts[-1])
                 if name != "mac":
                     # Work on the machine ends the outage, and a new wait starts a new one.
-                    state = (step_record.StepState.ON_NATEDEV if name == "natedev" else step_record.StepState.ON_SSH)
+                    state = (step_record.StepState.ON_HOME if name == "natedev" else step_record.StepState.ON_SSH)
                     self.step("running", state, (name,), selected="" if name == "natedev" else name)
                     self.waiting_pass(name, START + notice + 120)
                     self.assertFalse((self.paths.state / f"{name}.json").exists())

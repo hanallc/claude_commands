@@ -48,7 +48,7 @@ observe_step_return() {
             ;;
     esac
     if [[ "${FUNCNAME[1]:-}" == initialize_step_record && "${TEST_STATE_SEQUENCE:-0}" == 1 ]]; then
-        for word in waiting_hold waiting_mac waiting_ssh on_mac on_ssh on_natedev local_noncompiling; do
+        for word in waiting_hold waiting_mac waiting_ssh on_mac on_ssh on_home local_noncompiling; do
             if [[ "$word" == on_ssh ]]; then step_state "$word" aws; else step_state "$word"; fi
             "$TEST_REAL_PYTHON" "$TEST_STATE_OBSERVER" step_state
         done
@@ -219,7 +219,7 @@ if "--version" not in arguments and ("fmt" in arguments or ("mend" in arguments 
         initial = rows[0]
         published = [row for row in rows if row["event"] == "step_state"]
         expected = {"waiting_hold": "", "waiting_mac": "", "waiting_ssh": "", "on_mac": "mac",
-                    "on_ssh": "aws", "on_natedev": "natedev", "local_noncompiling": ""}
+                    "on_ssh": "aws", "on_home": "natedev", "local_noncompiling": ""}
         self.assertTrue(set(expected).issubset({cast(str, row["state"]) for row in published}), rows)
         for row in published:
             self.assertEqual(row["selected_target"], expected[cast(str, row["state"])])

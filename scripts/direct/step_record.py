@@ -27,7 +27,9 @@ from scripts.lib.boot_identity import boot_identity
 # verify.sh names each call v<UTC stamp>-<its pid>-<random>.
 CALL_ID_PID = re.compile(r"v\d{8}T\d{6}-(\d+)-\d+")
 KINDS = ("check", "lint", "doc", "test", "build", "example", "final")
-STATES = ("waiting_hold", "waiting_mac", "waiting_ssh", "on_ssh", "on_mac", "on_natedev", "local_noncompiling")
+STATES = ("waiting_hold", "waiting_mac", "waiting_ssh", "on_ssh", "on_mac", "on_home", "local_noncompiling")
+# A step that started before List 846 names the home machine state with its machine name.
+OLD_STATES = {"on_natedev": "on_home"}
 # Each rule holds the argument name, requirement, default and choices.
 COMMAND_ARGUMENTS: dict[str, tuple[tuple[str, bool, str, tuple[str, ...]], ...]] = {
     "start": (("pid", True, "", ()),),
@@ -109,6 +111,7 @@ def execute_cli(args: dict[str, str]) -> int:
                 raise ValueError("invalid step kind or run location")
             if location == "natedev_only" and not args["reason"]:
                 raise ValueError("natedev-only step needs a reason")
+            args["state"] = OLD_STATES.get(args["state"], args["state"])
             if args["state"] not in STATES:
                 raise ValueError("invalid step state")
             runs_on: dict[str, object] = {"kind": location}
@@ -204,7 +207,8 @@ def validated_fields(value: object, call_id: str) -> dict[str, object]:
         raise ValueError("pinned target is not eligible")
     for field in ("proc_start", "repo", "updated"):
         _ = _text(row.get(field))
-    if _text(row.get("state")) not in STATES:
+    row["state"] = OLD_STATES.get(_text(row.get("state")), _text(row.get("state")))
+    if row["state"] not in STATES:
         raise ValueError("invalid step state")
     return {**row, "eligible_targets": eligible, "selected_target": selected, "package": package or None}
 
@@ -323,7 +327,7 @@ class StepState(str, Enum):
     WAITING_SSH = "waiting_ssh"
     ON_SSH = "on_ssh"
     ON_MAC = "on_mac"
-    ON_NATEDEV = "on_natedev"
+    ON_HOME = "on_home"
     LOCAL_NONCOMPILING = "local_noncompiling"
 
 
@@ -452,8 +456,8 @@ def _read_open(call_id: str, state_file: TextIO | None) -> ReadResult:
                 if row.get("pinned_target"):
                     row["pinned_target"] = "natedev"
                 words = words[1:]
-            word = words[0] if words else ""
-            selected = words[1] if len(words) > 1 else "mac" if word == "on_mac" else "natedev" if word == "on_natedev" else ""
+            word = OLD_STATES.get(words[0], words[0]) if words else ""
+            selected = words[1] if len(words) > 1 else "mac" if word == "on_mac" else "natedev" if word == "on_home" else ""
             row.update(state=word, selected_target=selected, updated=updated)
         return _decode(value, call_id)
     except (OSError, ValueError, TypeError) as error:

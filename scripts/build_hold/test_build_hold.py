@@ -2856,7 +2856,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
                 }):
                     step_record.write(step_record.StepRecord(
                         "kept-step", 90, "900", self.scratch, "test", step_record.WorkspacePackages(),
-                        step_record.NatedevOnly("fixture"), step_record.StepState.ON_NATEDEV,
+                        step_record.NatedevOnly("fixture"), step_record.StepState.ON_HOME,
                         "2026-10-28T12:00:00+00:00",
                     ))
                     table = hold_enforcer.read_processes(self.proc, os.getuid(), self.scratch / "cgroup")
