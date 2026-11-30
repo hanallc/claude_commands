@@ -23,6 +23,7 @@ import selectors
 import shlex
 import signal
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -3192,6 +3193,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIn('requests/attempt.guest.py', data)
         self.assertIn('requests/attempt.json', data)
         self.assertEqual((self.folder / 'guest.py').read_text(), gate_box.GUEST)
+
+    def test_box_receives_module_seconds_and_starts_the_slowest_module_first(self) -> None:
+        """List 859: since 28a052da16 no sender gave the box module times, so it ran the modules in name order."""
+        self.request['modules'] = ['scripts/fixture/test_fast.py', 'scripts/fixture/test_new.py', 'scripts/fixture/test_slow.py']
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        run = gate.GateRun(tuple(gate.GateJobResult('fixture', name, 0, 1, 'OK')
+                                 for name in ('test_fast.py', 'test_new.py', 'test_slow.py')), 1, 2)
+        self.fake.result = {**self.result(), 'gate': gate_box.encode_run(run), 'record': gate_box.completion_record(
+            run, 'attempt', 'commit', 'tree', 'fixture-guest', self.now, self.now + 1, 'gate')}
+        _ = index.update()
+        with closing(sqlite3.connect(index.index_path())) as connection, connection:
+            for place, module, wall in (('aws', 'test_fast.py', 10.0), ('aws', 'test_slow.py', 300.0), ('natedev', 'test_fast.py', 900.0)):
+                connection.execute('INSERT INTO gate_modules (run_id, src, started_at, suite, module, attempt, restart, wall_s, status)'
+                    + " VALUES (?, ?, '2026-01-15T00:00:00+00:00', 'fixture', ?, 1, '', ?, 0)",
+                    ('gate-' + place, place + '/2026-01.jsonl', module, wall)).close()
+        uploads: dict[str, bytes] = {}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments:
+                uploads[arguments[arguments.index('--key') + 1]] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertIn('requests/attempt.module_seconds.json', uploads, outcome)
+        timings = cast(dict[str, float], json.loads(uploads['requests/attempt.module_seconds.json']))
+        self.assertEqual(timings, {'fixture/test_fast.py': 10.0, 'fixture/test_slow.py': 300.0})
+        self.assertIn('/requests/attempt.module_seconds.json?', ledger.text(self.fake.launches[0], 'UserData'))
+        repo = self.root / 'repo'
+        modules = [('fixture', repo / 'scripts/fixture' / name) for name in ('test_fast.py', 'test_new.py', 'test_slow.py')]
+        self.assertEqual([path.name for _, path in gate.module_order(modules, timings, repo)],
+                         ['test_new.py', 'test_slow.py', 'test_fast.py'])
+        self.assertEqual(outcome['status'], 'complete', outcome)
 
     def test_aws_outage_before_launch_allows_fallback(self) -> None:
         self.fake.upload_error = 'EndpointConnectionError'
