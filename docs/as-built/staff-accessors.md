@@ -154,7 +154,12 @@ It reads the current branch from Git in the showrunner folder.
 The reader refuses a detached HEAD.
 `Merge checkout` gives the path of the separate integration worktree in the same Git repository.
 Git in that worktree supplies the branch that receives checkpoints.
-Resolve the relative `Log` from the document's Git top level.
+The showrunner staff row stores `showrunner_log` as a relative path.
+`session_staff.showrunner_log` resolves the path below the document's Git top level.
+The log must be a separate file in that checkout.
+`session_staff.showrunner_log_binding` reads the legacy document field when the staff row has no path.
+`staff.py migrate-showrunner-logs` records those paths under the staff lock.
+`agents rename` renames the log and saves the new path with the staff name.
 Worktree migration uses the staff document for live and wrapped showrunners.
 
 The folder change updates these files.
@@ -194,6 +199,7 @@ The shared pane launch builder uses `set_home`.
 | `docs/producer/morty-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
+| `docs/as-built/staff-accessors.md` | write | staff.py migrate-showrunner-logs (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |

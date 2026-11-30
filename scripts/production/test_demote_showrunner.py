@@ -60,7 +60,8 @@ class DemoteShowrunnerTests(StaffTestCase):
     @cached_property
     def child(self) -> staff.StaffRow:
         row = fixture_member("showrunner", name=self.child_name, parent=self.parent.id,
-                             doc=staff.LiveDoc(remote.local_machine(), self.child_doc))
+                             doc=staff.LiveDoc(remote.local_machine(), self.child_doc),
+                             showrunner_log=staff.ShowrunnerLog(Path("child.log")))
         return staff.set_home(row.id, staff.SessionHome(self.root / "showrunner-account"))
 
     @cached_property
@@ -130,7 +131,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @staticmethod
     def document(branch: str = "main") -> str:
-        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n- **Log:** log.md\n"
+        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n"
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.checkout), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -179,6 +180,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                                *(["--port", str(self.port.number)] if isinstance(self.port, unit_config.AppPort) else [])])
         self.assertEqual(staff.by_id(self.child.id), replace(self.child, kind="unit", parent=staff.ReportsTo(self.parent.id),
                          unit_type=staff.UnitDetails(self.unit_type),
+                         showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED,
                          doc=staff.DOC_UNFILLED, worktree=staff.PresentWorktree(remote.local_machine(), self.child_tree)))
         config = unit_config.read(self.child_tree)
         assert isinstance(config, unit_config.UnitConfig)
@@ -338,9 +340,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             self.assertEqual(self.git("-C", str(self.child_tree), "status", "--porcelain", "--", "child.md"), "")
             head = self.git("-C", str(self.child_tree), "rev-parse", "HEAD")
             document = self.child_doc.read_bytes()
-            row = staff.by_id(self.child.id)
-            assert row is not None
-            demote.finish_demotion(row, self.child_doc, read_production(self.parent), self.plan)
+            demote.finish_demotion(read_production(self.child), read_production(self.parent), self.plan)
             self.assertEqual(self.git("-C", str(self.child_tree), "rev-parse", "HEAD"), head)
             self.assertEqual(self.child_doc.read_bytes(), document)
         self.start.assert_called_once()
@@ -756,10 +756,10 @@ class DemoteShowrunnerTests(StaffTestCase):
                     write_text_atomic(parent_live, parent_text.replace(
                         "- **Merge branch:** main\n", "")
                         + f"- **{MERGE_CHECKOUT_FIELD}:** {integration}\n")
-                    write_text_atomic(child_live, child_text.replace("- **Log:** log.md", "- **Log:** child.log")
+                    write_text_atomic(child_live, child_text
                         + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_tree}\n")
                     with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
-                        _ = output.write("\n/*-production-live.md\n/log.md\n/child.log\n")
+                        _ = output.write("\n/*-production-live.md\n/production.log\n/child.log\n")
                     _ = staff.set_doc(self.parent.id, staff.LiveDoc(remote.local_machine(), parent_live))
                     self.doc, self.child_doc = parent_live, child_live
                     _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
