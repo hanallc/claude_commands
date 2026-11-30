@@ -35,6 +35,7 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.process_group import group_leader_has_exited, stop_process_group, wait_for_group_leader_exit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -420,6 +421,7 @@ class ListPageTests(unittest.TestCase):
     _chrome: ClassVar[_Chrome | None] = None
     _test_chrome: _Chrome | None = None
     _firefox: ClassVar[MarionetteFirefox | None] = None
+    _card_fixture_lock: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     @override
@@ -471,14 +473,15 @@ class ListPageTests(unittest.TestCase):
                             review_records: list_page.ReviewRecords | list_page.LinkedReviewRead = list_page.LinkedReviewRead.FROM_DISK,
                             query: str = "") -> bytes:
         """Build row and card fixtures for the tests that supply their own responses."""
-        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+        with (self._card_fixture_lock,
+              patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True))):
             return list_page.render(root, include_counts=include_counts, defer_counts=defer_counts,
                                     status=status, review_records=review_records, query=query)
 
     def chrome(self) -> _Chrome:
         cls = type(self)
         browser = cls._chrome
-        if browser is None or browser.closed or browser.process.poll() is not None:
+        if browser is None or browser.closed or group_leader_has_exited(browser.process):
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
@@ -489,6 +492,25 @@ class ListPageTests(unittest.TestCase):
             self._test_chrome = browser
             self.addCleanup(browser.close_test_pages)
         return browser
+
+    def test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup(self) -> None:
+        process = subprocess.Popen(["sh", "-c", "exit 7"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        wait_for_group_leader_exit(process, timeout=5)
+
+        def close_chrome() -> None:
+            self.assertIsNone(process.returncode)
+            stop_process_group(process)
+
+        close = Mock(side_effect=close_chrome)
+        browser = Mock(spec=_Chrome, process=process, closed=False, close=close)
+        replacement = Mock(spec=_Chrome)
+        with (patch.object(type(self), "_chrome", browser),
+              patch(f"{__name__}._Chrome", return_value=replacement)):
+            self.assertIs(self.chrome(), replacement)
+
+        close.assert_called_once_with()
+        self.assertEqual(process.returncode, 7)
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:
@@ -2193,14 +2215,18 @@ window.fetch=()=>new Promise(resolve=>{
                       dwight)
         self.assertIn("Read the result and check the page.", dwight)
         self.assertIn('<span class="list-state accent">Working</span><small>ETA ', dwight)
-        self.assertNotIn(f'data-top-band="staff:{MORTY.id}"', bands)
+        self.assertNotIn(f'<section class="list-top-band" data-top-band="staff:{MORTY.id}"', bands)
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',
                       bands)
-        self.assertIn('[data-list]:where([data-selected-producer]:not([data-selected-producer="all"])) '
-                      + '[data-top-band="none"]{display:flex}', bands)
-        self.assertIn(f'[data-list][data-selected-producer="staff:{DWIGHT.id}"] '
-                      + '[data-top-band="none"]{display:none}', dwight)
+        rules = bands.split('<style>', 1)[1].split('</style>', 1)[0]
+        self.assertIn('[data-list][data-selected-producer]:not([data-selected-producer="all"]) '
+                      + '>.list-top-bands>[data-top-band="none"]{display:flex}', rules)
+        selected = f'[data-list][data-selected-producer="staff:{DWIGHT.id}"]'
+        band = f'{selected}>.list-top-bands>[data-top-band="staff:{DWIGHT.id}"]'
+        self.assertIn(f'{band}{{display:flex}}', rules)
+        self.assertIn(f'{band}~[data-top-band="none"]{{display:none}}', rules)
+        self.assertNotIn(':has(', rules)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
         retired = self.render_card_fixture(self.root / "reviews").decode()
@@ -2308,6 +2334,53 @@ window.fetch=()=>new Promise(resolve=>{
 '''.replace('MORTY', json.dumps(MORTY.id)), reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_previews_make_and_clear_and_restores_priority_on_refusal(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        first = self.add("First item", number=1)
+        second = self.add("Second item", number=2)
+        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number,)}, source="morty")
+        for action, original, preview in (("top", 0, first.number),
+                                          ("top", second.number, first.number),
+                                          ("clear-top", first.number, 0)):
+            with self.subTest(action=action, original=original):
+                if original:
+                    _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(original))
+                markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+                if not original:
+                    self.assertNotIn('class="list-top-link"', markup)
+                    self.assertNotIn('class="list-top-mark"', markup)
+                steps = r'''
+ const producer=row.dataset.producer,studio=document.querySelector('[data-list]');
+ studio.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+producer+'"]').click();
+ const band=()=>studio.querySelector('[data-top-band="staff:'+producer+'"] .list-top-link');
+ const number=()=>Number(band()?.textContent.match(/^#(\d+)/)?.[1] ?? 0);
+ const flags=()=>[...studio.querySelectorAll('[data-list-item]')].filter(item=>item.querySelector('.list-top-mark'))
+  .map(item=>Number(item.dataset.number)).join(',');
+ const button=form.querySelector('[value="'+ACTION+'"]');
+ const originalLabel=button.textContent;
+ const other=recordDetails(studio.querySelector('[data-number="2"]'));
+ const otherButton=other.querySelector('button:is([value="top"],[value="clear-top"])');
+ const otherLabel=otherButton.textContent;
+ submit(ACTION);
+ check(number()===PREVIEW && flags()===(PREVIEW ? String(PREVIEW) : ''),
+  'The band and both row flags change before the reply.');
+ const shown=[...studio.querySelectorAll('[data-top-band]')].filter(band=>band.getClientRects().length);
+ check(shown.length===1 && shown[0].dataset.topBand===(PREVIEW ? 'staff:'+producer : 'none'),
+  'The correct band is visible before the reply.');
+ check(button.textContent===(ACTION==='top' ? 'Clear top priority' : 'Make top priority') && button.disabled,
+  'The open button changes before the reply and stays disabled during the save.');
+ check(otherButton.textContent==='Make top priority','The other row offers Make top priority.');
+ check(pageReads===0 && studio.isConnected,'The preview uses the current page.');
+ finishPost({reason:'The priority save was refused.'});
+ for(let tries=0;tries<200 && number()!==ORIGINAL;tries++) await flush();
+ check(number()===ORIGINAL && flags()===(ORIGINAL ? String(ORIGINAL) : ''),
+  'Refusal restores the band and both row flags.');
+ check(button.textContent===originalLabel && otherButton.textContent===otherLabel,'Refusal restores both buttons.');
+ check(studio.textContent.includes('The priority save was refused.'),'The refusal shows the save error.');
+'''.replace("ACTION", json.dumps(action)).replace("ORIGINAL", str(original)).replace("PREVIEW", str(preview))
+                self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_make_top_priority_saves_and_shows_its_band_at_once_while_a_send_of_the_card_is_held(self) -> None:
         _ = self.studio_avatars(MORTY.id)
         first = self.add("First item", number=1)
@@ -2316,8 +2389,10 @@ window.fetch=()=>new Promise(resolve=>{
         initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(first.number))
         fresh = self.render_card_fixture(root, include_counts=False).decode()
-        bands = fresh.split('<div class="list-top-bands">', 1)[1].split('<p data-missing-item', 1)[0]
-        bands = '<div class="list-top-bands">' + bands
+        saved = list_page.action_state(MORTY.id, first, status=change_page.DeliveryStatus(root),
+                                       top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
+        band = saved.get("top_band_html", "")
+        self.assertTrue(band)
         steps = r'''
  const shown=()=>[...document.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display!=='none');
  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+MORTY+'"]').click();
@@ -2329,23 +2404,28 @@ window.fetch=()=>new Promise(resolve=>{
  const top=form.querySelector('[value="top"]');
  check(top && !top.disabled,'Make top priority stays usable while the send of its card is held.');
  top.click();
+ check(shown().length===1 && shown()[0].textContent.includes('#1 First item'),'The band changes before the reply.');
+ check(row.querySelector('.list-top-mark') && top.value==='clear-top' && top.disabled,
+  'The flag and the disabled Clear button appear before the reply.');
  const request=requests.at(-1);
  check(requests.length===2 && request.get('action')==='top','The press posts the top action at once.');
  check(request.get('request')!==tell.id && request.get('words')==='','The press uses a new request and does not send the held words.');
  if(requests.length!==2) throw new Error('The priority request did not start.');
  top.click();
  check(requests.length===2,'A second click cannot post while the priority save is pending.');
- finishPost({state:'saved',top_bands_html:BANDS});
- for(let tries=0;tries<200 && !shown()[0]?.textContent.includes('#1 First item');tries++) await flush();
+ const preview=shown()[0];
+ finishPost({state:'saved',top_band_html:BAND});
+ for(let tries=0;tries<200 && preview.isConnected;tries++) await flush();
+ check(!preview.isConnected,'The reply confirms the band.');
  check(shown().length===1 && shown()[0].textContent.includes('#1 First item'),'The band shows the new top item at once.');
  check(pageReads===0 && studio.isConnected,'The band changes with no page refresh.');
- check(!form.querySelector('[value="top"]'),'The pressed button leaves the card.');
+ check(top.value==='clear-top' && top.disabled,'Clear waits for a signed form.');
  check(form.elements.words.value==='A held send','The priority save keeps the words for the held send.');
  finishTell({state:'sent'});
  for(let tries=0;tries<200 && studio.isConnected;tries++) await flush();
  check(!studio.isConnected && pageReads===1,'Studio refreshes when the held send ends.');
  check(document.querySelector('[data-number="1"] .list-top-mark'),'The refresh marks item 1 as top priority.');
-'''.replace('MORTY', json.dumps(MORTY.id)).replace('BANDS', json.dumps(bands).replace('</', '<\\/'))
+'''.replace('MORTY', json.dumps(MORTY.id)).replace('BAND', json.dumps(band).replace('</', '<\\/'))
         steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
@@ -3055,7 +3135,7 @@ window.fetch=()=>new Promise(resolve=>{
    if(lost && (posts.length===1 || testCase==='lost-twice'))
     return Promise.reject(new Error('The Clear reply was lost.'));
    if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
-   return Promise.resolve(saved ? Response.json(SAVED_STATE) :
+   return Promise.resolve(saved ? Response.json({state:'saved',...SAVED_STATE}) :
     Response.json({reason:'The top priority changed.'},{status:400}));
   }
   if(new URL(url,location.href).searchParams.has('item-state')){
@@ -3216,7 +3296,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
         result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
                                         include_detail=True, top_priority=list_page.TopPriority.SHOWN,
-                                        include_top_bands=True)
+                                        include_top_band=True)
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
@@ -3238,7 +3318,7 @@ window.fetch=()=>new Promise(resolve=>{
   if(options?.method==='POST'){
    if(lost) return Promise.reject(new Error('The Make reply was lost.'));
    replyAt=performance.now();
-   return Promise.resolve(Response.json(SAVED_STATE));
+   return Promise.resolve(Response.json({state:'saved',...SAVED_STATE}));
   }
   if(url.searchParams.has('item-state')) return Promise.resolve(Response.json({}));
   if(lost && !confirmed) return Promise.resolve(new Response(OLD_PAGE));
@@ -5827,6 +5907,124 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   'Close restores the row position in the updated table.');
  check(bounds.top>=0 && bounds.bottom<=innerHeight,'The source link is visible.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:
+        undo_seconds = 8
+        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
+        reviews: list[investigation.Investigation] = []
+        for number in (1, 2):
+            review = investigation.file(OWNER.id, f"Find the cause {number}", "Read the failed check.",
+                                         waiting_why="Work continues.")
+            item = self.add(f"Read linked answer {number}", number=number)
+            key = review_items.investigation_record_key(review)
+            _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            with patch.object(answer_sources, "file_saved_investigation"):
+                reviews.append(investigation.answer(review.owner, review.id, "The timeout was too short."))
+
+        browser = self.chrome()
+        session = browser.session
+        words = "Keep this feedback when the Review window closes."
+        dialog = 'document.querySelector("[data-list-review-dialog]")'
+
+        def evaluate(expression: str) -> object:
+            response = browser.command("Runtime.evaluate",
+                {"expression": expression, "awaitPromise": True, "returnByValue": True}, session)
+            self.assertNotIn("exceptionDetails", response, response)
+            return cast(dict[str, object], response["result"]).get("value")
+
+        def click(element: str) -> None:
+            point = evaluate(f"""(() => {{
+ const target={element};
+ if(!target || target.disabled) throw new Error("The click target is unavailable.");
+ target.scrollIntoView({{block:"nearest",inline:"nearest",behavior:"instant"}});
+ const box=target.getBoundingClientRect(),frame=target.ownerDocument.defaultView.frameElement;
+ const x=box.left+box.width/2,y=box.top+box.height/2;
+ if(!target.contains(target.ownerDocument.elementFromPoint(x,y))) throw new Error("The click target is covered.");
+ const outer=frame?.getBoundingClientRect();
+ return {{x:x+(outer?.left ?? 0)+(frame?.clientLeft ?? 0),y:y+(outer?.top ?? 0)+(frame?.clientTop ?? 0)}};
+}})()""")
+            self.assertIsInstance(point, dict)
+            fields = {**cast(dict[str, object], point), "button": "left", "clickCount": 1}
+            for event in ("mousePressed", "mouseReleased"):
+                _ = browser.command("Input.dispatchMouseEvent", {**fields, "type": event}, session)
+
+        with (patch.object(change_page, "send_to_staff", return_value="sent") as send,
+              self.studio_review_server() as origin):
+            for number, review in enumerate(reviews, 1):
+                reload_during_undo = number == 2
+                with self.subTest(reload_during_undo=reload_during_undo):
+                    row = f"""document.querySelector('[data-list-item][data-number="{number}"]')"""
+                    send.reset_mock()
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(r"""
+ const item=row(ITEM_NUMBER);
+ await openRow(item);
+ const summary=()=>item.querySelector('[data-list-review-summary]');
+ await until(()=>summary()?.textContent==='1 review for you' && summary().querySelector('a[data-list-review-card]'));
+ await paint();
+""".replace("ITEM_NUMBER", str(number)))
+                    click(f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')")
+                    self.studio_review_check(r"""
+ const form=()=>dialog.querySelector('iframe')?.contentDocument?.querySelector('[data-review-form]');
+ const frame=dialog.querySelector('iframe');
+ if(!frame) throw new Error('The click did not open a Review iframe.');
+ if(!form()) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ check(dialog.open && form()?.querySelector('button[value="read"]'),'The card opens with Mark read.');
+ const win=frame.contentWindow,request=win.fetch.bind(win),held=Promise.withResolvers();
+ window.reviewCloseHold=held.promise;
+ win.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(response.headers.get('X-Send-Hold')==='held') held.resolve(await response.clone().json());
+  return response;
+ };
+ const words=form().elements.feedback;
+ words.value=FEEDBACK_WORDS;words.dispatchEvent(new win.Event('input',{bubbles:true}));
+""".replace("FEEDBACK_WORDS", json.dumps(words)))
+                    started = time.monotonic()
+                    click(f"""{dialog}.querySelector('iframe').contentDocument.querySelector('button[value="read"]')""")
+                    held = evaluate("window.reviewCloseHold")
+                    self.assertIsInstance(held, dict)
+                    hold = cast(dict[str, object], held)
+                    self.assertEqual(hold["seconds"], undo_seconds)
+                    self.studio_review_check("""
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(undo);
+ check(!dialog.open && undo().getClientRects().length>0,'Mark read closes the window while Undo is visible.');
+""")
+
+                    self.assertIs(investigation.load(review.owner, review.id).state, investigation.InvestigationState.ANSWER_READY)
+                    if reload_during_undo:
+                        browser.loaded.clear()
+                        _ = browser.command("Page.reload", {}, session)
+                        deadline = time.monotonic() + 20
+                        while not browser.loaded:
+                            _ = browser.read(deadline)
+                        self.assertEqual(evaluate("performance.getEntriesByType('navigation')[0].type"), "reload")
+
+                    result_url = json.dumps(f"{send_hold.HOLD_PATH}/{hold['hold']}")
+                    result = evaluate(f"""fetch({result_url}, {{cache:"no-store"}}).then(async response=>({{
+ status:response.status,result:await response.json()
+}}))""")
+                    self.assertIsInstance(result, dict)
+                    saved = cast(dict[str, object], result)
+                    self.assertEqual(saved["status"], 200, saved)
+                    self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
+
+                    if reload_during_undo:
+                        self.open_studio_review_fixture(origin)
+                    else:
+                        self.assertGreaterEqual(time.monotonic() - started, undo_seconds)
+                    self.studio_review_check(r"""
+ const summary=()=>row(ITEM_NUMBER)?.querySelector('[data-list-review-summary]');
+ await until(()=>summary()?.textContent.includes('Reviews done'));
+ check(!dialog.open && !row(ITEM_NUMBER).hidden,'The Studio shows the result with the Review window closed.');
+""".replace("ITEM_NUMBER", str(number)))
+                    saved_review = investigation.load(review.owner, review.id)
+                    self.assertIs(saved_review.state, investigation.InvestigationState.READ)
+                    self.assertEqual([entry.words for entry in saved_review.log if entry.words.startswith("Marked read")],
+                                     [f"Marked read: {words}"])
+                    send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_updates_the_item_behind_the_window(self) -> None:

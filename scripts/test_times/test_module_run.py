@@ -1143,6 +1143,19 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(normalized_output(fixture.timed.stderr), normalized_output(fixture.standard.stderr))
         self.assertEqual(fixture.times["tests_run"], 1)
 
+    def test_tests_run_with_garbage_collection_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = run_fixture(Path(directory), "collection", """import gc
+import unittest
+class Collection(unittest.TestCase):
+    def test_collector_is_enabled(self):
+        self.assertTrue(gc.isenabled())
+""")
+        self.assertEqual(fixture.standard.returncode, 0, fixture.standard.stderr)
+        self.assertEqual(fixture.timed.returncode, 0, fixture.timed.stderr)
+        self.assertEqual(fixture.times["tests_run"], 1)
+        self.assertEqual(fixture.times["tests"][0]["status"], "pass")
+
     def test_a_class_without_an_imported_module_keeps_the_standard_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = run_fixture(Path(directory), "absent_module", """import unittest

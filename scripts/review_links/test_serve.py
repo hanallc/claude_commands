@@ -41,6 +41,7 @@ from decimal import Decimal
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
+from math import inf
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
@@ -79,8 +80,8 @@ from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
-from scripts.lib.process_group import run_process_group
+from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder, urgency
+from scripts.lib.process_group import run_process_group, stop_process_group, watch_group_leader_exit
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -7537,6 +7538,13 @@ addEventListener('DOMContentLoaded', async () => {
         finally:
             connection.close()
 
+    def studio_detail(self, keeper: staff.StaffId, item: the_list.ListItem) -> HttpReply:
+        query = urlencode({"item": f"{keeper}/{item.id}", "version-card": "1", "detail": "1"})
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(detail.status, 200, detail.body)
+        return detail
+
     def test_version_notice_publishes_after_bind_and_before_serving(self) -> None:
         root = self.root / "startup"
         revision = "a" * 40
@@ -7760,14 +7768,16 @@ addEventListener('DOMContentLoaded', async () => {
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
   check(visibleRows().length===51,'The producer filter must show 51 items.');
-  const tell=(realm,item,words)=>{
-   const form=realm.recordDetails(item).querySelector('[data-feedback-form]');
+  const tell=async(realm,item,words)=>{
+   const feedbackForm=()=>realm.recordDetails(item)?.querySelector('[data-feedback-form]');
+   await until(feedbackForm,'The Tell form did not load.');
+   const form=feedbackForm();
    form.elements.words.value=words;
    form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
    form.querySelector('[value="tell"]:enabled').click();
   };
   openRow().querySelector('.list-toggle').click();
-  tell(win,openRow(),'Tell from the row.');
+  await tell(win,openRow(),'Tell from the row.');
   await until(toast,'Tell from the row did not show Undo.');
   check(toast().previousElementSibling.textContent==='Sent to morty.','Tell from the row names the recipient.');
   await until(()=>win.recordIsOpen(openRow()) &&
@@ -7780,7 +7790,7 @@ addEventListener('DOMContentLoaded', async () => {
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
   const list=item().closest('[data-list]');
-  tell(card().contentWindow,item(),'Tell from the notice.');
+  await tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
   const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
   check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
@@ -7835,7 +7845,9 @@ addEventListener('DOMContentLoaded', async () => {
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
   if(!fromNotice) toggle().click();
-  const form=realm.recordDetails(row(page)).querySelector('[data-feedback-form]');
+  const feedbackForm=()=>realm.recordDetails(row(page))?.querySelector('[data-feedback-form]');
+  await until(feedbackForm,'The Tell form did not load.');
+  const form=feedbackForm();
   form.elements.words.value=words;
   form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
   const start=performance.now();
@@ -7937,10 +7949,12 @@ addEventListener('DOMContentLoaded', async () => {
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
-        close = Mock()
+        process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        close = Mock(side_effect=lambda: stop_process_group(process))
         start = Mock(side_effect=failure)
         join = Mock()
-        browser = Mock(spec=Firefox, close=close)
+        browser = Mock(spec=Firefox, process=process, close=close)
         watcher = Mock(spec=threading.Thread, start=start, join=join)
         with ExitStack() as patches:
             def open_browser(*_args: object, **_kwargs: object) -> Mock:
@@ -7956,6 +7970,74 @@ addEventListener('DOMContentLoaded', async () => {
         close.assert_called_once_with()
         self.assertIs(self.server.RequestHandlerClass, handler)
         join.assert_not_called()
+
+    def test_version_notice_probe_leaves_firefox_unreaped_until_cleanup(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+
+        @contextmanager
+        def page(*_args: object, **_kwargs: object) -> Generator[None]:
+            try:
+                yield
+            finally:
+                self.assertIsNone(process.returncode)
+                stop_process_group(process)
+
+        def open_browser(folder: Path, *, timeout: float) -> SimpleNamespace:
+            self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
+            _ = (folder / "firefox.log").write_text("fixture exit\n")
+            return SimpleNamespace(process=process, page=page, close=lambda: stop_process_group(process))
+
+        with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
+             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
+            _ = self.check_version_notice_browser(b"")
+
+    def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        failure = RuntimeError("The page did not open.")
+        event = object()
+        operations: list[str] = []
+
+        def control(changes: list[object] | None, count: int, timeout: float | None) -> list[object]:
+            if changes:
+                self.assertEqual(changes, [event])
+                self.assertIsNone(process.returncode)
+                self.assertEqual((count, timeout), (0, 0))
+                operations.append("register")
+                return []
+            self.assertEqual(process.returncode, 7)
+            self.assertEqual((count, timeout), (1, None))
+            operations.append("read exit")
+            return [event]
+
+        kernel_queue = SimpleNamespace(control=control, close=lambda: operations.append("close"))
+        mac_select = SimpleNamespace(kqueue=Mock(return_value=kernel_queue), kevent=Mock(return_value=event),
+                                     KQ_FILTER_PROC=-5, KQ_EV_ADD=1, KQ_EV_ONESHOT=16, KQ_NOTE_EXIT=0x80000000)
+
+        def make_watcher(*, target: Callable[[], None], daemon: bool) -> SimpleNamespace:
+            self.assertTrue(daemon)
+
+            def join(_timeout: float) -> None:
+                target()
+
+            return SimpleNamespace(start=Mock(), join=join)
+
+        def close_browser() -> None:
+            self.assertEqual(process.wait(timeout=5), 7)
+
+        def open_browser(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            _ = patches.enter_context(patch.object(threading, "Thread", side_effect=make_watcher))
+            return SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser)
+
+        with (ExitStack() as patches, patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser),
+              patch.object(process_group, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(process_group, "os", SimpleNamespace()), patch.object(process_group, "select", mac_select),
+              self.assertRaises(RuntimeError) as raised):
+            _ = self.check_version_notice_browser(b"")
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(operations, ["register", "read exit", "close"])
 
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
@@ -8006,7 +8088,10 @@ addEventListener('DOMContentLoaded', async () => {
                              source="nate", number=number, changes={})
         notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
         state = case.root / version_notice.FILE
-        results: queue.Queue[list[str] | int] = queue.Queue()
+        class FirefoxExited(Exception):
+            pass
+
+        results: queue.Queue[list[str] | FirefoxExited] = queue.Queue()
         step = "Load the console."
         root = case.root
         shell = self.request("/console/").body.replace(b"</head>", setup + b"</head>", 1)
@@ -8045,12 +8130,18 @@ addEventListener('DOMContentLoaded', async () => {
         route = "/version-browser?" + urlencode({"page": console_page})
 
         origin = f"http://127.0.0.1:{self.port}"
-        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder:
+        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
-                watcher = threading.Thread(target=lambda: results.put(browser.process.wait()), daemon=True)
+                wait_for_exit = process_watches.enter_context(watch_group_leader_exit(browser.process))
+
+                def watch_exit() -> None:
+                    wait_for_exit(inf)
+                    results.put(FirefoxExited())
+
+                watcher = threading.Thread(target=watch_exit, daemon=True)
 
                 def run(place: str, picture: Path | None = None) -> None:
                     nonlocal step
@@ -8060,9 +8151,9 @@ addEventListener('DOMContentLoaded', async () => {
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
                             self.fail(f"The version notice probe stopped at this step. {step}")
-                        if isinstance(result, int):
+                        if isinstance(result, FirefoxExited):
                             log = (Path(folder) / "firefox.log").read_text(errors="replace")
-                            self.fail(f"Firefox exited with status {result} during this step. {step}\n{log}")
+                            raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
                         if picture is not None:
                             browser.screenshot(picture)
@@ -8074,6 +8165,8 @@ addEventListener('DOMContentLoaded', async () => {
                     run(route + "&shot=1", Path(proof))
                     state.unlink()
                 run(route)
+            except FirefoxExited as error:
+                self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
                 browser.close()
@@ -9387,6 +9480,17 @@ addEventListener('DOMContentLoaded', async () => {
         return {'label': f'Bug {item.number}',
                 'href': studio_page.PAGE_PATH + list_page.item_link(bug.owner, item.number, only_item=True)}
 
+    def test_a_review_save_report_without_a_manifest_leaves_the_store_absent(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
+        removed_root = self.root / 'removed'
+        empty_cache = review_page.ReviewSnapshotCache(removed_root, start_worker=False)
+        with patch.object(self.server, 'review_cache', empty_cache):
+            status, report = self.review_save_report(form, secrets.token_hex(16), 'The reply was lost.')
+        self.assertEqual((status, report), (403, {'reason': 'Report the save from Review.'}))
+        self.assertFalse(removed_root.exists())
+        self.assertEqual(investigation.records(morty.id), [])
+
     def test_review_refusal_arrives_while_the_bug_store_is_locked(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         key, words = 'page-owner/C1', 'Keep the stale verdict words.'
@@ -10609,8 +10713,10 @@ addEventListener('DOMContentLoaded', async () => {
         case, key, row = self.filed_studio_team_question()
         self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
-        self.assertIn(b'data-studio-question-card=', studio.body)
         self.assertNotIn(b'>Answer question</a>', studio.body)
+        detail = self.studio_detail(row.keeper, row.item)
+        self.assertIn(b'data-studio-question-card=', detail.body)
+        self.assertNotIn(b'>Answer question</a>', detail.body)
         fragment = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
         response = self.request(fragment)
         self.assertEqual(response.status, 200, response.body)
@@ -11461,7 +11567,8 @@ addEventListener('DOMContentLoaded', async () => {
         assert summary is not None
         self.assertNotIn(b" hidden", summary[0])
         self.assertIn(b'<small data-new-answer>New answer</small>', page.body)
-        self.assertIn(b'value="read">Mark read</button>', page.body)
+        detail = self.studio_detail(keeper.id, current)
+        self.assertIn(b'value="read">Mark read</button>', detail.body)
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, current),
                                                      list_page.form_secret(self.server.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
@@ -13035,7 +13142,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper, leaf = self.list_keeper_item("Check the last result")
         _, middle = self.list_keeper_item("Check the middle result")
         _, source = self.list_keeper_item("Check the first result")
-        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))):
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
             _ = the_list.update(keeper.id, middle.id, {"related_to": (leaf.number,)}, source="morty")
             _ = the_list.update(keeper.id, source.id, {"related_to": (middle.number,)}, source="morty")
             _ = the_list.close(keeper.id, leaf.id, "The leaf log is complete.", source="morty")
@@ -13043,12 +13151,20 @@ addEventListener('DOMContentLoaded', async () => {
             with patch.object(list_page, "item_log", wraps=list_page.item_log) as render_log:
                 page = self.request(studio_page.PAGE_PATH)
                 self.assertEqual(page.status, 200)
-                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
-                self.assertEqual(rendered, [source.id])
-                self.assertIn(b'data-list-closed-loading role="status"', page.body)
+                render_log.assert_not_called()
+                self.assertNotIn(b'<div class="list-panel">', page.body)
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
+                query = urlencode({"item": f"{keeper.id}/{source.id}", "version-card": "1", "detail": "1"})
+                source_detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertEqual(source_detail.status, 200, source_detail.body)
+                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
+                self.assertEqual(rendered, [source.id])
+                self.assertIn(b'data-list-card-detail', source_detail.body)
+                self.assertIn(middle.title.encode(), source_detail.body)
+                self.assertNotIn(b"The middle log is complete.", source_detail.body)
+                self.assertNotIn(b"The leaf log is complete.", source_detail.body)
                 render_log.reset_mock()
                 query = urlencode({"item-state": middle.id, "keeper": keeper.id})
                 response = self.request(f"{studio_page.PAGE_PATH}?{query}")
@@ -13139,8 +13255,14 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(refreshed.status, 303)
                         refreshed = self.request(refreshed.headers["location"])
                     self.assertEqual(refreshed.status, 200)
+                    detail_query = urlencode({"item": f"{morty.id}/{item.id}", "version-card": "1", "detail": "1"})
+                    detail = self.request(f"{path}?{detail_query}")
+                    if redirected:
+                        self.assertEqual(detail.status, 303)
+                        detail = self.request(detail.headers["location"])
+                    self.assertEqual(detail.status, 200, detail.body)
                     panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>',
-                                      refreshed.body.decode(), re.S)
+                                      detail.body.decode(), re.S)
                     assert panel is not None
                     self.assertIn(top, panel[1])
                     form = dict(re.findall(
@@ -13149,7 +13271,9 @@ addEventListener('DOMContentLoaded', async () => {
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
-                    code, body = self.post(path, urlencode(form | {"action": "top", "words": "", "until": ""}))
+                    with patch.object(list_page, "records", side_effect=AssertionError("Make must not read the List")) as scan:
+                        code, body = self.post(path, urlencode(form | {"action": "top", "words": "", "until": ""}))
+                    scan.assert_not_called()
                     self.assertEqual(code, 200, body)
                     write.assert_called_once_with(morty.id, staff.TopItem(item.number))
                     response = cast(dict[str, str], json.loads(body))
@@ -13158,7 +13282,7 @@ addEventListener('DOMContentLoaded', async () => {
                     link = html.escape(list_page.item_link(morty.id, item.number))
                     top_link = (f'<a class="list-top-link" data-record-jump href="{link}">'
                                 + f'#{item.number} {item.title}</a>')
-                    self.assertIn(top_link, response.get("top_bands_html", ""))
+                    self.assertIn(top_link, response["top_band_html"])
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertNotIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
@@ -14793,17 +14917,18 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(change_page, "send_question", side_effect=send),
               patch.object(list_page, "deliver", side_effect=deliver)):
             try:
-                with (self.subTest("List GET during the send claim"),
-                      ThreadPoolExecutor(max_workers=1) as pool,
+                with (ThreadPoolExecutor(max_workers=1) as pool,
                       patch.object(change_page, "claim_question", side_effect=claim)):
                     ask = pool.submit(self.post, list_page.PAGE_PATH, urlencode(fields))
                     try:
-                        self.assertTrue(claiming.wait(TEST_HANG_GUARD_SECS))
-                        with patch.object(change_page, "_question_lock_state") as probe:
-                            reply = self.request(studio_page.PAGE_PATH)
-                            self.assertEqual(reply.status, 200)
-                            self.assertIn(words.encode(), reply.body)
-                            probe.assert_not_called()
+                        with self.subTest("List and detail GET during the send claim"):
+                            self.assertTrue(claiming.wait(TEST_HANG_GUARD_SECS))
+                            with patch.object(change_page, "_question_lock_state") as probe:
+                                reply = self.request(studio_page.PAGE_PATH)
+                                self.assertEqual(reply.status, 200)
+                                detail = self.studio_detail(morty.id, item)
+                                self.assertIn(words.encode(), detail.body)
+                                probe.assert_not_called()
                     finally:
                         resume_claim.set()
                     code, body = ask.result(timeout=TEST_HANG_GUARD_SECS)

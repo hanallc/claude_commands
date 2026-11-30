@@ -1261,7 +1261,8 @@ function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
  const hidden=key=>{
-  const item=items.find(item=>item.dataset.key===key);
+  const item=items ? items.find(item=>item.dataset.key===key) :
+   content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
   return !item || item.hidden || openItem!==item ||
    !recordDetails(item)?.querySelector('[data-send-status]');
  };
@@ -1670,13 +1671,14 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item){
+ startAction(item,{redraw=true}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
   actionNotices.delete(item.dataset.key);
   const status=recordDetails(item)?.querySelector('[data-send-status]');
   if(status) showActionFailure(status);
-  apply(false,{animate:true});
+  if(redraw) apply(false,{animate:true});
+  else showHiddenActionResults();
   return submission;
  },
  showActionResult,

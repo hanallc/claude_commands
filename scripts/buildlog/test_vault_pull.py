@@ -147,6 +147,7 @@ class VaultPullTests(unittest.TestCase):
             + "vault.question_production=natedev\n"
             + "# range: 1..86400\nvault.lock_question_age_s=3600\n"
             + "sync.connect_timeout_s=10\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n"
         )
         self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(settings),

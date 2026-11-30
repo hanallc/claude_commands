@@ -291,8 +291,8 @@ STATE_TONES = {the_list.ItemState.WAITING_FOR_NATE: "warning", the_list.ItemStat
                the_list.ItemState.DONE: "room", the_list.ItemState.SCHEDULED: "scheduled"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
-TOP_ITEM_MARK = ('<span class="list-top-mark" role="img" aria-label="Top priority" title="Top priority">'
-                 + TOP_FLAG + '</span>')
+TOP_ITEM_MARK_LABEL = 'role="img" aria-label="Top priority" title="Top priority"'
+TOP_ITEM_MARK = f'<span class="list-top-mark" {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span>'
 
 
 def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: the_list.ListItem) -> TopPriorityMark:
@@ -655,8 +655,9 @@ def titled_item_link(entry: ListRecord, *, overlay: bool = False) -> str:
     link = item_link(entry.keeper, item.number)
     if item.state is the_list.ItemState.CLOSED:
         link += "&reveal=1"
-    action = 'data-list-linked-card aria-haspopup="dialog"' if overlay else 'data-record-jump'
-    return (f'<a class="list-top-link" {action} href="{html.escape(link)}">'
+    action = ('data-list-linked-card aria-haspopup="dialog"' if overlay
+              else 'class="list-top-link" data-record-jump')
+    return (f'<a {action} href="{html.escape(link)}">'
             f'#{item.number} {html.escape(item.title)}</a>')
 
 
@@ -1340,7 +1341,7 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
         linked = linked_records.get((the_list.list_folder_identity(entry.keeper), number))
         if linked is None:
             href = html.escape(item_link(entry.keeper, number))
-            rows.append(f'<li><a class="list-top-link" data-list-linked-card aria-haspopup="dialog" href="{href}">'
+            rows.append(f'<li><a data-list-linked-card aria-haspopup="dialog" href="{href}">'
                         + f'#{number} not found</a></li>')
             continue
         state = linked.item.state
@@ -1874,7 +1875,7 @@ class SavedActionState(TypedDict):
     eta_short: NotRequired[str]
     eta_full: NotRequired[str]
     eta_sort: NotRequired[tuple[int, float | str]]
-    top_bands_html: NotRequired[str]
+    top_band_html: NotRequired[str]
     tags: NotRequired[list[str]]
     removed_tags: NotRequired[list[str]]
 
@@ -1901,7 +1902,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
-                 include_top_bands: bool = False,
+                 include_top_band: bool = False,
                  read_closed_detail: bool = False) -> SavedActionState:
     zone = user_zone()
     today = the_list.now()
@@ -1932,8 +1933,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "open_ask": str(open_ask).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(unread_answers)).lower()}
-    if include_top_bands:
-        saved["top_bands_html"] = current_top_bands(members, local_today)
+    if include_top_band:
+        saved["top_band_html"] = (
+            top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members))
+            if top_priority_mark(top_priority, members, item) is TopPriorityMark.TOP_ITEM else "")
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
@@ -2322,7 +2325,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
                              include_detail=not edits_tags, top_priority=top_priority,
-                             include_top_bands=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
+                             include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -2953,13 +2956,8 @@ SELECTED_PRODUCER = 'data-selected-producer'
 
 
 def top_band(value: str, content: str) -> str:
-    rules = ''
-    if value != "none":
-        selected = f'[data-list][{SELECTED_PRODUCER}={css_string(value)}]'
-        rules = (f'<style>{selected} [data-top-band={css_string(value)}]{{display:flex}}'
-                 + f'{selected} [data-top-band="none"]{{display:none}}</style>')
     return (f'<section class="list-top-band" data-top-band="{html.escape(value, quote=True)}" aria-label="Top priority">'
-            + rules + TOP_LABEL + content + '</section>')
+            + TOP_LABEL + content + '</section>')
 
 
 def css_string(value: str) -> str:
@@ -2978,21 +2976,30 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
 
 
-def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames) -> str:
+def top_band_rules(producers: Iterable[the_list.ItemOwner]) -> str:
+    """Keep the Producer tab rules in place when a priority changes."""
+    empty = '[data-top-band="none"]'
+    rules = ['.list-top-band{display:none}',
+             f'[data-list][{SELECTED_PRODUCER}]:not([{SELECTED_PRODUCER}="all"]) '
+             + f'>.list-top-bands>{empty}{{display:flex}}']
+    for producer in sorted(producers):
+        value = css_string(f"staff:{producer}")
+        band = f'[data-list][{SELECTED_PRODUCER}={value}]>.list-top-bands>[data-top-band={value}]'
+        rules.extend((f'{band}{{display:flex}}', f'{band}~{empty}{{display:none}}'))
+    return ''.join(rules)
+
+
+def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames,
+              producers: Iterable[the_list.ItemOwner]) -> str:
     """Show the band of the selected Producer tab."""
     bands = (top_item_band(entry, today, names) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
-    rules = ('.list-top-band{display:none}'
-             + f'[data-list]:where([{SELECTED_PRODUCER}]:not([{SELECTED_PRODUCER}="all"])) '
-             + '[data-top-band="none"]{display:flex}')
-    return ('<div class="list-top-bands"><style>' + rules + '</style>'
+    return ('<div class="list-top-bands"><style>' + top_band_rules(producers) + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
-def current_top_bands(members: staff.StaffSnapshot, today: datetime) -> str:
-    """Render the priority bands after a save."""
-    top_items = (entry for entry in records()
-                 if top_priority_mark(TopPriority.SHOWN, members, entry.item) is TopPriorityMark.TOP_ITEM)
-    return top_bands(top_items, today, staff_names.StaffNames(members))
+TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
+    + '<a data-record-jump></a><div class="list-top-next"></div></div>'
+    + '<div class="list-top-meta"><small></small></div>')
 
 
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
@@ -3187,7 +3194,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
-               + top_bands(top_items, today, names)
+               + top_bands(top_items, today, names, producers)
+               + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'
+               + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + '<div data-list-count role="status" aria-live="polite"></div>'
@@ -3389,7 +3398,7 @@ scrollbar-width:thin;scrollbar-color:var(--ink-3) transparent}
 [data-linked-items]>ul>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:start;justify-items:start;padding-inline-end:8px}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
-a.list-top-link{color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
+a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
 .list-actions{position:relative}
@@ -3944,7 +3953,9 @@ const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
 const clearsAwaitingSnapshot=new Set();
-const topSavesDuringSend=new Set();
+const prioritySaves=new Set();
+const signedClearButtons=new WeakSet();
+const knownPriorityButtons=new WeakSet();
 const closingListForms=new WeakSet();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
 function listRequestSeconds(){
@@ -3956,16 +3967,114 @@ function listRequestSignal(){
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
 }
-function showSavedTopBands(result){
- const bands=content.querySelector('[data-top-band]')?.parentElement;
- if(!bands || typeof result.top_bands_html!=='string') return;
- const active=document.activeElement;
- const link=listOwnsFocus() && bands.contains(active) ? active.closest('a') : null;
- bands.outerHTML=result.top_bands_html;
- if(link){
-  const matching=[...content.querySelectorAll('[data-top-band] a')].find(next=>next.hash===link.hash);
-  (matching?.getClientRects().length ? matching : content.querySelector('#list-search')).focus({preventScroll:true});
+function priorityButton(form){
+ return form?.querySelector('button:is([value="top"],[value="clear-top"])');
+}
+function syncPriorityButton(item,form){
+ const button=priorityButton(form);
+ if(!button) return;
+ if(!knownPriorityButtons.has(button)){
+  knownPriorityButtons.add(button);
+  if(button.value==='clear-top') signedClearButtons.add(button);
  }
+ const top=Boolean(item.querySelector('.list-top-mark'));
+ button.value=top ? 'clear-top' : 'top';
+ button.textContent=top ? 'Clear top priority' : 'Make top priority';
+ button.disabled=closedKeys.has(item.dataset.key) || clearsAwaitingSnapshot.has(item.dataset.key) ||
+  closingListForms.has(form) || prioritySaves.has(item.dataset.producer) ||
+  (top && (!signedClearButtons.has(button) || Boolean(form.dataset.sending)));
+}
+function priorityBand(producer){
+ return content.querySelector('[data-top-band='+CSS.escape('staff:'+producer)+']');
+}
+function priorityBandNumber(band){
+ const link=band?.querySelector('.list-top-link');
+ return link && new URLSearchParams(link.hash.slice(1)).get('item')?.match(/\/L(\d+)$/)?.[1];
+}
+function showPriorityBand(producer,next){
+ const previous=priorityBand(producer);
+ const link=previous?.querySelector('.list-top-link'),replacement=next?.querySelector('.list-top-link');
+ const focused=link && link===document.activeElement && listOwnsFocus();
+ if(previous && next) previous.replaceWith(next);
+ else if(previous) previous.remove();
+ else if(next) content.querySelector('[data-top-band="none"]').before(next);
+ if(focused){
+  const matching=link.hash===replacement?.hash && replacement.getClientRects().length;
+  (matching ? replacement : content.querySelector('#list-search')).focus({preventScroll:true});
+ }
+}
+function previewPriorityBand(item){
+ const band=content.querySelector('[data-top-item-band]').content.firstElementChild.cloneNode(true);
+ band.dataset.topBand='staff:'+item.dataset.producer;
+ const link=band.querySelector('[data-record-jump]');
+ link.classList.add('list-top-link');
+ const title=item.querySelector('[data-label="Item"] strong').textContent;
+ const number=item.dataset.number,keeper=item.dataset.key.split('/')[0];
+ link.href='#'+new URLSearchParams({item:keeper+'/L'+number});
+ link.textContent='#'+number+' '+title;
+ band.querySelector('.list-top-next').append(...item.querySelector('[data-label="Next step"]').cloneNode(true).childNodes);
+ const eta=band.querySelector('small');
+ eta.before(item.querySelector('.list-state').cloneNode(true));
+ eta.textContent='ETA '+item.querySelector('.list-eta-text').textContent;
+ return band;
+}
+function priorityRows(producer,numbers){
+ const rows=new Set();
+ for(const candidate of new Set(numbers)){
+  if(!candidate) continue;
+  const selector='[data-list-item][data-producer='+CSS.escape(producer)+'][data-number="'+CSS.escape(candidate)+'"]';
+  for(const row of content.querySelectorAll(selector)) rows.add(row);
+  if(activeListCard?.item?.matches(selector)) rows.add(activeListCard.item);
+ }
+ return rows;
+}
+function syncPriorityRows(rows,topNumber){
+ for(const row of rows){
+  const mark=row.querySelector('.list-top-mark');
+  if(row.dataset.number!==topNumber || closedKeys.has(row.dataset.key)) mark?.remove();
+  else if(!mark){
+   const flag=content.querySelector('[data-top-item-mark]')?.content.firstElementChild?.cloneNode(true);
+   if(flag){
+    flag.classList.add('list-top-mark');
+    row.querySelector('[data-label="Item"] strong')?.before(flag);
+   }
+  }
+  syncPriorityButton(row,recordDetails(row)?.querySelector('[data-feedback-form]'));
+ }
+}
+function beginPrioritySave(item,action){
+ const {producer,number}=item.dataset;
+ const previous=priorityBand(producer),oldNumber=priorityBandNumber(previous);
+ const preview=action==='top' ? previewPriorityBand(item) : null;
+ const rows=priorityRows(producer,[number,oldNumber]);
+ rows.add(item);
+ const syncRows=()=>syncPriorityRows(rows,priorityBandNumber(priorityBand(producer)));
+ prioritySaves.add(producer);
+ showPriorityBand(producer,preview);
+ syncRows();
+ return {
+  confirm(result){
+   if(action!=='top' || priorityBand(producer)!==preview || closedKeys.has(item.dataset.key) ||
+      typeof result.top_band_html!=='string') return;
+   const band=new DOMParser().parseFromString(result.top_band_html,'text/html').querySelector('[data-top-band]');
+   const savedProducer=band?.dataset.topBand.slice('staff:'.length);
+   showPriorityBand(producer,savedProducer===producer ? band : previous);
+   syncRows();
+   if(savedProducer && savedProducer!==producer && !prioritySaves.has(savedProducer)){
+    const oldTop=priorityBandNumber(priorityBand(savedProducer)),newTop=priorityBandNumber(band);
+    showPriorityBand(savedProducer,band);
+    syncPriorityRows(priorityRows(savedProducer,[oldTop,newTop]),newTop);
+   }
+  },
+  finish(saved){
+   prioritySaves.delete(producer);
+   if(!saved && priorityBand(producer)===(preview ?? null)){
+    const closed=[...rows].some(row=>row.dataset.number===oldNumber && closedKeys.has(row.dataset.key));
+    if(!closed) showPriorityBand(producer,previous);
+   }
+   syncRows();
+  }
+ };
 }
 function clearItemPriorityDisplay(item,keeper){
  const target=keeper+'/L'+item.dataset.number;
@@ -5143,31 +5252,23 @@ function bindFeedbackForm(form,view=tableView){
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
   const identity=request=>{form.elements.request.value=request.request;form.elements.token.value=request.token;};
-  const topButton=form.querySelector('button[value=top]');
-  const activeTopButton=()=>view.openItem?.dataset.key===key ?
-   recordDetails(view.openItem)?.querySelector('button[value=top]') : null;
-  if(topButton && topSavesDuringSend.has(key)) topButton.disabled=true;
-  async function saveTopDuringSend(button){
+  async function saveTopDuringSend(){
    const request=newRequest(),data=new URLSearchParams(new FormData(form));
    data.set('action','top');data.set('words','');data.set('until','');
    data.set('request',request.request);data.set('token',request.token);
-   topSavesDuringSend.add(key);button.disabled=true;
    startListSave();
+   const priority=beginPrioritySave(item,'top');
+   let saved=false;
    try{
     const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
     const result=await response.json();
     if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
-    showSavedTopBands(result);
-    button.remove();activeTopButton()?.remove();
+    saved=true;
+    priority.confirm(result);
    }catch(error){
-    if(!closedKeys.has(key) && !clearsAwaitingSnapshot.has(key)){
-     for(const top of [button,activeTopButton()]){
-      if(top && !closingListForms.has(top.form)) top.disabled=false;
-     }
-    }
     showActionFailure(notice,error.message);
    }finally{
-    topSavesDuringSend.delete(key);saving--;
+    priority.finish(saved);saving--;
     refreshAfterListSave(true);
    }
   }
@@ -5185,6 +5286,7 @@ function bindFeedbackForm(form,view=tableView){
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
   if((closedKeys.has(key) && item.dataset.questionItem===undefined) || clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
+  syncPriorityButton(item,form);
   retain();
   const persistDraft=()=>{
    try{repairRequests.rememberDraft(key,drafts.get(key));}
@@ -5232,9 +5334,9 @@ function bindFeedbackForm(form,view=tableView){
    if((closedKeys.has(key) && !closedRead) || clearsAwaitingSnapshot.has(key) ||
     !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    const buttonAction=submitter?.value || 'tell';
-   if(buttonAction==='top'){
-    if(submitter.disabled || closingListForms.has(form) || topSavesDuringSend.has(key)) return;
-    if(form.dataset.sending){void saveTopDuringSend(submitter);return;}
+   if(buttonAction==='top' || buttonAction==='clear-top'){
+    if(submitter.disabled || closingListForms.has(form) || prioritySaves.has(current.dataset.producer)) return;
+    if(buttonAction==='top' && form.dataset.sending){void saveTopDuringSend();return;}
    }
    if(cardSubmitBlocked(form)) return;
    if(item!==current){item=current;confirmed=confirmation();}
@@ -5354,6 +5456,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    startListSave();
    if(clearsPriority) clearsAwaitingSnapshot.add(key);
+   let priority=null;
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
@@ -5367,10 +5470,11 @@ function bindFeedbackForm(form,view=tableView){
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const releasesLink=action==='read' || parks || scheduleWrite || action==='remove' || (action==='unpark' && heldSave);
    let restoreLink;
-   const submission=view.preserveRecordRowTop(()=>{
+   const startSubmission=()=>{
     setCardSubmitting(form,true,recordDetails(item));
     if(closesItem) closingListForms.add(form);
-    else if(topButton && !changesPriority) topButton.disabled=topSavesDuringSend.has(key);
+    else if(changesPriority) priority=beginPrioritySave(item,action);
+    else syncPriorityButton(item,form);
     showActionFailure(notice);
     if(action==='remove' && schedule?.scope!=='this'){
      item.dataset.state='Closed';
@@ -5381,8 +5485,9 @@ function bindFeedbackForm(form,view=tableView){
     if(clearsUnread) item.dataset.unread='false';
     if(heldSave) item.dataset.undoPending='true';
     if(releasesLink) restoreLink=view.releaseLink(key);
-    return view.startAction(item);
-   });
+    return view.startAction(item,{redraw:!changesPriority});
+   };
+   const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
    const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
@@ -5448,7 +5553,7 @@ function bindFeedbackForm(form,view=tableView){
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
-     if(!priorityWithWords && !parkingReceipt && !clearsPriority) saved=response.ok;
+     if(!changesPriority && !parkingReceipt) saved=response.ok;
     }
     const result=await response.json().catch(error=>{
      if(questionRead) throw new Error(reviewUnreadableSave);
@@ -5490,6 +5595,8 @@ function bindFeedbackForm(form,view=tableView){
       throw new Error(result?.reason || 'The server has not confirmed the priority save.');
     }
     if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+    if(changesPriority && result.state!=='saved')
+     throw new Error(result.reason || 'The server has not confirmed the priority save.');
     return result;
    };
    try{
@@ -5506,7 +5613,7 @@ function bindFeedbackForm(form,view=tableView){
     saved=true;
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
-    if(action==='top') showSavedTopBands(result);
+    priority?.confirm(result);
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -5682,18 +5789,17 @@ function bindFeedbackForm(form,view=tableView){
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
-     if(latestRequest() && (removeConfirmedClosed || (clearsPriority && saved)))
-      clearItemPriorityDisplay(item,data.get('keeper'));
+     if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
+     priority?.finish(saved);
      if(!clearsAwaitingSnapshot.has(key)){
       const closed=closedKeys.has(key) && item.dataset.questionItem===undefined;
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
-      const controls=stale && !closed ? form : recordDetails(active);
+      const controls=stale && !closed ? form : (recordDetails(active) ?? form);
       if(closed){
        delete form.dataset.sending;
        controls.querySelectorAll('button').forEach(button=>button.disabled=true);
       }else setCardSubmitting(form,false,controls);
-      const top=controls.querySelector('button[value=top]');
-      if(top && topSavesDuringSend.has(key)) top.disabled=true;
+      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale){
