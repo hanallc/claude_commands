@@ -614,6 +614,12 @@ class Tests(TestCase):
                 private = fixture.replace('self.config = Path("/etc")',
                                           'self.config = Path(self.enterContext(tempfile.TemporaryDirectory()))')
                 self.assertEqual(self.findings(private), [])
+                updated = private.replace('        with patch.dict',
+                                          '        alias = environment\n'
+                                          + '        alias["CONF_DIR"] = "/etc"\n'
+                                          + '        with patch.dict')
+                finding, = self.findings(updated)
+                self.assertEqual(finding.access, check.Access.CONFIG)
 
     def test_temp_parent_probe_requires_private_candidates_and_a_reset_cache(self) -> None:
         source = """\
@@ -632,7 +638,11 @@ def test_temp():
                         source.replace("'tempdir'", "'unrelated'"),
                         source.replace("'tempdir', None", "'tempdir', '/tmp'"),
                         source.replace("Path(root) / 'missing'", "Path(root).parent"),
-                        source.replace("Path(root) / 'missing'", "Path(root).parents[0]")):
+                        source.replace("Path(root) / 'missing'", "Path(root).parents[0]"),
+                        source.replace("Path(root) / 'missing'", "Path(root) / '..'"),
+                        source.replace("Path(root) / 'missing'", "Path(root) / '/tmp'"),
+                        source.replace("Path(root) / 'missing'", "Path(root).joinpath('/tmp')"),
+                        source.replace("Path(root) / 'missing'", "Path(root).joinpath('child', '/tmp', 'folder')")):
             finding, = self.findings(changed)
             self.assertEqual(finding.access, check.Access.TEMPORARY)
         self.assertEqual(self.findings(source.replace("Path(root) / 'missing'", "(Path(root) / 'child').parent")), [])
@@ -743,6 +753,7 @@ class Tests(TestCase):
     def test_review_fixture_setup_proves_private_config_and_staff(self) -> None:
         source = """\
 import os
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 from scripts.lib import conf
@@ -759,6 +770,7 @@ class Tests(TestCase):
         case = test_review_submissions.ReviewSubmissionTests()
         case.setUp()
         conf.path("machines").read_text()
+        Path(os.environ["HOME"]).iterdir()
 """
         self.assertEqual(self.findings(source), [])
         findings = self.findings(source.replace("test_review_submissions.ReviewSubmissionTests()", "OtherFixture()"))
@@ -766,7 +778,26 @@ class Tests(TestCase):
             ("test_nested", check.Access.STAFF),
             ("test_nested", check.Access.CONFIG),
             ("test_direct_setup", check.Access.CONFIG),
+            ("test_direct_setup", check.Access.HOME),
         ])
+
+    def test_path_home_patch_does_not_isolate_the_home_environment(self) -> None:
+        source = """\
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+def test_home():
+    with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+        Path.home().iterdir()
+        Path(os.environ["HOME"]).iterdir()
+"""
+        finding, = self.findings(source)
+        self.assertEqual((finding.line, finding.access), (8, check.Access.HOME))
+        isolated = source.replace('        Path(os.environ["HOME"]).iterdir()',
+                                  '        with patch.dict(os.environ, {"HOME": root}):\n'
+                                  + '            Path(os.environ["HOME"]).iterdir()')
+        self.assertEqual(self.findings(isolated), [])
 
     def test_repository_uses_private_state_or_named_kept_places(self) -> None:
         repository = Path(__file__).resolve().parents[2]

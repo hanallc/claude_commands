@@ -1,6 +1,7 @@
 """Check lease renewal, admission retry, and loaded lint input identity."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, v
 from scripts.direct import verify_lint_scope_test_support as lint_support
 from scripts.direct.test_verify_lint_scope import assert_clippy_calls
 from scripts.direct.verify_lint_cache_test_support import VerifyLintCacheFixture
-from scripts.lib.process_group import fixture_pidfd_cleanup
+from scripts.lib.process_group import fixture_process_cleanup
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -47,25 +48,26 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                                     "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1",
                                     })
         lock = board / "locks" / "cargo.d"
-        try:
-            self.wait_for_running(self.root / "running", process)
-            original_expiry = int((lock / "expires").read_text())
-            # Observe renewal after the original lease expires.
-            wait_until(lambda: int((lock / "expires").read_text() or "0") > original_expiry + 2,
-                       lock, processes=(process,))
-            rival = self.board(board, "acquire", "second", "cargo", "--pid", str(os.getpid()))
-            self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
-            self.assertEqual((lock / "holder").read_text().strip(), "first")
-        finally:
-            self.enterContext(fixture_pidfd_cleanup(self.live_group_processes(process.pid)))
+        with ExitStack() as cleanup:
+            try:
+                self.wait_for_running(self.root / "running", process)
+                original_expiry = int((lock / "expires").read_text())
+                # Observe renewal after the original lease expires.
+                wait_until(lambda: int((lock / "expires").read_text() or "0") > original_expiry + 2,
+                           lock, processes=(process,))
+                rival = self.board(board, "acquire", "second", "cargo", "--pid", str(os.getpid()))
+                self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
+                self.assertEqual((lock / "holder").read_text().strip(), "first")
+            finally:
+                cleanup.enter_context(fixture_process_cleanup(self.live_group_processes(process.pid)))
+                (self.root / "release").touch()
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 0, output + errors)
+            self.assertFalse(lock.exists())
+            # Check the fixture session for a heartbeat after release.
+            survivors = self.live_group_processes(process.pid)
+            self.assertEqual(survivors, [], f"Live PIDs in the fixture session: {survivors}")
             self.started_groups.discard(process.pid)
-            (self.root / "release").touch()
-            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(process.returncode, 0, output + errors)
-        self.assertFalse(lock.exists())
-        # Check the call's session for a heartbeat after release.
-        survivors = self.live_group_processes(process.pid)
-        self.assertEqual(survivors, [], f"Live PIDs in the fixture session: {survivors}")
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:
         board = self.root / "board"
