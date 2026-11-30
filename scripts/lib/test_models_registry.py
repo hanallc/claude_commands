@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import fcntl
 import io
+from itertools import batched
 import json
 import os
 import pwd
@@ -527,13 +528,25 @@ class LaunchSettingsTests(unittest.TestCase):
         })))
 
     def shell_settings(self, section: str, key: str) -> tuple[str, ...]:
+        settings, = self.shell_settings_for_tasks((f"{section}.{key}",))
+        return settings
+
+    def shell_settings_for_tasks(self, tasks: Sequence[str]) -> tuple[tuple[str, ...], ...]:
         result = subprocess.run([
-            "bash", "-c", 'source "$1"; agents_resolve "$2.$3" || exit; ' +
-            'printf "%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
-            "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), section, key,
+            "bash", "-c", r"""
+source "$1" || exit
+shift
+if (( $# > 1 )); then models_launch_configuration || exit; fi
+for task; do
+    (
+        agents_resolve "$task" || exit
+        printf '%s\n' "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"
+    ) || exit
+done
+""", "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *tasks,
         ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return tuple(result.stdout.splitlines())
+        return tuple(batched(result.stdout.splitlines(), 4))
 
     def test_new_producer_defaults_require_one_valid_profile(self) -> None:
         for value, valid in (("claude:sonnet:high", True), ("codex:gpt-test:high", True),
@@ -550,32 +563,33 @@ class LaunchSettingsTests(unittest.TestCase):
     def test_launch_settings_match_shell_role_resolution_and_tier_precedence(self) -> None:
         from scripts.lib import models_registry
 
-        # Neither resolver has a branch for one key name, so each section checks one or two keys.
-        # Each case starts the shell resolver's registry reader once.
+        cases = (
+            ("direct", "impl", "direct", "impl"),
+            ("direct", "review", "direct", "review"),
+            ("design_roles", "designer", "design_roles", "designer"),
+            ("producers", "morty", "producers", "morty"),
+            ("producers", "producer_only", "direct", "impl"),
+        )
+        tasks = tuple(f"{section}.{key}" for _, _, section, key in cases)
+        # The cases for one family and tier share one registry read in Bash.
         for family in ("codex", "claude"):
-            for section, keys, reference_section in (
-                ("direct", ("impl", "review"), "direct"),
-                ("design_roles", ("designer",), "design_roles"),
-                ("producers", ("morty",), "producers"),
-                ("producers", ("producer_only",), "direct"),
-            ):
-                for key in keys:
-                    reference_key = key if reference_section == section else "impl"
-                    for tier in ("", "fast", "flex", "default", "pace"):
-                        with self.subTest(family=family, section=section, key=key, tier=tier):
-                            _ = write_registry(self.path, {
-                                "assignments": {reference_section: family},
-                                f"{reference_section}.{family}": {
-                                    reference_key: "gpt-test:medium" if family == "codex" else "sonnet:max"},
-                                "producers": {key: f"{family}:gpt-test:medium" if family == "codex"
-                                               else f"{family}:sonnet:max"},
-                                **{f"{role}.options": {"codex_service_tier": "flex",
-                                                      f"codex_service_tier.{role_key}": tier or None}
-                                   for role, role_key in ((section, key), (reference_section, reference_key))},
-                            })
-                            settings = models_registry.launch_settings(section, key)
-                            self.assertEqual((settings.kind, settings.model, settings.effort, settings.service_tier),
-                                             self.shell_settings(reference_section, reference_key))
+            model = "gpt-test:medium" if family == "codex" else "sonnet:max"
+            for tier in ("", "fast", "flex", "default", "pace"):
+                overrides: dict[str, dict[str, str | None]] = {"assignments": {}, "producers": {}}
+                for section, key, reference_section, reference_key in cases:
+                    overrides["assignments"][reference_section] = family
+                    overrides.setdefault(f"{reference_section}.{family}", {})[reference_key] = model
+                    overrides["producers"][key] = f"{family}:{model}"
+                    for role, role_key in ((section, key), (reference_section, reference_key)):
+                        options = overrides.setdefault(f"{role}.options", {"codex_service_tier": "flex"})
+                        options[f"codex_service_tier.{role_key}"] = tier or None
+                _ = write_registry(self.path, overrides)
+                expected = self.shell_settings_for_tasks(tasks)
+                for (section, key, _, _), shell_settings in zip(cases, expected, strict=True):
+                    with self.subTest(family=family, section=section, key=key, tier=tier):
+                        settings = models_registry.launch_settings(section, key)
+                        self.assertEqual((settings.kind, settings.model, settings.effort, settings.service_tier),
+                                         shell_settings)
 
     def test_registry_changes_affect_the_next_launch(self) -> None:
         from scripts.lib import models_registry
