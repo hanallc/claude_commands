@@ -1815,6 +1815,7 @@ It also includes each unparked item with an unread delivery release.
 Producer answering includes each unparked item with an open question that waits for the producer.
 This applies in every state except Closed, including Repaired and Scheduled.
 It also applies to unparked question items with an open follow-up.
+A question item in Working whose filed question still waits for a staff answer also shows there.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
@@ -2726,7 +2727,17 @@ Add `--apply` to file the exchanges and print their List numbers.
 Each source question has one List item.
 Follow-ups use that item and keep their own read state.
 An ordinary List item that receives an exchange keeps its state and links.
-Closed staff questions without a saved answer stay outside the migration.
+A source files when one of its exchanges is open or has an answer.
+The item then also gets the closed original question, so its title and state come from that question.
+A closed staff question with no answer in any exchange stays outside the migration.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources move-open` to preview the questions that move.
+Add `--apply` to file them with the live List route and print their List numbers.
+The command files each open staff question and each open sent question that has no List item.
+A sent question with a native receipt files as a new item, as a live send does.
+It also adds the missing exchanges of a question that the List holds only in part.
+A second run finds nothing to move and changes no file.
+Review hides each moved question.
 
 #### Question items in the Studio
 
@@ -2795,6 +2806,8 @@ The fallback preserves the route for recovery if the keeper returns before the c
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
 An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
+A sent question that waits for its first reply also stays under **Producer answering**.
+A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answers**.
 This includes question items in **Closed** or **Waiting for nate**.
 Only **Mark read** clears a reply mark.
