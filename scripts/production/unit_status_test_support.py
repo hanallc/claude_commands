@@ -1,7 +1,7 @@
 """Seeded unit-status shell fixtures with static fake-host responses."""
 from __future__ import annotations
 
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.lib.checkout_test_support import copy_runtime
 
 from scripts.agents import remote
@@ -99,7 +99,7 @@ class UnitStatusFixture(unittest.TestCase):
         copy_session_modules(message)
         _ = shutil.copy2(SCRIPT.parents[1] / "message/process_table.py", message / "process_table.py")
         (root / "config").mkdir()
-        _ = shutil.copy2(SCRIPT.parents[2] / "config/session_retries.toml", root / "config/session_retries.toml")
+        _ = write_config_fixture(root / "config/session_retries.conf")
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/staff.conf", root / "config/staff.conf")
         _write_executable(message / "notifier.sh", 'print -r -- "$*" >> "$NOTIFIER_CALL_LOG"\nprint -r -- "$NOTIFIER_HEALTH_TEXT"\nexit "$NOTIFIER_HEALTH_EXIT"\n')
         hooks = root / "scripts/hooks"
@@ -148,7 +148,8 @@ class UnitStatusFixture(unittest.TestCase):
         unreadable_registry: bool = False,
     ) -> tuple[tuple[str, ...], str | None, str]:
         with self.case_directory() as root, isolated_staff_file(
-            root / "staff.json", environment := {**os.environ, "XDG_CONFIG_HOME": str(root / "xdg-config")},
+            root / "staff.json", environment := {**os.environ, "CONF_DIR": str(root / "config"),
+                                                "XDG_CONFIG_HOME": str(root / "xdg-config")},
         ):
             script = root / "scripts/production/unit_status.sh"
             call_log = root / "notifier_calls"

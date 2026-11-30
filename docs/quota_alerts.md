@@ -1,6 +1,10 @@
 # Quota alerts: the receiver's protocol
 
-Natedev's agent-notes job checks Claude and Codex weekly readings. Its notes and quota parts have separate process limits in `config/agent_notes.toml`; quota uses the notes part's saved readings. Account notes have numbered labels, role lists, live-session counts and a `## Live sessions` table; an account is in use when it has a role or a live session.
+Natedev's agent-notes job checks Claude and Codex weekly readings.
+`config/agent_notes.conf` sets separate process limits for the notes and quota parts.
+The quota part uses the readings that the notes part saved.
+Account notes have numbered labels, role lists, live session counts and a `## Live sessions` table.
+An account is in use when it has a role or a live session.
 
 ## Claude: what happens next
 

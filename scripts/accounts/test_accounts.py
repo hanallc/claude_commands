@@ -147,6 +147,14 @@ class AccountsConfigurationTests(unittest.TestCase):
         clear_notes_directory_cache()
         self.addCleanup(clear_notes_directory_cache)
 
+    def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        row = conf.settings((root / "config/accounts.conf").read_text(encoding="utf-8"))["trust.folders"]
+        temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(temporary / "accounts.conf", f"trust.folders={row.value}\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(temporary), "HOME": str(temporary)}):
+            self.assertEqual(accounts.trust_configuration().folders, (str(temporary / "worktrees"),))
+
     def test_each_accounts_key_has_a_typed_reader_and_parses(self) -> None:
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temporary:
@@ -350,7 +358,7 @@ class AccountsTests(unittest.TestCase):
         _ = counts_cache.write_text(json.dumps({"machine": remote.other_machine(),
             "at": datetime.now(timezone.utc).isoformat(), "accounts": {}}))
         _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
-        self.trust_config = accounts.trust_settings_file()
+        self.trust_config = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "quota_alert.json"))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.root / "pace.jsonl"))
         self.live = {}
@@ -3524,34 +3532,30 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_trust_and_seed_read_one_validated_configuration_before_home_locks(self) -> None:
         self.write_main_config()
-        read = Path.read_text
+        write_account_settings(self.trust_config)
+        no_folders = self.trust_config.read_bytes()
         flock = fcntl.flock
         for arguments in (("trust",), ("setup", "claude2")):
             with self.subTest(arguments=arguments):
                 write_account_settings(self.trust_config, folders=("~/worktrees",))
-                reads: list[Path] = []
-
-                def read_settings(
-                    path: Path, encoding: str | None = None, errors: str | None = None,
-                    newline: str | None = None,
-                ) -> str:
-                    if path == self.trust_config:
-                        reads.append(path)
-                    return read(path, encoding=encoding, errors=errors, newline=newline)
 
                 def change_settings_after_validation(descriptor: int, operation: int) -> None:
-                    self.assertEqual(reads, [self.trust_config])
-                    _ = self.trust_config.write_text("[trust]\nfolders = []\n")
+                    read_settings.assert_called_once_with()
+                    _ = self.trust_config.write_bytes(no_folders)
                     flock(descriptor, operation)
 
-                with (patch.object(Path, "read_text", new=read_settings),
+                with (patch.object(accounts, "trust_configuration", wraps=accounts.trust_configuration) as read_settings,
                       patch.object(fcntl, "flock", side_effect=change_settings_after_validation)):
                     code, _output, error = self.run_cli(*arguments)
                 self.assertEqual(code, 0, error)
-                self.assertEqual(reads, [self.trust_config])
+                read_settings.assert_called_once_with()
                 seeded = self.home / ".claude2/.claude.json" if arguments[0] == "setup" else self.home / ".claude.json"
                 projects = cast(dict[str, object], accounts.read_json_object(seeded)["projects"])
                 self.assertEqual(projects[str(self.home / "worktrees")], {"hasTrustDialogAccepted": True})
+
+    def test_an_empty_trust_value_selects_no_folders(self) -> None:
+        write_account_settings(self.trust_config)
+        self.assertEqual(accounts.trust_configuration().folders, ())
 
 
     def test_trust_holds_one_publication_lock_through_preparation_and_sync(self) -> None:
@@ -8701,12 +8705,12 @@ _ = sys.stdin.read()
             _ = agent_accounts.workers_home()
         self.assertEqual(str(refused.exception), message)
 
-    def test_trust_skips_a_relative_folder_and_continues_with_the_other_folders(self) -> None:
+    def test_trust_skips_relative_and_empty_parts_and_keeps_the_other_folders(self) -> None:
         paths = self.write_trust_fixture()
-        write_account_settings(self.trust_config, folders=("relative", "~/worktrees"))
+        write_account_settings(self.trust_config, folders=("relative", "", "~/worktrees"))
         code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
-        self.assertIn("anomaly", error)
+        self.assertEqual(error.splitlines(), ["accounts: anomaly: trust folder is not an absolute path"] * 2)
         for path in paths:
             saved = cast(dict[str, object], json.loads(path.read_text()))
             projects = cast(dict[str, dict[str, object]], saved["projects"])

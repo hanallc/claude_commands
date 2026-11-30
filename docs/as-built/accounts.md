@@ -46,9 +46,10 @@ The agent-notes job runs these parts in separate processes:
 9. Vault commits.
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
-`config/agent_notes.toml` supplies its schedules and process limits.
+`config/agent_notes.conf` supplies its schedules and process limits.
 An invalid schedule block fails its part. The other due parts still run.
-Herdr producer recovery, layout saves, and detection rules belong to herdr-upkeep, with `config/herdr_upkeep.toml`.
+Herdr upkeep handles producer recovery, layout saves and detection rules.
+It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
 ## Producer folder sizes
@@ -99,7 +100,8 @@ The expiry template needs a current approval and uses the approved text without 
 
 The `Part.LOGINS` timer part calls `login_sittings.run` in its own child process.
 It runs in parallel with the other independent parts.
-`parts.logins` in `config/agent_notes.toml` sets a 120-second interval and a 45-second process limit.
+In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second interval.
+`parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
 The module sends only on `login_sitting_machine`.
@@ -617,7 +619,7 @@ A refresh that clears the flag reports `notes refreshed; workers-back notice sen
 The flag survives state reloads and suppresses repeated ON notices during the same episode.
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
-`config/agent_notes.toml` sets the quota and notes intervals to 120 seconds.
+`config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
 Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.

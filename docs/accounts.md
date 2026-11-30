@@ -40,10 +40,10 @@ It reads Mac dates at the configured interval and retains the last successful da
 
 ## Trusted worktrees
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py trust` to trust
-folders listed in `[trust].folders` in `config/accounts.toml` (currently `~/worktrees`)
-in the shared Claude home and every numbered Claude home. New account seeds use
-the same list. The command preserves other settings and permissions.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py trust` to trust the configured folders in all Claude homes.
+`trust.folders` in `config/accounts.conf` defaults to `~/worktrees`.
+Separate paths with a colon. Leave the value empty for no folders.
+New account seeds use the same list. The command preserves other settings and permissions.
 It reports each home independently and leaves trusted files unchanged.
 It uses the account home lock and a blocking kernel lock for config publication.
 The publication lock has no time limit or retry settings.
@@ -270,7 +270,7 @@ A held claim keeps that account's time.
 The Mac schedule retains each configured interval and the poll allowance.
 Claude accounts use `mac_usage.interval_seconds`.
 Codex homes use `mac_usage.codex_interval_seconds`, which is longer: each Codex read starts an app-server that moves about 1 MB.
-Both keys are required in `config/agent_notes.toml`.
+`config/agent_notes.conf` must contain both keys.
 A saved Codex reading on the Mac can be older than the 10-minute limit that status uses. Status then reads it live.
 Rate-limit backoff still applies.
 The usage schedule lock prevents concurrent passes.
@@ -302,11 +302,11 @@ A readable credential entry without a token requires a session or manual login.
 Natedev's `agent-notes` job runs `scripts/maintenance/agent_notes_job.py`.
 Notes, quota warnings, the Codex pacer, refusal moves, crash recovery, phase-note
 pruning, login renewal reminders and the vault commit each run in a separate process.
-Each process has a time limit. `config/agent_notes.toml` owns their intervals and
-limits and is read on each run. A slow or failed part does not stop the other
-parts. Quota warnings and the pacer read after the notes part exits;
-the vault commit runs after the writers exit. A rerun skips completed parts
-until their next interval and retries failed parts.
+The job reads each interval and time limit from `config/agent_notes.conf` on every run.
+The other parts continue when one part runs slowly or fails.
+Quota warnings and the pacer read after the notes part exits.
+The vault commit runs after the writers exit.
+A rerun skips completed parts until their next interval and retries failed parts.
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
