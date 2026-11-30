@@ -25,7 +25,7 @@ def _usage() -> str:
   agents resume PRODUCER --resend-opening-prompt
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
-  agents retire NAME [--to PRODUCER | --remove-record]
+  agents retire NAME [--to PRODUCER]
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
@@ -2030,7 +2030,7 @@ def retirement_close_idle_shell(place: RetiringPane | herdr.NoPane,
                 else:
                     terminal = str(pane.get("terminal_id", "")) if pane is not None else ""
                 if pane is not None and pane.get("terminal_id") and pane.get("terminal_id") != terminal:
-                    print(f"{session}:{identity}: terminal identity changed. The replacement terminal stays open.")
+                    print(f"anomaly: {session}:{identity}: pane close failed: terminal identity changed")
                     continue
                 if pane is None or pane.get("terminal_id") != terminal:
                     if not client.close_retained_pane(identity, terminal=terminal):

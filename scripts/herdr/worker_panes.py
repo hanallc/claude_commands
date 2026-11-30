@@ -1792,24 +1792,27 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 if policy.sandbox != READ_ONLY_SANDBOX or policy.permission != "plan":
                     return AdmissionRefused("showrunner review requires a read-only launch policy")
                 policy = replace(policy, tools=ToolAccess.SHOWRUNNER_REVIEW)
-            fields = (unit_runs.read_run_fields(run) if isinstance(dispatch_run, HolderRun)
-                      else dispatch_run_fields(parent, run, record=record))
-            if isinstance(fields, AdmissionRefused):
-                return fields
-            if unit_runs.terminal_run(fields):
+            fields = unit_runs.read_run_fields(run) if isinstance(dispatch_run, HolderRun) else None
+            if fields is not None and unit_runs.terminal_run(fields):
                 return AdmissionRefused(f"{run}: the run has ended dispatch admission")
-            if not isinstance(dispatch_run, HolderRun):
-                fields = _lock_dispatch_run(owner, run, paths, recorder_lock)
-                if isinstance(fields, AdmissionRefused):
-                    return fields
-            phase = _worker_phase(fields, owner, existing, record) if phase is None else phase
-            berth_session = (phase_reservation.phase_session_id(owner.current_session, phase)
-                             if phase and phase not in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE) else "")
             allowed = worker_admission.WorkerStartAllowed(name.value, parent, run,
                 worker_admission.ExistingWorkerSlot(existing) if existing is not None else worker_admission.NewWorkerSlot(),
                 design_claim)
             target = SelectedWorkers(frozenset({name.value})) if selection == "by_name" else selection
             with worker_admission.worker_operation(allowed):
+                if fields is None:
+                    checked_fields = dispatch_run_fields(parent, run, record=staff.snapshot())
+                    if isinstance(checked_fields, AdmissionRefused):
+                        return checked_fields
+                    if unit_runs.terminal_run(checked_fields):
+                        return AdmissionRefused(f"{run}: the run has ended dispatch admission")
+                    locked_fields = _lock_dispatch_run(owner, run, paths, recorder_lock)
+                    if isinstance(locked_fields, AdmissionRefused):
+                        return locked_fields
+                    fields = locked_fields
+                phase = _worker_phase(fields, owner, existing, record) if phase is None else phase
+                berth_session = (phase_reservation.phase_session_id(owner.current_session, phase)
+                                 if phase and phase not in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE) else "")
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
                                        recorder_lock=recorder_lock, berth_session=berth_session)
