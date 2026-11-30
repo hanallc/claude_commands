@@ -1664,7 +1664,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             narrow = cast(dict[str, object], self.title_eval(browser, reach))
             self.assertIs(narrow["inCell"], True, narrow)
 
-    def title_mouse(self, browser: _Chrome, kind: str, point: list[float]) -> None:
+    def title_mouse(self, browser: Chrome, kind: str, point: list[float]) -> None:
         _ = browser.command("Input.dispatchMouseEvent", {
             "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
             "clickCount": 0 if kind == "mouseMoved" else 1,
@@ -8129,14 +8129,14 @@ document.body.append(result);
             for item in items:
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "It passed."]), 0)
 
-        def check_counts(page: str, needs_me: int, parked: int) -> None:
+        def check_counts(page: str, answers: int, answering: int, parked: int) -> None:
             controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
-                             ["2", str(needs_me), "0", "0", "0", "0", "0", str(parked), "0"])
+                             ["2", "0", "0", str(answers), str(answering), "0", "0", str(parked), "0"])
 
-        check_counts(initial, 0, 2)
+        check_counts(initial, 0, 2, 0)
         answered = list_page.render(root, include_counts=False).decode()
-        check_counts(answered, 2, 0)
+        check_counts(answered, 2, 0, 0)
         self.assertEqual(without_scripts(answered).count('<small data-new-answer>New answer</small>'), 2)
         news = list_page.waiting_updates(console.NewsRequest(root))
         self.assertEqual({key.rsplit('/', 1)[0] for key in news}, {f'{MORTY.id}/{item.id}' for item in items})
@@ -8150,7 +8150,7 @@ document.body.append(result);
             self.assertEqual((state.get("unread_answer"), state["parked"]), ("false", "true"))
             self.assertEqual(the_list.load(MORTY.id, item.id).parked_until, until)
         self.assertFalse(list_page.waiting_updates(console.NewsRequest(root)))
-        check_counts(list_page.render(root, include_counts=False).decode(), 0, 2)
+        check_counts(list_page.render(root, include_counts=False).decode(), 0, 0, 2)
 
         steps = r'''
  const item=number=>document.querySelector('[data-number="'+number+'"]');
@@ -8158,13 +8158,13 @@ document.body.append(result);
  const receipts=READ_RESPONSES;
  const parkNote=number=>item(number).querySelector('[data-parked-note]').textContent;
  const parks=[parkNote(1),parkNote(2)];
- check(count('parked')==='2' && count('needs-me')==='0','Both items start in Parked.');
+ check(count('producer-answering')==='2' && count('parked')==='0','Both questions start in Producer answering.');
  refreshMarkup=ANSWERED_PAGE;
  document.dispatchEvent(new Event('visibilitychange'));
  await flush();
- show('needs-me');
- check(!item(1).hidden && !item(2).hidden && count('needs-me')==='2' && count('parked')==='0',
-  'Both unread answers appear in Needs me and its count.');
+ show('answers');
+ check(!item(1).hidden && !item(2).hidden && count('answers')==='2' && count('parked')==='0',
+  'Both unread answers appear in Answers and its count.');
  refreshMarkup=undefined;
  for(const number of [1,2]){
   if(!recordIsOpen(item(number))) item(number).querySelector('.list-toggle').click();
@@ -8174,7 +8174,7 @@ document.body.append(result);
   submit('read',detail.querySelector('form'));
   finishPost(receipts[number-1]);
   await flush();
-  check(item(number).hidden && count('needs-me')===String(2-number) && count('parked')===String(number),
+  check(item(number).hidden && count('answers')===String(2-number) && count('parked')===String(number),
    'Mark read returns the item to the Parked count.');
   check(parkNote(number)===parks[number-1],'Mark read keeps the original parking condition.');
   check(!item(number).querySelector('[data-new-answer]'),'Mark read removes the mark from the row.');
@@ -8247,10 +8247,10 @@ document.body.append(result);
  check(!item(1).hidden && !item(2).hidden,'Both parked items appear in Parked.');
  refreshMarkup=ANSWERED_PAGE;
  document.dispatchEvent(new Event('visibilitychange'));await flush();
- show('needs-me');
+ show('answers');
  check([1,2].every(number=>!item(number).hidden && item(number).querySelector('[data-new-answer]')),
-  'Newer answers return both items to Needs me.');
- check(count('needs-me')==='2' && count('parked')==='0','Newer answers update both chip counts.');
+  'Newer answers return both items to Answers.');
+ check(count('answers')==='2' && count('parked')==='0','Newer answers update both chip counts.');
 '''.replace('PARK_STATES', json.dumps(states).replace('<', r'\u003c')).replace(
             'PARK_CHOICES', json.dumps(choices)).replace('ANSWERED_PAGE', json.dumps(answered).replace('<', r'\u003c'))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
@@ -12578,13 +12578,46 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                       list_page.ListChip.ALL)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.REPAIRED):
             with self.subTest(parked_state=state):
-                self.assertIs(list_page.list_chip(state, parked=True, open_question=True), list_page.ListChip.PARKED)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True),
+                              list_page.ListChip.PRODUCER_ANSWERING)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True, waiting_for_answer=False),
+                              list_page.ListChip.PARKED)
                 self.assertIs(list_page.list_chip(state, parked=True, open_question=True, unread_answer=True),
-                              list_page.ListChip.NEEDS_ME)
+                              list_page.ListChip.ANSWERS)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=False, unread_answer=True),
+                              list_page.ListChip.ANSWERS)
                 self.assertIs(list_page.list_chip(state, parked=True, open_question=True, open_ask=True),
                               list_page.ListChip.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_question=True,
-                                         open_followup=True, question_item=True), list_page.ListChip.PARKED)
+                                         open_followup=True, question_item=True),
+                      list_page.ListChip.PRODUCER_ANSWERING)
+
+    def test_a_question_on_a_parked_item_goes_through_the_answer_chips(self) -> None:
+        # nate, Review I219 (List 868): a question on a parked item goes into the answer process.
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("The parked item with a question")
+        _ = the_list.park(MORTY.id, item.id, datetime.now(UTC) + timedelta(days=7), source=the_list.PAGE_SOURCE)
+
+        def counts() -> dict[str, int]:
+            page = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+            return {chip: int(match[1]) for chip in ("parked", "producer-answering", "answers")
+                    if (match := re.search(rf'data-filter-value="{chip}"[^>]*data-filter-count="(\d+)"', page))}
+
+        self.assertEqual(counts(), {"parked": 1, "producer-answering": 0, "answers": 0})
+        current = the_list.load(MORTY.id, item.id)
+        delivery = list_page.submit(root, urlencode(self.fields(current, "question", words="Is this ready?")), status)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None)):
+            list_page.deliver(delivery)
+        self.assertTrue(the_list.parking_active(the_list.load(MORTY.id, item.id).parked_until, datetime.now(UTC)))
+        self.assertEqual(counts(), {"parked": 0, "producer-answering": 1, "answers": 0})
+        with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "Not yet."]), 0)
+        self.assertEqual(counts(), {"parked": 0, "producer-answering": 0, "answers": 1})
+        _ = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        self.assertEqual(counts(), {"parked": 1, "producer-answering": 0, "answers": 0})
 
     def test_list_chip_unread_answer_on_an_ordinary_item(self) -> None:
         state_chips = {**CHIP_AFTER_ANSWER, the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME}

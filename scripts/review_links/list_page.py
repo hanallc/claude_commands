@@ -215,16 +215,19 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
               unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False,
               report: bool = False, question_item: bool = False, open_followup: bool = False,
               waiting_for_answer: bool = True) -> ListChip:
-    """Find the one status chip for this item."""
+    """Find the one status chip for this item.
+
+    A question from nate goes through the answer chips also on a parked item. Mark read returns it to Parked.
+    """
     open_question = state is not the_list.ItemState.CLOSED and (open_question or open_followup)
-    if open_question and not parked and (open_followup or waiting_for_answer
-                                         and not (unread_answer or open_ask or unread_delivery)):
+    if open_question and (open_followup or waiting_for_answer
+                          and not (unread_answer or open_ask or unread_delivery)):
         return ListChip.PRODUCER_ANSWERING
     if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
-    if unread_answer and not parked and state is not the_list.ItemState.CLOSED:
+    if unread_answer and state is not the_list.ItemState.CLOSED:
         return ListChip.ANSWERS
-    if open_question and parked and not (unread_answer or open_ask):
+    if open_question and parked and not open_ask:
         return ListChip.PARKED
     if state is the_list.ItemState.SCHEDULED:
         return ListChip.SCHEDULED
