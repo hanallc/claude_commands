@@ -14504,6 +14504,95 @@ addEventListener('DOMContentLoaded', async () => {
                 finally:
                     restarted.server_close()
 
+    def held_repair(self) -> tuple[str, dict[str, str], str]:
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("showrunner", name="repair-owner")
+        members = staff.StaffSnapshot((keeper, owner))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
+        _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        native = investigation.file(owner.id, "Check the menu", "The menu hides a choice.",
+                                    waiting_why="The owner checks the menu.")
+        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        target = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
+                                     unit="", source="nate", state=the_list.ItemState.WORKING)
+        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.REPAIRED,
+                                                              "next_step": "Check the menu."}, source=keeper.name)
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
+                                                      list_page.form_secret(self.root))
+        fields = {"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                  "action": "not works", "words": "The choice is still missing.", "until": ""}
+        hold = send_hold.new_hold_id()
+        endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold,
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)[:2],
+                         (202, "held"))
+        return endpoint, fields, hold
+
+    def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
+        _ = self.enterContext(patch.object(self.server, "service_actions"))
+        endpoint, fields, hold = self.held_repair()
+        started, release = threading.Event(), threading.Event()
+        module = self.root / "changed.py"
+
+        def send(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with patch.object(change_page, "send_to_staff", side_effect=send):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            try:
+                self.assertTrue(started.wait(5), "The held replay did not start the sender.")
+                headers = {send_hold.REQUEST_HEADER: hold}
+                status, marker, preview = self.held_http("GET", endpoint, headers=headers)
+                with (patch.object(serve, "loaded_module_stamps", return_value={module: (serve.STARTED_NS, 1)}),
+                      patch.object(self.server, "next_code_check", 0.0)):
+                    serve.ReviewLinksServer.service_actions(self.server)
+                self.assertEqual((status, marker, preview.get("item_state")), (202, "pending", "Working"))
+            finally:
+                release.set()
+            status, _, reply = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["not_fixed_receipt"], {"request": fields["request"],
+                                                        "state": "delivered"})
+            with (patch.object(serve, "loaded_module_stamps", return_value={module: (serve.STARTED_NS, 1)}),
+                  patch.object(self.server, "next_code_check", 0.0), self.assertRaises(serve.CodeChanged)):
+                serve.ReviewLinksServer.service_actions(self.server)
+
+    def test_not_fixed_hold_keeps_the_refusal_after_restart(self) -> None:
+        endpoint, _, hold = self.held_repair()
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        restarted = send_hold.Holds(self.root / send_hold.HOLD_FOLDER, Mock())
+        restarted.recover()
+        reply = restarted.result(hold, wait=0)
+        self.assertIsInstance(reply, send_hold.HeldResponse)
+        assert isinstance(reply, send_hold.HeldResponse)
+        self.assertEqual(json.loads(reply.body)["send_failure"], f"Delivery failed: {reason}")
+
+    def test_not_fixed_refusals_need_no_memory_sweep(self) -> None:
+        endpoint, fields, hold = self.held_repair()
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, reply = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200)
+            check = reply.get("delivery", hold)
+            query = urlencode({"item-state": fields["id"], "keeper": fields["keeper"],
+                               "not-fixed-request": fields["request"], "delivery": check})
+            with (patch.object(self.server, "next_sweep", 0.0),
+                  patch.object(self.server.send_holds, "expire", side_effect=OSError("Sweep failed."))):
+                self.server.service_actions()
+                current = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
+                self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
+
     def test_list_not_fixed_with_empty_or_blank_words_sends_only_the_notice(self) -> None:
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -14526,12 +14615,16 @@ addEventListener('DOMContentLoaded', async () => {
                                     "action": "not works", "words": words, "until": ""})
                 with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "send_to_staff", return_value=None) as send):
-                    self.assertEqual(self.post(studio_page.PAGE_PATH, fields)[0], 200)
                     code, body = self.post(studio_page.PAGE_PATH, fields)
                     self.assertEqual(code, 200)
-                    result = cast(list_page.SavedActionState, json.loads(body))
-                    self.assertEqual(result.get("not_fixed_receipt"), {"request": request, "state": "delivered"})
-                    self.assertIn("<p>Not fixed</p>", result.get("detail_html", ""))
+                    result = cast(dict[str, object], json.loads(body))
+                    receipt = {"request": request, "state": "delivered"}
+                    self.assertEqual(result.get("not_fixed_receipt"), receipt)
+                    self.assertFalse(result["delivery_pending"])
+                    self.assertIn("<p>Not fixed</p>", cast(str, result.get("detail_html", "")))
+                    code, repeated = self.post(studio_page.PAGE_PATH, fields)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt)
                     notice = f"Studio: Not fixed for item {number}"
                     self.assertCountEqual([(sent.args[0], sent.args[2]) for sent in send.call_args_list],
                                           [(producer.id, notice), (owner.id, notice)])
@@ -14566,7 +14659,9 @@ addEventListener('DOMContentLoaded', async () => {
                                       "action": "not works", "words": words, "until": ""})
                     code, reply = self.post(list_page.PAGE_PATH, body)
                     self.assertEqual(code, 200, reply)
-                    self.assertEqual(json.loads(reply)["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    result = cast(dict[str, object], json.loads(reply))
+                    self.assertEqual(result["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    self.assertFalse(result["delivery_pending"])
                     saved = the_list.load(keeper.id, identity)
                     self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
                     self.assertEqual(the_list.feedback_requests(saved)[request].words, "")

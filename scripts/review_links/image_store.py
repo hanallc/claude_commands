@@ -65,6 +65,8 @@ class ImageAnswer(TypedDict):
 class ImageAnswers(ImageReference):
     heading: NotRequired[ImageHeading]
     attempts: dict[str, ImageAnswer]
+    # A newer registration of the same picture removed this copy.
+    replaced_by: NotRequired[str]
 
 
 def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
@@ -144,6 +146,11 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             raise ValueError(f"{identity}: invalid image heading")
         heading = cast(dict[str, object], value)
         answers["heading"] = _image_heading(heading.get("title"), heading.get("look_for"), identity)
+    if "replaced_by" in fields:
+        newer = fields["replaced_by"]
+        if not isinstance(newer, str) or not IDENTITY.fullmatch(newer):
+            raise ValueError(f"{identity}: invalid newer image id")
+        answers["replaced_by"] = newer
     for key, attempt in cast(dict[str, object], attempts).items():
         if not isinstance(attempt, dict):
             raise ValueError(f"{identity}: invalid image answer attempt")
