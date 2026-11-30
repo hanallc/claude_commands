@@ -2567,7 +2567,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('title="No current weekly reading is available."><span class="next-muted">—</span>', line)
         self.assertNotIn("<time", line)
 
-    def test_move_after_source_reset_excludes_readings_from_the_previous_week(self) -> None:
+    def test_move_uses_valid_source_spans_across_a_weekly_reset(self) -> None:
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
         reset = AT - timedelta(minutes=7)
@@ -2576,6 +2576,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         status = accounts.AccountStatus("~/.claude1", self.review_root.parent / ".claude1", True, True, True,
                                         "claude1", "fixture-source", "", (), (), accounts.McpServerDifferences())
         weekly = usage_store.StoredWindow(left=62, at=history[-1].at.isoformat(), resets=reset.isoformat())
+        history.extend((run_out.Reading(reset, 0), run_out.Reading(reset + timedelta(minutes=2), 1)))
         make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
         source = replace(make_row(status, usage_store.StoredUsage(weekly=weekly), AT, ()), login="")
         self.assertIsInstance(source.resets_at, accounts.StatusUnavailable)
@@ -2583,18 +2584,15 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((source, destination), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
-            for offset in (timedelta(minutes=-2), timedelta(minutes=2)):
+            for offset, expected_time, expected_rate in ((-2, "14:51", 12.0), (2, "14:55", 13.2)):
                 with self.subTest(offset=offset):
-                    moved_at = reset + offset
+                    moved_at = reset + timedelta(minutes=offset)
                     self._write_rate_role_selections(("units", "claude1", reset - timedelta(days=1)),
                                                      ("units", "claude2", moved_at))
                     markup = accounts_page.page().decode()
                     line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
-                    if moved_at < reset:
-                        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until '
-                                      + 'Sun 11-15 14:51 UTC.">12.0%</td>', line)
-                    else:
-                        self.assertEqual(line.count('title="No usage rate is available."'), 2)
+                    self.assertIn(f'title="Last known good: units used {expected_rate:.1f}%/hour on claude1 until '
+                                  + f'Sun 11-15 {expected_time} UTC.">{expected_rate:.1f}%</td>', line)
 
     def test_first_producers_move_uses_the_inherited_account_at_selection_time(self) -> None:
         lookback = 40
@@ -2669,23 +2667,24 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until '
                                   + 'Sun 11-15 14:50 UTC.">12.0%</td>', line)
 
-    def test_weekly_forecast_excludes_history_before_a_reset_and_skips_the_refill_span(self) -> None:
+    def test_weekly_forecast_keeps_spans_across_a_reset_and_skips_the_refill(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=50\n")
+        reset = AT - timedelta(minutes=1)
         rows = (
-            replace(status_row("claude1"), weekly_left_percent=98,
-                    resets_at=AT + timedelta(days=7, minutes=-1)),
+            replace(status_row("claude1"), weekly_left_percent=98, resets_at=reset + run_out.WEEK),
             replace(status_row("claude2"), weekly_left_percent=98),
         )
         history = [run_out.Reading(AT - timedelta(minutes=2 + 10 * step), 99 - step)
                    for step in range(12, -1, -1)]
+        histories = {"claude1": [*history, run_out.Reading(reset, 1)], "claude2": history}
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({row.label: history for row in rows}, {})):
+        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
-        self.assertEqual(lines[0].count('title="No usage rate is available."'), 2)
-        self.assertNotIn("<time", lines[0])
+        self.assertIn(">7.1%</td>", lines[0])
+        self.assertIn(">Mon 04:47</time>", lines[0])
         self.assertIn(">6.0%</td>", lines[1])
         self.assertIn(">Mon 07:20</time>", lines[1])
 
