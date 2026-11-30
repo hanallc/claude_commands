@@ -13,6 +13,7 @@ import resource
 import time
 import subprocess
 import select
+import shutil
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
@@ -32,13 +33,30 @@ from scripts.lib import git_index, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, wait_for_file
+from scripts.lib.checkout_test_support import copy_runtime
+from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.test_gate_default_placement import placed
 
 
 @final
 class MergeGateSuitesTests(GateSuitesFixture):
+    @override
+    def install_tool_runtime(self) -> None:
+        shared = self.fixture_snapshot / "runtime"
+        if not shared.is_dir():
+            copy_runtime(shared / "tools")
+            seal_runtime(shared)
+        tools = self.bin.parent
+        tools.mkdir()
+        for folder in ("scripts", "config"):
+            (tools / folder).symlink_to(shared / "tools" / folder, target_is_directory=True)
+
+    @override
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        # Retain the links to the read-only runtime when the fixture takes a snapshot.
+        _ = shutil.copytree(self.fixture_root, snapshot, symlinks=True)
+
     @override
     def setUp(self) -> None:
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
