@@ -28,7 +28,7 @@ from scripts.production import investigation, list_exchange
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
-from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame
+from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame, page_version
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
 from scripts.review_links import search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -3041,13 +3041,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
+               + f' data-undo-seconds="{undo_seconds}"'
                + f' data-undo-enabled="{str(undo_seconds > 0).lower()}"'
                + f' data-tag-undo-seconds="{undo_seconds}"'
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", frozen_controls=picture_tabs)
+               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=picture_tabs)
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
@@ -3065,17 +3066,17 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
                + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
-               + counts + '</div>'
-               + tag_templates() + '<div id="list-tag-notices" aria-live="polite"></div>'
-               + page_frame.CONSOLE_DIALOG_ASSETS
-               + '<dialog data-list-review-dialog aria-labelledby="list-review-title">'
-               + '<header class="list-review-heading"><h2 id="list-review-title"></h2>'
-               + '<button class="list-review-close" type="button" data-close autofocus>Close</button></header>'
-               + '<div class="list-table" data-list-linked-overlay hidden></div></dialog>'
-               + record_table.render_inline_detail()
-               + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
+               + counts + '</div>' + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
+
+DIALOGS = (tag_templates() + '<div id="list-tag-notices" aria-live="polite"></div>'
+           + page_frame.CONSOLE_DIALOG_ASSETS
+           + '<dialog data-list-review-dialog aria-labelledby="list-review-title">'
+           + '<header class="list-review-heading"><h2 id="list-review-title"></h2>'
+           + '<button class="list-review-close" type="button" data-close autofocus>Close</button></header>'
+           + '<div class="list-table" data-list-linked-overlay hidden></div></dialog>'
+           + record_table.render_inline_detail())
 
 SCHEDULE_TEMPLATES = """
 <template id="list-custom-repeat">
@@ -3821,8 +3822,11 @@ const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
 const clearsAwaitingSnapshot=new Set();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
+function listRequestSeconds(){
+ return Number(content.dataset.requestTimeoutSeconds);
+}
 function listRequestSignal(){
- return AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000);
+ return AbortSignal.timeout(listRequestSeconds()*1000);
 }
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
@@ -3970,7 +3974,8 @@ const repairRequests=(()=>{
     let missing=false;
     if(!accepted){
      try{
-      const previous=await heldFetch.resume(holdId);
+      const previous=await heldFetch.resume(holdId,{
+       requestTimeoutSeconds:listRequestSeconds(),configuredUndoSeconds:Number(content.dataset.undoSeconds)});
       const outcome=await reply(previous);
       if(outcome.delivered || outcome.refusal) return outcome;
       missing=previous.status===404 && previous.headers.get('X-Send-Hold-Outcome')==='missing';
@@ -3979,7 +3984,7 @@ const repairRequests=(()=>{
      }
     }
     const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),'not-fixed-request':id});
-    const current=await fetch(url+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(30000)})
+    const current=await fetch(url+'?'+query,{cache:'no-store',signal:listRequestSignal()})
      .then(response=>response.ok ? response.json() : null).catch(()=>null);
     const state=receiptState(current);
     if(state==='delivered'){
@@ -3993,8 +3998,9 @@ const repairRequests=(()=>{
      update(key,id,{hold:holdId,undoEndsRequest});
     }
    }
-   const options={method:'POST',body,signal:AbortSignal.timeout(30000)};
-   const response=await (accepted ? fetch(url,options) : hold.post(url,options,record.payload.receiver,holdId));
+   const options={method:'POST',body};
+   const response=await (accepted ? fetch(url,{...options,signal:listRequestSignal()})
+    : hold.post(url,{...options,requestTimeoutSeconds:listRequestSeconds()},record.payload.receiver,holdId));
    return await reply(response);
   }catch(error){
    if(error instanceof SendUndone){
@@ -5180,12 +5186,12 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data,
-     signal:questionRead || parkingReceipt || priorityWithWords || clearsPriority ? listRequestSignal() : undefined};
+    const options={method:'POST',body:data};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
+    const requestTimeoutSeconds=listRequestSeconds();
     const response=await (action==='works' || usesWords || heldSave
-     ? hold.post(actionPath,options,saveAction || asksQuestion ? null : receiver)
-     : fetch(actionPath,options));
+     ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
+     : fetch(actionPath,{...options,signal:listRequestSignal()}));
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -5470,7 +5476,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!stale && hadFocus && !item.hidden && document.activeElement===document.body)
      await view.rowSettled(item);
-    saving--;
+    saving--;pageRefresh.changed();
     if(hadFocus){
      document.removeEventListener('focusin',trackFocus);
      if(!stale && listOwnsFocus()){
@@ -5812,8 +5818,6 @@ function retainOpenStudioQuestion(item,next){
  return true;
 }
 async function refresh(_supersede=false,current=()=>true){
- if(listOverlayBlocksRefresh()) return;
- if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh()) return;
  const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
@@ -5826,14 +5830,17 @@ async function refresh(_supersede=false,current=()=>true){
  void linkedReviewSaveReports.flush();
  const page=new DOMParser().parseFromString(await response.text(),'text/html');
  const fresh=page.querySelector('[data-list]');
+ await tableView.settled();
+ if(!current()) return;
+ const newer=reloadForNewScript(page,()=>saving>0);
+ if(fresh) decodeListKeys(fresh);
+ const item=tableView.openItem;
+ if(newer || saving || document.querySelector('.list-schedule-dialog[open]') ||
+  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
+  (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
+   !hasStudioQuestionUpdate(item,fresh && item && rowIn(fresh,item.dataset.key)))) return newer;
  if(!fresh) throw new Error('The page has no list.');
  const facts=pageRefreshFacts(page);
- decodeListKeys(fresh);
- await tableView.settled();
- if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || !current()) return;
- const item=tableView.openItem;
- if(!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
-  !hasStudioQuestionUpdate(item,item && rowIn(fresh,item.dataset.key))) return;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  reviewRefreshError.textContent='';
@@ -6316,3 +6323,5 @@ document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
 })();''')
+VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
+SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

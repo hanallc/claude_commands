@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +16,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from scripts.lib import conf, nix_env
+from scripts.lib import agent_program, conf, nix_env
 
 # Claude Code resumes the transcript with this placeholder key and makes no model call.
 PLACEHOLDER_KEY = "sk-ant-shot-only-0000000000000000000000"
@@ -72,9 +71,10 @@ def transcript(markdown: str, cwd: Path, session: str, version: str) -> str:
 def shot(markdown: Path, columns: int, png: Path) -> None:
     """Render the reply in Xvfb and xterm, take the shot, and cut it to the reply."""
     settings = conf.read("review_links")
-    claude = shutil.which("claude")
-    if claude is None:
-        raise RuntimeError("claude is not on PATH")
+    try:
+        claude = agent_program.resolve_program("claude")
+    except FileNotFoundError as error:
+        raise RuntimeError("claude is not on PATH") from error
     version = subprocess.run([claude, "--version"], check=True, capture_output=True, text=True).stdout.split()[0]
     with tempfile.TemporaryDirectory(prefix="reply-shot-") as work:
         config, cwd = Path(work) / "config", Path(work) / "cwd"

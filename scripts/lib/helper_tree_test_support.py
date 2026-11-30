@@ -47,7 +47,7 @@ COPY_TIMES: list[CopyTime] = []
 @cache
 def runtime_files() -> tuple[Path, ...]:
     """List runtime files and the test modules that fixture copies need."""
-    helpers = {"test_hang_guard.py", "test_models_registry.py", "test_support.py", "test_phase.py"}
+    helpers = {"test_config_form.py", "test_hang_guard.py", "test_models_registry.py", "test_support.py", "test_phase.py"}
     listed: list[Path] = []
     for folder in ("scripts", "config"):
         found: list[str] = []
