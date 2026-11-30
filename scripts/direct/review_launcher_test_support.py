@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from scripts.lib import test_hang_guard
+from scripts.lib import models_registry, test_hang_guard
 from scripts.lib.test_models_registry import ExactRows, registry_text
 from scripts.production import staff, unit_config
 
@@ -323,17 +323,15 @@ class ReviewLauncherFixture(LauncherFixture):
 
     def trace_pass_recorder(self, environment: dict[str, str]) -> None:
         recorder = self.review_script.parent / "pass_record.py"
-        _ = recorder.rename(recorder.with_name("pass_record_real.py"))
-        _ = recorder.write_text('''import json
-import os
-from pathlib import Path
-import sys
-
-if sys.argv[1] in ("start-pass", "finish-pass"):
-    with Path(os.environ["STUB_PASS_CALLS"]).open("a") as calls:
-        calls.write(json.dumps({"verb": sys.argv[1], "argv": sys.argv[2:]}) + "\\n")
-os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("pass_record_real.py")), *sys.argv[1:]])
-''', encoding="utf-8")
+        trace = '''if __name__ == "__main__":
+    if sys.argv[1] in ("start-pass", "finish-pass"):
+        with Path(os.environ["STUB_PASS_CALLS"]).open("a") as calls:
+            calls.write(json.dumps({"verb": sys.argv[1], "argv": sys.argv[2:]}) + "\\n")
+    main()
+'''
+        source = recorder.read_text(encoding="utf-8")
+        _ = recorder.write_text(source.replace('if __name__ == "__main__":\n    main()\n', trace, 1),
+                                encoding="utf-8")
         calls = self.root / "pass-calls.jsonl"
         calls.touch()
         environment["STUB_PASS_CALLS"] = str(calls)
@@ -368,3 +366,36 @@ os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("pass_rec
         command[2:2] = ["--phase", "3"]
         result = subprocess.run(command, env=environment, capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         return result, session / "phases" / "3"
+
+
+class ReviewLauncherWithPreparedInputs(ReviewLauncherFixture):
+    """Use a fixed model table and a private snapshot of an empty queue."""
+
+    @override
+    def prepare_fixture(self) -> None:
+        super().prepare_fixture()
+        shell = self.root / "scripts/agents/models_config.sh"
+        source = shell.read_text(encoding="utf-8")
+        entry = "_models_registry_parse() {\n"
+        fixture_table = '''    if [[ "$*" == --launch && -n "${FIXTURE_REVIEW_MODEL_TABLE:-}" ]]; then
+        _models_table_load "$FIXTURE_REVIEW_MODEL_TABLE"
+        return
+    fi
+'''
+        _ = shell.write_text(source.replace(entry, entry + fixture_table, 1), encoding="utf-8")
+
+    @cached_property
+    def launch_model_table(self) -> str:
+        # The fixture registry stays fixed. The private catalog stub supplies no updates.
+        configuration = models_registry.launch_configuration(
+            {"MODELS_CONFIG_TIER_ONLY": "1"}, registry=self.root / "models.conf")
+        return models_registry.configuration_shell(configuration)
+
+    @override
+    def environment(self) -> dict[str, str]:
+        return {**super().environment(), "FIXTURE_REVIEW_MODEL_TABLE": self.launch_model_table}
+
+    def prepare_empty_fast_track_snapshot(self, directory: Path) -> None:
+        """Give the review a snapshot of the fixture's empty queue."""
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "review_fast_track_1.diff").touch(exist_ok=False)
