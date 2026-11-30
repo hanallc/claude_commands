@@ -13,7 +13,6 @@ import signal
 import subprocess
 import sys
 import time
-import tomllib
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -21,12 +20,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf, operation_deadline, process_group
-from scripts.maintenance.settings import Schedule, schedule, table
+from scripts.maintenance.settings import Schedule, schedule
 
 
 def _cadence() -> Schedule:
-    config = Path(os.environ.get("HERDR_UPKEEP_CONFIG", str(ROOT / "config/herdr_upkeep.toml")))
-    return schedule(table(tomllib.loads(config.read_text()))["job"])
+    return schedule(conf.read("herdr_upkeep"), "job")
 
 
 def upkeep() -> None:
