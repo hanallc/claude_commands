@@ -52,11 +52,12 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = Path.home() / ".local/state/notify"
 GUIDE = Path.home() / "rust/nate_style/message"
-LOADER = Path.home() / ".claude/scripts/ux_style/load-ux-style.sh"
+LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.home() / ".claude")
+          / "scripts/ux_style/load-ux-style.sh")
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
-NOTIFY_CONFIG = ROOT / "config/notify.conf"
+NOTIFY_CONFIG = conf.repository_root() / "config/notify.conf"
 HOLD_SECONDS = 300
 # Minimum age; the configured review and post budgets may require more time.
 CLAIM_STALE_SECONDS = 120
