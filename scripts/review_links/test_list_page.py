@@ -1874,29 +1874,39 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         }, browser.session)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_title_drag_past_the_box_keeps_the_item_open(self) -> None:
+    def test_browser_studio_title_drag_selects_part_and_keeps_the_item_open(self) -> None:
         item = self.add("Select this Studio title with a drag", number=1)
+        # Points at the caret before "Studio", before "title", and outside the box on the State cell.
         points = """
 (() => {
- const row=titleRow(1),input=row.querySelector('[data-title-editor] input').getBoundingClientRect();
+ const row=titleRow(1),field=row.querySelector('[data-title-editor] input'),input=field.getBoundingClientRect();
  const state=row.querySelector('[data-label="State"]').getBoundingClientRect();
- return {box:[input.left+8,input.top+input.height/2],out:[state.left+state.width/2,input.top+input.height/2],
+ const ctx=document.createElement('canvas').getContext('2d');ctx.font=getComputedStyle(field).font;
+ const x=text=>input.left+parseFloat(getComputedStyle(field).paddingLeft)+ctx.measureText(text).width+1,y=input.top+input.height/2;
+ return {start:[x('Select this '),y],inside:[x('Select this Studio '),y],out:[state.left+state.width/2,y],
          row:[state.left+state.width/2,state.top+8]};
+})()
+"""
+        selection = """
+(() => {
+ const field=titleRow(1).querySelector('[data-title-editor] input');
+ return {open:recordIsOpen(titleRow(1)) && !titleRow(1).querySelector('[data-title-editor]').hidden,
+         text:field ? field.value.slice(field.selectionStart,field.selectionEnd) : null};
 })()
 """
         with self.studio_title_browser() as browser:
             _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
             _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
             at = cast(dict[str, list[float]], self.title_eval(browser, points))
-            # A first click puts the cursor in the box; a press on the selected title would drag the text instead.
-            self.title_mouse(browser, "mousePressed", at["box"])
-            self.title_mouse(browser, "mouseReleased", at["box"])
-            self.title_mouse(browser, "mousePressed", at["box"])
-            self.title_mouse(browser, "mouseMoved", at["out"])
-            self.title_mouse(browser, "mouseReleased", at["out"])
-            self.assertIs(self.title_eval(browser, """
- recordIsOpen(titleRow(1)) && !titleRow(1).querySelector('[data-title-editor]').hidden
-"""), True)
+            for end, selected in (("inside", "Studio "), ("out", "Studio title with a drag")):
+                with self.subTest(end=end):
+                    # A first click puts the cursor in the box; a press on selected text would drag the text instead.
+                    self.title_mouse(browser, "mousePressed", at["start"])
+                    self.title_mouse(browser, "mouseReleased", at["start"])
+                    self.title_mouse(browser, "mousePressed", at["start"])
+                    self.title_mouse(browser, "mouseMoved", at[end])
+                    self.title_mouse(browser, "mouseReleased", at[end])
+                    self.assertEqual(self.title_eval(browser, selection), {"open": True, "text": selected})
             self.title_mouse(browser, "mousePressed", at["row"])
             self.title_mouse(browser, "mouseReleased", at["row"])
             self.assertIs(self.title_eval(browser, "!recordIsOpen(titleRow(1))"), True)
