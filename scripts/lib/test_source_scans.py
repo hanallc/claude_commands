@@ -87,6 +87,11 @@ def module_unheld_readers(name: str, module: ast.Module) -> list[str]:
     return outside
 
 
+def may_name_both_failure_streams(source: str) -> bool:
+    """Keep Unicode source because Python normalizes identifiers."""
+    return not source.isascii() or ("stderr" in source and "stdout" in source)
+
+
 def scan_tree(relative: str, source: str, tree: ast.Module | None, scan: Callable[[ast.Module], list[str]]) -> list[str]:
     """Scan the floor tree; a file above the floor is parsed again at the interpreter's own version."""
     if tree is None:
@@ -141,7 +146,7 @@ class SourceScanTests(unittest.TestCase):
                 if scans_origin_mutations(path, Path(relative)):
                     cls.origin_mutations.extend(scan_tree(relative, source, tree, lambda parsed: origin_faults(
                         Path(relative), python_tree_mutations(parsed))))
-                if scans_stream_fallbacks(path):
+                if scans_stream_fallbacks(path) and (tree is None or may_name_both_failure_streams(source)):
                     cls.stream_fallbacks.extend(scan_tree(relative, source, tree, lambda parsed: [
                         f"{relative}:{line}" for line in tree_stream_fallbacks(parsed)]))
                 if not path.name.startswith("test_") and not path.stem.endswith("_test_support"):
