@@ -75,7 +75,7 @@ from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
-from scripts.message import sessions, session_send, send_budget, send_result
+from scripts.message import review_hold, sessions, session_send, send_budget, send_result
 from scripts.production import (
     staff,
     staff_sources,
@@ -542,14 +542,14 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     return result
 
 
-def _deliver_pending_resume(row: staff.StaffRow) -> tuple[staff.StaffRow, int]:
+def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> int:
     pending = row.resume_pending
     assert isinstance(pending, staff.ResumePending)
-    text = stop_resume.PAUSED_CONTINUATION
+    text = review_hold.PAUSE_CONTINUATION
     keep_workers = pending.original_pause.keep_workers
     if not keep_workers:
         workers = (quota_state.no_worker_notice() if quota_state.no_worker_mode()
-                   else "Resume your existing workers. Do not open new workers.")
+                   else review_hold.RESUME_WORKERS_NOTICE)
         text = f"{text} {workers}"
     delivery = (_message(row, text, require_live=True, key=pending.key) if keep_workers
                 else _message(row, text, key=pending.key))
@@ -557,11 +557,12 @@ def _deliver_pending_resume(row: staff.StaffRow) -> tuple[staff.StaffRow, int]:
         current = staff.finish_resume(row.id, pending.key)
         if isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active):
             shutdown_record.remove_started([str(row.id)])
-            print(f"{row.name}: active")
-        return current, 0
+            if started is None:
+                print(f"{row.name}: active")
+        return 0
     if delivery["kind"] == "rejected":
-        row = staff.finish_resume(row.id, pending.key, restore_pause=True)
-    return row, 1
+        _ = staff.finish_resume(row.id, pending.key, restore_pause=True)
+    return 1
 
 
 def _finish_tasks(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
@@ -722,34 +723,33 @@ def _lifecycle(options: CommandLine) -> int:
                           file=sys.stderr)
                     code = 2
                     continue
-                if isinstance(row.resume_pending, staff.ResumePending):
-                    row, status = _deliver_pending_resume(row)
-                    code = max(code, status)
-                    if status or (isinstance(row.paused, staff.Active) and isinstance(row.exited, staff.Active)):
-                        continue
-                pause = row.paused
-                if isinstance(pause, staff.Paused) and _paused_resume_needs_message(row):
-                    _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause))
-                    code = max(code, status)
-                elif isinstance(pause, staff.Paused) and pause.keep_workers:
-                    result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=True)
-                    code = max(code, _result_code(result))
-                    if isinstance(result, stop_resume.ClaudeUp):
-                        _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause))
-                        code = max(code, status)
-                else:
-                    started = False
-                    try:
-                        if isinstance(pause, staff.Paused):
-                            _ = staff.resume(str(row.id))
+                started: stop_resume.ClaudeUp | None = None
+                if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
+                    if isinstance(row.exited, staff.Exited):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to)
-                        started = isinstance(result, stop_resume.ClaudeUp)
-                        if started and row.kind != "producer" and isinstance(row.exited, staff.Exited):
-                            _ = staff.resume(str(row.id))
                         code = max(code, _result_code(result))
-                    finally:
-                        if not started and isinstance(pause, staff.Paused):
-                            _ = staff.set_hold(str(row.id), pause)
+                        if not isinstance(result, stop_resume.ClaudeUp):
+                            continue
+                        started = result
+                        row = staff.resume(str(row.id))
+                    status = _deliver_pending_resume(row, started=started)
+                    code = max(code, status)
+                    continue
+                pause = row.paused
+                if isinstance(pause, staff.Paused):
+                    if not _paused_resume_needs_message(row):
+                        result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
+                        code = max(code, _result_code(result))
+                        if not isinstance(result, stop_resume.ClaudeUp):
+                            continue
+                        started = result
+                    status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
+                    code = max(code, status)
+                else:
+                    result = stop_resume.resume(str(row.id), why=why, to=options.to)
+                    if isinstance(result, stop_resume.ClaudeUp) and row.kind != "producer" and isinstance(row.exited, staff.Exited):
+                        _ = staff.resume(str(row.id))
+                    code = max(code, _result_code(result))
             continue
         if options.command == "exit" and row.kind == "producer":
             if _worktree_is_remote(row):
@@ -788,7 +788,7 @@ def _lifecycle(options: CommandLine) -> int:
             if not already_exited:
                 held = staff.exit(str(row.id), why)
         else:
-            _ = _message(row, "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume.")
+            _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
     return code
 

@@ -13,9 +13,9 @@ import stat
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -34,7 +34,7 @@ from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
 from scripts.lib import atomic_file, models_registry, transcripts, unit_runs
-from scripts.message import sessions, session_records
+from scripts.message import review_hold, sessions, session_records
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, foreign_hostname, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -839,6 +839,68 @@ class StaffTests(StaffCommandTestCase):
         path = production_lifecycle.wrap_branch_path(unit)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(unit), "branch": branch}))
+
+    def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
+        producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")
+        paused = replace(producer, paused=pause)
+        pause_lock = review_hold.pause_lock
+
+        @contextmanager
+        def observe_write(identity: staff.StaffId) -> Generator[None]:
+            with pause_lock(identity):
+                self.assertEqual(staff.by_id(producer.id), producer)
+                yield
+                self.assertEqual(staff.by_id(producer.id), paused)
+
+        with mock.patch.object(review_hold, "pause_lock", side_effect=observe_write) as lock:
+            self.assertEqual(staff.set_hold(producer.id, pause), paused)
+        lock.assert_called_once_with(producer.id)
+
+    def test_remote_producer_pause_forwards_to_the_receiving_machine(self) -> None:
+        producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("mac", self.root))
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")
+        paused = replace(producer, paused=pause)
+        with (mock.patch.object(staff, "_file_override", return_value=""),
+              mock.patch.object(staff, "_file", return_value=self.staff_file),
+              mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+              mock.patch.object(remote, "this_machine", return_value="natedev"),
+              mock.patch.object(staff, "_remote", return_value=paused.to_json()) as forward):
+            self.assertEqual(staff.set_hold(producer.id, pause), paused)
+        forward.assert_called_once_with(
+            ["set-hold", producer.id, "--state", "paused", "--record", json.dumps(pause.to_json())], machine="mac")
+        self.assertEqual(staff.by_id(producer.id), producer)
+
+    def test_manual_hold_clear_on_mac_forwards_without_the_owner_operation_lock(self) -> None:
+        _, unit, _ = self.tree()
+        _ = staff.set_worktree(unit.id, staff.PresentWorktree("mac", self.root), expected=unit.worktree)
+        paused = staff.pause(unit.id, "maintenance")
+        assert isinstance(paused.paused, staff.Paused)
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before manual clear."),), 100)
+        operation_lock = self.staff_file.with_name("operation.lock")
+
+        def forward(arguments: list[str], *, machine: str) -> object:
+            self.assertEqual(machine, "mac")
+            with operation_lock.open("a", encoding="utf-8") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with review_hold.pause_lock(unit.id):
+                result = self.cli(*arguments, "--hold-write=preserve-messages", "--json")
+            return cast(object, json.loads(result.stdout))
+
+        with (mock.patch.object(staff, "_file_override", return_value=""),
+              mock.patch.object(staff, "_file", return_value=self.staff_file),
+              mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+              mock.patch.object(remote, "this_machine", return_value="natedev"),
+              mock.patch.object(staff, "_remote", side_effect=forward) as ssh):
+            result = self.cli("set-hold", unit.id, "--state", "active", "--json")
+        ssh.assert_called_once()
+        cleared = staff.StaffRow.from_json(cast(object, json.loads(result.stdout)))
+        self.assertEqual(cleared.paused, staff.Active())
+        self.assertEqual(cleared.resume_pending, staff.ResumePending(hold.continuation_key, paused.paused))
+        self.assertEqual(staff.by_id(unit.id), cleared)
+        self.assertIn("Report before manual clear.", hold.path.read_text())
 
     def test_staff_row_without_pending_resume_uses_the_named_state(self) -> None:
         _, unit, _ = self.tree()
