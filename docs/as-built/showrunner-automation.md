@@ -22,10 +22,10 @@ The showrunner uses those results to decide the next action.
   `Production` holds `doc`, `name`, `merge_branch`, `checkout`, `log` and `zone`.
   It also retains the resolved staff row as `owner`.
   `ProductionDocument` holds an unbound document; `for_owner` produces a `Production`.
-  The reader takes `Log` from that document.
+  The reader takes `showrunner_log` from the staff row.
   For a legacy production, Git in the showrunner folder supplies the merge branch.
   `session_staff.showrunner_folder` reads the document's Git top level.
-  Resolve `Log` from that folder.
+  Resolve the log path from that folder.
 
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
@@ -251,7 +251,7 @@ For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the Git checkout that contains its staff document.
 The serving merge unit publishes from the integration worktree at `Merge checkout`.
 Run the enrolled production's merge tests in item 143 test copies.
-Resolve the live LOG relative to the main checkout.
+Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
@@ -267,7 +267,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   It checks the integration repository for checkouts and rebases that use the branch.
   It reports a retained branch and its reason on one line.
   It deletes the origin ref with a lease and the local ref with its expected commit.
-- The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
+- The showrunner staff row supplies the production name, document path, and log path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout` and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.
   [Review regime records](review-regime-trial.md) define the line.
@@ -384,6 +384,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Each caller retains its own rollback rule for a failed push.
      `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch>` with the configured fix subject and optional `--cancel-prior`.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
+     Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
+     So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
      The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).

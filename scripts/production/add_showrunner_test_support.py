@@ -362,7 +362,7 @@ class AddShowrunnerFixture(unittest.TestCase):
         if not path.exists():
             main.mkdir(exist_ok=True)
             _ = subprocess.run(["git", "-C", str(main), "init", "-qb", production_name if legacy else "main"], check=True, capture_output=True)
-            log = f"docs/plans/{production_name}-log.md"
+            log = f"{production_name}-log.md"
             fields: list[str] = []
             if not legacy:
                 checkout = self.root / f"{production_name}-integration"
@@ -379,7 +379,7 @@ class AddShowrunnerFixture(unittest.TestCase):
             _ = path.write_text("\n".join([
                 f"# {production_name}", "",
                 *fields,
-                f"- **Log:** `{log}`", "- **User zone:** America/Los_Angeles",
+                "- **User zone:** America/Los_Angeles",
                 "- **Updates:** every 15 minutes", ""]),
                 encoding="utf-8")
         return path
