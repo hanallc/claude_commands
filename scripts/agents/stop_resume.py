@@ -42,7 +42,7 @@ from scripts.accounts import accounts, moves
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, lock_holder, models_registry, nix_env, operation_deadline
+from scripts.lib import agent_program, conf, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -637,9 +637,13 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
             client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind) + shell_setup], terminal=pending.terminal)
-            outcome = herdr.start_agent(client.session, pending.pane, kind,
-                trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
-                int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name)
+            folder_member = (session_folder.Member(str(member.id), member.name)
+                             if isinstance(member, staff.StaffRow) else None)
+            with herdr.claude_pane_start(herdr.ClaudePaneStart(client.session, pending.pane, pending.terminal,
+                    request.folder, {}, folder_member, session_folder.claude_launch_id(arguments) if kind == "claude" else "")):
+                outcome = herdr.start_agent(client.session, pending.pane, kind,
+                    trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
+                    int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name)
             if isinstance(outcome, herdr.PromptNotSubmitted):
                 raise OSError(outcome.reason)
         entry = client.producer_admission_launch(pending.pane, kind)
@@ -1438,7 +1442,8 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     if message and (kind == "claude" or codex_prompt):
         command.append(message)
     os.chdir(entry["cwd"])
-    row = staff.initial_snapshot().by_member_reference(entry["session_id"])
+    record = staff.initial_snapshot()
+    row = record.by_member_reference(entry["session_id"])
     if row is not None and isinstance(row.exited, staff.Exited):
         _ = staff.resume(str(row.id))
     selected_home = (staff.SessionHome(implicit.config_dir) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
@@ -1451,7 +1456,12 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     try:
         if codex_prompt and row is not None and isinstance(row.paused, staff.Paused):
             _ = staff.resume(str(row.id))
-        os.execvpe(program, command, staff.child_environment(environment))
+        child_env = staff.child_environment(environment)
+        if kind == "claude":
+            member = session_folder.member_for(row, record) if row is not None else None
+            child_env = session_folder.prepare_launch(child_env, Path(entry["cwd"]), member=member,
+                                                      session_id=entry["session_id"])
+        os.execvpe(program, command, child_env)
     except OSError:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)

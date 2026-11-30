@@ -2,14 +2,47 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock, patch
 
+from scripts.lib import agent_program
 from scripts.review_links import reply_shot
 
 
 class ReplyShotTests(unittest.TestCase):
+    def test_the_rendered_session_starts_in_its_session_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        sessions = root / "sessions"
+        sessions.mkdir()
+        markdown = root / "reply.md"
+        _ = markdown.write_text("A test reply.")
+
+        def command(arguments: list[str], *, pass_fds: tuple[int, ...] = (), **_options: object) -> Mock:
+            if arguments[0] == "Xvfb":
+                _ = os.write(pass_fds[0], b"77\n")
+            return Mock()
+
+        with (patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(sessions)}),
+              patch.object(agent_program, "resolve_program", return_value="/fixture/claude"),
+              patch.object(subprocess, "Popen", side_effect=command) as start,
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "2.1.319", "")),
+              patch.object(time, "sleep"),
+              patch.object(reply_shot, "crop_to_content")):
+            reply_shot.shot(markdown, 80, root / "shot.png")
+        launch = next(call for call in start.call_args_list if call.args[0][0] == "xterm")
+        environment = cast(dict[str, str], launch.kwargs["env"])
+        folder = sessions / "cwd"
+        self.assertEqual(environment["TMPDIR"], str(folder))
+        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        arguments = cast(list[str], launch.args[0])
+        self.assertEqual(os.readlink(sessions / ".id" / arguments[-1]), folder.name)
+
     def test_lit_rows_read_one_mean_per_row(self) -> None:
         means = ("# ImageMagick pixel enumeration: 1,4,0,65535,gray\n"
                  + "0,0: (391)  #018701870187  gray(0.597271%)\n"

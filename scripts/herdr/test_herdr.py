@@ -3684,22 +3684,32 @@ class LaunchDestinationTests(StaffTestCase):
                 if root_exists:
                     session_root.mkdir()
                 prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account)})
-                with (patch.object(herdr, "open_tab", return_value="unit-pane") as opened,
-                      patch.object(herdr.Herdr, "run_in_pane"),
+                with (patch.object(herdr, "open_tab", return_value="unit-pane"),
+                      patch.object(herdr.Herdr, "run_in_pane") as shell,
                       patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-                      patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+                      patch.object(herdr.Herdr, "start_command") as command):
+                    command.return_value = subprocess.CompletedProcess([], 0, "", "")
                     _ = herdr.launch_prepared_agent("agents", herdr.NewTab("units", "boss"), prepared, "claude",
                         ["--resume", str(member.current_session)], herdr.NoOpeningPrompt(), 5000, agent="boss")
-                environment = cast(dict[str, str], opened.call_args.args[4])
+                exports = [call.args[1] for call in shell.call_args_list if call.args[1][0] == "export"]
                 folder = session_root / "boss"
                 if root_exists:
-                    self.assertEqual(environment["TMPDIR"], str(folder))
-                    self.assertEqual(environment[session_folder.FOLDER_ENV], "boss")
+                    self.assertEqual(exports, [["export", f"TMPDIR={folder}", "CLAUDE_SESSION_FOLDER=boss"]])
                     self.assertEqual(session_folder.read_record(folder),
                                      {"owner": str(member.id), "session_id": str(member.current_session)})
                 else:
-                    self.assertNotIn("TMPDIR", environment)
-                    self.assertNotIn(session_folder.FOLDER_ENV, environment)
+                    self.assertEqual(exports, [])
+
+        unowned = self.root / "independent"
+        unowned.mkdir()
+        with (patch.object(herdr, "open_tab", return_value="unit-pane"),
+              patch.object(herdr.Herdr, "run_in_pane") as shell,
+              patch.object(herdr.Herdr, "start_command", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+            _ = herdr.launch_prepared_agent("agents", herdr.NewTab("units", "independent"),
+                herdr.PreparedAgentEnvironment(unowned, {"CLAUDE_CONFIG_DIR": str(account)}), "claude",
+                [], herdr.NoOpeningPrompt(), 5000, agent="independent")
+        shell.assert_called_with("unit-pane", ["export", f"TMPDIR={session_root / 'independent'}",
+                                               "CLAUDE_SESSION_FOLDER=independent"], terminal="")
 
     def test_failed_claude_trust_write_prints_one_anomaly_and_does_not_start(self) -> None:
         account = self.root / "broken-account"

@@ -19,7 +19,7 @@ from typing import cast
 
 from scripts.accounts import accounts
 from scripts.agents import worker_lifecycle
-from scripts.lib import agent_program, conf, models_registry, nix_env
+from scripts.lib import agent_program, conf, models_registry, nix_env, session_folder
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
@@ -191,6 +191,16 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
                      if name in environment})
     _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
+    member = None
+    if turn.staff_id:
+        record = staff.initial_snapshot()
+        worker = record.by_id(staff.StaffId(turn.staff_id))
+        if worker is not None:
+            member = session_folder.member_for(worker, record)
+    start_env = session_folder.prepare_launch(models_registry.agent_environment(loaded.env), turn.cwd, member=member)
+    for name in ("TMPDIR", session_folder.FOLDER_ENV):
+        if name in start_env:
+            settings[name] = start_env[name]
     arguments = [binary, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
                  json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
     if prepared.model:
@@ -198,7 +208,6 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     if turn.effort:
         arguments += ["--effort", turn.effort]
     arguments += prepared.compact_window
-    start_env = models_registry.agent_environment(loaded.env)
     for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
         _ = start_env.pop(name, None)
     if isinstance(loaded, nix_env.Loaded):

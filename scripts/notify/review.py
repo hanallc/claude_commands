@@ -38,7 +38,7 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env
+from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
@@ -524,6 +524,7 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
                "--json-schema", json.dumps(schema), "--output-format", "json",
                "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
     try:
+        environment = session_folder.prepare_launch(environment, Path.cwd())
         result = runner(command, timeout=max(0.001, deadline - time.monotonic()), env=environment)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())

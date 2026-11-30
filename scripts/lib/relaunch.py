@@ -22,6 +22,7 @@ from typing import NotRequired, TypedDict, cast
 from scripts.production import staff
 from scripts.agents import pane_record
 from scripts.agents.launch_names import LaunchNames
+from scripts.lib import session_folder
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
 from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
@@ -172,7 +173,11 @@ def run(argv: list[str]) -> int:
     def launch_and_wait() -> None:
         try:
             if launch.get():
-                child = subprocess.Popen(argv, env=environment, restore_signals=False)
+                child_env = environment
+                if argv and Path(argv[0]).name == "claude" and session_folder.claude_starts_session(argv[1:]):
+                    child_env = session_folder.prepare_launch(environment, Path.cwd(),
+                                                               session_id=session_folder.claude_launch_id(argv[1:]))
+                child = subprocess.Popen(argv, env=child_env, restore_signals=False)
                 result.append(child.wait())
         except BaseException as error:
             result.append(error)

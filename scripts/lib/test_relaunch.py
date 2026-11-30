@@ -274,8 +274,11 @@ class RelaunchTests(ShutdownTestCase):
         program.parent.mkdir(parents=True)
         _ = program.write_text("#!/bin/sh\nexit 99\n")
         program.chmod(0o700)
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
         with (patch.dict(os.environ, {"HOME": str(self.root),
-                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep"}, clear=True),
+                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep",
+                  "SESSION_TEMP_ROOT": str(session_root)}, clear=True),
               patch.object(subprocess, "Popen", return_value=FinishedChild()) as launch):
             self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
@@ -284,6 +287,9 @@ class RelaunchTests(ShutdownTestCase):
         environment = cast(dict[str, str], launch.call_args.kwargs["env"])
         self.assertEqual(environment["RELAUNCH_SUPERVISED"], "1")
         self.assertEqual(environment["PRESERVED_MARKER"], "keep")
+        folder = session_root / Path.cwd().name
+        self.assertEqual(environment["TMPDIR"], str(folder))
+        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:
         from scripts.production import staff

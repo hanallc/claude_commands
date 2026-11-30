@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from scripts.lib import agent_program, conf, nix_env
+from scripts.lib import agent_program, conf, nix_env, session_folder
 
 # Claude Code resumes the transcript with this placeholder key and makes no model call.
 PLACEHOLDER_KEY = "sk-ant-shot-only-0000000000000000000000"
@@ -102,7 +102,7 @@ def shot(markdown: Path, columns: int, png: Path) -> None:
             loaded = nix_env.ensure(cwd, env)
             if isinstance(loaded, nix_env.Refused):
                 raise RuntimeError(loaded.reason)
-            env = loaded.env
+            env = session_folder.prepare_launch(loaded.env, cwd, session_id=session)
             rows = settings.whole("reply_shot_terminal_rows")
             term = subprocess.Popen(["xterm", "-geometry", f"{columns}x{rows}+0+0", *FONT, "-bg", "black", "-fg", "white",
                                      "-e", claude, "--bare", "--resume", session], cwd=cwd, env=env)

@@ -12,8 +12,8 @@ same folder, so a unit's run folder stays in place. `.session.json` in the folde
 and the latest session id. `<root>/.id/<session id>` is a link to the folder name, so a hook finds
 its session's folder with one readlink.
 
-A launcher that knows the member makes the folder first and starts Claude Code with TMPDIR set to
-it and CLAUDE_SESSION_FOLDER set to its name; the session-start hook then adopts that folder.
+The launcher sets TMPDIR and CLAUDE_SESSION_FOLDER before Claude Code starts.
+The SessionStart hook records the session ID for that folder.
 
 Until the session root exists (before the nixos lines are live), sessions keep the former root,
 /tmp/claude/session/<session id>.
@@ -25,11 +25,14 @@ import fcntl
 import json
 import os
 import re
-from collections.abc import Generator
+import sys
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+
+from scripts.lib import process_start
 
 if TYPE_CHECKING:
     from scripts.production import staff
@@ -60,11 +63,17 @@ class Member:
 class FolderRecord(TypedDict):
     owner: str
     session_id: str
+    launcher: NotRequired[LauncherLifetime]
 
 
-def configured_root() -> Path:
+class LauncherLifetime(TypedDict):
+    pid: int
+    started: str
+
+
+def configured_root(environment: Mapping[str, str] = os.environ) -> Path:
     """The session root from the environment or build_folders.conf, not yet checked."""
-    from_environment = os.environ.get(ROOT_ENV)
+    from_environment = environment.get(ROOT_ENV) or os.environ.get(ROOT_ENV)
     if from_environment:
         return Path(from_environment)
     from scripts.lib import conf
@@ -72,9 +81,9 @@ def configured_root() -> Path:
     return Path(conf.read_or_repository("build_folders").text("roots.session")).expanduser()
 
 
-def session_root() -> Path | None:
+def session_root(environment: Mapping[str, str] = os.environ) -> Path | None:
     """The session root when it can take folders, else None (the former root applies)."""
-    root = configured_root()
+    root = configured_root(environment)
     return root if root.is_dir() and os.access(root, os.W_OK | os.X_OK) else None
 
 
@@ -117,7 +126,16 @@ def member_of(session_id: str) -> Member | None:
 
 def held_by_another(record: FolderRecord | None, session_id: str) -> bool:
     """Whether a live session other than this one holds the folder; unknown counts as live."""
-    if record is None or not record["session_id"] or record["session_id"] == session_id:
+    if record is None:
+        return False
+    if not record["session_id"]:
+        if "launcher" not in record:
+            return False
+        launcher = record["launcher"]
+        state = process_start.process_start(launcher["pid"])
+        return isinstance(state, process_start.Unreadable) or (
+            isinstance(state, process_start.Started) and state.start == launcher["started"])
+    if record["session_id"] == session_id:
         return False
     from scripts.message import session_records
 
@@ -139,7 +157,14 @@ def read_record(folder: Path) -> FolderRecord | None:
     owner, session_id = fields.get("owner"), fields.get("session_id")
     if not isinstance(owner, str) or not isinstance(session_id, str):
         return None
-    return FolderRecord(owner=owner, session_id=session_id)
+    result = FolderRecord(owner=owner, session_id=session_id)
+    launcher = fields.get("launcher")
+    if isinstance(launcher, dict):
+        lifetime = cast(dict[str, object], launcher)
+        pid, started = lifetime.get("pid"), lifetime.get("started")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and isinstance(started, str):
+            result["launcher"] = LauncherLifetime(pid=pid, started=started)
+    return result
 
 
 # A session folder and its record; None when the folder has no readable record (it still is a session folder).
@@ -173,7 +198,7 @@ def folder_for(root: Path, session_id: str) -> Path | None:
     except OSError:
         return None
     folder = root / name
-    return folder if "/" not in name and folder.is_dir() else None
+    return folder if not name.startswith(".") and Path(name).name == name and not folder.is_symlink() and folder.is_dir() else None
 
 
 def link(root: Path, session_id: str, folder: Path) -> None:
@@ -197,7 +222,8 @@ def select_folder(root: Path, base: str, session_id: str) -> Path:
         number += 1
 
 
-def claim(root: Path, owner: str, base: str, session_id: str) -> Path:
+def claim(root: Path, owner: str, base: str, session_id: str, *,
+          launcher: LauncherLifetime | None = None) -> Path:
     """Create or take over the selected folder. Hold the root lock."""
     folder = select_folder(root, base, session_id)
     if not os.path.lexists(folder):
@@ -205,6 +231,8 @@ def claim(root: Path, owner: str, base: str, session_id: str) -> Path:
     elif folder.is_symlink() or not folder.is_dir():
         raise FileExistsError(f"{folder}: selected session folder changed")
     record = FolderRecord(owner=owner, session_id=session_id)
+    if launcher is not None:
+        record["launcher"] = launcher
     if read_record(folder) != record:
         write_record(folder, record)
     return folder
@@ -222,12 +250,70 @@ def launch_folder(member: Member, session_id: str = "") -> Path | None:
     return folder
 
 
-def adopted(root: Path) -> Path | None:
+def adopted(root: Path, environment: Mapping[str, str] = os.environ) -> Path | None:
     """The folder a launcher made for this session: TMPDIR names it and FOLDER_ENV matches."""
-    name, temporary = os.environ.get(FOLDER_ENV, ""), os.environ.get("TMPDIR", "")
-    if not name or not temporary or Path(temporary) != root / name or read_record(root / name) is None:
+    name, temporary = environment.get(FOLDER_ENV, ""), environment.get("TMPDIR", "")
+    if not name or name.startswith(".") or Path(name).name != name or not temporary:
         return None
-    return root / name
+    folder = root / name
+    if Path(temporary) != folder or folder.is_symlink() or read_record(folder) is None:
+        return None
+    return folder
+
+
+def claude_launch_id(arguments: Sequence[str]) -> str:
+    """Read the target session ID from Claude options. A fork starts a new session."""
+    from scripts.herdr.pane_launch import RESUME_FLAGS, parse_claude_flags
+
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    parsed = parse_claude_flags(options)
+    explicit = parsed.value(frozenset({"--session-id"}))
+    return explicit or ("" if "--fork-session" in options else parsed.value(RESUME_FLAGS))
+
+
+def claude_starts_session(arguments: Sequence[str]) -> bool:
+    """Exclude Claude queries and maintenance commands from folder selection."""
+    if not arguments:
+        return True
+    if arguments[0] in {"agents", "auth", "login", "logs", "queue", "stop", "update"}:
+        return False
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    return not any(option in ("--version", "--help") for option in options)
+
+
+def prepare_launch(environment: dict[str, str], cwd: Path, *, member: Member | None = None,
+                   session_id: str = "") -> dict[str, str]:
+    """Set the session folder in the environment that will start Claude."""
+    if not SESSION_ID.fullmatch(session_id):
+        session_id = ""
+    try:
+        root = session_root(environment)
+        if root is None:
+            print("session folder: the session root is unavailable", file=sys.stderr)
+            return environment
+        with root_lock(root):
+            folder = adopted(root, environment)
+            if folder is not None:
+                record = read_record(folder)
+                if record is not None and (not record["session_id"] or not held_by_another(record, session_id)):
+                    return environment
+            owner = member or (member_of(session_id) if session_id else None)
+            folder = folder_for(root, session_id) if session_id and owner is None else None
+            if folder is None or held_by_another(read_record(folder), session_id):
+                launcher = None
+                if not session_id:
+                    pid = os.getpid()
+                    state = process_start.process_start(pid)
+                    if isinstance(state, process_start.Started):
+                        launcher = LauncherLifetime(pid=pid, started=state.start)
+                folder = claim(root, owner.id if owner is not None else session_id,
+                               folder_name(owner, session_id, str(cwd)), session_id, launcher=launcher)
+                if session_id:
+                    link(root, session_id, folder)
+        return {**environment, "TMPDIR": str(folder), FOLDER_ENV: folder.name}
+    except (OSError, ValueError) as error:
+        print(f"session folder: {error}", file=sys.stderr)
+        return environment
 
 
 def session_folder(session_id: str, cwd: str = "") -> Path | None:
@@ -242,7 +328,7 @@ def session_folder(session_id: str, cwd: str = "") -> Path | None:
         launched = adopted(root)
         if launched is not None:
             record = read_record(launched)
-            holder = record["owner"] if record is not None else session_id
+            holder = (record["owner"] or session_id) if record is not None else session_id
             write_record(launched, FolderRecord(owner=holder, session_id=session_id))
             folder = launched
         else:

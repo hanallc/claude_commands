@@ -2257,7 +2257,9 @@ class StopResumeTests(unittest.TestCase):
     def test_own_empty_pane_executes_the_saved_launch(self) -> None:
         self.entry["ended"] = True
         pane_record.write("agents", self.entry)
-        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "SESSION_TEMP_ROOT": str(session_root)}),
               patch.object(os, "chdir") as directory,
               patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute):
             with self.assertRaises(SystemExit):
@@ -2268,6 +2270,8 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("resumed by name", arguments[-1])
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path))
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
         self.assertTrue(pane_record.read("agents")["w1:p2"].get("ended", False))
         self.start.assert_not_called()
         observed = pane_record.launch("w1:p2", self.entry["session_id"], str(self.root),

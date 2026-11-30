@@ -3,6 +3,8 @@
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -45,6 +47,45 @@ class SessionFolderTests(unittest.TestCase):
         self.assertIsNone(session_folder.session_folder("abc"))
         self.assertIsNone(session_folder.launch_folder(Member("m1", "verify"), "abc"))
         self.assertFalse(self.root.exists())
+
+    def test_prepare_launch_selects_the_session_folder_or_keeps_the_environment(self) -> None:
+        for case, expected in (("member", "verify"), ("saved", "previous"), ("cwd", "checkout"),
+                               ("adopted", "prepared"), ("no root", ""), ("write fails", ""),
+                               ("parallel start", "checkout-2")):
+            with self.subTest(case=case):
+                root = self.root / case
+                cwd = self.root / "checkout"
+                environment = {session_folder.ROOT_ENV: str(root), "KEEP": "yes"}
+                if case != "no root":
+                    root.mkdir(parents=True)
+                member = Member("m1", "verify") if case == "member" else None
+                identity = "next"
+                if case in ("saved", "adopted"):
+                    existing = root / expected
+                    existing.mkdir()
+                    session_folder.write_record(existing, session_folder.FolderRecord(owner="next", session_id="next"))
+                    if case == "saved":
+                        session_folder.link(root, identity, existing)
+                    else:
+                        environment.update(TMPDIR=str(existing), CLAUDE_SESSION_FOLDER=existing.name)
+                if case == "write fails":
+                    (root / session_folder.LOCK).mkdir()
+                if case == "parallel start":
+                    identity = ""
+                    first = session_folder.prepare_launch(environment, cwd)
+                    self.assertEqual(first["TMPDIR"], str(root / "checkout"))
+                diagnostic = StringIO()
+                with redirect_stderr(diagnostic):
+                    prepared = session_folder.prepare_launch(environment, cwd, member=member, session_id=identity)
+                if expected:
+                    self.assertEqual(prepared, {**environment, "TMPDIR": str(root / expected),
+                                                session_folder.FOLDER_ENV: expected})
+                    if identity and case != "adopted":
+                        self.assertEqual(session_folder.folder_for(root, identity), root / expected)
+                    self.assertEqual(diagnostic.getvalue(), "")
+                else:
+                    self.assertEqual(prepared, environment)
+                    self.assertEqual(len(diagnostic.getvalue().splitlines()), 1)
 
     def test_a_member_keeps_its_folder_across_conversations(self) -> None:
         self.root.mkdir()

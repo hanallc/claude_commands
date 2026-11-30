@@ -4465,7 +4465,7 @@ def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.R
 
 
 def relay(message: Message, timeout: float) -> Result:
-    from scripts.lib import models_registry
+    from scripts.lib import models_registry, session_folder
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
         return Result("failed", "no Claude delivery attempt was selected")
@@ -4496,7 +4496,7 @@ def relay(message: Message, timeout: float) -> Result:
     # `claude setup-token` token, encrypted behind gpg-agent, stands in for it.
     try:
         token_made = mac_fallback_token.prepare_child(env)
-        relay_env = models_registry.agent_environment(env)
+        relay_env = session_folder.prepare_launch(models_registry.agent_environment(env), Path.home())
     except mac_fallback_token.TokenDecryptFailed:
         return Result("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
     except (OSError, ValueError, subprocess.SubprocessError) as error:

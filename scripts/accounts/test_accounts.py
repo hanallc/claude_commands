@@ -330,8 +330,10 @@ class AccountsTests(unittest.TestCase):
         notes = self.root / "notes"
         _ = notes.mkdir()
         (self.home / "sessions").mkdir()
+        (self.root / "session").mkdir()
         environment = {
             "AGENT_NOTES_DIR": str(notes),
+            "SESSION_TEMP_ROOT": str(self.root / "session"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
             "PATH": os.defpath,
@@ -2417,6 +2419,8 @@ class AccountsTests(unittest.TestCase):
         self.login_directory("claude3", "unit@example.invalid")
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "inherited", "UNCHANGED": "value"}), patch.object(os, "execvpe") as launch:
             environment = {**os.environ, **named_environment(accounts.account_dir("claude3"))}
+            folder = self.root / "session" / Path.cwd().name
+            environment.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
             result = self.run_cli("exec", "claude3", "--resume", "conversation id", "-p", "a prompt")
         self.assertEqual(result, (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "conversation id", "-p", "a prompt"], environment)
@@ -2597,12 +2601,16 @@ class AccountsTests(unittest.TestCase):
     def test_probe_exec_finds_the_installed_claude_with_a_service_path(self) -> None:
         self.login_directory("claude2", "main@example.invalid")
         program = str(self.home / ".local/bin/claude")
+        session_root = self.root / "session"
         with (patch.dict(os.environ, {"PATH": str(self.root / "empty-path")}),
               patch.object(os, "execvpe") as launch):
             self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
         self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude2")))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_PROBE_SESSION"], "1")
+        environment = cast(dict[str, str], launch.call_args.args[2])
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"

@@ -142,7 +142,10 @@ class ClaudeWorkerFixture:
 class ClaudeStartTests(unittest.TestCase):
     def test_worker_settings_use_the_loaded_config_directory(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session_root = root / "session"
+        session_root.mkdir()
         caller = {"CONF_DIR": str(root / "caller")}
+        self.enterContext(patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(session_root)}))
         turn = claude_worker.ClaudeTurn("fixture", root, root, root / "prompt",
             root / "summary", root / "log", "", "", "", "", False, caller)
         for loaded in (nix_env.Loaded({"CONF_DIR": str(root / "envrc-config")}, root / ".envrc"),
@@ -159,6 +162,10 @@ class ClaudeStartTests(unittest.TestCase):
                 launch_environment = cast(dict[str, str], call.kwargs["env"])
                 self.assertEqual(worker_environment.get("CONF_DIR"), loaded.env.get("CONF_DIR"))
                 self.assertEqual(launch_environment.get("CONF_DIR"), loaded.env.get("CONF_DIR"))
+                folder = Path(launch_environment["TMPDIR"])
+                self.assertEqual(folder.parent, session_root)
+                self.assertEqual(worker_environment["TMPDIR"], str(folder))
+                self.assertEqual(worker_environment["CLAUDE_SESSION_FOLDER"], folder.name)
 
 
 class ClaudeTurnWaitTests(unittest.TestCase):

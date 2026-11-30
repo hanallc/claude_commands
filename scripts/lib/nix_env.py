@@ -276,6 +276,7 @@ def main(arguments: list[str]) -> int:
         print(json.dumps(outcome.env))
         return 0
     if len(arguments) >= 2 and arguments[0] == "exec":
+        from scripts.lib import session_folder
         from scripts.lib.models_registry import agent_environment
 
         program = arguments[1]
@@ -291,7 +292,11 @@ def main(arguments: list[str]) -> int:
         else:
             _ = outcome.env.pop("NIX_ENV_ENVRC", None)
         try:
-            os.execvpe(program, arguments[1:], agent_environment(outcome.env))
+            environment = agent_environment(outcome.env)
+            if Path(program).name == "claude" and session_folder.claude_starts_session(arguments[2:]):
+                environment = session_folder.prepare_launch(environment, Path.cwd(),
+                                                            session_id=session_folder.claude_launch_id(arguments[2:]))
+            os.execvpe(program, arguments[1:], environment)
         except OSError as error:
             print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
             return 1

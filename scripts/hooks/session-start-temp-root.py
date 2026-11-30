@@ -47,9 +47,17 @@ def main() -> int:
     fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
     session_id, cwd = fields.get("session_id"), fields.get("cwd")
     env_file = os.environ.get("CLAUDE_ENV_FILE")
-    if not isinstance(session_id, str) or not session_folder.SESSION_ID.fullmatch(session_id) or not env_file:
+    if not isinstance(session_id, str) or not session_folder.SESSION_ID.fullmatch(session_id):
         return 0
     try:
+        if fields.get("source", "startup") in ("startup", "resume"):
+            root = session_folder.session_root()
+            if root is None:
+                print("session temp root: Claude started while the session root was unavailable", file=sys.stderr)
+            elif session_folder.adopted(root) is None:
+                print("session temp root: Claude started without a session folder in TMPDIR", file=sys.stderr)
+        if not env_file:
+            return 0
         # The session uses this TMPDIR after the startup hook exits.
         path = session_folder.session_folder(session_id, cwd if isinstance(cwd, str) else "") or build_folders.create_build_folder(
             build_folders.StableOwnerFolder(
@@ -59,7 +67,7 @@ def main() -> int:
         if line not in (env.read_text(encoding="utf-8") if env.exists() else ""):
             with env.open("a", encoding="utf-8") as handle:
                 _ = handle.write(line)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         print(f"session temp root: {error}", file=sys.stderr)
     return 0
 
