@@ -400,6 +400,11 @@ class MirrorSetupTests(unittest.TestCase):
             sent.append(arguments)
             return subprocess.CompletedProcess(arguments, 0, "", "")
 
+        # The alert reads the recipient word, so the fixture sets it.
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": folder}))
+        _ = write_config_fixture(conf.path("production_backup"),
+                                 "failure_alert_recipient=fixture-runner\nfailure_alert_repeat_minutes=7\n")
         for arguments, status, alerts in ((["--hourly"], 1, 1), (["--hourly"], 0, 0), (["demo"], 1, 0)):
             with (self.subTest(arguments=arguments, status=status),
                   patch.object(log_backup, "run", return_value=status),

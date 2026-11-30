@@ -1254,7 +1254,8 @@ class TestOwnedConfigTests(unittest.TestCase):
 
         _ = self.enterContext(mock.patch.object(conf, "test_config_path", side_effect=owned_path))
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(fixture)}))
-        self.assertEqual(conf.read_or_repository("example").text("value"), "test-owned")
+        # A gate run shifts repository reads and omits their words, so the test checks the selected file.
+        self.assertEqual(conf.read_or_repository("example").source, owned / "example.conf")
 
 
 if __name__ == "__main__":

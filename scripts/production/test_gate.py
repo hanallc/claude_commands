@@ -176,9 +176,11 @@ class GateFolderGuardTests(unittest.TestCase):
         gate_key = "roots." + "gate"
         mac_key = gate_key + ".nates-macbook-pro-2023"
         root_reader = "configured_" + "gate_root"
+        # The test_config twin mirrors each config line, so each set names both files.
         # List 542 tip B removes these lines.
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
+            ("test_config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
             ("scripts/disks/cleanup_old_folders.py", f"gate = build_folders.{root_reader}()"),
@@ -186,10 +188,12 @@ class GateFolderGuardTests(unittest.TestCase):
         # The L365 follow-on removes these lines.
         native_mac = {
             ("config/build_folders.conf", f"{mac_key}=/private/tmp"),
+            ("test_config/build_folders.conf", f"{mac_key}=/private/tmp"),
             ("scripts/mac_test/mac_gate.py", f'root = conf.read_or_repository("build_folders").text("{mac_key}")'),
         }
         guest_parent = {
             ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
+            ("test_config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
             ("scripts/lib/build_folders.py",
              'return _settings().value(f"' + gate_key + '.{target}", Path, recover_invalid=False,'),
         }
@@ -2034,7 +2038,7 @@ class LiveConfigTripwireTests(unittest.TestCase):
             result = gate.finish_gate_job(job, 0)
         self.assertTrue(result.tripwire_tripped)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("a test attempted to write live configuration at /fixture/config/console.conf", result.output)
+        self.assertIn("a test attempted to read or write live configuration at /fixture/config/console.conf", result.output)
         self.assertFalse(job_root.exists())
 
 
