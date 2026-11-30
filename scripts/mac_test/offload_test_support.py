@@ -7,7 +7,6 @@ from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
-import itertools
 import json
 import os
 import select
@@ -39,7 +38,6 @@ from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
-from scripts.build_queue.queue_fixture import write_process
 from scripts.build_hold import owning_session as session_owner
 from scripts.mac_test import claim_state
 
@@ -77,10 +75,6 @@ def assigned_adapter_main() -> int:
     offload.report_result_details(request, result)
     offload.persist_attempt(request, result, controller.attempt_evidence, started)
     return status
-
-
-# Fixture coordinator PIDs stay above the host PID range that tests use, and below pid_max.
-_FIXTURE_COORDINATOR_PIDS = itertools.count(3_900_000)
 
 
 class RemoteLine(TypedDict):
@@ -478,8 +472,7 @@ class OffloadCommandFixture(unittest.TestCase):
     def fixture_assignment(self, repository: Path, verb: eligibility.MacVerb,
                            settings: Path | eligibility.DefaultMacSettings,
                            runner_options: tuple[str, ...], *, environment: dict[str, str] | None = None,
-                           source: offload.MacSource = WORKING_TREE_SOURCE,
-                           in_process: bool = False) -> tuple[list[str], wire.PlacementRequest | None]:
+                           source: offload.MacSource = WORKING_TREE_SOURCE) -> tuple[list[str], wire.PlacementRequest | None]:
         """Return the assignment options and the placement request that obtained them."""
         if "--assignment-file" in runner_options:
             return [], None
@@ -487,17 +480,8 @@ class OffloadCommandFixture(unittest.TestCase):
         owner_start = process_identity.process_start(os.getpid())
         if not isinstance(owner_start, process_identity.Started):
             self.fail("The command fixture has no checked coordinator identity")
-        if in_process:
-            # An in-process command gets its own coordinator record, and this process is its child.
-            # The test process never ends, so as the owner it would keep an earlier consumed
-            # placement current and hold the next grant (List 519).
-            pid = next(_FIXTURE_COORDINATOR_PIDS)
-            owner = admission.fixture_owner(pid, str(pid))
-            write_process(admission.proc.path, os.getpid(), parent=pid, start=owner_start.start)
-            self.addCleanup(self.end_fixture_coordinator, pid)
-        else:
-            owner = wire.Owner(os.getpid(), owner_start.start)
-            admission.proc.register(owner)
+        owner = wire.Owner(os.getpid(), owner_start.start)
+        admission.proc.register(owner)
         target = runner_options[runner_options.index("--target") + 1] if "--target" in runner_options else "mac"
         settings_path = settings if isinstance(settings, Path) else self.config_path
         values = dict(line.split("=", 1) for line in settings_path.read_text().splitlines()
@@ -533,14 +517,17 @@ class OffloadCommandFixture(unittest.TestCase):
         return ["--assignment-file", str(assignment_file)], request
 
     def end_fixture_placement(self, request: wire.PlacementRequest) -> None:
-        """End the placement of an in-process command as its coordinator exit does."""
-        self.end_fixture_coordinator(request.owner.pid)
+        """End the placement of an in-process command as its coordinator exit does.
 
-    def end_fixture_coordinator(self, pid: int) -> None:
-        """Deliver the exit of a command's coordinator record once."""
+        The test process stays alive, so the service would keep a granted but unused regrant current.
+        """
         admission = caller_admission(self, self.root, self.environment)
-        if pid in admission.proc.fixture_owners:
-            admission.end_fixture_owner(pid)
+        with admission.loop_turn():
+            key = admission.server.current_assignments.get(request.episode)
+            saved = admission.server.assignments.get(key) if key is not None else None
+            if saved is not None and isinstance(saved.permission, placement.PermissionAvailable):
+                _ = admission.server.handle_request(wire.CancelPlacement(
+                    uuid.uuid4().hex, request.episode, request.owner, "the command ended"))
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
@@ -611,8 +598,7 @@ class OffloadCommandFixture(unittest.TestCase):
         if last_decline:
             arguments.extend(["--last-decline", last_decline])
         assignment_options, fixture_request = (([], None) if direct_placement or assigned_adapter else self.fixture_assignment(
-            self.repository if repository is None else repository, verb, settings, runner_options, source=source,
-            in_process=not subprocess_cli))
+            self.repository if repository is None else repository, verb, settings, runner_options, source=source))
         arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
         arguments.extend(nextest_arguments)
         main = assigned_adapter_main if assigned_adapter else offload.main
