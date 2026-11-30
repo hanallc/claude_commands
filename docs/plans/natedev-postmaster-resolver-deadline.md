@@ -351,3 +351,25 @@ List 706 (bug, producer bob; linus 16:45 EST 11-29, urgent): nate's question Q73
 linus 19:24 EST 11-29 (first in line): `test_serve.py` `test_new_item_publishes_native_records_before_notices` (kind=bug) fails on main 8a3d939832 in 2 of 6 runs. The repeat Bug post publishes a new snapshot before the first reply is checked.
 
 Dropped 11-29 21:21 EST. origin/linus 61a7e8f690 records each packed snapshot, so the reply check finds a superseded version. The merge of origin/linus into raceitem (6f40e5f5eb) has the tree of origin/linus, so phase 31 adds no change.
+
+### Phase 32 — Messages to a producer arrive in groups (List 773)  · status: todo
+
+nate 11-29 23:39 and 23:40 EST, through morty and linus. Normal messages to a producer wait and arrive together as one delivery. The wait is a config value of 15 minutes. An urgent message arrives at once. Each input nate types in that producer tab starts the wait again. The grouping is always on. The separate message hold of the ad hoc review goes away, so one process remains. The skills that describe messages to producers describe the new way.
+
+linus 23:56 EST: go on the plan, working key name `producer_batch_minutes`. Build on the efficiency phase 65 List 343 pause hold repair (tip about 01:30 EST), so send.py has one hold path.
+
+Plan:
+
+1. `config/send.conf` gets `producer_batch_minutes=15`. The keys `review_hold` and `review_hold_idle_minutes` are deleted.
+2. Every normal message to a producer waits. The group goes out `producer_batch_minutes` after the later of the first kept message and nate's last typed input in that tab.
+3. An urgent message to an active producer goes at once and takes the kept group with it.
+4. A transient systemd timer for each producer delivers the group on time.
+5. The ad hoc review sets no hold. Docs and skills describe the new way.
+
+Constraints from efficiency (23:56 EST):
+
+- Keep the pause hold parts of `review_hold.py`: `_file_lock`, `_try_file_lock`, `pause_lock`, `try_pause_lock`, `SealedContinuation`, `PauseFollowup`, `PauseHeldMessage`, `PauseFiles`, `DirectorPauseHold`, `director_pause`, `continuation_accepted`. They can move to a new module.
+- `keep_deferred_review` and `_review_release_hold` move deferred review messages into the pause hold. Remove them with the review hold.
+- Keep the send.py pause parts: `current_director_hold`, `pause_delivery_complete`, `queued_pause_message`, `socket_reply_outcomes`, `PauseQueueTransfer`, `_pause_delivery`, and the pause gate in `_send_with_review`. Keep the staff.py pause writes and the resume paths in `agents/shutdown.py` and `stop_resume.py`.
+- A group or timer delivery to a paused producer goes into the pause hold, under `pause_lock`, through the same gate.
+- An urgent message to a paused producer waits in the pause hold.
