@@ -179,16 +179,69 @@ class VaultSaveTests(unittest.TestCase):
         self.mark_first_save_published()
         names = {"new/nested/note [x].MD", "new/nested/note\rline.txt", "new/nested/note\nline.txt",
                  "issues/question-one.md",
-                 "change-review/list.md.backup-20261103T014920761519", "new/nested/Cargo.lock"}
+                 "change-review/list.md.backup-20261103T014920761519", "new/nested/Cargo.lock",
+                 "new/page.CSS", "new/table.tsv", "new/fix.patch"}
         for name in names:
             self.write(name, "Save this text.\n")
         (self.vault / "remove.md").unlink()
-        self.write("new/nested/note.md.backup-latest", "Outside the text rule.\n")
+        for outside in ("new/nested/note.md.backup-latest", "new/shot.png", "new/cache.pyc", "new/uv.lock",
+                        "new/log.gz", "new/note.bak"):
+            self.write(outside, "Outside the text rule.\n")
         code, output, errors = self.command()
         self.assertEqual(code, 0, errors)
-        self.assertIn("Saved 7 paths", output)
+        self.assertIn("Saved 10 paths", output)
         changed = self.git_output("diff", "--name-only", "-z", "HEAD^", "HEAD").split(b"\0")[:-1]
         self.assertEqual(set(map(os.fsdecode, changed)), names | {"remove.md"})
+
+    def test_vault_save_names_at_most_one_batch_of_paths_in_each_git_call(self) -> None:
+        self.mark_first_save_published()
+        names = {f"notes/note {index}.md" for index in range(4)} | {"remove.md"}
+        for name in names - {"remove.md"}:
+            self.write(name, "Save this note.\n")
+        (self.vault / "remove.md").unlink()
+        base = self.git("rev-parse", "HEAD")
+        sizes: list[int] = []
+        with_paths = vault_save.with_paths
+
+        def record(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            sizes.append(len(paths))
+            with_paths(vault, paths, *args, env=env)
+
+        with patch.object(vault_save, "PATH_BATCH", 2), patch.object(vault_save, "with_paths", side_effect=record):
+            code, output, errors = self.command()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(sizes, [2, 2, 2, 2, 1])
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn(f"Saved 5 paths in 3 commits ending at {head}.", output)
+        self.assertEqual(self.git("log", "--format=%s", f"{base}..HEAD").splitlines(), [vault_save.SUBJECT] * 3)
+        changed = self.git_output("diff", "--name-only", "-z", base, "HEAD").split(b"\0")[:-1]
+        self.assertEqual(set(map(os.fsdecode, changed)), names)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_first_save_stages_each_batch_and_checks_every_blob(self) -> None:
+        names = {f"notes/note {index}.md" for index in range(4)}
+        for name in names:
+            self.write(name, "Save this note.\n")
+        (self.vault / "remove.md").unlink()
+        adds: list[int] = []
+        with_paths = vault_save.with_paths
+
+        def record(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            if args[0] == "add":
+                adds.append(len(paths))
+            with_paths(vault, paths, *args, env=env)
+
+        with patch.object(vault_save, "PATH_BATCH", 2), patch.object(vault_save, "with_paths", side_effect=record):
+            digest = self.scan()
+            self.assertEqual(adds, [2, 2, 1])
+            code, _, errors = self.command("first-save", "commit", digest)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(adds, [2, 2, 1, 2, 2, 1])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "main", repo=self.origin))
+        self.assertEqual(self.git("diff", "--name-only", "HEAD"), "")
+        self.assertEqual(self.git("ls-tree", "HEAD", "remove.md"), "")
+        for name in names:
+            self.assertEqual(self.git("show", f"HEAD:{name}"), "Save this note.")
 
     def test_vault_save_passes_fsync_on_the_commit_command(self) -> None:
         self.mark_first_save_published()
