@@ -7418,6 +7418,10 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_version_notice_escape_preserves_tell_undo(self) -> None:
         self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True, undo=True)
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_escape_saves_tell_once(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True)
+
     def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
                                        escape: bool = False, undo: bool = False) -> None:
         words = "Save these words after Close."
@@ -7445,26 +7449,36 @@ addEventListener('DOMContentLoaded', async () => {
   form.querySelector('[value="tell"]:enabled').click();
   const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
   await until(undo,'Tell did not show Undo.');
+  if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
-  const control=fromNotice ? page.querySelector('[data-version-list-dialog] [data-close]') : toggle();
-  check(control.getClientRects().length && !control.disabled,'The close control must be available.');
-  if(escape) control.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  else control.click();
-  const closed=()=>fromNotice ? !source.isConnected || source.hidden : !realm.recordIsOpen(row(page));
-  check(closed(),'The first Close or Escape must hide the item during Undo.');
+  const noticeClosed=()=>!source.isConnected || source.hidden;
+  const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
+   key:'Escape',bubbles:true,cancelable:true}));
+  if(fromNotice){
+   const control=page.querySelector('[data-version-list-dialog] [data-close]');
+   check(control.getClientRects().length && !control.disabled,'The close control must be available.');
+   if(escape) pressEscape(control);
+   else control.click();
+   check(noticeClosed(),'The first Close or Escape must hide the notice item during Undo.');
+   check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+  }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
-   'Close must keep the recipient and Undo visible on the console.');
-  if(fromNotice) check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+   'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
   await until(()=>!undo() && (fromNotice ? !source.isConnected : !form.hasAttribute('data-sending')),
    'The held action did not finish.');
-  check(closed(),'The result must leave the item closed.');
+  if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
   if(undoSend){
    if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
-   else toggle().click();
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
-   check(details.querySelector('[name="words"]').value===words,'Undo must keep the draft.');
+   const draft=details.querySelector('[name="words"]');
+   check(draft.value===words,'Undo must keep the draft.');
+   if(!fromNotice && escape){
+    check(realm.recordIsOpen(row(page)),'Undo must reopen the Studio row.');
+    pressEscape(draft);
+    check(!realm.recordIsOpen(row(page)),'Escape must close the focused Studio row.');
+   }
   }
 """.replace(b"PROBE_OPTIONS", options.encode())), undo_seconds=seconds + 3,
                                                           console_page="accounts" if from_notice else "studio")
@@ -7476,7 +7490,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(words, saved_words)
             send.assert_not_called()
         else:
-            self.assertIn(words, saved_words)
+            self.assertEqual(saved_words.count(words), 1)
             send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
@@ -7523,7 +7537,8 @@ addEventListener('DOMContentLoaded', async () => {
         change = next(change for change in notice.changes if change.number == 504)
         keeper, identity = change.key.split("/")
         item = the_list.load(staff.StaffId(keeper), identity)
-        self.assertIn("Save these words after reload.", [entry.words for entry in the_list.feedback_requests(item).values()])
+        saved_words = [entry.words for entry in the_list.feedback_requests(item).values()]
+        self.assertEqual(saved_words.count("Save these words after reload."), 1)
         send.assert_called_once()
 
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:

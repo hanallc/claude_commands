@@ -5003,8 +5003,7 @@ function bindFeedbackForm(form,view=tableView){
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item);
    });
-   const keepOpen=versionHost || (action==='tell' && view===tableView);
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!keepOpen});
+   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     const unparked=result.unpark_outcome==='cleared';
@@ -6133,10 +6132,12 @@ document.addEventListener('click',event=>{
 });
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
-document.addEventListener('keydown',event=>{
- if(event.key!=='Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+content.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]') ||
+    window.frameElement?.closest('dialog[open]')) return;
  const item=tableView.openItem;
- if(!item || (event.target!==document.body && recordFromDetail(event.target)!==item)) return;
+ if(!item || item.hidden || recordFromDetail(event.target)!==item ||
+    event.target.closest('[role="menu"],[role="listbox"],[popover]')) return;
  event.preventDefault();
  tableView.closeCard(item.dataset.key);
  tableView.apply();
