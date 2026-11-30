@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 import fcntl
+from functools import partial
 import json
+from multiprocessing import active_children
+from multiprocessing.connection import Connection
+from multiprocessing.context import SpawnProcess
 import os
 from pathlib import Path
 import posixpath
+import signal
 import subprocess
 import sqlite3
 import tempfile
@@ -21,7 +27,16 @@ from weakref import ref
 from scripts.buildlog import index as buildlog_index
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
+from scripts.production import source_facts
+from scripts.production.extraction_worker_test_support import (
+    block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
+)
+from scripts.test_times.gate_record import module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
+
+# Pooled tests use three spawn workers: more than two slices, and a fixed
+# start cost for each worker. The pool code has no branch on the count.
+POOL_PROCESSES = 3
 
 
 class AffectedModulesTests(unittest.TestCase):
@@ -38,8 +53,7 @@ class AffectedModulesTests(unittest.TestCase):
         _ = self.git("config", "maintenance.auto", "false")
         _ = self.git("config", "user.name", "Selection Fixture")
         _ = self.git("config", "user.email", "fixture@example.invalid")
-        self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main builds natedev sdlc\n"
-                   + "# text:\nscan_roots=\n")
+        self.set_gate_config()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.repo / ".git/test-config")})))
         self.write(".git/test-config/buildlog.conf", (Path(__file__).resolve().parents[2] / "config/buildlog.conf").read_text())
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.repo / ".git/buildlog")})))
@@ -58,6 +72,12 @@ class AffectedModulesTests(unittest.TestCase):
         target = self.repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
         _ = target.write_text(text, encoding="utf-8")
+
+    def set_gate_config(self, *, branches: str = "main builds natedev sdlc", scan_roots: str = "",
+                        processes: int = 1) -> None:
+        self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
+                   + f"# text:\nscan_roots={scan_roots}\n"
+                   + f"# whole: 1..\naffected.extract.processes={processes}\n")
 
     def add_test(self, path: str, text: str) -> None:
         self.write(f"scripts/{path}", text)
@@ -186,7 +206,7 @@ class AffectedModulesTests(unittest.TestCase):
                 self.assertEqual(tuple(module.name for module in self.selection().modules), expected)
 
     def test_extraction_preserves_import_order_and_lexical_scan_scope(self) -> None:
-        facts = affected.extract_facts("""
+        facts = source_facts.extract_facts("""
 if enabled:
     import deep as renamed
 import shallow
@@ -207,12 +227,12 @@ shutil.copytree(factory() / "config", destination)
 """, "fixture.py")
         self.assertEqual(facts.imports, ((0, "shallow", ()), (0, "scripts.lib", ("conf",)), (0, "deep", ())))
         self.assertEqual(facts.config_reads, frozenset({"*", "nested_setting"}))
-        root = affected.ScanPath(affected.SourceFileRoot(), ("..",))
-        parameter = affected.ScanPath(affected.ParameterRoot("root"))
+        root = source_facts.ScanPath(source_facts.SourceFileRoot(), ("..",))
+        parameter = source_facts.ScanPath(source_facts.ParameterRoot("root"))
         self.assertEqual(tuple((scope.name, scope.parameters, scope.scans) for scope in facts.scan_scopes), (
             ("", (), ()),
-            ("scan", ("root",), (affected.ScanPattern(parameter, "*", True),)),
-            ("scan.child", (), (affected.ScanPattern(root, "child", False),)),
+            ("scan", ("root",), (source_facts.ScanPattern(parameter, "*", True),)),
+            ("scan.child", (), (source_facts.ScanPattern(root, "child", False),)),
         ))
 
     def test_deep_defaults_keep_facts_and_select_the_config_reader(self) -> None:
@@ -221,13 +241,13 @@ shutil.copytree(factory() / "config", destination)
                     + '    return value\n')
         path = "scripts/checks/test_reader.py"
         shallow = template.format(negations="not ")
-        expected = affected.extract_facts(shallow, path)
+        expected = source_facts.extract_facts(shallow, path)
         self.assertEqual(expected.config_reads, frozenset({"deep_setting"}))
         self.add_test("checks/test_reader.py", shallow)
         for depth in (988, 1800):
             with self.subTest(depth=depth):
                 source = template.format(negations="not " * depth)
-                self.assertEqual(affected.extract_facts(source, path), expected)
+                self.assertEqual(source_facts.extract_facts(source, path), expected)
                 self.write(path, source)
                 self.write("config/deep_setting.conf", "value=before\n")
                 self.certify()
@@ -247,11 +267,11 @@ shutil.copytree(factory() / "config", destination)
             return tree
 
         with mock.patch.object(ast, "parse", new=parse):
-            _ = affected.extract_facts('read("settings")', "fixture.py")
+            _ = source_facts.extract_facts('read("settings")', "fixture.py")
             self.assertIsNone(functions[0]())
 
     def test_copytree_config_detection_applies_to_the_source(self) -> None:
-        facts = affected.extract_facts('shutil.copytree(source, destination / "config")', "fixture.py")
+        facts = source_facts.extract_facts('shutil.copytree(source, destination / "config")', "fixture.py")
         self.assertEqual(facts.config_reads, frozenset())
 
     def test_scan_graph_reuses_shared_acyclic_calls(self) -> None:
@@ -259,7 +279,7 @@ shutil.copytree(factory() / "config", destination)
         helper = "scripts/lib/audit.py"
         leaf = "scripts/lib/leaf.py"
         facts = {
-            caller: affected.extract_facts("""
+            caller: source_facts.extract_facts("""
 from pathlib import Path
 from scripts.lib import audit
 ROOT = Path(__file__).parent
@@ -292,7 +312,7 @@ def from_b():
 
 FILES = audit.collect(ROOT)
 """, caller),
-            helper: affected.extract_facts("""
+            helper: source_facts.extract_facts("""
 from pathlib import Path
 from scripts.lib import leaf
 
@@ -302,7 +322,7 @@ def collect(folder):
 
 FILES = collect(Path(__file__).parent)
 """, helper),
-            leaf: affected.extract_facts('def deep(folder):\n    return folder.glob("*.deep")\n', leaf),
+            leaf: source_facts.extract_facts('def deep(folder):\n    return folder.glob("*.deep")\n', leaf),
         }
         normalize = posixpath.normpath
         marker_calls: list[str] = []
@@ -315,12 +335,12 @@ FILES = collect(Path(__file__).parent)
         with mock.patch.object(posixpath, "normpath", count_marker_paths):
             scans = affected.repository_scan_graph(self.repo, facts, {})
         self.assertEqual(scans, {
-            caller: frozenset(affected.RepositoryScan(folder, pattern, False) for folder, pattern in (
+            caller: frozenset(source_facts.RepositoryScan(folder, pattern, False) for folder, pattern in (
                 ("scripts/checks/marker", "*.txt"), ("scripts/checks/other/marker", "*.txt"),
                 ("scripts/checks", "*.remote"), ("scripts/checks", "*.a"), ("scripts/checks", "*.b"),
                 ("scripts/checks/a", "*.b"), ("scripts/checks/b", "*.a"),
             )),
-            helper: frozenset(affected.RepositoryScan("scripts/lib", pattern, False) for pattern in ("*.remote", "*.deep")),
+            helper: frozenset(source_facts.RepositoryScan("scripts/lib", pattern, False) for pattern in ("*.remote", "*.deep")),
             leaf: frozenset(),
         })
         self.assertEqual(len(marker_calls), 2)
@@ -375,8 +395,7 @@ FILES = collect(Path(__file__).parent)
         self.write("commands/component/seed.txt", "fixture\n")
         for expression, changed, selected, declaration in cases:
             with self.subTest(scan=expression, changed=changed, declaration=declaration):
-                self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main builds natedev sdlc\n"
-                           + f"# text:\nscan_roots={declaration}\n")
+                self.set_gate_config(scan_roots=declaration)
                 self.write(changed, "# before\n")
                 self.write("scripts/component/audit.py", "import os\nfrom scripts.component import directory_walk\n"
                     + "def scan(folder):\n    return list(folder.rglob('*.py'))\n"
@@ -447,8 +466,7 @@ FILES = collect(Path(__file__).parent)
                     path = self.repo / word.partition(":")[2]
                     if not path.exists():
                         path.mkdir(parents=True)
-                self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main builds natedev sdlc\n"
-                           + f"# text:\nscan_roots={declaration}\n")
+                self.set_gate_config(scan_roots=declaration)
                 for name in names:
                     self.add_test(name, "from pathlib import Path\n"
                                   + "ROOT = Path(__file__).resolve().parents[2]\nFILES = list(ROOT.rglob('*'))\n")
@@ -720,8 +738,7 @@ FILES = collect(Path(__file__).parent)
         )
         for certificate, branches, expected_base, changed in cases:
             with self.subTest(branches=branches, certificate=certificate):
-                self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
-                           + "# text:\nscan_roots=\n")
+                self.set_gate_config(branches=branches)
                 with mock.patch.object(affected, "git_output", wraps=affected.git_output) as git:
                     result = affected.select_affected(self.repo, certificate, self.modules, set())
                 self.assertIsInstance(result, affected.AffectedSelection)
@@ -734,7 +751,7 @@ FILES = collect(Path(__file__).parent)
                 self.assertEqual(len(compared), len(set(compared)))
 
     def test_cached_scopes_share_identical_binding_tuples(self) -> None:
-        facts = affected.extract_facts("""
+        facts = source_facts.extract_facts("""
 ROOT = Path(__file__).parent
 
 def left():
@@ -815,6 +832,85 @@ def shadow(root):
         self.assertCountEqual(writes, [("insert", new_blob), ("delete", old_blob)])
         self.assertEqual(actual, affected.dependency_graph(self.repo))
 
+    def test_fact_cache_name_includes_both_versions(self) -> None:
+        self.assertEqual(affected.FACT_CACHE_NAME,
+                         f"affected-module-facts-{affected.CACHE_FORMAT_VERSION}-{affected.EXTRACTOR_VERSION}.sqlite")
+
+    def test_fact_cache_keeps_other_versions_in_the_same_folder(self) -> None:
+        cache = self.cache_file()
+        cache.parent.mkdir()
+        old_format = affected.CACHE_FORMAT_VERSION - 1
+        old = cache.with_name(f"affected-module-facts-{old_format}-{affected.EXTRACTOR_VERSION}.sqlite")
+        facts = {"example": source_facts.extract_facts("VALUE = 1\n", "example.py")}
+        self.assertTrue(affected.write_fact_cache(old, facts, None, set(facts)))
+        with closing(sqlite3.connect(old)) as database, database:
+            _ = database.execute("UPDATE cache_version SET format = ?", (old_format,))
+        before = (old.read_bytes(), old.stat().st_mtime_ns)
+
+        with mock.patch.object(affected, "read_fact_cache", wraps=affected.read_fact_cache) as read:
+            _ = affected.dependency_graph(self.repo, state_dir=self.cache_dir())
+
+        read.assert_called_once_with(cache)
+        self.assertTrue(affected.read_fact_cache(cache))
+        self.assertEqual((old.read_bytes(), old.stat().st_mtime_ns), before)
+
+    def test_fact_cache_keeps_cached_base_blobs_and_prunes_unrelated_blobs(self) -> None:
+        cached_path = "scripts/cached.py"
+        missing_path = "scripts/missing.py"
+        self.write(cached_path, "CACHED = 1\n")
+        self.write(missing_path, "VALUE = 2\n")
+        self.certify()
+        cached_base = self.git("rev-parse", f"HEAD:{cached_path}")
+        missing_base = self.git("rev-parse", f"HEAD:{missing_path}")
+        self.write(missing_path, "VALUE = 3\n")
+        _ = self.commit()
+        unrelated = self.git("rev-parse", f"HEAD:{missing_path}")
+        _ = affected.dependency_graph(self.repo, state_dir=self.cache_dir())
+        self.write(cached_path, "VALUE = 4\n")
+        self.write(missing_path, "VALUE = 5\n")
+        _ = self.commit()
+
+        with (mock.patch.object(ast, "parse", wraps=ast.parse) as parse,
+              mock.patch.object(affected, "blob_texts", wraps=affected.blob_texts) as read,
+              mock.patch.object(affected, "revision_files", wraps=affected.revision_files) as listing):
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+
+        self.assertIsInstance(result, affected.AffectedSelection)
+        self.assertEqual([call.kwargs["filename"] for call in parse.call_args_list], [cached_path, missing_path])
+        read.assert_not_called()
+        listing.assert_called_once_with(self.repo, self.base.commit)
+        facts = affected.read_fact_cache(self.cache_file())
+        assert facts is not None
+        self.assertIn(cached_base, facts)
+        self.assertNotIn(missing_base, facts)
+        self.assertNotIn(unrelated, facts)
+        for path in (cached_path, missing_path):
+            self.assertIn(self.git("rev-parse", f"HEAD:{path}"), facts)
+
+    def test_fact_cache_keeps_current_facts_when_the_optional_base_listing_fails(self) -> None:
+        subject = "scripts/subject.py"
+        self.write(subject, "SUBJECT = 1\n")
+        self.add_test("checks/test_reader.py", "from scripts import subject\n")
+        self.certify()
+        base_blob = self.git("rev-parse", f"HEAD:{subject}")
+        with mock.patch.object(affected, "revision_files", side_effect=affected.GraphError("ls-tree failed")) as listing:
+            cold = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+            self.assertIsInstance(cold, affected.AffectedSelection)
+            listing.assert_not_called()
+
+            self.write(subject, "SUBJECT = 2\n")
+            _ = self.commit()
+            expected = self.selection()
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+
+        self.assertEqual(expected.modules, (self.repo / "scripts/checks/test_reader.py",))
+        self.assertEqual(result, expected)
+        listing.assert_called_once_with(self.repo, self.base.commit)
+        facts = affected.read_fact_cache(self.cache_file())
+        assert facts is not None
+        self.assertIn(self.git("rev-parse", f"HEAD:{subject}"), facts)
+        self.assertNotIn(base_blob, facts)
+
     def test_invalid_cache_rebuilds_without_changing_selection(self) -> None:
         self.write("scripts/subject.py", "VALUE = 1\n")
         self.add_test("checks/test_reader.py", "from scripts import subject\n")
@@ -864,8 +960,8 @@ def shadow(root):
         graph_for_files = affected.graph_for_files
 
         def interleave(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                       cached: dict[str, affected.SourceFacts], *, worktree: bool,
-                       run: affected.SelectionRun | None = None) -> affected.SourceGraph:
+                       cached: dict[str, source_facts.SourceFacts], *, worktree: bool,
+                       run: affected.SelectionRun | None = None, processes: int = 1) -> source_facts.SourceGraph:
             with (mock.patch.object(affected, "graph_for_files", graph_for_files),
                   mock.patch.object(ast, "parse", wraps=ast.parse) as parse,
                   mock.patch.object(affected, "write_fact_cache", wraps=affected.write_fact_cache) as write,
@@ -880,7 +976,7 @@ def shadow(root):
             self.assertEqual(len(attempts), 1)
             write.assert_not_called()
             self.assertEqual(self.cache_file().read_bytes(), before)
-            return graph_for_files(repo, paths, blobs, dirty, cached, worktree=worktree, run=run)
+            return graph_for_files(repo, paths, blobs, dirty, cached, worktree=worktree, run=run, processes=processes)
 
         with mock.patch.object(affected, "graph_for_files", side_effect=interleave) as graph:
             writer = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
@@ -914,6 +1010,270 @@ def shadow(root):
             self.assertGreaterEqual(run.cache_read_s, 0)
             self.assertGreaterEqual(run.graph_s, 0)
             self.assertGreaterEqual(run.other_s, 0)
+
+    def test_missing_extraction_processes_requires_the_full_suite(self) -> None:
+        self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main\n")
+        result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        assert isinstance(result, affected.FullSuite)
+        self.assertIn("affected.extract.processes='<missing>'", result.reason)
+        self.assertFalse(self.cache_file().exists())
+
+    def add_extraction_sources(self, value: str) -> None:
+        for index in range(24):
+            self.write(f"scripts/component/source_{index}.py", f"VALUE = {value!r}, {index}\n")
+
+    def test_extraction_balances_text_lengths_and_returns_facts_in_path_order(self) -> None:
+        sources: list[tuple[str, str]] = []
+        for index, length in enumerate((100, 80, 50, 90, 70, 60)):
+            text = f"import module_{index}\n#"
+            sources.append((f"scripts/source_{index}.py", text.ljust(length, "x")))
+
+        slices = affected.extraction_slices(sources, processes=3)
+        self.assertEqual([[index for index, _, _ in batch] for batch in slices], [[0, 2], [3, 5], [1, 4]])
+        self.assertEqual([sum(len(text) for _, _, text in batch) for batch in slices], [150, 150, 150])
+
+        expected = [(path, source_facts.extract_facts(text, path)) for path, text in sources]
+        events: list[str] = []
+        start = SpawnProcess.start
+        send = Connection.send
+
+        def record_start(worker: SpawnProcess) -> None:
+            start(worker)
+            events.append("start")
+
+        def record_send(connection: Connection, batch: list[source_facts.IndexedSource]) -> None:
+            send(connection, batch)
+            events.append("send")
+
+        with (mock.patch.object(SpawnProcess, "start", autospec=True, side_effect=record_start),
+              mock.patch.object(Connection, "send", autospec=True, side_effect=record_send)):
+            results = affected.extract_slices(sources, processes=3)
+        self.assertEqual(events, ["start"] * 3 + ["send"] * 3)
+        self.assertEqual(list(results.items()), expected)
+
+    def test_pooled_extraction_preserves_selection_and_cached_facts(self) -> None:
+        self.add_extraction_sources("base")
+        self.write("scripts/component/removed.py", "REMOVED = True\n")
+        self.write("scripts/component/dirty.py", "VALUE = 'committed'\n")
+        self.add_test("checks/test_reader.py", "from scripts.component import source_1, removed\n")
+        self.certify()
+        self.add_extraction_sources("current")
+        self.write("scripts/component/duplicate.py", "VALUE = 'current', 1\n")
+        self.write("scripts/component/invalid.py", "invalid (\n")
+        (self.repo / "scripts/component/removed.py").unlink()
+        _ = self.commit()
+        self.write("scripts/component/dirty.py", "VALUE = 'dirty'\n")
+        dirty = affected.dirty_paths(self.repo)
+        serial_state = self.cache_dir() / "serial"
+        pool_state = self.cache_dir() / "pool"
+        self.set_gate_config(processes=1)
+        with mock.patch.object(affected, "extract_slices") as serial_pool:
+            serial = affected.select_affected(self.repo, self.base, self.modules, dirty, state_dir=serial_state)
+        serial_pool.assert_not_called()
+        self.set_gate_config(processes=POOL_PROCESSES)
+        with mock.patch.object(affected, "extract_slices", wraps=affected.extract_slices) as pool:
+            pooled = affected.select_affected(self.repo, self.base, self.modules, dirty, state_dir=pool_state)
+        self.assertEqual(pool.call_count, 2)
+        assert isinstance(serial, affected.AffectedSelection) and isinstance(pooled, affected.AffectedSelection)
+        self.assertEqual(serial.modules, (self.repo / "scripts/checks/test_reader.py",))
+        self.assertEqual(pooled, serial)
+        serial_facts = affected.read_fact_cache(serial_state / affected.FACT_CACHE_NAME)
+        pool_facts = affected.read_fact_cache(pool_state / affected.FACT_CACHE_NAME)
+        self.assertTrue(serial_facts)
+        self.assertEqual(pool_facts, serial_facts)
+        assert isinstance(serial.run, affected.SelectionRun) and isinstance(pooled.run, affected.SelectionRun)
+        self.assertEqual(pooled.run.cache_hits, serial.run.cache_hits)
+        self.assertEqual(pooled.run.cache_misses, serial.run.cache_misses)
+        self.assertEqual(pooled.run.extracted_files, serial.run.extracted_files)
+
+    def test_pooled_extraction_skips_a_small_number_of_misses(self) -> None:
+        self.add_extraction_sources("base")
+        self.certify()
+        _ = affected.dependency_graph(self.repo, state_dir=self.cache_dir())
+        self.add_test("checks/test_new.py", "NEW = True\n")
+        _ = self.commit()
+        self.set_gate_config(processes=POOL_PROCESSES)
+        with mock.patch.object(affected, "extract_slices") as pool:
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        pool.assert_not_called()
+        assert isinstance(result, affected.AffectedSelection) and isinstance(result.run, affected.SelectionRun)
+        self.assertEqual(result.modules, (self.repo / "scripts/checks/test_new.py",))
+        self.assertEqual((result.run.cache_misses, result.run.extracted_files), (1, 1))
+
+    def test_pooled_extraction_retries_serially_after_a_start_error(self) -> None:
+        self.add_extraction_sources("base")
+        self.certify()
+        self.add_test("checks/test_new.py", "NEW = True\n")
+        _ = self.commit()
+        self.set_gate_config(processes=POOL_PROCESSES)
+        start_worker = SpawnProcess.start
+        started: list[int] = []
+
+        def fail_start(worker: SpawnProcess) -> None:
+            if started:
+                raise OSError("cannot start worker")
+            start_worker(worker)
+            assert worker.pid is not None
+            started.append(worker.pid)
+
+        with mock.patch.object(SpawnProcess, "start", autospec=True, side_effect=fail_start) as start:
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        self.assertEqual(start.call_count, 2)
+        with self.assertRaises(ChildProcessError):
+            _ = os.waitpid(started[0], os.WNOHANG)
+        assert isinstance(result, affected.AffectedSelection) and isinstance(result.run, affected.SelectionRun)
+        self.assertEqual(result.modules, (self.repo / "scripts/checks/test_new.py",))
+        self.assertEqual((result.run.cache_misses, result.run.extracted_files), (26, 26))
+        self.assertIs(result.run.lock, affected.FactCacheLock.PUBLISHED)
+
+    def test_pooled_extraction_worker_error_returns_a_graph_error(self) -> None:
+        self.add_extraction_sources("base")
+        self.certify()
+        self.set_gate_config(processes=POOL_PROCESSES)
+        with mock.patch.object(affected, "extract_slice", fail_extraction_worker):
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        assert isinstance(result, affected.FullSuite)
+        self.assertIn("graph error: unsupported operand type", result.reason)
+        self.assertFalse(self.cache_file().exists())
+
+    def test_pooled_extraction_reaps_workers_on_interrupt(self) -> None:
+        self.add_extraction_sources("base")
+        self.certify()
+        self.set_gate_config(processes=POOL_PROCESSES)
+
+        def terminate(number: int, _frame: object) -> None:
+            raise SystemExit(128 + number)
+
+        for signum, error in ((signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            with self.subTest(signum=signum):
+                before = {child.pid for child in active_children()}
+                worker_pids: set[int] = set()
+
+                def interrupt(receivers: Iterable[Connection]) -> list[Connection]:
+                    for child in active_children():
+                        if child.pid is not None and child.pid not in before:
+                            worker_pids.add(child.pid)
+                    receiver = next(iter(receivers))
+                    self.assertTrue(receiver.poll(10))
+                    self.assertIn(cast(int, receiver.recv()), worker_pids)
+                    signal.raise_signal(signum)
+                    raise AssertionError("No interrupt handler ran")
+
+                previous = signal.signal(signal.SIGTERM, terminate)
+                try:
+                    with (mock.patch.object(affected, "extract_slice", block_extraction_worker),
+                          mock.patch.object(affected, "wait", side_effect=interrupt),
+                          self.assertRaises(error)):
+                        _ = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+                finally:
+                    _ = signal.signal(signal.SIGTERM, previous)
+                self.assertEqual(len(worker_pids), POOL_PROCESSES)
+                for worker_pid in worker_pids:
+                    with self.assertRaises(ChildProcessError):
+                        _ = os.waitpid(worker_pid, os.WNOHANG)
+                self.assertFalse(self.cache_file().exists())
+                with self.cache_file().with_suffix(".lock").open("ab") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_killed_worker_retries_only_its_slice_serially(self) -> None:
+        self.add_extraction_sources("base")
+        self.certify()
+        self.add_test("checks/test_new.py", "NEW = True\n")
+        _ = self.commit()
+        with mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as serial_extract:
+            serial = affected.select_affected(self.repo, self.base, self.modules, set())
+        assert isinstance(serial, affected.AffectedSelection) and isinstance(serial.run, affected.SelectionRun)
+        serial_sources = [(cast(str, call.args[1]), cast(str, call.args[0])) for call in serial_extract.call_args_list]
+        killed_slice = next(batch for batch in affected.extraction_slices(serial_sources, processes=POOL_PROCESSES)
+                            if any(path == "scripts/checks/test_new.py" for _, path, _ in batch))
+        expected_retries = [serial_extract.call_args_list[index] for index, _, _ in sorted(killed_slice)]
+        self.set_gate_config(processes=POOL_PROCESSES)
+
+        for partial_result in (False, True):
+            target = partial(kill_extraction_worker_for_new_test, partial_result=partial_result)
+            with (self.subTest(partial_result=partial_result),
+                  mock.patch.object(affected, "extract_slice", target),
+                  mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as retry):
+                pooled = affected.select_affected(self.repo, self.base, self.modules, set())
+            self.assertEqual(pooled, serial)
+            assert isinstance(pooled.run, affected.SelectionRun)
+            self.assertEqual(pooled.run.cache_misses, serial.run.cache_misses)
+            self.assertEqual(pooled.run.extracted_files, serial.run.extracted_files)
+            self.assertEqual(retry.call_args_list, expected_retries)
+
+    def test_pooled_extraction_retries_only_the_slice_with_a_send_error(self) -> None:
+        sources = {f"scripts/source_{index}.py": f"import module_{index}\n#".ljust(length, "x")
+                   for index, length in enumerate((100, 90, 60, 50))}
+        expected = [source_facts.extract_facts(text, path) for path, text in sources.items()]
+        send = Connection.send
+
+        def fail_send(connection: Connection, batch: list[source_facts.IndexedSource]) -> None:
+            if any(index == 0 for index, _, _ in batch):
+                raise BrokenPipeError("worker closed the pipe")
+            send(connection, batch)
+
+        with (mock.patch.object(Connection, "send", autospec=True, side_effect=fail_send),
+              mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as retry):
+            read_facts = affected.pooled_fact_reader(list(sources), sources.__getitem__, 2, None)
+            results = [read_facts(path) for path in sources]
+        self.assertEqual(results, expected)
+        retry_paths = ("scripts/source_0.py", "scripts/source_3.py")
+        self.assertEqual(retry.call_args_list, [mock.call(sources[path], path) for path in retry_paths])
+
+    def test_pooled_source_read_error_matches_serial_without_rereading(self) -> None:
+        self.add_extraction_sources("base")
+        self.certify()
+        broken = self.repo / "scripts/component/source_8.py"
+        read_text = Path.read_text
+        results: list[affected.FullSuite] = []
+        for processes in (1, POOL_PROCESSES):
+            attempts = 0
+
+            def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+                nonlocal attempts
+                if path == broken:
+                    attempts += 1
+                    if attempts == 1:
+                        raise OSError(f"cannot read {path}")
+                return read_text(path, encoding=encoding, errors=errors)
+
+            self.set_gate_config(processes=processes)
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=read):
+                selection = affected.select_affected(self.repo, self.base, self.modules, set())
+            self.assertEqual(attempts, 1)
+            assert isinstance(selection, affected.FullSuite)
+            results.append(selection)
+        serial, pooled = results
+        self.assertEqual(pooled, serial)
+        assert isinstance(serial.run, affected.SelectionRun) and isinstance(pooled.run, affected.SelectionRun)
+        self.assertEqual(pooled.run.cache_misses, serial.run.cache_misses)
+        self.assertEqual(pooled.run.extracted_files, serial.run.extracted_files)
+
+    def test_pooled_invalid_test_counts_only_the_sources_the_graph_uses(self) -> None:
+        self.add_extraction_sources("base")
+        self.add_test("a/test_invalid.py", "invalid (\n")
+        self.write("scripts/a/z_overflow.py", "from pathlib import Path\nROOT = Path(__file__).parents[10_000_000_000_000_000_000]\n")
+        self.certify()
+        results: list[affected.FullSuite] = []
+
+        for processes in (1, POOL_PROCESSES):
+            self.set_gate_config(processes=processes)
+            selection = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+            assert isinstance(selection, affected.FullSuite) and isinstance(selection.run, affected.SelectionRun)
+            results.append(selection)
+            self.assertIn("scripts/a/test_invalid.py", selection.reason)
+            self.assertEqual((selection.run.cache_misses, selection.run.extracted_files), (1, 1))
+            self.assertFalse(self.cache_file().exists())
+        serial, pooled = results
+        self.assertEqual(pooled, serial)
+
+        self.write("scripts/a/test_invalid.py", "VALUE = True\n")
+        for processes in (1, POOL_PROCESSES):
+            with self.subTest(processes=processes):
+                self.set_gate_config(processes=processes)
+                with self.assertRaises(OverflowError):
+                    _ = affected.select_affected(self.repo, self.base, self.modules, {"scripts/a/test_invalid.py"},
+                                                 state_dir=self.cache_dir())
 
     def test_invalid_source_reads_count_misses_before_extraction(self) -> None:
         invalid = self.repo / "scripts/broken.py"
@@ -971,7 +1331,7 @@ def shadow(root):
         run = affected.SelectionRun(lock=affected.FactCacheLock.TAKEN)
         cache_path = self.cache_file()
         cache_path.parent.mkdir()
-        facts = {"example": affected.extract_facts("VALUE = 1\n", "example.py")}
+        facts = {"example": source_facts.extract_facts("VALUE = 1\n", "example.py")}
         cache = affected.FactCache(facts, cache_path, run=run)
 
         class FailingCleanup(tempfile.TemporaryDirectory[str]):
@@ -1329,7 +1689,15 @@ def shadow(root):
                 else:
                     self.write("scripts/component/tool.sh", "# runner.sh calls this file.\nfalse\n")
                 _ = self.commit()
-                self.assertCountEqual([path.name for path in self.selection().modules], expected)
+                plain = self.selection()
+                self.assertCountEqual([path.name for path in plain.modules], expected)
+                explained = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+                assert isinstance(explained, affected.AffectedSelection)
+                self.assertEqual(explained.modules, plain.modules)
+                launch = next(row for row in explained.evidence if row.module.name == "test_launch.py")
+                self.assertIn(affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, "scripts/component/tool.sh",
+                                                      "scripts/checks/test_launch.py", "scripts/entry/launch"),
+                              launch.matches)
                 self.certify()
 
     def test_dirty_paths_include_edits_untracked_files_deletions_and_renames(self) -> None:
@@ -1366,9 +1734,9 @@ def shadow(root):
         graph_for_files = affected.graph_for_files
 
         def without_base_imports(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                                 cached: dict[str, affected.SourceFacts], *, worktree: bool,
-                                 run: affected.SelectionRun | None = None) -> affected.SourceGraph:
-            graph = graph_for_files(repo, paths, blobs, dirty, cached, worktree=worktree, run=run)
+                                 cached: dict[str, source_facts.SourceFacts], *, worktree: bool,
+                                 run: affected.SelectionRun | None = None, processes: int = 1) -> source_facts.SourceGraph:
+            graph = graph_for_files(repo, paths, blobs, dirty, cached, worktree=worktree, run=run, processes=processes)
             return graph if worktree else replace(graph, imports={})
 
         with mock.patch.object(affected, "graph_for_files", side_effect=without_base_imports):
@@ -1451,9 +1819,9 @@ def shadow(root):
             "scripts/component/roots/__init__.py": "from pathlib import Path\n"
             + "ROOT = Path(__file__).parents[3] / 'assets'\n",
         }
-        facts = {path: affected.extract_facts(text, path) for path, text in sources.items()}
+        facts = {path: source_facts.extract_facts(text, path) for path, text in sources.items()}
         scans = affected.repository_scan_graph(self.repo, facts, {})
-        self.assertEqual(scans[reader], frozenset({affected.RepositoryScan("assets/nested", "*.txt", False)}))
+        self.assertEqual(scans[reader], frozenset({source_facts.RepositoryScan("assets/nested", "*.txt", False)}))
 
     def test_cached_duplicate_scope_names_keep_every_scan_root(self) -> None:
         self.write("assets/subject.md", "before\n")
@@ -1471,7 +1839,7 @@ def shadow(root):
         assert cache is not None
         blob = self.git("rev-parse", "HEAD:scripts/checks/test_reader.py")
         facts = cache[blob]
-        cache[blob] = replace(facts, scan_scopes=(*facts.scan_scopes, affected.ScanScope("", (), (), (), ())))
+        cache[blob] = replace(facts, scan_scopes=(*facts.scan_scopes, source_facts.ScanScope("", (), (), (), ())))
         self.assertTrue(affected.write_fact_cache(cache_path, cache, None, set(cache)))
         with mock.patch.object(ast, "parse", side_effect=AssertionError("warm cache parsed source")):
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
@@ -1516,6 +1884,92 @@ def shadow(root):
             with self.subTest(cache=cache):
                 self.assertEqual(affected.select_affected(self.repo, self.base, self.modules, set(),
                                                           state_dir=self.cache_dir()), expected)
+
+    def test_explained_selection_matches_the_gate_and_names_each_kind(self) -> None:
+        self.write("scripts/component/subject.py", "VALUE = 1\n")
+        self.write("scripts/component/old.py", "VALUE = 1\n")
+        self.write("scripts/component/tools_test_support.py", "from scripts.component import subject\n")
+        self.write("assets/listed/seed.txt", "base\n")
+        self.write("config/limits.conf", "limit=one\n")
+        for name, text in (
+            ("changed", "VALUE = 1\n"),
+            ("direct", "from scripts.component import subject\n"),
+            ("historical", "from scripts.component import old\n"),
+            ("fixture", "from scripts.component import tools_test_support\n"),
+            ("named", "FILE = 'assets/named.txt'\n"),
+            ("listed", "VALUE = 1\n"),
+            ("file", "VALUE = 1\n"),
+            ("config", "VALUE = 1\n"),
+            ("root", "from pathlib import Path\nFILES = (Path(__file__).parents[2] / 'scan').rglob('*.txt')\n"),
+            ("unknown", "import os\nROOT = get_root()\nFILES = list(os.walk(ROOT))\n"),
+            ("missing", "VALUE = 1\n"),
+        ):
+            self.add_test(f"checks/test_{name}.py", text)
+        self.certify()
+        self.write("scripts/component/subject.py", "VALUE = 2\n")
+        (self.repo / "scripts/component/old.py").unlink()
+        self.write("scripts/checks/test_changed.py", "VALUE = 2\n")
+        self.write("assets/named.txt", "named\n")
+        self.write("assets/listed/added.txt", "added\n")
+        self.write("assets/file.txt", "read\n")
+        self.write("config/limits.conf", "limit=two\n")
+        self.write("scan/added.txt", "found\n")
+        _ = self.commit()
+        reads = {path.relative_to(self.repo).as_posix(): module_read_record([], [], []) for path in self.modules}
+        reads.update({
+            "scripts/checks/test_listed.py": module_read_record([], ["assets/listed"], []),
+            "scripts/checks/test_file.py": module_read_record([], [], ["assets/file.txt"]),
+            "scripts/checks/test_config.py": module_read_record(["limits"], [], []),
+            "scripts/checks/test_missing.py": module_read_record([], [], None),
+        })
+        with mock.patch.object(affected, "latest_module_reads", return_value=reads):
+            with mock.patch.object(affected, "SelectionMatch", side_effect=AssertionError("Live reason")):
+                plain = self.selection()
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.modules, plain.modules)
+        self.assertEqual(len(result.modules), 11)
+        self.assertEqual(plain.evidence, ())
+        self.assertCountEqual([row.module for row in result.evidence], plain.modules)
+        by_module = {row.module.stem.removeprefix("test_"): row.matches for row in result.evidence}
+        kind = affected.EvidenceKind
+        for module, expected, changed, source, detail in (
+            ("changed", kind.CHANGED_MODULE, "scripts/checks/test_changed.py", "scripts/checks/test_changed.py", ""),
+            ("direct", kind.IMPORT, "scripts/component/subject.py", "scripts/checks/test_direct.py", ""),
+            ("historical", kind.IMPORT, "scripts/component/old.py", "scripts/checks/test_historical.py",
+             "import in the base"),
+            ("fixture", kind.FIXTURE_IMPORT, "scripts/component/subject.py",
+             "scripts/component/tools_test_support.py", ""),
+            ("named", kind.NAMED_PATH, "assets/named.txt", "scripts/checks/test_named.py", ""),
+            ("listed", kind.RECORDED_FOLDER, "assets/listed/added.txt", "scripts/checks/test_listed.py", "assets/listed"),
+            ("file", kind.RECORDED_FILE, "assets/file.txt", "scripts/checks/test_file.py", ""),
+            ("config", kind.CONFIG_READ, "config/limits.conf", "scripts/checks/test_config.py", "recorded config read"),
+            ("root", kind.SCAN_ROOT, "scan/added.txt", "scripts/checks/test_root.py", "scan/**/*.txt"),
+            ("unknown", kind.UNRESOLVED_SCAN, "assets/named.txt", "scripts/checks/test_unknown.py", "./**/*"),
+            ("missing", kind.MISSING_RECORD, "assets/named.txt", "scripts/checks/test_missing.py", "file reads"),
+        ):
+            with self.subTest(module=module):
+                self.assertIn(affected.SelectionMatch(expected, changed, source, detail), by_module[module])
+
+    def test_explanation_keeps_sibling_evidence_after_a_named_path_match(self) -> None:
+        path = "scripts/checks/test_reader.py"
+        subject = "scripts/checks/subject.py"
+        self.add_test("checks/test_reader.py", "FILE = 'assets/input.txt'\n# Read subject through the fixture.\n")
+        self.write(subject, "VALUE = 1\n")
+        self.write("assets/input.txt", "first\n")
+        self.certify()
+        self.write(subject, "VALUE = 2\n")
+        self.write("assets/input.txt", "second\n")
+        _ = self.commit()
+        plain = self.selection()
+        result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.modules, plain.modules)
+        self.assertEqual(result.modules, (self.repo / path,))
+        self.assertEqual(result.evidence[0].matches, (
+            affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, "assets/input.txt", path, ""),
+            affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, subject, path, "sibling name"),
+        ))
 
     def test_removed_python_sources_reuse_both_graphs_without_parsing_or_cache_writes(self) -> None:
         self.write("scripts/component/subject.py", "VALUE = 1\n")

@@ -28,7 +28,7 @@ from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport, warm_claim_servers
+from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lib import conf, file_lock, scratch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.atomic_file import write_text_atomic
@@ -37,8 +37,10 @@ from scripts.lint import tmp_sweep
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS
+from scripts.lib.python_startup.sitecustomize import startup_environment
 
 
 def expected_remote_lease_columns(state: str, session: str, holder_pid: str) -> tuple[str, str, str]:
@@ -62,6 +64,7 @@ class RemoteCopiesTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, copies_environment(self.root)))
         private = private_copy_config(self.root)
         self.enterContext(mock.patch.dict(os.environ, private.environment))
+        self.enterContext(own_cgroup_process_scan())
         self.source = ImmutableGitSeed.create(self.root, "main", "Copy Tests", "copy@example.invalid",
                                              {"Cargo.toml": "[workspace]\n", "source.txt": "committed\n", "stable.txt": "stable\n"}).checkout
         self.mirror = self.root / "mirrors/repository"
@@ -313,8 +316,6 @@ class RemoteCopiesTests(unittest.TestCase):
         fixture = OffloadCommandFixture()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        private_settings = Path(fixture.environment["COPIES_CONFIG"]).with_name("build_folders.conf")
-        _ = shutil.copyfile(private_settings, Path(fixture.environment["CONF_DIR"]) / private_settings.name)
         fixture.environment["STAFF_FILE"] = staff_file
         fixture.fixture["hold_run"] = True
         fixture.sync_fixture()
@@ -542,7 +543,7 @@ class RemoteCopiesTests(unittest.TestCase):
             "mirror=copies.RemoteMirror('alpha',copies.SelectedRepository('repository'),'host','mirror/repository','cancel-session'); "
             "lease=copies.remote_lease(mirror); lease.__enter__(); copies.register_remote(mirror); print('ready',flush=True); signal.pause()"
         )
-        child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True)
+        child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True, env=startup_environment())
         try:
             self.assertIsNotNone(child.stdout)
             if child.stdout is None:
@@ -587,20 +588,23 @@ class RemoteCopiesTests(unittest.TestCase):
             "from pathlib import Path; import subprocess,sys; from scripts.copies import copies; "
             "tree=Path(sys.argv[1]); "
             "lease=copies.local_mirror_lease(tree,'surviving-session'); lease.__enter__(); "
-            "child=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'],pass_fds=copies.COMMAND_LOCKS.get(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+            "child=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.read()'],"
+            "stdin=sys.stdin,pass_fds=copies.COMMAND_LOCKS.get(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
             "Path(sys.argv[2]).write_text(str(child.pid))"
         )
-        answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
-                                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
-        self.assertEqual(answer.returncode, 0, answer.stderr)
-        pid = int(ready.read_text())
-        try:
+        reader, writer = os.pipe()
+        with ExitStack() as lifeline:
+            _ = lifeline.callback(os.close, reader)
+            _ = lifeline.callback(os.close, writer)
+            answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
+                                    cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
+                                    stdin=reader, timeout=10, env=startup_environment())
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+            self.assertGreater(int(ready.read_text()), 1)
             with self.assertRaisesRegex(copies.CopyError, "surviving-session"):
                 with copies.local_mirror_lease(self.mirror, "remove"):
                     self.fail("A surviving child lost its lease")
             self.assertTrue((self.mirror / ".copy-record.json").exists())
-        finally:
-            os.kill(pid, signal.SIGKILL)
 
     def mirror_receiver(self, session: str, *command: str) -> list[str]:
         script = Path(copies.__file__).resolve()
@@ -618,13 +622,17 @@ signal.pause()
 """
         unrelated = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
         receiver: subprocess.Popen[str] = subprocess.Popen(self.mirror_receiver("cut-session", sys.executable, "-c", program),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        children: tuple[int, ...] = ()
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=startup_environment())
+        child_handles: list[int] = []
         try:
             assert receiver.stdin is not None and receiver.stdout is not None
-            self.assertTrue(select.select([receiver.stdout], [], [], 10)[0], "The receiver did not start")
+            self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
+                            "The receiver did not start")
             children = tuple(map(int, cast(str, receiver.stdout.readline()).split()))
             self.assertEqual(len(children), 2)
+            if sys.platform == "linux":
+                for pid in children:
+                    child_handles.append(open_descendant_pidfd(pid))
             self.assertEqual(os.getsid(unrelated.pid), os.getsid(receiver.pid))
             with self.assertRaisesRegex(copies.CopyError, "cut-session"):
                 with copies.local_mirror_lease(self.mirror, "busy-check"):
@@ -632,35 +640,38 @@ signal.pause()
 
             receiver.stdin.close()
             try:
-                status = receiver.wait(timeout=5)
+                status = receiver.wait(timeout=TEST_HANG_GUARD_SECS)
             except subprocess.TimeoutExpired:
                 self.fail("The receiver stayed alive after the channel closed")
             self.assertNotEqual(status, 0)
-            self.assertTrue(select.select([receiver.stdout], [], [], 5)[0], "A child kept the channel open")
+            self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
+                            "A child kept the channel open")
             self.assertEqual(receiver.stdout.read(1), "")
-            children = ()
             self.assertIsNone(unrelated.poll())
 
             with subprocess.Popen(self.mirror_receiver("next-session", sys.executable, "-c", "pass"), stdin=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True) as next_receiver:
+                                  stderr=subprocess.PIPE, text=True, env=startup_environment()) as next_receiver:
                 try:
-                    self.assertEqual(next_receiver.wait(timeout=5), 0)
+                    self.assertEqual(next_receiver.wait(timeout=TEST_HANG_GUARD_SECS), 0)
                 finally:
                     if next_receiver.poll() is None:
                         next_receiver.kill()
         finally:
             if receiver.poll() is None:
                 receiver.kill()
-            _ = receiver.wait(timeout=5)
-            for pid in reversed(children):
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
+                _ = receiver.wait(timeout=5)
+            for descriptor in child_handles:
+                try:
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                finally:
+                    os.close(descriptor)
             for stream in (receiver.stdin, receiver.stdout, receiver.stderr):
                 if stream is not None:
                     stream.close()
             if unrelated.poll() is None:
                 unrelated.kill()
-            _ = unrelated.wait(timeout=5)
+                _ = unrelated.wait(timeout=5)
 
     @unittest.skipUnless(sys.platform == "linux", "The test uses pidfds to confirm process exit")
     def test_cut_receiver_ends_its_child_after_the_leader_exits(self) -> None:
@@ -679,28 +690,36 @@ signal.pause()
                 signal.pidfd_send_signal(descriptor, signal.SIGKILL)
 
         command = self.mirror_receiver("cut-session", sys.executable, "-c", program)
-        with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as receiver,
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors,
+              subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                               text=True, env=startup_environment()) as receiver,
               ExitStack() as descriptors):
             try:
                 assert receiver.stdin is not None and receiver.stdout is not None
-                self.assertTrue(select.select([receiver.stdout], [], [], 10)[0], "The receiver did not start")
-                leader, child = map(int, cast(str, receiver.stdout.readline()).split())
-                child_exit = os.pidfd_open(child)
+                self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
+                                "The receiver did not start")
+                fields = cast(str, receiver.stdout.readline()).split()
+                if len(fields) != 2:
+                    _ = errors.seek(0)
+                    self.fail(f"The receiver did not report two PIDs. {errors.read()}")
+                leader, child = map(int, fields)
+                child_exit = open_descendant_pidfd(child)
                 _ = descriptors.callback(os.close, child_exit)
                 _ = descriptors.callback(stop_child, child_exit)
-                leader_exit = os.pidfd_open(leader)
+                leader_exit = open_descendant_pidfd(leader)
                 _ = descriptors.callback(os.close, leader_exit)
                 _ = receiver.stdin.write("x")
                 receiver.stdin.flush()
-                self.assertTrue(select.select([leader_exit], [], [], 5)[0], "The leader did not exit")
+                self.assertTrue(select.select([leader_exit], [], [], TEST_HANG_GUARD_SECS)[0], "The leader did not exit")
                 with self.assertRaisesRegex(copies.CopyError, "cut-session"):
                     with copies.local_mirror_lease(self.mirror, "busy-check"):
                         self.fail("The active child lost its lease")
                 self.assertEqual(os.getpgid(leader), leader, "The receiver reaped the leader")
 
                 receiver.stdin.close()
-                self.assertEqual(receiver.wait(timeout=5), 23)
-                self.assertTrue(select.select([child_exit], [], [], 5)[0], "The child survived the channel cut")
+                self.assertEqual(receiver.wait(timeout=TEST_HANG_GUARD_SECS), 23)
+                self.assertTrue(select.select([child_exit], [], [], TEST_HANG_GUARD_SECS)[0],
+                                "The child survived the channel cut")
                 with copies.local_mirror_lease(self.mirror, "after-cut"):
                     pass
             finally:

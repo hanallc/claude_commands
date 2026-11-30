@@ -22,6 +22,7 @@ from types import CodeType, ModuleType
 # Keep typing out of interpreter startup.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from typing import Literal, Protocol, overload
 
     class _CheckoutStartupAttributes(Protocol):
@@ -37,13 +38,14 @@ if TYPE_CHECKING:
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py", "scripts/lib/python_startup/sitecustomize.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
-                     "scripts/lib/conf_reads.py", "scripts/lib/build_folders.py", "scripts/lib/build_folder_lock.py",
+                     "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
+                     "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py",
                      "scripts/buildlog/repository.py", "scripts/buildlog/store.py", "scripts/production/staff.py",
                      "scripts/production/production_names.py",
                      "scripts/lib/boot_identity.py", "scripts/lib/process_start.py",
                      "scripts/lib/conf.py", "scripts/lib/git_files.py", "scripts/lib/testing_folders.py",
-                     "scripts/lib/session_folder.py", "scripts/lib/unit_runs.py",
+                     "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/unit_runs.py",
                      "config/build_folders.conf", "config/test_times.conf")
 _DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
@@ -90,6 +92,17 @@ def startup_pythonpath(inherited: str) -> str:
     return os.pathsep.join((os.path.join(library, _SESSION_STARTUP), *other_paths))
 
 
+def startup_environment(base: Mapping[str, str] | None = None, *, inherit: bool = True) -> dict[str, str]:
+    """Return base, or os.environ, with this startup hook first in PYTHONPATH.
+
+    With inherit, the general paths of os.environ's PYTHONPATH follow the hook.
+    Without it, the hook is the only entry.
+    """
+    environment = dict(os.environ if base is None else base)
+    environment["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", "") if inherit else "")
+    return environment
+
+
 def _session_startup(entry: str) -> bool:
     return entry.rstrip(os.sep).endswith(os.sep + "lib" + os.sep + _SESSION_STARTUP)
 
@@ -111,10 +124,16 @@ def select_checkout(arguments: list[str]) -> str:
     if selected and state.__dict__.get("completed_selection") == (selected, _selection_inputs(sys.path)):
         return selected
     if not selected:
-        script = arguments[0] if arguments else ""
-        selected = checkout_root(os.path.dirname(os.path.abspath(script))) if script not in {"", "-", "-c", "-m"} else ""
-        selected = selected or checkout_root(os.getcwd())
-        selected = selected or os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        entry = os.environ.pop("VERIFY_PY_ENTRY", "")
+        script = entry or (arguments[0] if arguments else "")
+        shim_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        if os.environ.get("VERIFY_SCRIPT_PIN") == shim_root:
+            selected = shim_root
+        elif script not in {"", "-", "-c", "-m"}:
+            selected = checkout_root(os.path.dirname(os.path.abspath(script)))
+        if not entry:
+            selected = selected or checkout_root(os.getcwd())
+        selected = selected or shim_root
         state.__path__ = [selected]
     paths = inherited_paths(os.environ.get("PYTHONPATH", ""))
     if paths:
@@ -136,9 +155,12 @@ def select_checkout(arguments: list[str]) -> str:
     return selected
 
 
+DATACLASS_CODE_ROOT_ENV = "CLAUDE_DATACLASS_CODE_ROOT"
+
+
 def dataclass_code_root() -> str:
-    """Return this user's dataclass code cache root."""
-    return f"/var/tmp/dataclass-code-{os.getuid()}"
+    """Return this user's dataclass code cache root, or a fixture's private root."""
+    return os.environ.get(DATACLASS_CODE_ROOT_ENV) or f"/var/tmp/dataclass-code-{os.getuid()}"
 
 
 def dataclass_code_usable(root: str, uid: int) -> bool:
@@ -340,7 +362,7 @@ def _gate_command(pid: str) -> bool:
             entry = (cwd / item).resolve(strict=True)
             installed = Path(getpwuid(os.getuid()).pw_dir, ".claude").resolve()
             roots = (Path(__file__).resolve().parents[3], installed)
-            return (entry.name in {"gate.py", "merge_gate.py", "targeted_test.py", "merge_checkpoint.py"}
+            return (entry.name in {"gate.py", "merge_checkpoint.py"}
                     and any(entry.parent == root / "scripts/production" for root in roots))
     except (KeyError, OSError, ValueError):
         pass
@@ -348,7 +370,7 @@ def _gate_command(pid: str) -> bool:
 
 
 def _gate_identity() -> GateParent:
-    parent = os.environ.get("GATE_PARENT_PID") or os.environ.get("MERGE_GATE_PARENT_PID", "")
+    parent = os.environ.get("GATE_PARENT_PID", "")
     if not parent:
         return UnverifiedGateParent()
     if sys.platform != "linux":
@@ -378,7 +400,6 @@ def gate_parent(consume: bool = False) -> GateParent:
                 or (not isinstance(identity, UnverifiedGateParent) and _remember_gate(identity.pid)))
     if consume or not accepted:
         _ = os.environ.pop("GATE_PARENT_PID", None)
-        _ = os.environ.pop("MERGE_GATE_PARENT_PID", None)
         _ = os.environ.pop(GATE_PARENT_SOURCE_FD, None)
         if isinstance(identity, VerifiedGateParentWithDescriptor):
             os.close(identity.descriptor)
@@ -471,7 +492,7 @@ def _verified_gate() -> bool:
         readable, _, _ = select.select([running_gate], [], [], 0)
         if readable:
             return False
-        if "GATE_PARENT_PID" in os.environ or "MERGE_GATE_PARENT_PID" in os.environ:
+        if "GATE_PARENT_PID" in os.environ:
             _ = gate_parent()
         return True
     return not isinstance(gate_parent(), UnverifiedGateParent)
@@ -507,7 +528,7 @@ def _descends_from_gate_module() -> bool:
                     contents = source.read(_GATE_ENVIRONMENT_LIMIT)
                 environment = dict(item.split(b"=", 1) for item in contents.split(b"\0")[:-1] if b"=" in item)
                 parent_text = str(parent)
-                expected = environment.get(b"GATE_PARENT_PID") or environment.get(b"MERGE_GATE_PARENT_PID", b"")
+                expected = environment.get(b"GATE_PARENT_PID", b"")
                 if expected == parent_text.encode():
                     raw = environment.get(os.fsencode(GATE_PARENT_SOURCE_FD), b"")
                     if _launching_gate(parent_text, _gate_source_descriptor(os.fsdecode(raw))):
@@ -534,10 +555,17 @@ def within_test_limit() -> bool:
 
 
 def _begin_direct_test() -> None:
+    # Clear the inherited registry pin so tests can select their own configuration.
+    _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if within_test_limit():
         return
+    # The session hook of another checkout selects that checkout in a test child whose folder
+    # is outside every checkout. Children keep this checkout's hook, and so import this checkout.
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
     from contextlib import AbstractContextManager, nullcontext
     from pathlib import Path
     from typing import cast
@@ -547,6 +575,9 @@ def _begin_direct_test() -> None:
     checkout = Path(sys.modules["_devtools_checkout"].__path__[0])
     has_test_folder = (checkout / "scripts/lib/testing_folders.py").is_file()
     if not (linux or has_test_folder):
+        return
+    # A test fixture can hold only the startup files, with no configuration reader.
+    if not (checkout / "scripts/lib/conf.py").is_file():
         return
 
     from scripts.lib import conf

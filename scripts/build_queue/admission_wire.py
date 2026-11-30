@@ -196,6 +196,7 @@ class Identity:
     verify: VerifyStep = field(default=NotVerifyCall(), kw_only=True)
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
+    gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -314,6 +315,14 @@ class WidthRequest(CallerCode):
     request_id: str
     reservation: str
     width: int
+
+
+@dataclass(frozen=True)
+class ParentGateTargets:
+    """Show a nested gate's targets on the live parent reservation."""
+
+    reservation: str
+    gate_targets: placement.GateTargets
 
 
 @dataclass(frozen=True)
@@ -761,7 +770,7 @@ class DispatchStatus:
 
 
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
-           | ReleaseRequest | WidthRequest | ViewRequest
+           | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | TokenWaitRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
@@ -777,7 +786,7 @@ _UNIT_PRIORITY_ONLY = "priority applies to a unit"
 _REQUESTS: dict[str, type] = {
     "verify_run_slot": VerifyRunSlotRequest,
     "service_estimate": ServiceEstimateRequest, "admit": AdmitRequest, "launch": LaunchRequest, "release": ReleaseRequest,
-    "width": WidthRequest, "view": ViewRequest, "explain": ExplainRequest,
+    "width": WidthRequest, "parent_gate_targets": ParentGateTargets, "view": ViewRequest, "explain": ExplainRequest,
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
@@ -809,7 +818,12 @@ def admission_socket_path() -> Path:
 
 def encode_record(value: object) -> str:
     """State and message payloads have exactly the domain codec's representation."""
-    return json.dumps(codec.snapshot_value(value), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return _encode_plain(codec.snapshot_value(value))
+
+
+def _encode_plain(value: object) -> str:
+    """Encode a value that the domain codec already converted."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _read_wire_record(record: dict[str, object]) -> dict[str, object]:
@@ -832,12 +846,24 @@ def _placement_wire_defaults(record: dict[str, object]) -> dict[str, object]:
     return record
 
 
+# Only these record kinds have a field that the wire form leaves out or renames.
+_WIRE_SHAPED_KINDS = frozenset({"AdmitRequest", "ServiceEstimateRequest", "LocalAdmissionContext",
+                                "ConsumePermission", "CloudPlace", "CloudSlotWait", "ShapeRankedPeak"})
+
+
 def _write_wire_record(value: object) -> object:
-    if isinstance(value, list):
-        return [_write_wire_record(item) for item in cast(list[object], value)]
-    if not isinstance(value, dict):
+    # The codec output holds only plain lists, dicts and scalars, so a scalar needs no call.
+    if type(value) is list:
+        return [_write_wire_record(item) if type(item) in (list, dict) else item
+                for item in cast(list[object], value)]
+    if type(value) is not dict:
         return value
-    record = {key: _write_wire_record(item) for key, item in cast(dict[str, object], value).items()}
+    record = {key: _write_wire_record(item) if type(item) in (list, dict) else item
+              for key, item in cast(dict[str, object], value).items()}
+    if "gate_targets" in record and record["gate_targets"] is None:
+        del record["gate_targets"]
+    if record.get("kind") not in _WIRE_SHAPED_KINDS:
+        return record
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]
@@ -888,8 +914,9 @@ def encode_envelope(value: object, variants: dict[str, type], version: int = VER
         raise ValueError("unknown admission message")
     if version < 3 and type(value) in _PLACEMENT_TYPES:
         raise ValueError("placement requires version 3")
+    # The codec converts the payload one time; a second walk of the plain result gives the same value.
     data = _write_wire_record(codec.snapshot_value(value))
-    return encode_record({"v": version, "type": name, "data": data}) + "\n"
+    return _encode_plain({"v": version, "type": name, "data": data}) + "\n"
 
 
 def parse_envelope(line: str | bytes, variants: dict[str, type]) -> tuple[int, object]:

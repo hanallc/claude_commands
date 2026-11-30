@@ -20,8 +20,10 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 from scripts.production import staff
 from scripts.production import unit_config as configuration
+from scripts.production.production_doc import CheckoutGit as CheckoutGit
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote
-from scripts.lib import process_start
+from scripts.lib import git_files, process_start
 from scripts.message.sessions import SessionRecord
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr.pane_launch import without_staff_labels
@@ -271,8 +273,7 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
             if owner.kind == "showrunner" and isinstance(owner.doc, staff.LiveDoc):
                 from scripts.production.production_doc import read_production
 
-                production = read_production(owner)
-                return production_session_directory(production.doc, production.checkout)
+                return production_session_directory(read_production(owner).doc)
             tree = RowResolver(record).unit_worktree(row)
             if isinstance(tree, PresentWorktree):
                 return tree.path
@@ -282,25 +283,94 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
     return Path.cwd()
 
 
-def enrolled_launch_directory(lines: list[str], legacy: Path) -> Path:
-    if not staff.declares_merge_checkout(lines):
-        return legacy
-    from scripts.production.production_doc import Refusal, production_field
-    from scripts.production.production_names import MERGE_CHECKOUT_FIELD
+def showrunner_folder(document: Path) -> Path:
+    """Find the Git top level that contains the production document."""
+    from scripts.production.production_doc import Refusal
+
+    parent = document.parent.resolve()
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False,
+        )
+    except (OSError, UnicodeError) as error:
+        raise Refusal(f"{parent}: cannot read the Git checkout for {document.name}: {error}") from error
+    folder = result.stdout.rstrip("\n")
+    if result.returncode or not folder:
+        raise Refusal(f"{parent}: {document.name} must be in a Git checkout")
+    return Path(folder).resolve()
+
+
+def showrunner_git(document: Path) -> CheckoutGit:
+    """Read the main checkout and current branch from the showrunner folder."""
+    return _checkout_git(showrunner_folder(document))
+
+
+def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
+    """Read Git in the checkout that receives the production's checkpoints."""
+    from scripts.production.production_doc import FieldAbsent, Refusal, cell_value, optional_field
+
+    declared = optional_field(lines, MERGE_CHECKOUT_FIELD)
+    if isinstance(declared, FieldAbsent):
+        return showrunner_git(document)
+    path = Path(cell_value(declared.text))
+    if not path.is_absolute():
+        raise Refusal(f"{document}: {MERGE_CHECKOUT_FIELD} must name an absolute integration checkout path")
+    folder = path.resolve()
+    try:
+        integration = git_files.at(folder)
+    except git_files.GitFilesError as error:
+        raise Refusal(f"{document}: {MERGE_CHECKOUT_FIELD} must name a Git checkout: {error}") from error
+    try:
+        main = git_files.at(showrunner_folder(document))
+    except git_files.GitFilesError as error:
+        raise Refusal(f"{document}: cannot read the main checkout: {error}") from error
+    if main.git_dir != main.common_dir or git_files.head(main) != git_files.OnBranch("main"):
+        raise Refusal(f"{main.toplevel}: expected the main checkout on main")
+    if integration == main or integration.common_dir != main.common_dir:
+        raise Refusal(f"{folder}: expected a separate worktree of {main.toplevel}")
+    return _checkout_git(folder)
+
+
+def _checkout_git(folder: Path) -> CheckoutGit:
+    from scripts.production.production_doc import Refusal
+
+    def read(*arguments: str) -> str:
+        try:
+            result = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(folder), *arguments],
+                capture_output=True, text=True, check=False,
+            )
+        except (OSError, UnicodeError) as error:
+            raise Refusal(f"{folder}: cannot read Git: {error}") from error
+        if result.returncode:
+            raise Refusal(f"{folder}: cannot read Git: {result.stderr.strip()}")
+        return result.stdout.rstrip("\n")
+
+    common = read("rev-parse", "--path-format=absolute", "--git-common-dir")
+    branch = read("branch", "--show-current")
+    if not branch:
+        raise Refusal(f"{folder}: the Git checkout has a detached HEAD")
+    return CheckoutGit(folder, Path(common).parent, branch)
+
+
+def local_showrunner_document(name: str) -> Path:
+    """Find the live production document for a named local showrunner."""
+    from scripts.production import showrunners
+    from scripts.production.production_doc import Refusal
 
     try:
-        directory = Path(production_field(lines, "Repository"))
-        if not directory.is_absolute() or directory != Path(production_field(lines, MERGE_CHECKOUT_FIELD)):
-            raise Refusal("Repository must match the absolute main checkout path")
-        return directory
-    except Refusal as error:
-        raise ValueError(str(error)) from error
+        row = showrunners.owner_for(name, staff.local_snapshot())
+    except (OSError, ValueError) as error:
+        raise Refusal(str(error)) from error
+    if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
+        raise Refusal(f"{name}: expected a local live production document")
+    return row.doc.path
 
 
-def production_session_directory(document: Path, legacy: Path) -> Path:
-    """Use the main checkout for an enrolled showrunner."""
-    lines = document.read_text(encoding="utf-8").splitlines()
-    return enrolled_launch_directory(lines, legacy)
+def production_session_directory(document: Path) -> Path:
+    """Use the Git checkout that contains the production document."""
+    return showrunner_folder(document)
 
 
 @dataclass(frozen=True)
@@ -402,24 +472,19 @@ def supplied_production_facts(facts: ProductionDocumentFacts | ReadProductionDoc
 
 
 def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
-    """Read files and git branches on the machine that holds them."""
+    """Read files, Git branches, and session folders on their machine."""
+    from scripts.production.production_doc import Refusal
+
     facts: dict[str, tuple[str, str]] = {}
     for kind, path in requests:
         key = kind + ":" + path
         try:
-            if kind in ("git", "merge-branch"):
+            if kind == "merge-branch":
+                document = Path(path)
+                branch = production_merge_git(document, document.read_text(encoding="utf-8").splitlines()).branch
+                facts[key] = ("value", branch)
+            elif kind == "git":
                 folder = Path(path)
-                if kind == "merge-branch":
-                    from scripts.production.production_doc import Refusal, read_new_production
-
-                    lines = folder.read_text(encoding="utf-8").splitlines()
-                    if staff.declares_merge_checkout(lines):
-                        try:
-                            folder = read_new_production(folder, folder.stem).checkout
-                        except Refusal as error:
-                            raise OSError(str(error)) from error
-                    else:
-                        folder = folder.parent
                 result = subprocess.run(
                     ["git", "--no-optional-locks", "-C", str(folder), "rev-parse", "--abbrev-ref", "HEAD"],
                     capture_output=True, text=True, check=False,
@@ -427,11 +492,16 @@ def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
                 if result.returncode or not result.stdout.strip():
                     raise OSError(result.stderr.strip() or "git returned no branch")
                 facts[key] = ("value", result.stdout.strip())
+            elif kind == "production-session-directory":
+                try:
+                    facts[key] = ("value", str(production_session_directory(Path(path))))
+                except (Refusal, ValueError) as error:
+                    facts[key] = ("unavailable", str(error))
             else:
                 facts[key] = ("value", Path(path).expanduser().read_text(encoding="utf-8"))
         except FileNotFoundError as error:
             facts[key] = ("missing", str(error))
-        except (OSError, UnicodeError) as error:
+        except (OSError, Refusal, UnicodeError) as error:
             facts[key] = ("unavailable", str(error))
     return facts
 
@@ -480,6 +550,8 @@ class RowResolver:
                 requests.add(("file", str(owner.doc.path)))
                 if not production_documents_only:
                     requests.update((("git", str(owner.doc.path.parent)), ("merge-branch", str(owner.doc.path))))
+                    if owner.kind == "showrunner":
+                        requests.add(("production-session-directory", str(owner.doc.path)))
         return sorted(requests)
 
     def production_document_facts(self) -> ProductionDocumentFacts:
@@ -596,13 +668,25 @@ class RowResolver:
         state, text = self._fact(doc.machine, "file", doc.path)
         return ProductionDoc(doc.machine, doc.path, owner, text) if state == "value" else DocumentUnavailable(text)
 
+    def production_launch_directory(self, document: ProductionDoc) -> Path:
+        """Read the session folder on the machine that holds the document."""
+        from scripts.production.production_doc import Refusal
+
+        if document.machine == remote.local_machine():
+            try:
+                return production_session_directory(document.path)
+            except (Refusal, UnicodeError) as error:
+                raise ValueError(str(error)) from error
+        state, directory = self._fact(document.machine, "production-session-directory", document.path)
+        if state != "value":
+            raise ValueError(directory)
+        return Path(directory)
+
     def merge_branch(self, row: staff.StaffRow) -> Branch | BranchUnreadable:
         doc = self.production_doc(row)
         if not isinstance(doc, ProductionDoc):
             return BranchUnreadable(doc.reason)
-        state, text = (self._fact(doc.machine, "merge-branch", doc.path)
-                       if staff.declares_merge_checkout(doc.text.splitlines())
-                       else self._fact(doc.machine, "git", doc.path.parent))
+        state, text = self._fact(doc.machine, "merge-branch", doc.path)
         return Branch(text) if state == "value" else BranchUnreadable(text)
 
     def unit_state(self, row: staff.StaffRow) -> ActiveUnit | RetiredUnit | LocationUnfilled:
@@ -1000,8 +1084,12 @@ class LabeledProductions:
 
     @property
     def failures(self) -> tuple[str, ...]:
-        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists),
-                *(item.reason for item in self.unassigned_panes))
+        """Failures that can prevent a unit's absence proof."""
+        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists))
+
+    @property
+    def report_failures(self) -> tuple[str, ...]:
+        return (*self.failures, *(item.reason for item in self.unassigned_panes))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)
@@ -1009,6 +1097,13 @@ class LabeledProductions:
             return owner
         registered = self.registry_owners.get(production_name, {}).get(name)
         return registered if registered is not None else owner
+
+    def reported_unit(self, production_name: str, name: str) -> UnitOwner:
+        """Keep failed pane observations visible in the report."""
+        owner = self.checked_unit(production_name, name)
+        if isinstance(owner, ProvedAbsentUnit) and (failures := self.report_failures):
+            return UnknownUnit(failures[0])
+        return owner
 
     def status_units(self, production_name: str) -> dict[str, LabeledSession]:
         """Return pane details only when the enumeration is complete."""

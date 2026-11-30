@@ -14,7 +14,7 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_records as records, head_stall, queue_snapshot
+from scripts.build_queue import admission_records as records, admission_service, head_stall, queue_snapshot
 from scripts.build_queue.queue_fixture import fixture_reservation
 from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import cli, machine_facts, machine_watch, memory, sample, store
@@ -53,6 +53,7 @@ class MemoryStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(head_stall, "watch_once"))
         _ = self.enterContext(mock.patch.object(machine_facts, "sample_once"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
+        _ = self.enterContext(mock.patch.object(admission_service, "run_admission_sender", side_effect=self.run_sender))
         self.add_journal("old", START - 1, "An earlier journal entry.")
 
     def run_command(self, command: list[str], *, input: str = "", **_options: object) -> subprocess.CompletedProcess[str]:
@@ -78,6 +79,9 @@ class MemoryStopTests(unittest.TestCase):
         self.accepted.add(key)
         self.sent.append((recipient, key, input))
         return subprocess.CompletedProcess(command, 0, "SENT: Fixture delivery.\n", "")
+
+    def run_sender(self, command: list[str], *, message: str, **_options: object) -> subprocess.CompletedProcess[str]:
+        return self.run_command(command, input=message)
 
     def add_journal(self, cursor: str, at: int, message: str, *, early: bool = False, kernel: bool = False) -> None:
         row = {"__CURSOR": cursor, "_BOOT_ID": BOOT, "__REALTIME_TIMESTAMP": str(at * 1_000_000),
