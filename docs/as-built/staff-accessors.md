@@ -201,6 +201,7 @@ The shared pane launch builder uses `set_home`.
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
 | `docs/as-built/staff-accessors.md` | write | staff.py migrate-showrunner-logs (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
+| `scripts/accounts/account_faults.py` | read | snapshot (List bug keeper and owner), StaffId |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
 | `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |

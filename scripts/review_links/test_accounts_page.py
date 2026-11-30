@@ -1183,13 +1183,13 @@ window.fetch=(url,options)=>options?.method==='POST'
         page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
-    def test_board_draws_the_table_and_problems_without_the_upcoming_list(self) -> None:
+    def test_board_draws_the_table_and_only_hand_steps_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
         _ = write_config_fixture(config / "accounts.conf", ACCOUNT_SETTINGS)
         _ = (config / 'statusline.conf').write_text('account.claude1=brown\nrole.unit-director=yellow\nrole.worker=#c0c0c0\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
-        reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>",), (), timezone.utc, AT,
-                                         upcoming_moves=("Upcoming moves:", "units → claude1"))
+        reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>", "* <login>"), (), timezone.utc, AT,
+                                         upcoming_moves=("Upcoming moves:", "units → claude1"), hand_steps=("* <login>",))
         markup = accounts_page.board(reading)
         account_table, roles_table = markup.split('<h2>Roles</h2>')
         self.assertIn('<h2>Accounts</h2>', account_table)
@@ -1206,9 +1206,48 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn(page_frame.icon_svg("minus"), account_table)
         self.assertIn('<span class="inactive">no account</span>', roles_table)
         self.assertIn('<tr data-summary><td class="left"><span class="default bold">total</span>', roles_table)
-        self.assertIn('<h2>Problems</h2><ul class="problems"><li>&lt;stale&gt;</li></ul>', account_table)
+        self.assertIn('<h2>Steps for you</h2><ul class="hand-steps"><li>&lt;login&gt;</li></ul>', account_table)
+        self.assertNotIn('Problems', markup)
+        self.assertNotIn('&lt;stale&gt;', markup)
         self.assertNotIn('Upcoming moves:', markup)
         self.assertNotIn('units → claude1', markup)
+
+    def test_board_has_no_steps_part_when_only_faults_wait(self) -> None:
+        markup = accounts_page.board(accounts.StatusReading((status_row("claude1"),), ("* fixture read warning",),
+                                                            (), timezone.utc, AT))
+        self.assertNotIn("Steps for you", markup)
+        self.assertNotIn("fixture read warning", markup)
+
+    def test_faults_dialog_shows_each_fault_with_its_bug_or_the_time_of_its_bug(self) -> None:
+        from scripts.accounts import account_faults
+
+        zone = timezone.utc
+        filed = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214, 901,
+                                           AT - timedelta(days=2) + timedelta(minutes=10))
+        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, 0,
+                                          AT + timedelta(minutes=5))
+        unread = account_faults.ActiveFault("Mac status read timed out", "Mac", AT, AT, 1, 902, AT)
+
+        def listed(number: int) -> account_faults.ListedBug | None:
+            return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
+
+        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
+        self.assertIn('<dialog id="accounts-faults-dialog"', markup)
+        self.assertIn('<table aria-label="Active faults">', markup)
+        self.assertIn("read warning: &lt;pane&gt;", markup)
+        self.assertIn('<td class="right">214</td>', markup)
+        self.assertIn(f">{(AT - timedelta(days=2)):%a %H:%M}<", markup)
+        self.assertIn('#901 Pane evidence reads warn</a> · accounts', markup)
+        self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
+        self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
+        self.assertIn("<td class=\"left\">#902</td>", markup)
+        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
+
+    def test_faults_dialog_without_a_fault_says_so(self) -> None:
+        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
+        self.assertIn("<p>No active faults.</p>", markup)
+        self.assertNotIn("<table", markup)
+        self.assertIn("A fault that stays 7 minutes", markup)
 
     def test_account_name_titles_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
