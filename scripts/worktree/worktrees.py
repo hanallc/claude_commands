@@ -552,6 +552,12 @@ def only_target_merges(record: WorktreeRecord) -> bool:
     repo = Path(record.repo)
     target = f"refs/remotes/origin/{record.merge_branch}"
     branch = f"refs/heads/{record.branch}"
+    # An absent record can name a merge branch that origin no longer has.
+    known = git(repo, "show-ref", "--verify", "--quiet", target, check=False)
+    if known.returncode not in (0, 1):
+        raise Refused(1, known.stderr.strip())
+    if known.returncode == 1:
+        return False
     commits = git(repo, "rev-list", f"{target}..{branch}").stdout.splitlines()
     if not commits:
         return False
@@ -982,7 +988,11 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
 
 
 def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
-    """Scan current records and handle the selected worktrees."""
+    """Scan current records and handle the selected worktrees.
+
+    A present worktree needs this run's merge branch. An absent one ends on any run of its repository,
+    because its merge branch can stop running checkpoints; cleanup still proves its tips are on main.
+    """
     from scripts.production.staff import StaffRefused
 
     folder = state_folder()
@@ -1007,11 +1017,13 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
             revision = worktree_record_revision(path)
             record = read_record(path)
             tree_path = Path(record.path)
-            if Path(record.repo).resolve() != main_repo or record.merge_branch != merge_branch:
+            if Path(record.repo).resolve() != main_repo:
                 continue
             if registered is None:
                 registered = worktree_branches(main_repo)
             if os.path.lexists(tree_path) or tree_path in registered:
+                if record.merge_branch != merge_branch:
+                    continue
                 if present is not False:
                     results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
             elif present is not True:

@@ -5145,7 +5145,27 @@ raise SystemExit(2)
             self.assertTrue(mark.is_file())
             self.assertTrue(tree.is_dir())
 
-    def test_end_landed_keeps_a_record_and_branch_for_another_merge_branch(self) -> None:
+    def test_end_landed_keeps_a_present_record_and_branch_for_another_merge_branch(self) -> None:
+        tree, branch, path, saved, tip = self.landed_on_main_for_another_merge_branch()
+
+        self.assertEqual(self.finish_landed(), [])
+
+        self.assertEqual(worktree_records.read_record(path), saved)
+        for repository in (self.repository, self.origin):
+            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        self.assertTrue(tree.is_dir())
+
+    def test_end_landed_ends_an_absent_record_of_another_merge_branch_on_main(self) -> None:
+        # A unit's merge branch can stop running checkpoints; another production's run still ends it.
+        tree, branch, path, _saved, _tip = self.landed_on_main_for_another_merge_branch()
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+        self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
+
+        self.assert_ended(tree, branch)
+        self.assertFalse(path.exists())
+
+    def landed_on_main_for_another_merge_branch(self) -> tuple[Path, str, Path, worktree_records.WorktreeRecord, str]:
         tree, branch = self.trees / "other-production", "other-production"
         self.make(tree, branch)
         path = self.record_path(tree)
@@ -5155,13 +5175,8 @@ raise SystemExit(2)
         tip = self.commit(tree, "code.txt", "checkpoint\n")
         self.publish(tree, branch)
         self.land(branch)
-        _ = self.git(self.repository, "worktree", "remove", str(tree))
-
-        self.assertEqual(self.finish_landed(), [])
-
-        self.assertEqual(worktree_records.read_record(path), saved)
-        for repository in (self.repository, self.origin):
-            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        return tree, branch, path, saved, tip
 
     def landed_cargo_worktree(self) -> tuple[Path, Path]:
         tree, branch = self.trees / "legacy-output", "legacy-output"
