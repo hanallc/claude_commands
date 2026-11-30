@@ -15,21 +15,25 @@ from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
 from scripts.production import session_staff, staff
-from scripts.production.production_doc import (
-    FieldPresent, Refusal, cell_value, optional_field, read_new_production,
-)
-from scripts.production.production_names import MERGE_CHECKOUT_FIELD
+from scripts.production.production_doc import Refusal
 from scripts.accounts.worker_names import journal_entry
 from scripts.usage.rollouts import parse_timestamp
 from scripts.whoami import run_out
 from scripts.agents import remote
 
 
+class AllStaffProductions(Enum):
+    CURRENT = "all recorded production documents"
+
+
+ProductionScope = Path | AllStaffProductions
+
+
 @dataclass(frozen=True)
 class ReportSources:
     baseline_readings: Path
     claude_repo: Path
-    production_docs: Path
+    production_docs: ProductionScope
 
 
 def git_text(repo: Path, *arguments: str) -> str | None:
@@ -45,39 +49,28 @@ def git_text(repo: Path, *arguments: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def production_owners(production_docs: Path, record: staff.StaffSnapshot) -> Iterator[staff.StaffRow]:
-    """Yield the showrunners with documents in the production folder."""
+def production_owners(production_docs: ProductionScope, record: staff.StaffSnapshot) -> Iterator[staff.StaffRow]:
+    """Yield showrunners with a recorded document in the selected scope."""
     return (owner for owner in record.find(kind="showrunner")
             if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
-            and owner.doc.path.parent.resolve() == production_docs.resolve())
+            and (isinstance(production_docs, AllStaffProductions)
+                 or owner.doc.path.parent.resolve() == production_docs.resolve()))
 
 
 def production_paths(owner: staff.StaffRow, *, resolver: session_staff.RowResolver | None = None) -> tuple[Path, ...]:
     """Read the worktrees for a showrunner with a recorded document."""
-    path = cast(staff.LiveDoc | staff.WrappedDoc, owner.doc).path
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return ()
-    headers = tuple(Path(value).expanduser() for line in lines if line.startswith("- **Repository:** ")
-                    if (value := cell_value(line.removeprefix("- **Repository:** "))))
-    enrolled = isinstance(optional_field(lines, MERGE_CHECKOUT_FIELD), FieldPresent)
-    if enrolled:
+    paths: list[Path] = []
+    if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) and owner.doc.machine == remote.local_machine():
         try:
-            document = read_new_production(path, owner.name)
-            assert isinstance(document.merge_checkout, Path)
-            headers = (document.merge_checkout,)
+            paths.append(session_staff.showrunner_folder(owner.doc.path))
         except Refusal as error:
-            print(f"outcomes: {path}: {error}", file=sys.stderr)
-            return ()
+            print(f"outcomes: {error}", file=sys.stderr)
     try:
         resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
         rows = resolver.record.find(kind="unit", parent=owner.id)
     except staff.StaffUnreadable as error:
-        print(f"outcomes: {path}: {error}", file=sys.stderr)
-        return headers
-    paths: list[Path] = []
-    found_main = False
+        print(f"outcomes: {owner.name}: {error}", file=sys.stderr)
+        return tuple(paths)
     for row in rows:
         tree = resolver.unit_worktree(row)
         if isinstance(tree, staff.WorktreeUnfilled):
@@ -93,15 +86,13 @@ def production_paths(owner: staff.StaffRow, *, resolver: session_staff.RowResolv
                 main = Path(first.removeprefix("worktree "))
                 if main not in paths:
                     paths.append(main)
-                found_main = found_main or main != folder
         if folder not in paths:
             paths.append(folder)
-    if enrolled or not found_main:
-        paths = [*(header for header in headers if header not in paths), *paths]
     return tuple(paths)
 
 
-def repositories(claude_repo: Path, production_docs: Path, *, resolver: session_staff.RowResolver | None = None) -> tuple[Path, ...]:
+def repositories(claude_repo: Path, production_docs: ProductionScope, *,
+                 resolver: session_staff.RowResolver | None = None) -> tuple[Path, ...]:
     try:
         resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     except staff.StaffUnreadable as error:
@@ -139,7 +130,7 @@ def default_sources() -> ReportSources:
     return ReportSources(
         baseline / "readings-2026-10-10.jsonl",
         claude,
-        claude / "docs" / "plans",
+        AllStaffProductions.CURRENT,
     )
 
 
@@ -188,7 +179,7 @@ class LocalOutcomeSources:
     baseline_readings: Path
     account_roles: Path
     claude_repo: Path
-    production_docs: Path
+    production_docs: ProductionScope
 
 
 @dataclass(frozen=True)
@@ -370,7 +361,7 @@ def mapping_columns(mapping: CheckpointMapping) -> tuple[str, str | None, str | 
     return "unmapped", None, None, None
 
 
-def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_docs: Path) -> LocalSourceResult:
+def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_docs: ProductionScope) -> LocalSourceResult:
     state: LocalReadState = CompleteSourceRead()
     added = 0
     try:
@@ -438,7 +429,7 @@ def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_do
 
 
 def collect(db: sqlite3.Connection, readings: Path, baseline_readings: Path, account_roles: Path,
-            claude_repo: Path, production_docs: Path, reader: IncrementalLogReader) -> tuple[LocalSourceResult, ...]:
+            claude_repo: Path, production_docs: ProductionScope, reader: IncrementalLogReader) -> tuple[LocalSourceResult, ...]:
     return (collect_account_file(db, baseline_readings, "baseline_readings",
                                  lambda ledger, record: save_reading(ledger, record, origin=ReadingOrigin.BASELINE), reader),
             collect_account_file(db, readings, "readings", save_reading, reader),

@@ -24,7 +24,7 @@ from scripts.direct import plan_history
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock, origin_deletion, unit_runs
 from scripts.production import session_staff, staff
-from scripts.production.production_doc import Refusal, production_field
+from scripts.production.production_doc import Refusal
 from scripts.review_links import change_page, page_frame, review_link
 from scripts.review_links import staff_names
 
@@ -193,8 +193,6 @@ def former_units(repository: Path, scope: RepositoryScope,
     units: list[FormerUnit] = []
     for document in documents:
         lines = document.splitlines()
-        if not scope.contains(Path(production_field(lines, "Repository"))):
-            continue
         in_units = False
         columns: list[str] = []
         for line in lines:
@@ -324,7 +322,10 @@ def production_branches(resolver: session_staff.RowResolver, scope: RepositorySc
         document = resolver.production_doc(row)
         if not isinstance(document, session_staff.ProductionDoc):
             raise ValueError(f"{row.name}: cannot read the production: {document.reason}")
-        protected.add(production_field(document.text.splitlines(), "Merge branch"))
+        branch = resolver.merge_branch(row)
+        if isinstance(branch, session_staff.BranchUnreadable):
+            raise ValueError(f"{row.name}: cannot read the merge branch: {branch.reason}")
+        protected.add(branch.name)
         if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == remote.local_machine():
             try:
                 paths = resolve_production_paths(row.doc.path)

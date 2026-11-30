@@ -1200,16 +1200,20 @@ async function submit(event) {
   }
 }
 const sending = () => [...pictureStates.values()].some(state => state.active);
-async function refresh(_supersede=false,current=()=>true) {
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const isCurrent = () => own === refreshRequest && current();
   try {
     const response = await fetch(location.pathname, {cache: 'no-store'});
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const markup = await response.text();
+    const pause = pauseForTyping();
+    if (pause) await pause;
+    if (!isCurrent()) return;
+    const page = new DOMParser().parseFromString(markup, 'text/html');
     const fresh = page.querySelector('[data-images]');
     const facts = pageRefreshFacts(page);
-    if (!isCurrent() || !currentImageSnapshot(facts)) return;
+    if (!currentImageSnapshot(facts)) return;
     const previous = forms(list);
     if (!sending()) {
       for (const form of previous) {

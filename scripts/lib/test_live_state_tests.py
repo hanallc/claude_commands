@@ -523,11 +523,27 @@ class Tests(TestCase):
             "    os.getppid()\n"
             "    os.getppid()\n"
         )
-        kept = check.KeptPlace("scripts/test_sample.py", "test_kept", check.Access.PROCESS, 3,
+        kept = check.KeptPlace("scripts/test_sample.py", "test_kept", check.Access.PROCESS,
                                "Read the parent PID.", check.Effect.READ, "os.getppid()")
         with patch.object(check, "KEPT_PLACES", (kept,)):
             finding, = self.findings(source)
         self.assertEqual((finding.line, finding.access), (4, check.Access.PROCESS))
+
+    def test_kept_place_follows_its_site_when_an_edit_moves_the_line(self) -> None:
+        source = (
+            "import os\n"
+            "def test_other():\n"
+            "    pass\n"
+            "def test_kept():\n"
+            "    os.getppid()\n"
+            "def test_new():\n"
+            "    os.getppid()\n"
+        )
+        kept = check.KeptPlace("scripts/test_sample.py", "test_kept", check.Access.PROCESS,
+                               "Read the parent PID.", check.Effect.READ, "os.getppid()")
+        with patch.object(check, "KEPT_PLACES", (kept,)):
+            finding, = self.findings(source)
+        self.assertEqual((finding.line, finding.test, finding.access), (7, "test_new", check.Access.PROCESS))
 
     def test_build_create_and_remove_require_a_fixture_root(self) -> None:
         source = (
