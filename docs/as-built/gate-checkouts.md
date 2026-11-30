@@ -298,7 +298,7 @@ Supported syntax covers the tested forms, rather than every shell dialect.
 Aliases, sourced files, generated programs, and interprocedural analysis retain known limits.
 Above the choice limit, a tree word split across a literal and a dropped value can pass.
 An unset source or Git path inside interpreter text can also pass when its top-level command would refuse.
-[Pending verify work](../plans/natedev-verify-next.md) records these limits.
+[Pending verify work](../plans/verify.md) records these limits.
 `test_branch_arguments_require_linear_invocation_work` checks the branch-analysis work bound.
 
 | Allowed creator | Reason |
