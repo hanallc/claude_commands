@@ -11,7 +11,7 @@ import re
 import stat
 import subprocess
 from collections.abc import Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import cast
@@ -52,6 +52,11 @@ class WorktreeRecord:
     made_at: str
     layout: RecordedWorktreeOutput | UnassignedOutput = UnassignedOutput()
     stage: MakeStage = MakeStage.DONE
+    generation: str = field(default="", repr=False)
+
+    def __post_init__(self) -> None:
+        if self.generation and not re.fullmatch(r"[a-f0-9]{64}", self.generation):
+            raise ValueError("invalid worktree generation")
 
 
 class Refused(Exception):
@@ -270,7 +275,8 @@ def read_record(path: Path) -> WorktreeRecord:
     return WorktreeRecord(
         version=version, path=text_field("path"), branch=text_field("branch"), repo=text_field("repo"),
         base=text_field("base"), merge_branch=text_field("merge_branch"), owner=text_field("owner"),
-        made_at=text_field("made_at"), layout=layout, stage=stage)
+        made_at=text_field("made_at"), layout=layout, stage=stage,
+        generation=text_field("generation") if "generation" in fields else "")
 
 
 def has_unit_word(owner: str, unit: str) -> bool:

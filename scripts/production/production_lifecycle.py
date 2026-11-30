@@ -11,7 +11,7 @@ import fcntl
 import json
 import os
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -554,6 +554,9 @@ def units(runner: staff.StaffRow, record: staff.StaffSnapshot, *, permit_pending
         if not isinstance(found, session_staff.Branch) and not permit_pending:
             raise LifecycleStop("retire", "held", f"{name}: {found.reason}")
         branch = found.name if isinstance(found, session_staff.Branch) else ""
+        if not branch and row.worktree.machine == local_machine() and not os.path.lexists(row.worktree.path):
+            with suppress(OSError, ValueError, worktrees.Refused):
+                branch = shutdown.retirement_branch_from_evidence(row)
         parsed.append(UnitRow(name, row, row.worktree.path, branch))
     return tuple(parsed)
 
@@ -1114,6 +1117,10 @@ def tidy_state(production_name: str, document: Path, *, identities: QuestionStaf
 def retire_wrap_legacy(production: Production, item: PreparedWrapUnit, record: staff.StaffSnapshot) -> bool:
     unit = item.unit
     require_retirable_worktrees(production, (unit,))
+    if unit.worktree.exists():
+        actual = checked(unit.worktree, "retire", "symbolic-ref", "--quiet", "--short", "HEAD")
+        if actual != unit.branch or checked(unit.worktree, "worktree", "status", "--short"):
+            raise LifecycleStop("retire", "held", f"{unit.worktree}: the checkout changed after preparation")
     _ = stop_resume.stop_unit_workers(unit.member.id, record)
     remaining = worker_panes.observe(unit.member.id, staff.snapshot()) if record.find(kind="worker", parent=unit.member.id) else []
     if any(isinstance(state, (worker_panes.OpenWorker, worker_panes.UncertainWorker)) for state in remaining):
@@ -1140,6 +1147,7 @@ def retire_wrap_legacy(production: Production, item: PreparedWrapUnit, record: s
         result = origin_deletion.delete(production.checkout, "origin", ref, remote.stdout.split()[0])
         if isinstance(result, origin_deletion.Kept):
             report("retire", "kept", f"{ref} on origin: {' '.join(result.reason.splitlines())}")
+            return False
         elif isinstance(result, origin_deletion.Deleted):
             report("retire", "ok", f"deleted origin/{unit.branch}")
     elif remote.returncode != 2:
@@ -1156,7 +1164,9 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     enrolled = staff.declares_merge_checkout(lines)
     if isinstance(status, ProductionPlanned):
         raise LifecycleStop("wrap", "held", "production must be running")
-    def retirement_available() -> bool:
+    prepared: dict[Path, PreparedWrapUnit] = {}
+
+    def retirement_available(*, validate: bool = False) -> bool:
         policy = purge.purge_policy()
         if isinstance(policy, purge.PolicyUnavailable):
             _ = purge.end_finished_worktrees(purge.Retirement(
@@ -1164,6 +1174,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             return False
         if policy is purge.PurgeMode.REPORT:
             require_retirable_worktrees(production, rows)
+            if validate:
+                prepared.update((item.unit.worktree, item) for item in prepare_wrap_units(production, rows))
         return True
 
     if enrolled:
@@ -1191,7 +1203,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     commit_count = "0"
     if isinstance(status, ProductionRunning):
         ci_steps(production, tip, no_ci, ci_green, smoke_passed)
-        if not retirement_available():
+        if not retirement_available(validate=True):
             return 1
         current = checked(production.checkout, "wrap", "rev-parse", "HEAD")
         if current != tip:
@@ -1209,22 +1221,20 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         commit_count = checked(production.checkout, "main", "rev-list", "--count", f"origin/main..{tip}")
         tip = promote_main(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip),
                            worktrees_checked=publication.is_main_branch(production.merge_branch))
-    if isinstance(status, ProductionRunning):
-        _ = capture_release(production.name, record=record)
-    record_wrap_merge_branch(production)
     kept: set[Path] = set()
-    prepared: dict[Path, PreparedWrapUnit] = {}
 
-    def retire_legacy(unit: UnitRow) -> bool:
+    def retire_legacy(request: shutdown.RetiringUnit) -> bool:
         if not prepared:
             prepared.update((item.unit.worktree, item) for item in prepare_wrap_units(production, rows))
-        return retire_wrap_legacy(production, prepared[unit.worktree], record)
+        item = prepared[request.worktree]
+        return retire_wrap_legacy(production, item._replace(
+            unit=item.unit._replace(branch=request.branch, member=request.staff_member)), record)
 
     for unit in rows:
         request = shutdown.RetiringUnit(production, unit.name, unit.worktree, unit.branch, unit.member)
         try:
             outcome = shutdown.retire_unit(request, settings=conf.read("production"), record=record,
-                                           legacy_wrap=lambda: retire_legacy(unit))
+                                           legacy_wrap=retire_legacy)
             pending = (0 if isinstance(outcome, shutdown.RetirementComplete) and not outcome.retains_branch
                        else shutdown.report_retirement(request, outcome))
         except (OSError, ValueError, staff.StaffRefused, shutdown.RetirementRefused,
@@ -1235,6 +1245,11 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             kept.add(unit.worktree)
             held = True
     held = retire_wrap_rows(rows, record, runner, kept=frozenset(kept)) or held
+    if kept:
+        return 1
+    if isinstance(status, ProductionRunning):
+        _ = capture_release(production.name, record=record)
+    record_wrap_merge_branch(production)
     if isinstance(status, ProductionRunning):
         release_edges(production.name, record=record)
         archived = command(

@@ -10,6 +10,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
+import ctypes
 import fnmatch
 import hashlib
 import hmac
@@ -691,9 +692,56 @@ class Snapshot(Enum):
     PREVIEW = "the list keeps fingerprints only"
 
 
+def _mac_attributes(path: Path) -> tuple[tuple[str, str], ...]:
+    library = ctypes.CDLL(None, use_errno=True)
+    # Read link attributes and include the attributes used for compression.
+    flags = 0x0001 | 0x0020
+    list_names = library.listxattr
+    list_names.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    list_names.restype = ctypes.c_ssize_t
+    get_value = library.getxattr
+    get_value.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                          ctypes.c_uint32, ctypes.c_int)
+    get_value.restype = ctypes.c_ssize_t
+    encoded = os.fsencode(path)
+
+    def read(call: Callable[[ctypes.Array[ctypes.c_char] | None, int], int]) -> bytes:
+        size = call(None, 0)
+        if size == 0:
+            return b""
+        if size > 0:
+            buffer = ctypes.create_string_buffer(size)
+            used = call(buffer, size)
+            if used == size:
+                return buffer.raw
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), path)
+
+    names = read(lambda buffer, size: cast(int, list_names(encoded, buffer, size, flags)))
+    return tuple((os.fsdecode(name), read(lambda buffer, size: cast(
+        int, get_value(encoded, name, buffer, size, 0, flags))).hex())
+        for name in sorted(names.rstrip(b"\0").split(b"\0")) if name)
+
+
+def _extended_attributes(parent: int, name: str, path: Path, info: os.stat_result) -> tuple[tuple[str, str], ...]:
+    if sys.platform == "linux":
+        entry = f"/proc/self/fd/{parent}/{name}"
+        return tuple((key, os.getxattr(entry, key, follow_symlinks=False).hex())
+                     for key in sorted(os.listxattr(entry, follow_symlinks=False)))
+    if sys.platform == "darwin":
+        if entry_stamp(path.lstat()) != entry_stamp(info):
+            raise removal_guard.ChangedEntry(f"{path}: entry changed before reading its attributes")
+        attributes = _mac_attributes(path)
+        if entry_stamp(path.lstat()) != entry_stamp(info):
+            raise removal_guard.ChangedEntry(f"{path}: entry changed while reading its attributes")
+        return attributes
+    raise removal_guard.ChangedEntry(f"{path}: extended attributes are unavailable")
+
+
 def inspect_cleanup_tree(checked: CheckedCleanup,
                          entries: dict[Path, CleanupEntry] | Snapshot = Snapshot.PREVIEW, *,
-                         mode: CleanupMode = CleanupMode.STANDARD, root_ctime: int | None = None) -> CleanupTree:
+                         mode: CleanupMode = CleanupMode.STANDARD, root_ctime: int | None = None,
+                         verify_attributes: bool = False) -> CleanupTree:
     """Measure the tree and record each entry without following links."""
     fingerprint = hashlib.sha256()
     gate = checked.bounds.is_gate_child(checked.path)
@@ -727,7 +775,9 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
                   and path.parts[-3:] == ("objects", "info", "alternates")):
                 gate_issue = GATE_ALTERNATES
         evidence_stamp = stamp._replace(changed_ns=root_ctime) if root_ctime is not None and path == checked.path else stamp
-        evidence = json.dumps((str(path.relative_to(checked.path)), evidence_stamp)).encode()
+        fields = (str(path.relative_to(checked.path)), evidence_stamp)
+        evidence = json.dumps((*fields, cast(int, getattr(info, "st_flags", 0)),
+                               _extended_attributes(parent, name, path, info)) if verify_attributes else fields).encode()
         fingerprint.update(evidence)
         in_git = path.is_relative_to(dot_git)
         if not in_git and not isinstance(source_fingerprint, NoSourceFingerprint):

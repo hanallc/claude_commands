@@ -172,7 +172,8 @@ def _worktree_record(fields: dict[str, object], path: Path) -> WorktreeRecord:
     return WorktreeRecord(
         version=version, path=text_field("path"), branch=text_field("branch"), repo=text_field("repo"),
         base=text_field("base"), merge_branch=text_field("merge_branch"), owner=text_field("owner"),
-        made_at=text_field("made_at"), layout=layout, stage=stage)
+        made_at=text_field("made_at"), layout=layout, stage=stage,
+        generation=text_field("generation") if "generation" in fields else "")
 
 
 def write_record(record: WorktreeRecord) -> None:
@@ -261,6 +262,8 @@ def assigned_output_identity(checkout: Path, output: Path) -> OutputIdentity | N
 def _record_fields(record: WorktreeRecord) -> dict[str, object]:
     fields = cast(dict[str, object], asdict(record))
     _ = fields.pop("layout")
+    if not record.generation:
+        _ = fields.pop("generation")
     fields["stage"] = record.stage.value
     if isinstance(record.layout, RecordedWorktreeOutput):
         fields.update(unit=record.layout.unit, short_name=record.layout.short_name, output=str(record.layout.output))
