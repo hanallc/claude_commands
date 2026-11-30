@@ -35,6 +35,7 @@ from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, 
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
 from scripts.build_targets import target_config
 from scripts.lib import conf, process_stop
+from scripts.lib.machines import home_machine
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -994,7 +995,7 @@ def prepare_worker_locked(folder: Path) -> None:
             archive.extractall(source, filter='data')
         remove_trial_file(folder, folder / 'archive-nextest.toml')
         remove_trial_folder(folder, folder / 'toolchain-probe-home')
-        measure_machine(folder, 'natedev', source, environment, prefix=prefix, vulkaninfo=tools['vulkaninfo'])
+        measure_machine(folder, home_machine(), source, environment, prefix=prefix, vulkaninfo=tools['vulkaninfo'])
     manifest['state'] = 'prepared'
     write_json(folder / 'manifest.json', manifest)
     _ = host_trial_folder(folder)
@@ -1096,8 +1097,9 @@ def compare(folder: Path) -> str:
             valid = False
         machines[machine.name] = ((read_run(machine / '1'), read_run(machine / '2')) if valid else ({}, {}))
     missing = IncompleteTest('No completed test measurement')
-    baseline = machines.get('natedev', ({}, {}))
-    _ = machines.setdefault('natedev', ({}, {}))
+    home = home_machine()
+    baseline = machines.get(home, ({}, {}))
+    _ = machines.setdefault(home, ({}, {}))
     for name in mapping(mapping(manifest['limits'])['spot_max_usd_per_hour']):
         _ = machines.setdefault(name, ({}, {}))
     lines = ['# GPU size trial', '', 'Peak RSS means the kernel peak RSS of the largest single process of the test.',
@@ -1109,7 +1111,7 @@ def compare(folder: Path) -> str:
         base_pair = MachineTestPair(*(run.get(key, missing) for run in baseline))
         for name, runs in machines.items():
             pair = MachineTestPair(*(run.get(key, missing) for run in runs))
-            verdict = pair.verdict() if name == 'natedev' else comparison(base_pair, pair)
+            verdict = pair.verdict() if name == home else comparison(base_pair, pair)
             first, second = sample_columns(pair.first), sample_columns(pair.second)
             values = [value for pair_values in zip(first, second) for value in pair_values]
             escaped = [value.replace('|', '\\|').replace('\n', ' ') for value in (key[0], key[1], name)]

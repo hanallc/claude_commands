@@ -18,6 +18,7 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue.admission_jobs import HAND_MADE
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.build_targets import mac_linux
+from scripts.lib.machines import home_machine
 from scripts.production.hand_made_limit import NO_NETWORK, OutputTail, offline_failure
 from scripts.production.hand_made_route import (Line, MachineFailed, MachineRun, Output, Placed, Program, Refused,
                                                 in_checkout, note, start_unknown, stream)
@@ -82,7 +83,7 @@ def guest_refusal(program: Program) -> str:
     outside = [str(path) for path in paths if not in_checkout(path, program.repo)]
     if outside:
         return (f"{MACHINE} runs its own copy of each program file outside the checkout, and the check reads only "
-                + f"the natedev copy: {', '.join(outside)}; use a file in the checkout")
+                + f"the {home_machine()} copy: {', '.join(outside)}; use a file in the checkout")
     linked = [str(path) for path in paths if linked_path(path, program.repo)]
     if linked:
         return (f"{MACHINE} takes no program file with a symbolic link or .. in its path in the checkout, because the "

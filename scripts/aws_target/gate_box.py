@@ -773,7 +773,7 @@ umask 022
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
-# Link each pinned tool into the profile, so tools and sys.executable have the natedev paths.
+# Link each pinned tool into the profile, so tools and sys.executable have the paths of the home machine.
 tool_folders=
 old_ifs=$IFS
 IFS=:
@@ -790,10 +790,10 @@ ln -sf "$(command -v python3)" "$box_dir/tool-profile/python3"
 ln -sf "$(command -v chromium)" "$box_dir/tool-profile/google-chrome"
 mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin
 chown -R gate-trial:users "$box_dir"
-# The test fixtures expect the natedev folder layout: /build and /session exist.
+# The test fixtures expect the folder layout of the home machine: /build and /session exist.
 install -d -m 1775 -o root -g users /build
 install -d -m 755 -o gate-trial -g users /session
-# The box has no fonts: fontconfig reads the font folders of the pinned packages, as natedev does.
+# The box has no fonts: fontconfig reads the font folders of the pinned packages, as the home machine does.
 {{
     printf '<?xml version="1.0"?>\\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\\n<fontconfig>\\n'
     printf '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\\n'

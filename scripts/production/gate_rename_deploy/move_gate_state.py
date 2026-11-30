@@ -33,6 +33,7 @@ from typing import cast
 
 from scripts.build_hold import build_hold
 from scripts.lib.session_move import open_directory, rename_exclusive
+from scripts.lib.machines import home_machine
 
 PROC_ROOT = Path(os.environ.get("VERIFY_PROC_ROOT", "/proc"))
 SKIPPED_PIDS: set[int] = set()
@@ -103,7 +104,7 @@ def require_hold() -> None:
     directory = build_hold.holder_directory()
     holds = build_hold.natedev_holds(directory)
     if not holds.in_force:
-        raise ValueError("a natedev drain hold must be in force before the move")
+        raise ValueError(f"a {home_machine()} drain hold must be in force before the move")
 
 
 def under_old(link: str, old: Path) -> bool:
@@ -253,7 +254,7 @@ def move_state(old: Path, new: Path, *, defer_typecheck_cleanup: bool = False) -
         step("No move: only the new folder exists" if exists(new) else "No move: neither folder exists")
         return 0
     require_hold()
-    step("A natedev hold is in force")
+    step(f"A {home_machine()} hold is in force")
     if old.is_symlink() or not old.is_dir():
         raise ValueError(f"the old folder must be a directory: {old}")
     if old.stat().st_dev != new.parent.stat().st_dev:

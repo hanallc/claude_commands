@@ -48,6 +48,7 @@ from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPIL
 from scripts.buildlog import parse, record, store, treekey
 from scripts.lib import build_steps, conf_reads, models_registry
 from scripts.lib.build_steps import HAND_MADE
+from scripts.lib.machines import home_machine
 from scripts.notify import review
 from scripts.production import hand_made_guest, hand_made_limit, hand_made_mac
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, Machine, MachineFailed, MachineRun, Output,
@@ -570,7 +571,7 @@ def check_prompt(argv: Sequence[str], files: Sequence[CheckedFile], machines: Se
              f"Command (JSON argv): {json.dumps(list(argv))}"]
     # Only natedev gives the program these variables; another machine gives its own.
     shown = {name: os.environ[name] for name in sorted(SHOWN_VARIABLES) if name in os.environ}
-    if shown and LOCAL_MACHINE in machines:
+    if shown and home_machine() in machines:
         lines.append("Variables that the program gets and that can change the code it runs (JSON): "
                      + json.dumps(shown))
     if not files:
@@ -673,15 +674,15 @@ def program_environment() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if name in PROGRAM_VARIABLES | SHOWN_VARIABLES}
 
 
-def natedev_refusal(program: Program) -> str:
-    """Why natedev cannot take the program: a refusal of the cargo folder check, a checkout that holds the tools
+def home_refusal(program: Program) -> str:
+    """Why the home machine cannot take the program: a refusal of the cargo folder check, a checkout that holds the tools
     that check the run, or an output folder that the limit cannot bind."""
     return hand_made_limit.start_refusal(program.argv, program.repo, program_environment())
 
 
 @dataclass
-class NatedevRun:
-    """The program in its natedev queue place, started from the file that the check found, under the read limit.
+class HomeRun:
+    """The program in its home machine queue place, started from the file that the check found, under the read limit.
 
     temp is the attempt temp folder in the queue place folder; the end of the place removes it.
     """
@@ -736,26 +737,25 @@ class NatedevRun:
 
 
 @contextmanager
-def natedev_route(line: Line, placed: Placed, program: Program) -> Generator[MachineRun]:
-    """Run the program in the natedev queue place of a local grant; the queue applies the natedev hold."""
+def home_route(line: Line, placed: Placed, program: Program) -> Generator[MachineRun]:
+    """Run the program in the home machine queue place of a local grant; the queue applies the home machine hold."""
     if not isinstance(placed, wire.LocalPlacementGranted):
-        raise MachineFailed("the queue gave natedev a remote assignment")
+        raise MachineFailed(f"the queue gave {home_machine()} a remote assignment")
     held = HeldReservation(placed.grant)
     try:
         with line.local_place(held) as place:
-            yield NatedevRun(place, program, line.folder / "tmp")
+            yield HomeRun(place, program, line.folder / "tmp")
     finally:
         line.close(placed, held.status, "")
 
 
-# The machine that runs the command with the files that the check read. Another machine runs the
-# command in its own copy of the checkout, and finds the first word in that copy or on its own PATH.
-LOCAL_MACHINE = "natedev"
-# One entry for each machine.
-ROUTES: Mapping[str, Machine] = {
-    LOCAL_MACHINE: Machine(natedev_route, natedev_refusal),
-    "mac": Machine(hand_made_mac.mac_route, hand_made_mac.mac_refusal),
-    hand_made_guest.MACHINE: Machine(hand_made_guest.guest_route, hand_made_guest.guest_refusal)}
+# Another machine runs the command in its own copy of the checkout, and finds the first word in that copy or on
+# its own PATH.
+def routes() -> Mapping[str, Machine]:
+    """Give one entry for each machine; the home machine runs the command with the files that the check read."""
+    return {home_machine(): Machine(home_route, home_refusal),
+            "mac": Machine(hand_made_mac.mac_route, hand_made_mac.mac_refusal),
+            hand_made_guest.MACHINE: Machine(hand_made_guest.guest_route, hand_made_guest.guest_refusal)}
 
 
 @dataclass
@@ -826,7 +826,7 @@ class Services:
     """The outside world of an attempt; tests give their own."""
     registry_text: Callable[[], str] = models_registry.registry_text
     runner: review.ProcessRunner = review.run_process
-    routes: Mapping[str, Machine] = field(default_factory=lambda: ROUTES)
+    routes: Mapping[str, Machine] = field(default_factory=routes)
     output: Callable[[], BinaryIO] = default_output
     line: Callable[[Request], AbstractContextManager[Line]] = placement_line
 
@@ -1009,10 +1009,11 @@ def parse_request(argv: Sequence[str]) -> Request:
     if not args.why.strip():
         parser.error("--why needs text")
     machines = tuple(dict.fromkeys(args.machine))
-    later = [name for name in machines if name not in ROUTES]
+    accepted = routes()
+    later = [name for name in machines if name not in accepted]
     if later:
         parser.error(f"machine {', '.join(later)} comes in a later phase; this phase accepts only "
-                     + ", ".join(ROUTES))
+                     + ", ".join(accepted))
     repo = Path(args.repo or os.getcwd()).resolve()
     if work_tree_top(repo) != repo:
         parser.error(f"--repo must be the top folder of a git work tree: {repo}")
@@ -1022,8 +1023,9 @@ def parse_request(argv: Sequence[str]) -> Request:
 def main(argv: Sequence[str] | None = None) -> int:
     request = parse_request(sys.argv[1:] if argv is None else argv)
     host = store.host_name()
-    if record.recorded_target(host) != "natedev":
-        print(f"hand made: this phase runs only from natedev, not {host}", file=sys.stderr)
+    home = home_machine()
+    if record.recorded_target(host) != home:
+        print(f"hand made: this phase runs only from {home}, not {host}", file=sys.stderr)
         return REFUSED_EXIT
     return attempt(request, Services())
 

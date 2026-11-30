@@ -16,6 +16,7 @@ from scripts.aws_target.hana_placement import (
     HanaClaimReleaseRefused, generation_text,
 )
 from scripts.build_queue import execution_identity
+from scripts.lib import machines
 if TYPE_CHECKING:
     from collections.abc import Callable
     from scripts.aws_target import hana_box as box
@@ -511,7 +512,11 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
         tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)
 
 
-GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload merge-gates --approve-resources'
+def gpu_setup_required() -> str:
+    return (f'Hana GPU setup is required. On {machines.home_machine()}, run deploy.py up --workload merge-gates '
+            + '--approve-resources')
+
+
 GPU_SELECTION_REQUIRED = 'This target requires a configured Hana package and integration test'
 
 
@@ -529,7 +534,7 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigR
         return HanaStepRefused(cloud_gate_off_reason(switch))
     try:
         if settings.text('hana_gpu_route_enabled') != 'on':
-            return HanaStepRefused(GPU_SETUP_REQUIRED)
+            return HanaStepRefused(gpu_setup_required())
         sizes = tuple(settings.words('hana_gpu_instance_types'))
         record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')
         granted = record.get('gpu_instance_types') if record else None
@@ -537,7 +542,7 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigR
             return sizes
     except (OSError, ValueError):
         pass
-    return HanaStepRefused(GPU_SETUP_REQUIRED)
+    return HanaStepRefused(gpu_setup_required())
 
 
 def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,

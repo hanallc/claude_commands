@@ -38,7 +38,7 @@ from uuid import UUID
 
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
-    process_group, process_start, scratch, session_folder,
+    machines, process_group, process_start, scratch, session_folder,
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
@@ -75,7 +75,6 @@ LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
-OUTSIDE_GATE_TARGETS_ONLY = "a gate outside the copy requires natedev or mac-linux"
 # A gate reads its placement from these. The gate takes them from its own first step.
 CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
 # copies.py run and a first step export these to their command. A gate that sees them routes
@@ -2920,9 +2919,10 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             if targets.names and not launches_copy_gate(command):
                 # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
                 direct = first_step.direct_gate_targets(targets.names)
+                outside_only = f"a gate outside the copy requires {machines.home_machine()} or mac-linux"
                 if not direct:
-                    raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
-                targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
+                    raise CopyError(outside_only.capitalize())
+                targets = targets.restrict(direct, outside_only)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source))
             tree = prepared.tree

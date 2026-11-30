@@ -85,6 +85,7 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders, cancellation, conf, git_files, main_push_lock, unit_runs, waiting_rows
+from scripts.lib.machines import home_machine
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -566,12 +567,12 @@ class BuildHoldWait:
                 import_module("scripts.build_targets.build_targets"), "caller_waits_on_hold"))
             held = caller_waits_on_hold(holds, directory)
         except (OSError, ValueError) as error:
-            raise GateRefused(f"natedev hold state cannot be read: {error}") from error
+            raise GateRefused(f"{home_machine()} hold state cannot be read: {error}") from error
         if held and not self.waiting:
             self.started = time.monotonic()
             self.waiting = True
             names = "; ".join(" ".join(holder.name.split()) for holder in holds.in_force)
-            print(f"Gate hold: natedev is held by {names}; waiting for release", flush=True)
+            print(f"Gate hold: {home_machine()} is held by {names}; waiting for release", flush=True)
         elif not held and self.waiting:
             waited = time.monotonic() - self.started
             self.seconds += waited
@@ -2398,7 +2399,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
                         executions[-1] = replace(result, restart="hold")
                         pending.appendleft(requests[(job.kind, job.suite, job.module)])
-                        print(f"{job.suite}/{result.module}: stopped during a natedev hold; queued again", flush=True)
+                        print(f"{job.suite}/{result.module}: stopped during a {home_machine()} hold; queued again", flush=True)
                         continue
                     progress_done += 1
                     publish_progress()
@@ -4078,8 +4079,9 @@ def _nightly_unit(args: GateArguments) -> str:
     return admission_records.checked_owner(str(units[0].id))
 
 
-def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
+def nightly(args: GateArguments, target: GateTarget | None = None) -> int:
     from scripts.build_queue import first_step
+    target = home_machine() if target is None else target
     unit = _nightly_unit(args)
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
@@ -4160,7 +4162,7 @@ def add_suite_arguments(parser: argparse.ArgumentParser, *, repo_default: str) -
     _ = parser.add_argument("--repo", "--checkout", default=repo_default)
     _ = parser.add_argument("--module-time-limit-s", type=float, default=DEFAULT_MODULE_TIME_LIMIT_S,
                             help="stop a module after this many seconds (default: 1800). "
-                                 + "Named modules on natedev have no time limit. "
+                                 + f"Named modules on {home_machine()} have no time limit. "
                                  + "Named modules on mac-linux use run.time_limit_seconds.")
     _ = parser.add_argument("--full", action="store_true", help="run all test modules even with a certified base")
     _ = parser.add_argument("--module", action="append", default=[], dest="modules",
@@ -4203,7 +4205,9 @@ class GateAssignmentRefused(GateRefused):
     """The gate could not verify the placement supplied by the caller."""
 
 
-DIRECT_GATE_TARGETS_ONLY = "direct gates require natedev or mac-linux"
+def direct_gate_targets_only() -> str:
+    """Return the reason that limits a direct gate to the home machine and Mac Linux."""
+    return f"direct gates require {home_machine()} or mac-linux"
 
 
 def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateTargets:
@@ -4217,13 +4221,15 @@ def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateT
     flag = gate_natedev_only_flag(args.command)
     if flag is not None:
         reason = natedev_only_reason(flag)
-        if "natedev" not in requested.names:
+        home = home_machine()
+        if home not in requested.names:
             raise GateAssignmentRefused(reason)
-        return requested.restrict(("natedev",), reason)
+        return requested.restrict((home,), reason)
     targets = first_step.direct_gate_targets(requested.names)
+    only = direct_gate_targets_only()
     if not targets:
-        raise GateAssignmentRefused(DIRECT_GATE_TARGETS_ONLY.capitalize())
-    return requested.restrict(targets, DIRECT_GATE_TARGETS_ONLY)
+        raise GateAssignmentRefused(only.capitalize())
+    return requested.restrict(targets, only)
 
 
 @contextmanager
@@ -4234,11 +4240,11 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
         yield target
         return
     if args.prepared_copy:
-        yield "natedev"
+        yield home_machine()
         return
     targets = gate_placement_targets(args, source)
     if not targets.names:
-        yield "natedev"
+        yield home_machine()
         return
     with gate_cleanup_scope() as cleanup:
         admitted = cleanup.enter_context(first_step.admitted_run(args.command, source, targets=targets))
@@ -4278,9 +4284,10 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     if isinstance(target, AwsGateAssignment) and not args.prepared_copy:
         raise GateAssignmentRefused("A direct gate cannot take an AWS assignment")
     flag = gate_natedev_only_flag(args.command)
-    if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.target != "natedev":
+    home = home_machine()
+    if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.target != home:
         raise GateAssignmentRefused(
-            f"gate.py {flag} runs only on natedev and cannot take the {placed.assignment.destination.target} assignment")
+            f"gate.py {flag} runs only on {home} and cannot take the {placed.assignment.destination.target} assignment")
     return target
 
 
@@ -4294,7 +4301,7 @@ def placement_target(
         return MacLinuxAssignment(placed.assignment)
     if placed.assignment.destination.provider == "scaler":
         return AwsGateAssignment(placed.assignment)
-    if isinstance(placed, admission_wire.LocalPlacementGranted) and placed.assignment.destination.target == "natedev":
+    if isinstance(placed, admission_wire.LocalPlacementGranted) and placed.assignment.destination.target == home_machine():
         sidecar = os.environ.get("BUILDLOG_PLACEMENT_SIDECAR")
         if not sidecar:
             raise GateAssignmentRefused("The local gate placement has no progress sidecar")
@@ -4705,9 +4712,10 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
-    for machine in ("natedev", "Mac"):
+    home = home_machine()
+    for machine in (home, "Mac"):
         try:
-            if machine == "natedev":
+            if machine == home:
                 if sweep.main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
             else:
@@ -4875,10 +4883,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         with ExitStack() as scope:
             if isinstance(target, NoGateAssignment):
                 if args.promote_only:
-                    target = "natedev"
+                    target = home_machine()
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
-                    target = "natedev"
+                    target = home_machine()
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm() if not checkpoint else nullcontext():
                 return run_gate_command(args, target)

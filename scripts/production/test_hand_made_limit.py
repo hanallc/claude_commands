@@ -26,6 +26,7 @@ from scripts.lib import build_folder_lock, build_folders
 from scripts.production import hand_made, hand_made_limit
 from scripts.production.hand_made_route import Program, Refused
 from scripts.production.test_hand_made import FakePlace, clear_build_variables
+from scripts.lib.machines import home_machine
 from scripts.worktree import worktrees
 
 BWRAP = shutil.which("bwrap")
@@ -317,14 +318,14 @@ class NatedevRunTests(unittest.TestCase):
     def test_the_attempt_temp_folder_is_tmp_in_the_place_folder_and_goes_with_the_place(self) -> None:
         with mock.patch.dict(os.environ, {"TMPDIR": str(self.root)}):
             with queue_place.queue_place_folder() as folder:
-                run = hand_made.NatedevRun(FakePlace(), self.program, folder / "tmp")
+                run = hand_made.HomeRun(FakePlace(), self.program, folder / "tmp")
                 self.assertEqual(run.run(hand_made.OutputCopy(io.BytesIO(), None)), 0)
                 self.assertTrue((folder / "tmp" / "temp-mark").exists())
         self.assertFalse(folder.exists())
 
     def test_a_missing_bwrap_starts_nothing_and_names_bwrap(self) -> None:
         place = FakePlace()
-        run = hand_made.NatedevRun(place, self.program, self.root / "tmp")
+        run = hand_made.HomeRun(place, self.program, self.root / "tmp")
         with mock.patch.object(shutil, "which", return_value=None), self.assertRaises(Refused) as caught:
             _ = run.run(hand_made.OutputCopy(io.BytesIO(), None))
         self.assertEqual(str(caught.exception), mac_linux.BWRAP_MISSING)
@@ -340,7 +341,7 @@ class NatedevRunTests(unittest.TestCase):
             return [*command[:end], "--ro-bind", str(self.root / "missing"), "/missing", *command[end:]]
 
         place, output = FakePlace(), io.BytesIO()
-        run = hand_made.NatedevRun(place, self.program, self.root / "tmp")
+        run = hand_made.HomeRun(place, self.program, self.root / "tmp")
         with mock.patch.object(hand_made_limit, "limit_argv", broken), self.assertRaises(Refused) as caught:
             _ = run.run(hand_made.OutputCopy(output, None))
         self.assertEqual(str(caught.exception), mac_linux.BWRAP_FAILED.format(status=1))
@@ -351,7 +352,7 @@ class NatedevRunTests(unittest.TestCase):
     def test_a_target_link_made_after_the_check_is_refused_before_the_start(self) -> None:
         (self.program.repo / "target").symlink_to(Path(os.environ["HOME"]))
         place = FakePlace()
-        run = hand_made.NatedevRun(place, self.program, self.root / "tmp")
+        run = hand_made.HomeRun(place, self.program, self.root / "tmp")
         with self.assertRaises(Refused) as caught:
             _ = run.run(hand_made.OutputCopy(io.BytesIO(), None))
         self.assertEqual(str(caught.exception), hand_made_limit.OUTPUT_REFUSAL.format(
@@ -365,7 +366,7 @@ class NatedevRunTests(unittest.TestCase):
         _ = start.write_text(f"#!/bin/sh\n{script}\n")
         start.chmod(0o755)
         output = io.BytesIO()
-        run = hand_made.NatedevRun(place or FakePlace(), Program(argv, self.program.repo, start, ()),
+        run = hand_made.HomeRun(place or FakePlace(), Program(argv, self.program.repo, start, ()),
                                    self.root / "tmp")
         result: Refused | int
         try:
@@ -468,7 +469,7 @@ class NatedevRunTests(unittest.TestCase):
                 target.unlink(missing_ok=True)
                 target.symlink_to(named)
                 program = Program(("cargo", "build"), self.program.repo, None, ())
-                self.assertEqual(hand_made.ROUTES[hand_made.LOCAL_MACHINE].refusal(program), "")
+                self.assertEqual(hand_made.routes()[home_machine()].refusal(program), "")
                 self.assertEqual(target.readlink(), output)
                 written, result = self.run_script(("cargo", "build"), "readlink target; touch target/built")
                 self.assertEqual((written, result), (f"{output}\n".encode(), 0))
@@ -676,7 +677,7 @@ class OutputFolderTests(unittest.TestCase):
         # A fixture home outside the checker: a home in the checkout, as on the guest, makes the output refusal first.
         for checkout in (checker, checker / "scripts"):
             with self.subTest(checkout=checkout), mock.patch.dict(os.environ, {"HOME": str(root / "home")}):
-                self.assertEqual(hand_made.ROUTES[hand_made.LOCAL_MACHINE].refusal(Program(("true",), checkout, None, ())),
+                self.assertEqual(hand_made.routes()[home_machine()].refusal(Program(("true",), checkout, None, ())),
                                  hand_made_limit.TOOLS_REFUSAL.format(bind=checkout))
         refused = hand_made_limit.TOOLS_REFUSAL.format(bind=root)
         self.assertEqual(hand_made_limit.tools_refusal(root, {"PATH": str(hold)}), refused)
@@ -704,7 +705,7 @@ class OutputFolderTests(unittest.TestCase):
         # An outer step did the folder steps, so only the output words decide.
         with mock.patch.dict(os.environ, {"CARGO_FOLDER_CHECKED": "1"}):
             _ = os.environ.pop("CARGO_TARGET_DIR", None)
-            self.assertEqual(hand_made.ROUTES[hand_made.LOCAL_MACHINE].refusal(program),
+            self.assertEqual(hand_made.routes()[home_machine()].refusal(program),
                              hand_made_limit.TARGET_REFUSAL.format(place="/fixture/checkout/target"))
 
 

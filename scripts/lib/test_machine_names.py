@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCANNED_SUFFIXES = frozenset({"", ".py", ".sh", ".zsh", ".bash", ".json", ".html", ".js", ".mjs", ".cjs", ".jq",
                               ".toml", ".tmpl", ".plist", ".conf"})
 # Test code and test data use a machine name as data.
-TEST_PATH = re.compile(r"(^|/)test_|_test_support\.|/tests?/|fixture")
+TEST_PATH = re.compile(r"(^|/)(test_|fake_)|_test_support\.|/tests?/|fixture")
 COMMENT_STARTS = ("#", "//", "<!--")
 NAME_WAITS_FOR_NATE = "name, waits for nate"
 # A saved field or config key name that holds a machine name. Each one keeps its name until nate gives the new one.
@@ -44,14 +44,7 @@ OPEN_FILES: Mapping[str, str] = {
     "scripts/agents/inventory.py": "linus postmaster",
     "scripts/agents/remote.py": "linus postmaster",
     "scripts/agents/shutdown.py": "linus postmaster",
-    "scripts/aws_target/aws_page.py": "aws",
-    "scripts/aws_target/aws_prices.html": "aws",
-    "scripts/aws_target/aws_target.py": "aws",
     "scripts/aws_target/console_help.py": "aws",
-    "scripts/aws_target/gate_box.py": "aws",
-    "scripts/aws_target/gpu_size_trial.py": "aws",
-    "scripts/aws_target/hana_placement_adapter.py": "aws",
-    "scripts/aws_target/plan_identity.py": "aws",
     "scripts/backup/state_backup.py": "resources",
     "scripts/build_hold/build_hold.py": "queue",
     "scripts/build_hold/hold_applies.py": "queue",
@@ -94,7 +87,6 @@ OPEN_FILES: Mapping[str, str] = {
     "scripts/buildlog/report.py": "report",
     "scripts/buildlog/sync.py": "report",
     "scripts/buildlog/vault_pull.py": "report",
-    "scripts/copies/copies.py": "aws",
     "scripts/direct/phase_process.py": "verify",
     "scripts/direct/phase_wait_holder.py": "verify",
     "scripts/direct/step_record.py": "verify",
@@ -131,13 +123,9 @@ OPEN_FILES: Mapping[str, str] = {
     "scripts/notify/push_texts_reviewed.json": "linus postmaster",
     "scripts/notify/pushover.py": "linus postmaster",
     "scripts/notify/silence.py": "linus postmaster",
-    "scripts/production/fake_ssh.py": "aws",
     "scripts/production/gate.py": "aws",
     "scripts/production/gate_rename_deploy/deploy_gate_rename.py": "aws",
     "scripts/production/gate_rename_deploy/move_gate_state.py": "aws",
-    "scripts/production/hand_made.py": "aws",
-    "scripts/production/hand_made_guest.py": "aws",
-    "scripts/production/hand_made_mac.py": "aws",
     "scripts/production/land_runs.py": "sdlc devtools",
     "scripts/production/log_backup.py": "verify",
     "scripts/production/merge_checkpoint.py": "natemerge (List 819)",
@@ -273,7 +261,7 @@ class MachineNameScanTests(unittest.TestCase):
         self.assertEqual(text_places(source, self.NAMES), ["2: ssh homebox true", "5: host=Home-Host-1"])
 
     def test_test_code_and_data_are_not_scanned(self) -> None:
-        for relative in ("scripts/a/test_b.py", "scripts/a/b_test_support.py", "scripts/a/fixtures/c.json",
+        for relative in ("scripts/a/test_b.py", "scripts/a/fake_ssh.py", "scripts/a/b_test_support.py", "scripts/a/fixtures/c.json",
                          "scripts/a/tests/d.py", "scripts/a/notes.md", "scripts/a/e.svg"):
             with self.subTest(relative=relative):
                 self.assertFalse(scans_machine_names(relative))

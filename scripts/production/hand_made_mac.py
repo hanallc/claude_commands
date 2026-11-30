@@ -21,6 +21,7 @@ import time
 from scripts.build_hold.owning_session import owning_session
 from scripts.build_queue import admission_protocol as wire
 from scripts.mac_test import claim_state, eligibility, floor_claims, mac_test, mac_transport
+from scripts.lib.machines import home_machine
 from scripts.mac_test.mac_transport import MacPlacement, RemoteRun, RemoteState
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, MachineFailed, MachineRun, Output, Placed,
                                                 Program, Refused, note)
@@ -167,7 +168,7 @@ def mac_refusal(program: Program) -> str:
             return f"{missing[0]} is a checked file that the copy to the Mac leaves out"
     named = [word for word in program.argv if str(repo) in word]
     if named:
-        return f"the word {named[0]} names the natedev checkout, which the Mac does not check"
+        return f"the word {named[0]} names the {home_machine()} checkout, which the Mac does not check"
     first = program.argv[0]
     if first.startswith("-") or "=" in first:
         return f"the first word {first} cannot start on the Mac"
@@ -208,6 +209,7 @@ def start_script(mirror: str, program: Program, placement: MacPlacement) -> str:
              + '(( ${compiled[(Ie)${start//[[:space:]]/}]} )) }']
     checked = {os.path.normpath(path) for path, _ in program.checked}
     later = set(program.argv[1:])
+    home = home_machine()
     for path, sha256 in program.checked:
         name = os.path.relpath(path, program.repo)
         lines.append(f"sum=$({shlex.join(MAC_SHA256)} -- {shlex.quote(name)} 2>/dev/null); "
@@ -216,7 +218,7 @@ def start_script(mirror: str, program: Program, placement: MacPlacement) -> str:
         quoted = shlex.quote(word)
         if os.path.normpath(program.repo / word) not in checked and not system_program(word):
             exists = f"-e {quoted} || -L {quoted}" if "/" in word else f"-f {quoted}"
-            lines.append(f"[[ {exists} ]] && " + refuse(f"{word} on the Mac is a file that natedev did not read"))
+            lines.append(f"[[ {exists} ]] && " + refuse(f"{word} on the Mac is a file that {home} did not read"))
         if word in later:
             lines.append(f"main=({quoted}/__main__*(N)); "
                          + f"[[ -d {quoted} ]] && {{ [[ ! -r {quoted} ]] || (( $#main )) }} && "

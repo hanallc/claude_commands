@@ -237,7 +237,7 @@ class GuestRouteTests(unittest.TestCase):
                          (cause, None, "mac-linux", ["mac-linux"]))
 
     def test_the_guest_route_is_the_mac_linux_entry_of_the_route_table(self) -> None:
-        self.assertEqual(hand_made.ROUTES["mac-linux"],
+        self.assertEqual(hand_made.routes()["mac-linux"],
                          Machine(hand_made_guest.guest_route, hand_made_guest.guest_refusal))
         registry = (REPOSITORY / "config/build_targets.conf").read_text()
         self.assertIn(f"kind.{hand_made_guest.MACHINE}=ssh", registry)

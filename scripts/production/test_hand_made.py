@@ -192,7 +192,7 @@ class AttemptCase(unittest.TestCase):
         self.timeouts: list[float] = []
         self.reply: Reply = self.answer(YES)
         self.line: FakeLine = FakeLine(Path())
-        self.routes: dict[str, Machine] = dict(hand_made.ROUTES)
+        self.routes: dict[str, Machine] = dict(hand_made.routes())
         self.output: io.BytesIO = io.BytesIO()
         self.caller: BinaryIO | None = None
 
@@ -218,7 +218,7 @@ class AttemptCase(unittest.TestCase):
         self.reply = self.answer(YES)
         (self.root / "place").mkdir()
         self.line = FakeLine(self.root / "place")
-        self.routes = dict(hand_made.ROUTES)
+        self.routes = dict(hand_made.routes())
         self.output = io.BytesIO()
 
     def answer(self, value: object) -> Reply:

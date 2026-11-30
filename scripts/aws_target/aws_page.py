@@ -22,7 +22,7 @@ from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_requests, run_cost, spend as aws_spend, spot_table
-from scripts.lib import conf
+from scripts.lib import conf, machines
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
 from scripts.review_links import console_theme, page_frame, review_link
@@ -169,10 +169,14 @@ def classify_launch_row(
 
 class CloudGatesOff(TypedDict):
     kind: Literal['off']
+    # The machine that runs the gates instead.
+    machine: str
 
 
 class InvalidCloudGateSetting(TypedDict):
     kind: Literal['invalid']
+    # The machine that runs the gates instead.
+    machine: str
 
 
 class NoLaunchEvidence(TypedDict):
@@ -413,9 +417,9 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
 def launch_state(records: Sequence[dict[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
     if isinstance(gate_switch, aws_config.AwsOff):
-        return {'kind': 'off'}
+        return {'kind': 'off', 'machine': machines.home_machine()}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
-        return {'kind': 'invalid'}
+        return {'kind': 'invalid', 'machine': machines.home_machine()}
     return launch_evidence(records)
 
 
@@ -500,7 +504,7 @@ def quota_request_age(request: quota_requests.QuotaRequest, now: int) -> str:
 
 def quota_request_note(reason: str) -> str:
     if reason.startswith('The AWS plan key is locked.'):
-        return 'The plan identity is locked. Run github-warmup on natedev.'
+        return f'The plan identity is locked. Run github-warmup on {machines.home_machine()}.'
     if reason.startswith('The AWS plan key is missing.'):
         return 'The plan identity is missing.'
     if reason == 'The quota request history deadline expired.':

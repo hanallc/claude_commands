@@ -1,7 +1,7 @@
 """The parts of a hand made run that hand_made.py and each machine route share.
 
 hand_made.py sends one placement request with a place in the line of each named machine. The queue gives
-the run to one machine, and the route of that machine runs the program there. ROUTES in hand_made.py is
+the run to one machine, and the route of that machine runs the program there. routes() in hand_made.py is
 the one place that adds a machine.
 """
 from __future__ import annotations

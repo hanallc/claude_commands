@@ -25,6 +25,7 @@ from scripts.build_hold.owning_session import OwningSession
 from scripts.lib import conf, conf_reads, session_folder, user_zone
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.lib.machines import home_machine
 from scripts.production.gate_rename_deploy import move_gate_state
 from scripts.production.gate_rename_deploy import rename_step_names as rename
 from scripts.production.gate_rename_deploy.rename_step_names import Direction
@@ -272,12 +273,13 @@ def service(paths: DeploymentPaths, action: str, unit: str, *, user: bool = Fals
 
 
 def hold_command(paths: DeploymentPaths, action: str) -> None:
-    arguments = [action, "natedev", "--holder", HOLDER]
+    home = home_machine()
+    arguments = [action, home, "--holder", HOLDER]
     if action == "drain":
         eta = datetime.now(paths.settings.zone) + timedelta(hours=paths.settings.hold_eta_hours)
         arguments += ["--for", "gate folder and step-name deployment", "--release-eta", eta.strftime("%H:%M"),
                       "--zone", paths.settings.zone.key]
-    _ = run_python(paths, paths.tree / "scripts/build_hold/build_hold.py", arguments, f"{action} natedev", writes=True)
+    _ = run_python(paths, paths.tree / "scripts/build_hold/build_hold.py", arguments, f"{action} {home}", writes=True)
 
 
 def wait_cloud(roots: rename.RecordRoots, settings: DeploymentSettings) -> None:

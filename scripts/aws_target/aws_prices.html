@@ -353,12 +353,12 @@ function drawLaunchState() {
   section.dataset.kind = state.kind;
   if (state.kind === "off") {
     section.querySelector("p").replaceChildren(
-      element("strong", "Cloud gates are off"), " (cloud_gate.conf enabled=off). Gates run on natedev.");
+      element("strong", "Cloud gates are off"), ` (cloud_gate.conf enabled=off). Gates run on ${state.machine}.`);
     return;
   }
   if (state.kind === "invalid") {
     section.querySelector("p").replaceChildren(
-      element("strong", "cloud_gate.conf enabled is not valid."), " Gates run on natedev.");
+      element("strong", "cloud_gate.conf enabled is not valid."), ` Gates run on ${state.machine}.`);
     return;
   }
   const last = state.last_good_at === undefined ? "" : launchTime.format(state.last_good_at * 1000);

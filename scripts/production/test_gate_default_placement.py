@@ -420,7 +420,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(list(command), ['gate.py', *arguments])
                     self.assertEqual(source, Path.cwd())
                     self.assertEqual(targets, placement.GateTargets(expected_targets,
-                        (('aws', gate.DIRECT_GATE_TARGETS_ONLY),), caller_supplied=True))
+                        (('aws', gate.direct_gate_targets_only()),), caller_supplied=True))
                     calls.append('admit')
                     try:
                         yield inherited_admission(placed('natedev'))
@@ -1010,7 +1010,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
                 self.assertEqual(gate.nightly(args, gate.NO_GATE_ASSIGNMENT), 0)
             admit.assert_called_once_with(command, clone, targets=placement.GateTargets(
-                ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
+                ('mac-linux', 'natedev'), (('aws', gate.direct_gate_targets_only()),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
             publish.assert_called_once()

@@ -32,7 +32,7 @@ from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
-from scripts.lib import conf
+from scripts.lib import conf, machines
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
@@ -167,7 +167,7 @@ def file_price_read_action(failures: Sequence[SnapshotFailure], *, key: str) -> 
     record = actions.add(
         title='Allow AWS price reads',
         command='~/.claude/scripts/lib/py ~/.claude/scripts/aws_target/deploy.py up --approve-resources',
-        machine='natedev', cwd='/home/natepiano', requested_by=PRICE_READ_REQUESTER,
+        machine=machines.home_machine(), cwd='/home/natepiano', requested_by=PRICE_READ_REQUESTER,
         reason=f'AWS refused the price read in {regions}. '
                + 'After 2 hours without the read, test runs on AWS can pick a region that costs more. '
                + 'The command allows the read, costs nothing, and asks for your AWS admin passphrase.',

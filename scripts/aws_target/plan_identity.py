@@ -20,7 +20,7 @@ from scripts.aws_target import admin_secrets, ledger
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.config import gate_regions
 from scripts.aws_target.controller_lock import control_lock
-from scripts.lib import conf
+from scripts.lib import conf, machines
 from scripts.lib.atomic_file import prepared_replacement, sync_folder
 
 
@@ -240,7 +240,7 @@ def decrypt_credential(content: bytes, *, interactive: bool = False) -> bytes:
         errors = (match[1] for match in re.finditer(
             rb'^\[GNUPG:\] ERROR pkdecrypt_failed ([0-9]+)$', result.stderr, re.M))
         if not interactive and any(int(code) & 0xffff == 85 for code in errors):  # GPG_ERR_NO_PIN_ENTRY
-            raise PlanAgentCold('The AWS plan key is locked. Run github-warmup in a terminal on natedev.')
+            raise PlanAgentCold(f'The AWS plan key is locked. Run github-warmup in a terminal on {machines.home_machine()}.')
         raise PlanIdentityRefused('GPG could not decrypt the AWS plan credential.')
     return result.stdout
 
@@ -278,7 +278,8 @@ def _read_encrypted(path: Path) -> bytes:
     try:
         return read_private_ciphertext(path)
     except FileNotFoundError:
-        raise PlanIdentityRefused(f'The AWS plan key is missing. On natedev, run {CREATE_COMMAND}.') from None
+        raise PlanIdentityRefused(
+            f'The AWS plan key is missing. On {machines.home_machine()}, run {CREATE_COMMAND}.') from None
     except OSError:
         raise PlanIdentityRefused('Require a private mode 0600 file at ~/.config/aws-build/plan.gpg.') from None
 
@@ -308,7 +309,7 @@ def _key_for_setup(path: Path) -> PlanCredentials | PlanKeyToCreate:
     except (OSError, PlanIdentityRefused):
         raise PlanIdentityRefused(
             'Cannot read the AWS plan key at ~/.config/aws-build/plan.gpg. '
-            + 'Run github-warmup in a terminal on natedev. '
+            + f'Run github-warmup in a terminal on {machines.home_machine()}. '
             + f'If the file is damaged, run {REPLACE_KEY_COMMANDS}.') from None
 
     with _step('check encryption to the GitHub token key'):
@@ -554,10 +555,10 @@ def _create_key(api: IdentityApi, owner: PlanAccount, recipient: str, path: Path
                 found_key = _revoke_failed_creation(api, path, key)
             except (OSError, ValueError):
                 raise PlanIdentityRefused(
-                    f'AWS could not confirm key cleanup. Run {CREATE_COMMAND} again on natedev.') from None
+                    f'AWS could not confirm key cleanup. Run {CREATE_COMMAND} again on {machines.home_machine()}.') from None
             if not found_key:
                 raise PlanIdentityRefused(
-                    f'An IAM key can still appear. Run {CREATE_COMMAND} again on natedev to remove it.') from None
+                    f'An IAM key can still appear. Run {CREATE_COMMAND} again on {machines.home_machine()} to remove it.') from None
         if isinstance(error, PlanKeyRejected):
             raise PlanIdentityRefused(
                 f'AWS has not accepted the plan key yet. Run {CREATE_COMMAND} again after one minute.') from None
@@ -633,7 +634,7 @@ def command_create(settings: Path, *, approve_resources: bool) -> None:
         print('The key can read setup inputs, applied service quotas, and quota request history.')
         print('The key can create and delete plan change sets.')
         print('The policy denies change set execution.')
-        print(f'On natedev, run {CREATE_COMMAND}.')
+        print(f'On {machines.home_machine()}, run {CREATE_COMMAND}.')
         return
 
     configuration = conf.read(settings)
@@ -683,7 +684,7 @@ def _remove(api: IdentityApi, owner: PlanAccount) -> None:
 def command_down(settings: Path, *, approve_destroy: bool) -> None:
     if not approve_destroy:
         print('Plan: revoke the plan access key and remove the IAM user, policy, and local encrypted file.')
-        print(f'On natedev, run {DOWN_COMMAND}.')
+        print(f'On {machines.home_machine()}, run {DOWN_COMMAND}.')
         return
 
     configuration = conf.read(settings)
