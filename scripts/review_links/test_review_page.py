@@ -10574,7 +10574,9 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  let redraws=0;
  const observer=new MutationObserver(records=>redraws+=records.length);
  observer.observe(document.querySelector('[data-filter-row="owner"] [data-filter-value="all"] b'),{childList:true});
- scrollBy(0,innerHeight+50);await nextFrame(2);
+ // The page reads the save distance in its scroll handler. Under load, nextFrame can end before that event.
+ const scrolled=new Promise(resolve=>addEventListener('scroll',resolve,{once:true}));
+ scrollBy(0,innerHeight+50);await scrolled;await nextFrame(2);
  check(scrollY-saveTop>=innerHeight,'The page scrolls one viewport during the save.');
  check(copy(panel)===clip && near(clip.getBoundingClientRect().height,height),
   'A scroll during the save keeps the same fade at the same height.');
