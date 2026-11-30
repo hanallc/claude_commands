@@ -240,6 +240,11 @@ class VerifyScriptPinTests(NixFixture):
         _ = shutil.copy2(VERIFY, direct / "verify.sh")
         _ = shutil.copytree(SCRIPTS / "lib", scripts / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         _ = shutil.copytree(SCRIPTS / "build_hold", scripts / "build_hold", ignore=shutil.ignore_patterns("__pycache__"))
+        # The folder removal guard reads the repository name and the staff rows.
+        for path in ("buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
+                     "production/staff.py", "production/production_names.py"):
+            (scripts / path).parent.mkdir(exist_ok=True)
+            _ = shutil.copy2(SCRIPTS / path, scripts / path)
         self.helper = scripts / "copies/copies.py"
         self.script(self.helper, 'import sys\nassert sys.argv[1:] == ["--capacity-file"]\nprint("old helper")\n')
         invoke = scripts / "lint/invoke.sh"
@@ -452,9 +457,21 @@ exit 0
                 lock = folder.with_name(folder.name + ".lock")
                 lease = folder.with_name(folder.name + ".lease.json")
                 self.assertTrue(lease.is_file())
-                with lock.open("rb") as stream:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Each helper call releases the locks it took (build_folders.main), so the lease
+                # holds the folder for verify: it names the verify process.
+                self.assertEqual(cast(dict[str, object], json.loads(lease.read_text()))["pid"], run.pid)
+                # A second claimant passes over the live lease and takes the next name.
+                claim = [sys.executable, str(live), "tool", "--tool", "verify-tree",
+                         "--parent", str(folder.parent), "--owner-pid", str(os.getpid())]
+                second = Path(subprocess.run(claim, env=self.env, text=True, capture_output=True,
+                                             check=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip())
+                self.assertEqual(second, folder.with_name(folder.name + "-2"))
+                self.assertTrue(folder.is_dir())
+                self.assertEqual(cast(dict[str, object], json.loads(lease.read_text()))["pid"], run.pid)
+                removal = subprocess.run([sys.executable, str(live), "remove", str(second)], env=self.env,
+                                         text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(removal.returncode, 0, removal.stderr)
+                self.assertFalse(second.exists())
 
                 replacement = live.with_suffix(".new")
                 _ = replacement.write_text(traced + "\n# New installed revision.\n")
@@ -466,7 +483,7 @@ exit 0
                 self.assertEqual(run.returncode, 0, output + errors)
                 self.assertEqual(output, f"{pinned}\n")
                 for path in (folder, lock, lease, copy):
-                    self.assertFalse(path.exists(), path)
+                    self.assertFalse(path.exists(), f"{path}: {errors}")
             finally:
                 if run.poll() is None:
                     run.kill()
