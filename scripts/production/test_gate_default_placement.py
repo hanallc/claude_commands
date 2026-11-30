@@ -463,7 +463,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertEqual(destination.target, "natedev")
                 self.assertEqual(destination.provider, "local")
                 self.assertEqual(request.constraints.command, ("gate.py", "--tests-only"))
-                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
                 caller_supplied = bool(os.environ.get("BUILDLOG_GATE_TARGETS"))
                 reason = placement.GATE_CALLER_EXCLUSION if caller_supplied else TARGET_NOT_CONFIGURED
                 self.assertEqual(request.identity.gate_targets, placement.GateTargets(("natedev",),

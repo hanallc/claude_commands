@@ -1347,11 +1347,11 @@ class MacLinuxRouteTests(unittest.TestCase):
         _ = self.git('remote', 'add', 'origin', 'https://example.test/claude_commands.git')
         for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
             (self.repo / folder).mkdir(parents=True)
+        build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', self.root,
+                                                            conf.local_host_key_name())
         guest_config = self.repo / 'config/build_folders.conf'
         _ = shutil.copyfile(config / 'build_folders.conf', guest_config)
         write_private_build_roots(guest_config, Path('~/build'))
-        build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', self.root,
-                                                            conf.local_host_key_name())
         _ = (self.repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
         for module in ('test_first.py', 'test_second.py'):
             (self.repo / 'scripts/fixture' / module).touch()

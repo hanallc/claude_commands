@@ -252,7 +252,7 @@ class CheckpointGateTests(unittest.TestCase):
             local = local_candidate(fixture)
 
             def grant(request: admission_wire.PlacementRequest) -> admission_wire.Assignment:
-                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
                 self.assertEqual(request.constraints.candidates, (local,))
                 # The checkpoint names its targets, so the gate step reads them as the caller's.
                 reason = placement.GATE_CALLER_EXCLUSION
