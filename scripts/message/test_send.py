@@ -1517,7 +1517,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         with mock.patch.object(review_hold, "pause_lock", side_effect=checked_pause_lock) as lock:
             self.assertEqual(send.send(resume).outcome, "sent")
-        lock.assert_called_once_with(row.id)
+        # The continuation and the later transfer recovery each take the lock after the delivery lock.
+        self.assertEqual({call.args for call in lock.call_args_list}, {(row.id,)})
 
     def test_sender_checks_the_pause_after_it_resolves_an_active_route(self) -> None:
         self.session("recipient", "Recipient")
@@ -2991,7 +2992,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 def forward(message: send.Message, *_args: object) -> send.RelayTransportResponse:
                     claim = message.direct_relay_claim
                     assert isinstance(claim, send.DirectRelayClaim)
-                    send.mark_direct_relay_write(claim)
+                    _ = send.mark_direct_relay_write(claim)
                     with delivered.open("a", encoding="utf-8") as log:
                         _ = log.write(message.text + "\n")
                     return send.RelayTransportResponse(0, "", "", message.to,

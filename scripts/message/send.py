@@ -2303,8 +2303,14 @@ def cancel_unpublished_postmaster_claim(message: Message, entry_id: str) -> None
 
 def mark_direct_relay_write(claim: DirectRelayClaim,
                             receipt: RelayTranscriptReceipt | NoRelayTranscriptReceipt =
-                            NoRelayTranscriptReceipt.UNAVAILABLE) -> None:
-    """Save the uncertain state before the socket write."""
+                            NoRelayTranscriptReceipt.UNAVAILABLE,
+                            start_write: Callable[[], unit_lookup.SocketUnavailable | None] = lambda: None,
+                            ) -> unit_lookup.SocketUnavailable | None:
+    """Save the uncertain state before the final socket write.
+
+    start_write runs under the state lock before the save: a staff move that waited on the lock is seen
+    before any byte goes out, and a stop before the save leaves only an incomplete frame.
+    """
     with key_states() as states:
         state = states.get(claim.key, {"last": {}})
         marker = pending_deliveries(state).get(claim.recipient)
@@ -2314,6 +2320,9 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
         if (reservation["stage"] != "direct-relay-ready" or reservation["entry_id"] != claim.entry_id
                 or not _owns_attempt(reservation)):
             raise ValueError("the relay no longer owns the key")
+        refused = start_write()
+        if refused is not None:
+            return refused
         unconfirmed = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=claim.entry_id,
             owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
         if not isinstance(receipt, NoRelayTranscriptReceipt):
@@ -2321,6 +2330,7 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
         marker["postmaster"] = unconfirmed
         if "batch_submission" in state:
             start_batch_submission(state, reservation["owner_pid"], reservation["owner_start"])
+    return None
 
 
 def record_postmaster_result(message: Message, entry_id: str,
@@ -4623,14 +4633,24 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                         if isinstance(claim, DirectRelayClaim):
                             # Leave the JSON frame incomplete until the claim records the final write.
                             frame_end = len(request_bytes.rstrip()) - 1
-                            peer.sendall(request_bytes[:frame_end])
-                            request_bytes = bytearray(request_bytes[frame_end:])
+                            prefix = request_bytes[:frame_end]
+
+                            def start_frame() -> unit_lookup.SocketUnavailable | None:
+                                moved = _validate_attempt_recipient(attempt)
+                                if isinstance(moved, unit_lookup.SocketUnavailable):
+                                    return moved
+                                peer.sendall(prefix)
+                                return None
+
                             destination = attempt.recipient
                             receipt: RelayTranscriptReceipt | NoRelayTranscriptReceipt = NoRelayTranscriptReceipt.UNAVAILABLE
                             if review_batch and not isinstance(destination, RelayProcessRecipient):
                                 receipt = RelayTranscriptReceipt(session=conversation_recipient(destination).conversation,
                                                                  text=relay_batch_receipt_text(claim))
-                            mark_direct_relay_write(claim, receipt)
+                            refused = mark_direct_relay_write(claim, receipt, start_frame)
+                            if refused is not None:
+                                return refused
+                            request_bytes = bytearray(request_bytes[frame_end:])
                         write.state = RelayRequestInterrupted("the proxy did not complete the request")
                         peer.sendall(request_bytes)
                         write.state = RelayRequestForwarded(tool_id, payload)
