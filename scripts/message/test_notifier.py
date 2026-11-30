@@ -98,7 +98,7 @@ class NotifierTests(unittest.TestCase):
         doc = self.root / "production.md"
         _ = doc.write_text(f"# Production — demo\n\n## Production Context\n\n"
                            + "- **Merge branch:** main\n"
-                           + "- **Log:** production.log\n- **Updates:** every 2 minutes\n")
+                           + "- **Updates:** every 2 minutes\n")
         owner = recorded_showrunner("demo", doc)
         self.record(owner.current_session)
         return owner, doc

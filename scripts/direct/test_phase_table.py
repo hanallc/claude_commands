@@ -227,7 +227,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                "- **Log:** docs/show.log",
                 "- **User zone:** UTC",
             ),
             encoding="utf-8",
@@ -249,7 +248,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                "- **Log:** docs/show.log",
                 "- **User zone:** America/Los_Angeles",
             ),
             encoding="utf-8",
@@ -3295,7 +3293,7 @@ class PhaseTableTests(unittest.TestCase):
     def test_invalid_production_document_is_one_line_refusal(self) -> None:
         self.write_production_plan()
         production = self.working_dir / "docs" / "different-document.md"
-        _ = production.write_text("# Incomplete production\n", encoding="utf-8")
+        _ = production.write_text("# Invalid production\n- **Merge checkout:** relative\n", encoding="utf-8")
 
         result = self.run_refresh()
 
@@ -3546,7 +3544,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                "- **Log:** docs/other.log",
                 "- **User zone:** UTC",
             ),
             encoding="utf-8",

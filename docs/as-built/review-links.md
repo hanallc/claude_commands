@@ -205,7 +205,10 @@ Approve sends only to the selected assignee when you select a name.
 Images colors card owners and their roles. The group links use the colored names.
 Legacy Changes and Questions color the Showrunner filter label. Changes also colors the feedback prefix.
 Legacy question pages color each source and its parent separately.
-Branch pages color the Unit prefix and unit names. Rebuilds colors recorded requesters.
+Branch pages color the Unit prefix and unit names.
+The branch list uses parked branches from staff and run history with a recorded unit owner.
+It checks the worktree's repository or the parent production's repository for a missing parked worktree.
+Rebuilds colors recorded requesters.
 Each Builds data reading shares the name spans and role colors with the page.
 Its tables, charts, target owners, queue priorities, and marked staff fields in tooltips use those spans.
 The tooltip renderer escapes other fields as plain text.

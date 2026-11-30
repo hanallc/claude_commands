@@ -105,7 +105,7 @@ with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output
                     beta_review = review.with_name("change-review - other.md")
                     beta_log = other_checkout / "production.log"
                     _ = other_doc.write_text(f"- **Repository:** `{other_checkout}`\n"
-                                           + "- **Merge branch:** main\n- **Log:** production.log\n"
+                                           + "- **Merge branch:** main\n"
                                            + f"- **Change review:** `{beta_review}`\n")
                     owner = recorded_showrunner("other", other_doc)
                     beta = unit_membership("example", "beta")
