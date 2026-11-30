@@ -1564,7 +1564,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         tips, table = self.render_assignment_table(payload)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("mac-linux: not answering", text)
-        self.assertIn("Named targets  Mac or natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  Mac or natedev or mac-linux or hana-aws", text)
         rows = dict(cast(list[tuple[str, str]], re.findall(r'<tr[^>]*data-tip="row:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(rows[str(row.get("key"))]), [("run", "mac")])
 
@@ -1768,7 +1768,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn('class="machine machine-icon run" data-machine="claude-aws"', table)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("Runs on  claude-aws", text)
-        self.assertIn("Named targets  claude-aws only", text)
+        self.assertIn("Targets  claude-aws only", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
 
     def test_remote_rows_show_the_reported_vcpus_memory_use_pid_and_aws_region(self) -> None:
@@ -1973,7 +1973,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Folder  ~/build/claude/guest/8", text)
         self.assertIn("Testing  7 of 12 modules", text)
         self.assertIn("Done  58.3%", text)
-        self.assertIn("Named targets  natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("guest-attempt", text)
 
@@ -2029,7 +2029,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         cells = dict(cast(list[tuple[str, str]],
             re.findall(r'<tr[^>]*data-tip="row:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(cells[str(row.get("key"))]), [("run", "mac-linux")])
-        self.assertIn("Named targets  natedev or mac-linux or hana-aws", "\n".join(tips["walk"][page["walk"].index(row)]))
+        self.assertIn("Targets  natedev or mac-linux or hana-aws", "\n".join(tips["walk"][page["walk"].index(row)]))
 
     def test_consumed_unconfirmed_guest_gate_shows_one_mac_linux_row(self) -> None:
         base = captured_reading()
@@ -2082,7 +2082,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules", text)
         self.assertIn("Done  40.0%", text)
-        self.assertIn("Named targets  natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
         # The confirmation adds a pid and an attempt; the row keeps its key, so an open hover stays.
