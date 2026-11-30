@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass, replace
 import fcntl
@@ -27,7 +27,7 @@ from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbo
 from scripts.lib.test_build_folders_bwrap_mounts import ToolFolderMountRemovalTests
 from scripts.lint import tmp_sweep
 from scripts.lint.test_removal_bwrap import PROBE_OUTSIDE
-from scripts.message import process_table
+from scripts.message import process_table, session_send
 from scripts.production import production_doc, staff
 from scripts.worktree import purge, worktree_records, worktrees
 
@@ -135,6 +135,25 @@ def contents(path: Path) -> Contents:
 def canary(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_bytes(PAYLOAD)
+
+
+def journal_lines(journal: Path) -> tuple[object, ...]:
+    return tuple(cast(object, json.loads(line)) for line in journal.read_text().splitlines())
+
+
+def purge_journals(tree: Tree) -> tuple[Path, ...]:
+    root = tree.record_path.parent.parent / "purges"
+    found: list[Path] = []
+    for candidate in sorted(root.glob("*-*.json")):
+        header, *_events = journal_lines(candidate)
+        if isinstance(header, dict) and cast(dict[str, object], header).get("original") == str(tree.checkout):
+            found.append(candidate)
+    return tuple(found)
+
+
+def purge_journal(tree: Tree) -> Path:
+    journal, = purge_journals(tree)
+    return journal
 
 
 def refs(repo: Path) -> str:
@@ -266,15 +285,18 @@ class Fixture:
 
 
 @contextmanager
-def process_using(path: Path, mode: Literal["cwd", "file", "lock"]) -> Generator[int]:
+def process_using(path: Path, mode: Literal["cwd", "file", "lock", "mapping"]) -> Generator[int]:
     program = (
-        "import fcntl, os, sys\n"
+        "import fcntl, mmap, os, sys\n"
         "if sys.argv[2] == 'cwd':\n"
         "    os.chdir(sys.argv[1])\n"
         "else:\n"
         "    opened = open(sys.argv[1], 'rb')\n"
         "    if sys.argv[2] == 'lock':\n"
         "        fcntl.flock(opened, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    if sys.argv[2] == 'mapping':\n"
+        "        mapping = mmap.mmap(opened.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False)\n"
+        "        opened.close()\n"
         "print('ready', flush=True)\n"
         "sys.stdin.buffer.read()\n"
     )
@@ -336,7 +358,23 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
     review, in_use = purge.WorktreeNeedsReview, purge.WorktreeInUse
     match case:
         case "landed":
-            fixture.expect_purged(tree, fixture.checkpoint())
+            expect_checkout_hold(fixture)
+        case "hold-process":
+            expect_process_keeps_hold(fixture, variant)
+        case "hold-ctime":
+            expect_changed_hold(fixture)
+        case "hold-interrupt":
+            expect_interrupted_hold_rename(fixture)
+        case "hold-scan":
+            expect_hold_scan(fixture, variant)
+        case "hold-fingerprint":
+            expect_hold_fingerprint(fixture)
+        case "hold-pending":
+            expect_scan_while_registration_pending(fixture)
+        case "hold-restore":
+            expect_restored_capture(fixture, collision=variant == "collision")
+        case "hold-reused":
+            expect_reused_checkout_path(fixture)
         case "allocation-collision":
             expect_allocation_collision(fixture, variant)
         case "fresh-origin":
@@ -588,6 +626,246 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             expect_orphan_lock_cleanup(fixture)
         case _:
             raise AssertionError(case)
+
+
+def held_checkout(fixture: Fixture, tree: Tree | None = None) -> Path:
+    tree = fixture.tree if tree is None else tree
+    before = contents(tree.checkout)
+    branches = refs(fixture.main)
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.PurgedWorktree) and result.hold is not None, result
+    hold = result.hold
+    fixture.verify_removed(tree)
+    assert contents(hold) == before and refs(fixture.main) == branches, result
+    assert hold.parent.parent == tree.checkout.parent
+    assert hold.parent.stat().st_mode & 0o777 == 0o700 and hold.parent.stat().st_uid == os.geteuid()
+    return hold
+
+
+def sweep_holds(mode: purge.PurgeMode = purge.PurgeMode.REMOVE) -> str:
+    stdout = io.StringIO()
+    with redirect_stdout(stdout):
+        result = purge.end_finished_worktrees(purge.Nightly(), policy=mode)
+    assert result.mode is mode, result
+    return stdout.getvalue()
+
+
+@contextmanager
+def capture_hold_notice() -> Generator[list[tuple[str, ...]]]:
+    notices: list[tuple[str, ...]] = []
+    keys: set[str] = set()
+
+    def send(*arguments: str) -> list[str]:
+        assert "--once-per-key" in arguments, arguments
+        key = arguments[arguments.index("--key") + 1]
+        if key not in keys:
+            notices.append(arguments)
+            keys.add(key)
+        return [sys.executable, "-B", "-c", "pass"]
+
+    with mock.patch.object(session_send, "send_argv", send):
+        yield notices
+
+
+def expect_checkout_hold(fixture: Fixture) -> None:
+    tree = fixture.tree
+    hold = held_checkout(fixture)
+    journal = purge_journal(tree)
+    moved = journal_lines(journal)
+    assert any(isinstance(event, list) and cast(list[object], event)[0] == "moved" for event in moved), moved
+    assert "registration removed" in moved and "done" in moved
+    before = contents(hold)
+    _ = sweep_holds(purge.PurgeMode.REPORT)
+    assert contents(hold) == before and journal_lines(journal) == moved
+    report = sweep_holds()
+    assert "Removed the held checkout" in report, report
+    assert not hold.parent.exists()
+    assert journal_lines(journal) == (*moved, "hold removed")
+    fixture.verify_survivors()
+
+
+def expect_process_keeps_hold(fixture: Fixture, variant: str) -> None:
+    hold = held_checkout(fixture)
+    target = hold if variant in ("cwd", "root") else hold / "tracked.txt"
+    action = {"cwd": tmp_sweep.WORKS_IN, "root": tmp_sweep.ROOTS_IN,
+              "file": tmp_sweep.HOLDS_FILE, "mapping": tmp_sweep.MAPS_FILE}[variant]
+    with ExitStack() as active:
+        if variant == "root":
+            # Supply the process root that the fixture cannot create.
+            pid = 1234
+            uses = cleanup_old_folders.CleanupProcessReview(paths=((str(target), pid, action),))
+            _ = active.enter_context(mock.patch.object(cleanup_old_folders, "process_uses", return_value=uses))
+        else:
+            assert variant in ("cwd", "file", "mapping")
+            pid = active.enter_context(process_using(target, variant))
+        notices = active.enter_context(capture_hold_notice())
+        before = contents(hold)
+        report = sweep_holds()
+        assert f"pid {pid} {action}" in report, report
+        assert len(notices) == 1 and contents(hold) == before
+    report = sweep_holds()
+    assert not hold.parent.exists(), report
+
+
+def expect_changed_hold(fixture: Fixture) -> None:
+    hold = held_checkout(fixture)
+    changed = hold / "tracked.txt"
+    changed.chmod(0o700)
+    before = contents(hold)
+    with capture_hold_notice() as notices:
+        report = sweep_holds()
+        _ = sweep_holds()
+    assert "changed after the hold rename" in report and contents(hold) == before, report
+    assert len(notices) == 1, notices
+    notice = notices[0]
+    assert notice[notice.index("--to") + 1] == "bob", notice
+    message = notice[notice.index("--text") + 1]
+    assert f"{hold} (branch {fixture.tree.record.branch}, 0 commits not on origin/main)" in message, notice
+    assert str(changed) in message, notice
+    fixture.verify_survivors()
+
+
+def expect_interrupted_hold_rename(fixture: Fixture) -> None:
+    tree = fixture.tree
+    rename = session_move.rename_exclusive
+    before = contents(tree.checkout)
+
+    def rename_then_stop(source_parent: int, source: str, target_parent: int, target: str) -> None:
+        rename(source_parent, source, target_parent, target)
+        if source == tree.checkout.name:
+            raise InterruptedError("fixture stopped after checkout rename")
+
+    with mock.patch.object(session_move, "rename_exclusive", rename_then_stop):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    moved, = tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")
+    assert contents(moved) == before and not tree.checkout.exists() and not tree.output.exists()
+    journal = purge_journal(tree)
+    original = journal_lines(journal)
+    with capture_hold_notice() as notices:
+        report = sweep_holds()
+        _ = sweep_holds()
+    assert "checkout rename time is unavailable" in report, report
+    assert contents(moved) == before and journal_lines(journal) == original
+    assert len(notices) == 1, notices
+
+
+def expect_hold_scan(fixture: Fixture, variant: str) -> None:
+    hold = held_checkout(fixture)
+    checked: list[tuple[Path, ...]] = []
+
+    def evidence(paths: Sequence[Path], *, check_links: bool = False,
+                 ignored_fds: frozenset[int] = tmp_sweep.NO_IGNORED_FDS,
+                 gate_root: Path | cleanup_old_folders.GateRootNotSelected = cleanup_old_folders.GateRootNotSelected.NOT_SELECTED,
+                 ) -> cleanup_old_folders.CleanupProcessReview:
+        assert ignored_fds and gate_root is cleanup_old_folders.GateRootNotSelected.NOT_SELECTED
+        assert not check_links, "the strict path scan must not require separate PWD evidence"
+        checked.append(tuple(paths))
+        missing = removal_guard.Kept("fixture path scan incomplete")
+        path_failure = missing if variant == "incomplete" else cleanup_old_folders.NoUseFound.CLEAR
+        return cleanup_old_folders.CleanupProcessReview(path_failure=path_failure, pwd_failure=missing)
+
+    with capture_hold_notice() as notices, mock.patch.object(cleanup_old_folders, "process_uses", evidence):
+        report = sweep_holds()
+    assert checked == [(hold.parent,)], checked
+    if variant == "incomplete":
+        assert hold.is_dir() and "fixture path scan incomplete" in report and len(notices) == 1, report
+    else:
+        assert not hold.parent.exists() and not notices, report
+
+
+def expect_hold_fingerprint(fixture: Fixture) -> None:
+    hold = held_checkout(fixture)
+    inspect = cleanup_old_folders.inspect_cleanup_tree
+    traversals: list[int | None] = []
+
+    def inspect_once(checked: cleanup_old_folders.CheckedCleanup,
+                     entries: dict[Path, cleanup_old_folders.CleanupEntry] | cleanup_old_folders.Snapshot =
+                     cleanup_old_folders.Snapshot.PREVIEW, *,
+                     mode: cleanup_old_folders.CleanupMode = cleanup_old_folders.CleanupMode.STANDARD,
+                     root_ctime: int | None = None) -> cleanup_old_folders.CleanupTree:
+        if checked.path == hold:
+            traversals.append(root_ctime)
+        return inspect(checked, entries, mode=mode, root_ctime=root_ctime)
+
+    with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", inspect_once):
+        report = sweep_holds()
+    assert len(traversals) == 1 and traversals[0] is not None and not hold.exists(), (traversals, report)
+
+
+def expect_scan_while_registration_pending(fixture: Fixture) -> None:
+    tree = fixture.tree
+
+    def stop() -> None:
+        raise InterruptedError("fixture stopped before removing the registration")
+
+    with at_tree_check(tree.entry, removal_guard.RemovalPass.DELETE, stop):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    hold, = tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")
+    journal = purge_journal(tree)
+    before = journal_lines(journal)
+    assert tree.entry.is_dir() and "registration removed" not in before
+    with capture_hold_notice() as notices, process_using(hold / "tracked.txt", "file") as pid:
+        report = sweep_holds()
+        assert f"pid {pid} {tmp_sweep.HOLDS_FILE}" in report and len(notices) == 1, report
+    assert hold.is_dir() and journal_lines(journal) == before
+    fixture.expect_purged(tree, fixture.checkpoint())
+    report = sweep_holds()
+    assert not hold.exists(), report
+
+
+def expect_restored_capture(fixture: Fixture, *, collision: bool) -> None:
+    tree = fixture.tree
+    saved = tree.checkout.with_name("saved-checkout")
+    old = contents(tree.checkout)
+    rename = session_move.rename_exclusive
+    replaced = False
+
+    def substitute(source_parent: int, source: str, target_parent: int, target: str) -> None:
+        nonlocal replaced
+        if not replaced and source == tree.checkout.name:
+            replaced = True
+            _ = tree.checkout.rename(saved)
+            canary(tree.checkout / "replacement")
+            rename(source_parent, source, target_parent, target)
+            if collision:
+                canary(tree.checkout / "occupant")
+            return
+        rename(source_parent, source, target_parent, target)
+
+    with mock.patch.object(session_move, "rename_exclusive", substitute):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert replaced and contents(saved) == old, result
+    assert isinstance(result, purge.WorktreePurgePending), result
+    journal = purge_journal(tree)
+    events = journal_lines(journal)
+    assert not any(isinstance(event, list) and cast(list[object], event)[0] == "moved" for event in events), events
+    if collision:
+        hold, = tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")
+        assert hold in result.kept and str(hold) in " ".join(result.reasons), result
+        assert (hold / "replacement").read_bytes() == PAYLOAD
+        assert (tree.checkout / "occupant").read_bytes() == PAYLOAD
+    else:
+        assert "restored the entry captured" in " ".join(result.reasons), result
+        assert (tree.checkout / "replacement").read_bytes() == PAYLOAD
+    assert tree.entry.is_dir()
+
+
+def expect_reused_checkout_path(fixture: Fixture) -> None:
+    tree = fixture.tree
+    first = held_checkout(fixture)
+    old = purge_journal(tree)
+    _ = git(fixture.main, "worktree", "add", str(tree.checkout), tree.record.branch)
+    worktrees.ensure_target_link(tree.checkout, tree.output, record_assignment=True)
+    canary(tree.output / "new-output")
+    record = replace(tree.record, made_at="2026-11-29T18:00:00+00:00")
+    worktrees.write_record(record)
+    second = held_checkout(fixture, replace(tree, record=record))
+    assert first.is_dir() and second.is_dir() and first != second
+    assert old in purge_journals(tree) and len(purge_journals(tree)) == 2
+    report = sweep_holds()
+    assert not first.exists() and not second.exists(), report
 
 
 def expect_allocation_collision(fixture: Fixture, variant: str) -> None:
@@ -1007,8 +1285,7 @@ def expect_pending_record_blocks_orphan_cleanup(fixture: Fixture) -> None:
     read = cast(Callable[[Path], object], getattr(purge, "_read_pending"))
     with mock.patch.object(purge, "_read_pending", wraps=read) as evidence:
         removed = purge.remove_orphan_claim_locks(root)
-    pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
-    evidence.assert_called_once_with(pending)
+    evidence.assert_called_once_with(purge_journal(tree))
     assert removed == (tree.claim.with_name("eligible-orphan.lock"),), removed
     assert tree.claim.is_file() and captured.read_bytes() == PAYLOAD
     fixture.verify_survivors()
@@ -1017,7 +1294,7 @@ def expect_pending_record_blocks_orphan_cleanup(fixture: Fixture) -> None:
 def expect_malformed_pending_stops_orphan_cleanup(fixture: Fixture) -> None:
     tree = fixture.tree
     shutil.rmtree(tree.output)
-    pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
+    pending = tree.record_path.parent.parent / "purges" / f"{'0' * 64}-{'0' * 32}.json"
     canary(pending)
     report = io.StringIO()
     with redirect_stdout(report):
@@ -1185,8 +1462,7 @@ def expect_interrupted(fixture: Fixture, variant: str) -> None:
     with scope:
         result = purge.purge_finished_worktree(tree.record, checkpoint, purge.PurgeMode.REMOVE)
     assert result == purge.WorktreePurgePending(kept, (stopped,), removed), result
-    pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
-    assert pending.is_file(), pending
+    pending = purge_journal(tree)
     assert tree.record_path.is_file(), tree.record_path
     assert refs(fixture.main) == local_refs
     fixture.verify_survivors()
@@ -1328,6 +1604,39 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
 
     def test_allocation_collision_keeps_unexpected_entries_and_cleanup_failures(self) -> None:
         self.prove("allocation-collision", "entry", "failure")
+
+    def test_checkout_hold_preserves_process_cwd_and_open_files(self) -> None:
+        self.prove("hold-process", "cwd", "file")
+
+    def test_checkout_hold_preserves_process_root_and_mapped_files(self) -> None:
+        self.prove("hold-process", "root", "mapping")
+
+    def test_checkout_hold_keeps_newer_ctime_and_notifies_bob(self) -> None:
+        self.prove("hold-ctime")
+
+    def test_hold_replays_an_interrupted_rename(self) -> None:
+        self.prove("hold-interrupt")
+
+    def test_hold_requires_path_scan_without_pwd(self) -> None:
+        self.prove("hold-scan", "complete")
+
+    def test_hold_keeps_incomplete_path_scan(self) -> None:
+        self.prove("hold-scan", "incomplete")
+
+    def test_hold_fingerprints_once(self) -> None:
+        self.prove("hold-fingerprint")
+
+    def test_scan_hold_while_registration_pending(self) -> None:
+        self.prove("hold-pending")
+
+    def test_restore_replacement(self) -> None:
+        self.prove("hold-restore", "replaced")
+
+    def test_restore_collision_keeps_actual_capture(self) -> None:
+        self.prove("hold-restore", "collision")
+
+    def test_reused_checkout_path_keeps_older_hold_ticket(self) -> None:
+        self.prove("hold-reused")
 
     def test_purges_clean_landed_worktree(self) -> None:
         self.prove("landed")

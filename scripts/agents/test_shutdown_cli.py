@@ -948,8 +948,12 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         record_path = worktree_records.record_file(self.worktree)
         worktrees.write_record(record)
         code, output = self.retire()
-        self.assertEqual(code, 0, output)
+        self.assertEqual(code, 1, output)
+        self.assertIn("checkout removal is not confirmed", output)
         self.assertTrue(self.worktree.is_dir())
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        self.assertIsInstance(row.worktree, staff.PresentWorktree)
         _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
         code, output = self.retire()
         self.assertEqual(code, 0, output)

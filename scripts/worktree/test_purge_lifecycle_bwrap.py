@@ -213,7 +213,7 @@ class LifecycleFixture(Fixture):
             cast(Callable[[], None], getattr(gate, "_sweep_nightly_build_folders"))()
         return output.getvalue()
 
-    def retire(self, *, via: str, expected_status: int = 0) -> str:
+    def retire(self, *, via: str, expected_status: int = 0, ci_policy: str | None = None) -> str:
         tree = self.tree
         location = {"machine": remote.local_machine(), "path": str(tree.checkout), "state": "present"}
         output = io.StringIO()
@@ -274,18 +274,19 @@ class LifecycleFixture(Fixture):
             else:
                 if tree.checkout.is_dir() and not (tree.checkout / ".unit.toml").exists():
                     _ = self.write_live_config(tree)
-                status = self.wrap(production, row)
+                status = self.wrap(production, row, ci_policy=ci_policy)
             assert status == expected_status, output.getvalue()
             if expected_status:
-                assert isinstance(self.staff_row(OWNER).worktree, staff.PresentWorktree)
+                assert type(self.staff_row(OWNER).worktree) is type(row.worktree)
         return output.getvalue()
 
-    def wrap(self, production: production_doc.Production, row: staff.StaffRow, *, retire_unit: bool = True) -> int:
-        # Use the resume path for an already wrapped production.
+    def wrap(self, production: production_doc.Production, row: staff.StaffRow, *,
+             retire_unit: bool = True, ci_policy: str | None = None) -> int:
         production = replace(production, doc=self.main / "production.md", log=self.main / "production.log",
                              merge_checkout=self.main)
+        status = "wrapped" if ci_policy is None else "running"
         lines = [
-            "> **Status: PRODUCTION — wrapped.**",
+            f"> **Status: PRODUCTION — {status}.**",
             f"- **Repository:** `{self.main}`",
             f"- **{MERGE_CHECKOUT_FIELD}:** `{self.main}`",
         ]
@@ -296,6 +297,16 @@ class LifecycleFixture(Fixture):
         _ = production.log.touch()
         assert row.id == OWNER
         with ExitStack() as patches:
+            if ci_policy is not None:
+                def change_policy(*_args: object) -> None:
+                    write_removal_policy(ci_policy)
+
+                _ = patches.enter_context(mock.patch.object(production_lifecycle, "ci_steps", change_policy))
+                for name, result in {
+                    "push_integration_tip": None, "promote_main": self.tip, "capture_release": None,
+                    "release_edges": None, "command": "",
+                }.items():
+                    _ = patches.enter_context(mock.patch.object(production_lifecycle, name, return_value=result))
             if not retire_unit:
                 _ = patches.enter_context(mock.patch.object(production_lifecycle, "units", return_value=()))
             for name, result in {
@@ -357,10 +368,13 @@ def prove_retirement(fixture: LifecycleFixture, via: str, enabled: bool = True) 
     if enabled:
         for tree in (fixture.tree, extra):
             _ = git(tree.checkout, "push", "origin", f"HEAD:refs/heads/{tree.record.branch}")
+    keep_checkout = not enabled and via != "wrap"
     with ExitStack() as patches:
-        if not enabled and via != "wrap":
+        if keep_checkout:
             _ = patches.enter_context(mock.patch.object(shutdown, "retirement_remove", return_value=[]))
-        result = fixture.retire(via=via)
+        result = fixture.retire(via=via, expected_status=int(keep_checkout))
+    if keep_checkout:
+        assert "checkout removal is not confirmed" in result, result
     expect_report(result, fixture.tree, 0)
     expect_report(result, extra, 0)
     if enabled:
@@ -602,6 +616,148 @@ def prove_orig_head_grace(fixture: LifecycleFixture, messages: list[tuple[str, .
     expect_report(fixture.nightly(), tree, 1)
     assert len(messages) == 1, messages
     expect_notice(messages[0], fixture, tree, 1, f"commit not on origin/main: {source} (ORIG_HEAD)")
+    fixture.check_kept(tree)
+
+
+def prove_wrap_policy_after_ci(fixture: LifecycleFixture, switch: str) -> None:
+    tree = fixture.tree
+    config = fixture.write_live_config(tree)
+    ref = f"refs/heads/{tree.record.branch}"
+    _ = git(tree.checkout, "push", "origin", f"HEAD:{ref}")
+    set_removal(switch != "true")
+    with fixture.staff_path("unit", worktree=staff_location(tree)):
+        before = staff.record_path().read_bytes()
+        prepare = production_lifecycle.prepare_wrap_units
+        with mock.patch.object(production_lifecycle, "prepare_wrap_units", wraps=prepare) as prep:
+            report = fixture.retire(via="wrap", expected_status=int(switch == "unavailable"), ci_policy=switch)
+        if switch == "unavailable":
+            assert "Worktree removal policy unavailable" in report, report
+            assert staff.record_path().read_bytes() == before
+            fixture.check_kept(tree)
+            prep.assert_not_called()
+        else:
+            assert isinstance(fixture.staff_row(OWNER).worktree, staff.RemovedWorktree)
+            parked = unit_config.parked_path(staff.StaffId(OWNER))
+            assert parked.is_file()
+            if switch == "true":
+                prep.assert_not_called()
+                fixture.check_removed(tree, report)
+                held, = tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")
+                assert (held / ".unit.toml").read_bytes() == config
+            else:
+                prep.assert_called_once()
+                assert not tree.checkout.exists()
+                assert not tuple(tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}"))
+    expected = 1 if switch == "false" else 0
+    _ = git(fixture.main, "show-ref", "--verify", "--quiet", ref, status=expected)
+    _ = git(origin(), "show-ref", "--verify", "--quiet", ref, status=expected)
+
+
+def prove_retirement_receipt(fixture: LifecycleFixture, variant: str) -> None:
+    tree = fixture.tree
+    _ = git(fixture.main, "worktree", "remove", "--force", str(tree.checkout))
+    with fixture.staff_path("unit", worktree=staff_location(tree)):
+        owner = fixture.staff_row(OWNER)
+        removed = staff.RemovedWorktree(remote.local_machine(), tree.checkout, staff.ParkedBranch(tree.record.branch))
+        row = staff.set_worktree(owner.id, removed, expected=owner.worktree)
+        journal = purge.retirement_journal(row)
+        if variant != "legacy":
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps({
+                "state": "removed", "identity": str(row.id), "worktree": str(tree.checkout),
+                "branch": tree.record.branch, "session": row.current_session,
+                "checkout": str(fixture.main), "record": "0" * 64,
+            })
+            _ = journal.write_text("unreadable JSON" if variant == "unreadable" else data)
+        before = staff.record_path().read_bytes()
+        with mock.patch.object(worktrees, "remove_git_checkout") as legacy:
+            report = fixture.retire(via="local", expected_status=int(variant != "legacy"))
+        legacy.assert_not_called()
+        assert staff.record_path().read_bytes() == before
+        if variant == "legacy":
+            assert "unchanged" in report and not journal.exists(), report
+        else:
+            assert journal.is_file(), report
+        assert git(fixture.main, "rev-parse", f"refs/heads/{tree.record.branch}") == fixture.tip
+
+
+def prove_config_proof(fixture: LifecycleFixture, variant: str) -> None:
+    tree = fixture.tree
+    owner = fixture.staff_row(OWNER)
+    live = fixture.write_live_config(tree)
+    retirement = unit_config.RetiredSession("2026-11-29", owner.current_session)
+    parked = unit_config.parked_path(owner.id)
+    if variant == "legacy":
+        _ = unit_config.park(owner.id, tree.checkout, retirement)
+        assert not parked.with_suffix(".source").exists()
+    else:
+        unit_config.park_retirement(owner.id, tree.checkout, retirement)
+
+    if variant == "atime":
+        raw = parked.with_suffix(".source")
+        previous = raw.stat()
+        os.utime(raw, ns=(1_000_000_000, previous.st_mtime_ns))
+        before = raw.stat()
+        assert unit_config.has_saved_source(owner.id, tree.checkout)
+        after = raw.stat()
+        assert after.st_atime_ns != before.st_atime_ns
+        assert after.st_ctime_ns == before.st_ctime_ns
+        assert raw.read_bytes() == live
+        return
+
+    if variant == "port":
+        text = parked.read_text()
+        _ = parked.write_text("port = 12345\n" + text)
+    workers = mock.patch.object(process_table, "snapshot", return_value={}) if sys.platform == "darwin" else nullcontext()
+    with fixture.staff_path("unit", worktree=staff_location(tree)), workers:
+        reason = purge.UnitRetirement(owner.id, owner.current_session)
+        if variant == "legacy":
+            preview = purge.purge_finished_worktree(tree.record, reason, purge.PurgeMode.REPORT)
+            assert preview == purge.WorktreeWouldPurge(tree.checkout, tree.output, tree.entry), preview
+        fixture.expect_kept(purge.WorktreeNeedsReview, "untracked: .unit.toml", reason=reason, tree=tree)
+        assert (tree.checkout / ".unit.toml").read_bytes() == live
+
+
+def prove_busy_publication(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    source = pending_pair(fixture)
+    tip = fixture.contain(source)
+    pending = fixture.pending(tree)
+    lock = pending.with_suffix(".lock.lock")
+    lock.touch(exist_ok=True)
+    receipts = pending.parent.parent / "publications"
+    with process_using(lock, "lock"):
+        report = fixture.push("main", tip)
+        assert "another end check is in progress" in report, report
+        fixture.check_kept(tree)
+        receipt, = receipts.glob(f"{tip}-*.json")
+        assert str(tree.checkout) in receipt.read_text() and source in receipt.read_text()
+    report = fixture.nightly()
+    fixture.check_removed(tree, report)
+    assert not receipt.exists()
+
+
+def prove_publication_order(fixture: LifecycleFixture, *, report: bool) -> None:
+    tree = fixture.tree
+    worktrees.write_record(replace(tree.record, merge_branch="production"))
+    if report:
+        set_removal(False)
+    first = fixture.commit(tree, "first-source.txt")
+    _ = fixture.push("production", first)
+    pending = fixture.pending(tree)
+    original = pending.read_bytes()
+    newer = fixture.commit(tree, "latest-source.txt")
+    _ = fixture.push("production", newer)
+    if report:
+        assert pending.read_bytes() == original
+        assert not tuple(pending.parent.glob("*.lock"))
+    else:
+        saved = pending.read_bytes()
+        assert saved != original and newer.encode() in saved
+        source = purge.CheckpointSource(tree.checkout, tree.record.branch, first, staff.StaffId(OWNER))
+        event = purge.CheckpointPublication(fixture.main, purge.PublishedCheckpoint("production", first), (source,))
+        _ = purge.end_finished_worktrees(event)
+        assert pending.read_bytes() == saved
     fixture.check_kept(tree)
 
 
@@ -1055,7 +1211,7 @@ def prove_case(case: str) -> None:
     fixture = LifecycleFixture(case)
     set_removal(not case.startswith("report"))
     _ = conf.path("producer_map").write_text(f"{OWNER}={PRODUCER}\n")
-    producer_folder = fixture.root.with_name("producer")
+    producer_folder = fixture.root / "producer"
     producer_folder.mkdir()
     location = {"machine": remote.local_machine(), "path": str(producer_folder), "state": "present"}
     with fixture.staff_path("proof", kind="producer", worktree=location), record_messages() as messages:
@@ -1079,6 +1235,17 @@ def run_case(fixture: LifecycleFixture, case: str, messages: list[tuple[str, ...
             return
         case "leased-retirement":
             prove_leased_retirement(fixture)
+        case "ci-enabled" | "ci-legacy" | "ci-unavailable":
+            switch = {"ci-enabled": "true", "ci-legacy": "false", "ci-unavailable": "unavailable"}
+            prove_wrap_policy_after_ci(fixture, switch[case])
+        case "legacy-retired" | "unreadable-retired" | "contradictory-retired":
+            prove_retirement_receipt(fixture, case.removesuffix("-retired"))
+        case "config-atime" | "config-port" | "config-legacy":
+            prove_config_proof(fixture, case.removeprefix("config-"))
+        case "busy-publication":
+            prove_busy_publication(fixture)
+        case "delayed-publication" | "report-publications":
+            prove_publication_order(fixture, report=case == "report-publications")
         case "first-remote":
             prove_first_remote_park(fixture)
         case "unavailable-local" | "unavailable-wrap" | "unavailable-checkpoint":
@@ -1180,6 +1347,40 @@ class PurgeLifecycleSandboxTests(unittest.TestCase):
         before = self.sandbox.outside.read_bytes()
         self.check_child(self.sandbox.python("-c", PROVE, str(self.source), case))
         self.assertEqual(self.sandbox.outside.read_bytes(), before)
+
+    def test_wrap_uses_enabled_policy_after_ci(self) -> None:
+        self.prove("ci-enabled")
+
+    def test_wrap_prepares_legacy_policy_after_ci(self) -> None:
+        self.prove("ci-legacy")
+
+    def test_wrap_keeps_refs_when_policy_becomes_unavailable(self) -> None:
+        self.prove("ci-unavailable")
+
+    def test_legacy_retirement_remains_complete(self) -> None:
+        self.prove("legacy-retired")
+
+    def test_unreadable_or_contradictory_receipt_stays_pending(self) -> None:
+        self.prove("unreadable-retired")
+        self.prove("contradictory-retired")
+
+    def test_config_read_ignores_access_time(self) -> None:
+        self.prove("config-atime")
+
+    def test_purge_rejects_parked_port_change(self) -> None:
+        self.prove("config-port")
+
+    def test_legacy_parked_config_is_permitted_only_in_report_mode(self) -> None:
+        self.prove("config-legacy")
+
+    def test_publication_receipt_survives_busy_end_lock(self) -> None:
+        self.prove("busy-publication")
+
+    def test_delayed_publication_keeps_new_source(self) -> None:
+        self.prove("delayed-publication")
+
+    def test_disabled_end_records_are_create_only(self) -> None:
+        self.prove("report-publications")
 
     def test_remote_retirement_parks_exact_config_before_first_purge(self) -> None:
         self.prove("first-remote")
