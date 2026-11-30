@@ -25,7 +25,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, images, new_item_dialog, question_path, question_record,
+    image_store, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog
@@ -1695,6 +1695,8 @@ def _picture_links(record: image_store.ImageRecord, keepers: dict[int, list[staf
 
 def _picture_exchanges(root: Path, keepers: dict[int, list[staff.StaffId]], zone: ZoneInfo,
                        records: Iterable[image_store.ImageRecord]) -> Iterator[Exchange]:
+    from scripts.review_links import images
+
     directory = images.images_root(root)
     for record in records:
         answers = [stored for stored in record.get("questions", []) if stored["answer"] is not None]
@@ -1735,6 +1737,8 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
+    from scripts.review_links import images
+
     try:
         current = image_store.read_record(images.images_root(root) / identity)
     except FileNotFoundError:
@@ -1755,6 +1759,8 @@ def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInven
 
 def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                     reviews: Iterable[review_items.ReviewItem]) -> ExchangeInventory:
+    from scripts.review_links import images
+
     entries, links = _migration_list_records()
     list_items: set[investigation.ListDestination] = set()
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
