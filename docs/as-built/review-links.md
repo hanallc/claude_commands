@@ -2107,6 +2107,7 @@ If the item stops matching the filters, it starts to fade as soon as the user su
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
 Tell shows pending delivery while the server sends the saved words.
+After a confirmed delivery, Tell shows only the fading Undo message, which names the producer.
 The row shows who has the words and the delivery time in the user zone after confirmation.
 If the sender cannot confirm delivery, the row reports unconfirmed delivery.
 Tell applies the current filters. A read item leaves the view when Unread only is on.
@@ -2336,8 +2337,9 @@ The page shows “Parking time already expired” for an expired time.
 It shows “No active parking time to clear” when the time is absent.
 Both results preserve the parking draft.
 A replay of a successful Unpark reports the original result and any newer active parking time.
-If the row stays open after Unpark clears parking, it shows “Unparked”.
-If clearing parking removes the row from Parked, the page shows “Item #N unparked.”
+With Undo on, a cleared Unpark shows only the fading Undo message.
+With Undo off, a row that stays open shows “Unparked”.
+With Undo off, a row that leaves Parked shows “Item #N unparked.”
 The page shows confirmations for hidden rows next to the Show filter.
 It keeps one confirmation per hidden row after overlapping Unpark requests.
 Focus moves from **Unpark** to the Parked filter and brings the filter and confirmation into view.
@@ -3063,7 +3065,7 @@ The page then hides the card unless a new question answer needs review.
 Delete saves the picture reference, title, and look-for points before it removes the picture folder.
 The server deletes the folder under `images/.review-link-images.lock`.
 An open card can still send an answer after deletion.
-The page shows **This picture was removed; your words went to <owner name>.**
+The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, each pending answer for a removed picture shows its saved title and look-for points.
 It also shows the saved words, **Not sent yet**, and a **Retry** button.

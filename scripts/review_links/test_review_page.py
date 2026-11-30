@@ -5804,7 +5804,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   check(count('open')===2 && rows().length===2 && count('Done')===1,'The initial counts match the rows.');
   detail(KEY).querySelector('[value=done]').click();
   const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
-  await until(()=>notice()==='Saved: Done','the saved notice');
+  await until(()=>!row(KEY) && count('Done')===2,'the saved Done');
+  check(!notice(),'Done shows no second message beside the fading Undo message.');
   check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
   chip('Done').click();
   check(count('Done')===2 && rows().length===2 && row(KEY)?.dataset.state==='Done' && row(COMPLETED),

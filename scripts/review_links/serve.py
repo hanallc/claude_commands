@@ -4205,8 +4205,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if isinstance(delivery, images.ImageAnswerSent):
             result: dict[str, object] = {"state": "done"}
-            if delivery.notice:
-                result["notice"] = delivery.notice
             if delivery.draft_confirmed:
                 result["draft_confirmed"] = True
             self.json_response(200, result)
