@@ -1124,7 +1124,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_review_has_a_launcher_without_a_default_recipient(self) -> None:
         case = self.review_fixture(list_keeper=False)
-        other = case.ready_submission_recipient()
+        other = fixture_member("producer", name="another-recipient")
         _ = write_config_fixture(conf.path("console"),
                                  "page.review.owner=missing-owner\nowner.default=missing-default\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
@@ -1424,7 +1424,8 @@ addEventListener('DOMContentLoaded', async () => {
                     # The Studio document keeps the List New item flow.
                     owner_page = "studio" if page in ("list", "studio") else serve.CONSOLE_DOCUMENTS.get(path, page)
                     self.assertIn(f'data-page-owner="{owner_page}"'.encode(), response.body)
-                    self.assertIn(f'aria-label="New item for {owner.name}"'.encode(), response.body)
+                    label = "New item" if owner_page == "list" else f"New item for {owner.name}"
+                    self.assertIn(f'aria-label="{label}"'.encode(), response.body)
                     documents[index] = response.body.replace(b"</body>", probe + b"</body>")
                     fixtures[index] = DialogFixture(self.root)
         self.assertEqual(len(documents), len(pages))
@@ -2308,7 +2309,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(listing.body.count(b'data-owner-new aria-label='), 1)
         owner_control = listing.body.partition(b'data-page-owner="studio">')[2].partition(b"</div>")[0]
         self.assertRegex(owner_control, rb'data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertIn(b'aria-label="New item for morty"', listing.body)
+        self.assertIn(b'aria-label="New item for morty"', owner_control)
         self.assertEqual(listing.body.count(b'<dialog id="review-new-item"'), 1)
         options = self.new_item_http(query="?page=list")
         self.assertEqual(options.status, 200)
@@ -3740,7 +3741,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(child.id, [row["id"] for row in cast(
                 list[dict[str, object]], recipients["recipients"])])
             page = self.request(review_page.PAGE_PATH)
-            self.assertIn(b'aria-label="New item for parent"', page.body)
+            self.assertIn(b'aria-label="New item" title="New item"', page.body)
             _ = write_config_fixture(conf.path("console"), f"page.review.owner={producer.id}\n")
             response = self.new_item_http(body)
             self.assertEqual(response.status, 200, response.body)
@@ -11141,7 +11142,7 @@ addEventListener('DOMContentLoaded', async () => {
         log = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
         self.assertEqual(log.count(words.encode()), 1)
-        questions = page.partition(b'<h3>Answer from ')[2].partition(b'<div data-list-item-content>')[0]
+        questions = page.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
         self.assertEqual(page.count(words.encode()), 2)
 
@@ -12384,6 +12385,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(json.loads(body), {"available": False, "rebuild_machines": ["natedev", "mac"]})
 
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
+        configuration = conf.path("console")
+        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "STAFF_FILE": str(self.root.parent / "staff.json")})))
