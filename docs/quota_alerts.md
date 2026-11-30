@@ -247,7 +247,7 @@ Each eligible quota pass retries the stop.
 Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
 It retains each available worker lock from capture through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals.
+The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
 If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.

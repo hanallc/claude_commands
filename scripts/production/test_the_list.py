@@ -810,7 +810,7 @@ class TheListTests(unittest.TestCase):
         _ = list_config.write_text(config)
         # The case HOME needs the console file that names the List keeper.
         console = self.list_config.with_name("console.conf")
-        _ = list_config.with_name(console.name).write_text(console.read_text())
+        _ = list_config.with_name(console.name).write_bytes(console.read_bytes())
         sender = root / "send.py"
         sent = root / "sent.jsonl"
         attempted = root / "attempted.jsonl"

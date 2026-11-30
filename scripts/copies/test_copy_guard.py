@@ -1237,7 +1237,7 @@ outer()
         self.assertEqual({finding.path.name: finding.operation for finding in findings}, expected)
 
     def test_large_shell_source_is_scanned_through_its_last_command(self) -> None:
-        padding = "#" + "x" * shell_syntax.MAX_SHELL_WORK + "\n"
+        padding = "#" + "x" * shell_syntax.ShellBudget().remaining + "\n"
         script = self.root / "large.sh"
         _ = script.write_text(padding + "git status\n")
         self.assertEqual(copy_guard.scan_scripts(self.root, allow_list={}), [])

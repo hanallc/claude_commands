@@ -125,7 +125,11 @@ CodexTreeProcess = AccountStopProcess
 AgentKind = Literal["codex", "claude"]
 
 
-def _account_process(root: Path, pid: int, home: AccountDirectory, agent: AgentKind) -> AccountProcess | ProcessNotEligible:
+class VerifiedAccountHome(Enum):
+    MATCH = "the process uses the account home"
+
+
+def _process_identity(root: Path, pid: int, agent: AgentKind) -> AccountProcess | ProcessNotEligible:
     entry = root / str(pid)
     if entry.stat().st_uid != os.getuid():
         return ProcessNotEligible.NO_LIVE_MATCH
@@ -134,6 +138,22 @@ def _account_process(root: Path, pid: int, home: AccountDirectory, agent: AgentK
         raise OSError(start.reason)
     if not isinstance(start, process_start.Started):
         return ProcessNotEligible.NO_LIVE_MATCH
+    arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
+    if not arguments:
+        raise OSError("the command line is unavailable")
+    executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
+    process = AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
+    if agent == "codex" and (process.runs_claude() or is_claude_process(arguments)):
+        return ProcessNotEligible.NO_LIVE_MATCH
+    if process_start.proc_table_start(pid, root) != start:
+        return ProcessNotEligible.NO_LIVE_MATCH
+    return process
+
+
+def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirectory,
+                         agent: AgentKind) -> VerifiedAccountHome | ProcessNotEligible:
+    pid = process.lifetime.pid
+    entry = root / str(pid)
     environment = (entry / "environ").read_bytes().split(b"\0")
     variable = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
     prefix = variable.encode() + b"="
@@ -149,35 +169,37 @@ def _account_process(root: Path, pid: int, home: AccountDirectory, agent: AgentK
         if len(defaults) != 1 or not os.path.isabs(defaults[0]):
             return ProcessNotEligible.NO_LIVE_MATCH
         directory = os.path.join(defaults[0], f".{agent}".encode())
-    if _process_home(entry / "root", directory) != home:
+    if (_process_home(entry / "root", directory) != home
+            or process_start.proc_table_start(pid, root) != process_start.Started(process.lifetime.start)):
         return ProcessNotEligible.NO_LIVE_MATCH
-    arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
-    if not arguments:
-        raise OSError("the command line is unavailable")
-    executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
-    if process_start.proc_table_start(pid, root) != start:
-        return ProcessNotEligible.NO_LIVE_MATCH
-    process = AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
-    if agent == "codex" and (process.runs_claude() or is_claude_process(arguments)):
-        return ProcessNotEligible.NO_LIVE_MATCH
-    if agent == "claude" and process.runs_claude() and any(
-            entry.startswith((b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=")) for entry in environment):
+    if agent == "claude" and any(
+            value.startswith((b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=")) for value in environment):
         return ProcessNotEligible.CLAUDE_AUTH_OVERRIDE
-    return process
+    return VerifiedAccountHome.MATCH
 
 
 def _stop_process(root: Path, pid: int, home: AccountDirectory, agent: AgentKind) -> AccountStopProcess | ProcessNotEligible:
-    member = _account_process(root, pid, home, agent)
+    member = _process_identity(root, pid, agent)
     if isinstance(member, ProcessNotEligible):
         return member
     if agent == "claude":
-        return (AccountStopProcess(member, member.lifetime) if member.runs_claude()
-                else ProcessNotEligible.NO_LIVE_MATCH)
+        if not member.runs_claude():
+            return ProcessNotEligible.NO_LIVE_MATCH
+        verified = _verify_process_home(root, member, home, agent)
+        if isinstance(verified, ProcessNotEligible):
+            return verified
+        return AccountStopProcess(member, member.lifetime)
     branch = member
     visited = {pid}
+    member_home_verified = False
     while True:
         if isinstance(branch, AccountProcess) and branch.runs_codex():
-            return AccountStopProcess(member, branch.lifetime)
+            if not member_home_verified:
+                if _verify_process_home(root, member, home, agent) is not VerifiedAccountHome.MATCH:
+                    return ProcessNotEligible.NO_LIVE_MATCH
+                member_home_verified = True
+            if branch is member or _verify_process_home(root, branch, home, agent) is VerifiedAccountHome.MATCH:
+                return AccountStopProcess(member, branch.lifetime)
         for line in (root / str(pid) / "status").read_bytes().splitlines():
             if line.startswith(b"PPid:") and (parent := line.removeprefix(b"PPid:").strip()).isdigit():
                 pid = int(parent)
@@ -187,7 +209,7 @@ def _stop_process(root: Path, pid: int, home: AccountDirectory, agent: AgentKind
         if pid <= 1 or pid in visited:
             return ProcessNotEligible.NO_LIVE_MATCH
         visited.add(pid)
-        branch = _account_process(root, pid, home, agent)
+        branch = _process_identity(root, pid, agent)
 
 
 AccountCleanupStep = Callable[[tuple[AccountStopProcess, ...]], None]

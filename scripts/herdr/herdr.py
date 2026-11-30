@@ -3821,6 +3821,41 @@ def _foreground_pid(process: dict[str, object]) -> int:
     return pid
 
 
+def _linux_thread_group(status: Path) -> int:
+    try:
+        fields = status.read_bytes().splitlines()
+    except OSError as error:
+        raise HerdrFailure("foreground thread group is unavailable") from error
+    for line in fields:
+        field, _, value = line.partition(b":")
+        if field == b"Tgid":
+            number = value.strip()
+            if number.isdigit():
+                group = int(number)
+                if group > 0:
+                    return group
+            break
+    raise HerdrFailure("foreground thread group is unavailable")
+
+
+def _linux_codex_thread_rows(codex: Sequence[tuple[dict[str, object], list[str]]]) -> list[dict[str, object]]:
+    root = proc_root()
+    rows = {_foreground_pid(process): process for process, _ in codex}
+    if len(rows) != len(codex):
+        raise HerdrFailure("foreground Codex PID appears twice")
+    groups = {pid: _linux_thread_group(root / str(pid) / "status") for pid in rows}
+    threads: list[dict[str, object]] = []
+    for tid, leader in groups.items():
+        if tid == leader:
+            continue
+        if groups.get(leader) != leader:
+            raise HerdrFailure("foreground Codex thread group leader is unproved")
+        if _linux_thread_group(root / str(leader) / "task" / str(tid) / "status") != leader:
+            raise HerdrFailure("foreground Codex thread group changed")
+        threads.append(rows[tid])
+    return threads
+
+
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
                       arguments: list[str], *, for_input: bool) -> ProvedCodexForeground:
     pid = _foreground_pid(process)
@@ -3914,6 +3949,11 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
         try:
             if not codex:
                 raise HerdrFailure("agent argv is unavailable")
+            if _platform() == "linux" and len(codex) > 1:
+                # A Linux task can have the leader's arguments and a different name.
+                threads = _linux_codex_thread_rows(codex)
+                codex = [(process, args) for process, args in codex if process not in threads]
+                foreground = [process for process in foreground if process not in threads]
             if len(codex) != 1:
                 raise HerdrFailure(f"expected one foreground codex process, found {len(codex)}")
             process, arguments = codex[0]

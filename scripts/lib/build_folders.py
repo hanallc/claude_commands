@@ -2328,6 +2328,7 @@ def _create_build_folder(request: BuildFolderRequest | BuildFolderSpec | _Tempor
                             raise OSError(errno.EIO, f"git repository creation failed: {detail.strip()}", str(path)) from error
                         if made_inode is not None and callable(on_create):
                             on_create(path, made_inode)
+                        _publish_lease(path, directory, {**_read_folder_lease(path, directory), "released": True})
                         return path
                     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
                         if not checkout_ready:
@@ -2701,6 +2702,26 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
         """Read the state of the recorded owner."""
         return _lease_owner_state(self.folder, self.directory, allow_released=allow_released)
 
+    def idle_sidecars(self) -> dict[str, SidecarIdentity]:
+        """Read the sidecars only when the lock is current and no owner holds the lease."""
+        expected = self.sidecar_identities()
+        lease = lease_path(self.folder)
+        if (not expected or not build_folder_lock.parent_current(self.folder, self.directory)
+                or (_folder_exists(lease, self.directory)
+                    and self.owner_state(allow_released=True) is not LeaseOwnerState.ENDED)
+                or expected != self.sidecar_identities()):
+            raise ValueError(f"{self.folder}: the build folder lock is held. Rerun when idle")
+        return expected
+
+    def release_moved_sidecars(self, expected: dict[str, SidecarIdentity]) -> None:
+        """Release the old name or report that cleanup must be retried."""
+        if expected == self.sidecar_identities():
+            _ = self.unlink_matching_sidecars(expected, keep_lock_with_lease=True)
+        if (not build_folder_lock.parent_current(self.folder, self.directory)
+                or any(_folder_exists(self.folder.with_name(self.folder.name + suffix), self.directory)
+                       for suffix in (".lease.json", ".lock"))):
+            raise ValueError(f"{self.folder}: the build folder lock is held. Rerun when idle")
+
     def _source_removed(self) -> bool:
         try:
             return (os.path.samestat(os.fstat(self.directory), self.folder.parent.stat())
@@ -2713,16 +2734,19 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
         _ = self.unlink_matching_sidecars(expected)
 
     def unlink_matching_sidecars(self, expected: dict[str, SidecarIdentity], *,
-                                 reject_parent_links: bool = False) -> set[str]:
+                                 reject_parent_links: bool = False, keep_lock_with_lease: bool = False) -> set[str]:
         """Remove sidecars with matching identities and return their names."""
         removed: set[str] = set()
         lock_name = self.folder.name + ".lock"
         lock_identity = expected.get(lock_name)
         if lock_identity is None:
             return removed
-        for name in (self.folder.name + ".lease.json", lock_name):
+        lease = lease_path(self.folder)
+        for name in (lease.name, lock_name):
             identity = expected.get(name)
             with suppress(OSError):
+                if name == lock_name and keep_lock_with_lease and _folder_exists(lease, self.directory):
+                    break
                 if (identity is not None and self._source_removed()
                         and (not reject_parent_links or not _parent_has_symlink(self.folder.parent))
                         and self._sidecar_identity(name) == identity
@@ -3002,6 +3026,23 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
             lease = UnreservedRemovalFolder()
         except (OSError, ValueError):
             lease = RefusedRemovalLease()
+        yield lease
+
+
+@contextmanager
+def hold_move_name(path: Path, root: Path) -> Generator[HeldFolderRemovalLease | UnreservedRemovalFolder]:
+    """Hold the exact old name. Leave an absent parent absent."""
+    with ExitStack() as locks:
+        try:
+            directory = locks.enter_context(build_folder_lock.open_folder_parent(path, root, create=False))
+        except FileNotFoundError:
+            yield UnreservedRemovalFolder()
+            return
+        lease = _hold_free_lease(path, directory, locks, wait=False, create=True, transient_lock=True)
+        if not isinstance(lease, HeldFolderRemovalLease):
+            raise ValueError(f"{path}: the build folder lock is held. Rerun when idle")
+        if lease.created:
+            _ = locks.callback(_unlink_transient_lock, lease)
         yield lease
 
 
