@@ -3332,6 +3332,18 @@ function installCardTransport(view){
                 saves=True, end=EXPIRE_SAVE), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_an_open_page_reloads_after_rollback_to_a_script_without_snapshot_order(self) -> None:
+        markup = browser_markup(self.root).replace('<body>', '<body style="min-height:1800px">', 1)
+        older = r"""(url,options)=>{
+ const query=new URL(url,location.href).searchParams;
+ if(!query.has('version') || query.has('index') || query.has('body')) return undefined;
+ const {sequence,generation,...facts}=pageRefreshFacts();
+ return Promise.resolve(Response.json({version:'older-rows',script:'older-script',facts}));
+}"""
+        self.assertEqual(newer_script_reload_results(markup, newer=older, holds=False, start='',
+                                                     place="scrollTo({top:120,behavior:'instant'});"), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))

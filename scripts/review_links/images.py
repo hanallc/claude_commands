@@ -516,8 +516,10 @@ def held_images(token: str, bodies: tuple[bytes, ...]) -> frozenset[str]:
     return frozenset(held)
 
 
-def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tuple[bytes, ...]] | None = None) -> bytes:
+def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tuple[bytes, ...]] | None = None,
+           handled_approvals: Callable[[int], tuple[str, ...]] | None = None) -> bytes:
     sequence = page_frame.next_snapshot_sequence()
+    handled = handled_approvals(sequence) if handled_approvals is not None else ()
     started, read_at = time.perf_counter(), time.time()
     root = status.root
     token = console_token(root)
@@ -568,6 +570,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + '<p hidden data-image-notice role="status"></p>'
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
+               + f' data-handled-approvals="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
                + f' data-suppress-drafts="{" ".join(sorted(suppress_drafts))}"'
                + f' data-inactive-drafts="{" ".join(sorted(inactive_drafts))}"'
@@ -922,7 +925,8 @@ const notice = document.querySelector('[data-image-notice]');
 let list = document.querySelector('[data-images]');
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
-const refreshSeconds = () => list.dataset.refreshSeconds;
+const pendingApprovals = () => [...pictureStates.values()].filter(state => state.approval);
+const refreshSeconds = () => pendingApprovals().length ? list.dataset.answerRefreshSeconds : list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
 const currentImageSnapshot = snapshotOrder();
 function apply() {
@@ -1016,6 +1020,10 @@ function restoreForms(root, previous = []) {
   const confirmed = JSON.parse(root.dataset.confirmedDrafts || '{}');
   for (const form of forms(root)) {
     const image = imageId(form), key = attemptKey(form), state = pictureState(image);
+    if (state.approval) {
+      form.closest('article').remove();
+      continue;
+    }
     if (key) {
       attempts.add(key);
       const error = state.attempts.get(key) || '';
@@ -1029,6 +1037,7 @@ function restoreForms(root, previous = []) {
                                         .map(form => [imageId(form), form]));
   let cleared = false;
   for (const [image, state] of pictureStates) {
+    if (state.approval) continue;
     for (const [key, error] of state.attempts) {
       // A missing card does not confirm delivery.
       if (!attempts.has(key) && !error) state.attempts.delete(key);
@@ -1170,9 +1179,12 @@ async function submit(event) {
   const card = form.closest('article');
   const hold = holdCard(card, hidden => { if (hidden) apply(); });
   let postFailed = false, retryable = true, checkingSend = true;
+  let approvalId;
   try {
-    const response = await hold.post(location.pathname, {method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds()},
-                                     sendReceiver(event.submitter));
+    const response = await hold.post(location.pathname, {
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(),
+      onRequestId: id => { if (action === 'approved') approvalId = id; },
+    }, sendReceiver(event.submitter));
     checkingSend = false;
     if (!response.ok) {
       retryable = response.status >= 500;
@@ -1212,6 +1224,7 @@ async function submit(event) {
     const undone = error instanceof SendUndone;
     if (undone) checkingSend = false;
     if (checkingSend) {
+      state.approval = approvalId;
       hold.hide();
       list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
       pageRefresh.restart();
@@ -1247,7 +1260,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
   const own = ++refreshRequest;
   const isCurrent = () => own === refreshRequest && current();
   try {
-    const response = await fetch(location.pathname, {cache: 'no-store', signal: pageRequestSignal()});
+    const query = new URLSearchParams();
+    for (const state of pendingApprovals()) query.append('after-approval', state.approval);
+    const url = location.pathname + (query.size ? '?' + query : '');
+    const response = await fetch(url, {cache: 'no-store', signal: pageRequestSignal()});
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const markup = await response.text();
     const pause = pauseForTyping();
@@ -1255,8 +1271,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     if (!isCurrent()) return;
     const page = new DOMParser().parseFromString(markup, 'text/html');
     const fresh = page.querySelector('[data-images]');
-    const facts = pageRefreshFacts(page);
-    if (!currentImageSnapshot(facts)) return;
     const previous = forms(list);
     if (!sending()) {
       for (const form of previous) {
@@ -1264,14 +1278,18 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
       }
     }
     const newer = reloadForNewScript(page, () => sending() || !saveDrafts());
-    if (newer || sending()) return newer;
+    if (newer) return newer;
+    const facts = pageRefreshFacts(page);
+    if (!currentImageSnapshot(facts) || sending()) return;
     saveDrafts();
     if (!fresh) throw new Error('The page has no image list.');
+    const previousRate = refreshSeconds();
+    const handled = new Set(fresh.dataset.handledApprovals?.split(' '));
+    for (const state of pendingApprovals()) if (handled.has(state.approval)) delete state.approval;
     showActionFailure(actionFailure);
     restoreForms(fresh, previous);
     const top = scrollY;
     const wasWaiting = !waiting.hidden;
-    const previousRate = refreshSeconds();
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
     list.replaceWith(fresh);

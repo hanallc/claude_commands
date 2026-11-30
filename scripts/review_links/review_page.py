@@ -3651,10 +3651,11 @@ async function refreshReview(current,pauseForTyping){
  const pause=pauseForTyping();
  if(pause) await pause;
  if(!current()) return;
+ const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
+ if(newer) return newer;
  const sameVersion=version.version===content.dataset.version;
  if((version.facts || !sameVersion) && !currentReviewSnapshot(version.facts)) return;
- const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
- if(newer || !canApply()) return newer;
+ if(!canApply()) return;
  view.itemError('');
  const finishDelivery=async()=>{
   if(!delivery || version.delivery_pending!==false) return;

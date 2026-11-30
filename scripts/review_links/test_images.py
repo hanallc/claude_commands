@@ -786,6 +786,71 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(approval["toast"], f"Sent to {approval['receiver']}.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_open_page_reloads_after_rollback_to_a_script_without_snapshot_order(self) -> None:
+        _ = self.register()
+        current = images.render(self.status).decode().replace('<body>', '<body style="min-height:1800px">', 1)
+        rolled_back = re.sub(r' data-snapshot-(sequence|generation)="[^"]+"', '', current)
+        rolled_back = rolled_back.replace(images.SCRIPT_VERSION, 'older-script')
+        newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve(new Response(OLD_PAGE)) : undefined"
+        newer = newer.replace('OLD_PAGE', json.dumps(rolled_back).replace('</', '<\\/'))
+        self.assertEqual(newer_script_reload_results(current, newer=newer, holds=False, start='', place=(
+            "scrollTo({top:120,behavior:'instant'});"
+        )), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_approval_post_timeout_rejects_snapshots_from_before_admission(self) -> None:
+        identity = self.register()["id"]
+        initial = images.render(self.status).decode()
+        stale = images.render(self.status).decode()
+        released = images.render(self.status).decode()
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ const frames=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const list=()=>document.querySelector('[data-images]');
+ const card=()=>list().querySelector('article');
+ const approval=()=>card()?.querySelector('[value="approved"]');
+ const staleRead=Promise.withResolvers(),releaseRead=Promise.withResolvers();
+ let posts=0,reads=0,request='';
+ window.fetch=async(path,options={})=>{
+  if(options.method==='POST'){
+   posts++;
+   request=options.headers.get('X-Undo-Request');
+   options.signal.throwIfAborted();
+   return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
+  }
+  const query=new URL(path,location.href).searchParams;
+  if(++reads===1){staleRead.resolve();return new Response(STALE_PAGE);}
+  releaseRead.resolve();
+  if(!query.getAll('after-approval').includes(request))
+   failures.push('The snapshot does not ask about the timed-out approval.');
+  return new Response(RELEASED_PAGE.replace('APPROVAL_ID',request));
+ };
+ try{
+  list().dataset.requestTimeoutSeconds='0.05';
+  card().querySelector('textarea').value='Keep these words.';
+  approval().click();
+  await staleRead.promise;
+  await frames();
+  if(card()?.getClientRects().length || approval()?.disabled===false)
+   failures.push('A snapshot made before approval admission shows or enables the card.');
+  approval()?.click();
+  if(posts!==1) failures.push('The old snapshot allows a second approval.');
+  document.dispatchEvent(new Event('visibilitychange'));
+  await releaseRead.promise;
+  await frames();
+  if(approval()?.disabled!==false || card().querySelector('textarea').value!=='Keep these words.')
+   failures.push('A snapshot that follows the refused approval restores the card and its words.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertIn(f'data-image="{identity}"', stale)
+        released = released.replace('data-handled-approvals=""', 'data-handled-approvals="APPROVAL_ID"', 1)
+        for key, value in (('STALE_PAGE', stale), ('RELEASED_PAGE', released)):
+            probe = probe.replace(key, json.dumps(value).replace('</', '<\\/'))
+        self.assertEqual(firefox_probe_results(initial.replace('</body>', probe + '</body>').encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_approval_timeout_keeps_the_card_hidden_until_the_server_releases_it(self) -> None:
         identity = self.register()["id"]
         initial = images.render(self.status).decode()
@@ -805,7 +870,7 @@ class ImagesTests(ImagesFixture):
   observer.observe(previous.parentElement,{childList:true});
  });
  const checking=Promise.withResolvers(),snapshot=Promise.withResolvers();
- let reads=0,posts=0;
+ let reads=0,posts=0,request='';
  window.fetch=async(path,options={})=>{
   if(String(path).startsWith('/send-hold/')){
    const {signal}=options;
@@ -814,11 +879,12 @@ class ImagesTests(ImagesFixture):
   }
   if(options.method==='POST'){
    posts++;
+   request=options.headers.get('X-Undo-Request');
    return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   reads++;
   if(reads===1){checking.resolve();return snapshot.promise;}
-  return new Response(RELEASED_PAGE);
+  return new Response(RELEASED_PAGE.replace('APPROVAL_ID',request));
  };
  try{
   const first=list(),card=first.querySelector('article'),form=card.querySelector('form');
@@ -847,6 +913,7 @@ class ImagesTests(ImagesFixture):
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         probe = probe.replace("HELD_PAGE", json.dumps(held).replace("</", "<\\/"))
+        released = released.replace('data-handled-approvals=""', 'data-handled-approvals="APPROVAL_ID"', 1)
         probe = probe.replace("RELEASED_PAGE", json.dumps(released).replace("</", "<\\/"))
         self.assertEqual(firefox_probe_results(initial.replace("</body>", probe + "</body>").encode()), [[]])
 
@@ -2666,13 +2733,15 @@ class ImagesServerTests(ImagesFixture):
         self.addCleanup(server.shutdown)
 
     def http(self, method: str, path: str, body: str = "", *,
-             held: bool = False) -> tuple[int, str, bytes]:
+             held: bool = False, request_id: str = '') -> tuple[int, str, bytes]:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
         try:
             if method == "POST":
                 headers = {"Content-Type": "application/x-www-form-urlencoded"}
                 if held:
                     headers.update({send_hold.HOLD_HEADER: "1", "Origin": f"http://127.0.0.1:{self.port}"})
+                    if request_id:
+                        headers[send_hold.REQUEST_HEADER] = request_id
                 elif path.startswith(send_hold.HOLD_PATH + "/"):
                     headers["Origin"] = f"http://127.0.0.1:{self.port}"
                 connection.request("POST", path, body, headers)
@@ -2682,6 +2751,49 @@ class ImagesServerTests(ImagesFixture):
             return response.status, response.getheader("Content-Type") or "", response.read()
         finally:
             connection.close()
+
+    def test_images_snapshot_acknowledges_only_an_earlier_approval(self) -> None:
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=60\n')
+        identity = self.register()['id']
+        image = f'data-image="{identity}"'.encode()
+        token = images.request_token(images.console_token(self.root), identity)
+        body = urlencode({'image': identity, 'token': token, 'action': 'approved'})
+        request_id = send_hold.new_hold_id()
+        path = images.PAGE_PATH + '?' + urlencode({'after-approval': request_id})
+        receipt = f'data-handled-approvals="{request_id}"'.encode()
+        posted = threading.Event()
+        finish = serve.ReviewLinksServer.finish_image_request
+        acknowledge = serve.ReviewLinksServer.handled_image_requests
+
+        def notify(server: serve.ReviewLinksServer, request: str) -> None:
+            finish(server, request)
+            posted.set()
+
+        def admit_during_read(server: serve.ReviewLinksServer, requested: list[str], sequence: int) -> tuple[str, ...]:
+            self.assertEqual(self.http('POST', images.PAGE_PATH, body, held=True, request_id=request_id)[0], 202)
+            self.assertTrue(posted.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(self.http('POST', f'{send_hold.HOLD_PATH}/{request_id}/undo')[0], 200)
+            return acknowledge(server, requested, sequence)
+
+        with (patch.object(serve.ReviewLinksServer, 'finish_image_request', new=notify),
+              patch.object(serve.ReviewLinksServer, 'handled_image_requests', new=admit_during_read)):
+            old = self.http('GET', path)[2]
+        self.assertIn(image, old)
+        self.assertNotIn(receipt, old)
+        fresh = self.http('GET', path)[2]
+        self.assertIn(image, fresh)
+        self.assertIn(receipt, fresh)
+
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=0\n')
+        direct_id = send_hold.new_hold_id()
+        posted.clear()
+        with (patch.object(serve.ReviewLinksServer, 'finish_image_request', new=notify),
+              patch.object(images, 'submit', side_effect=question_record.AnswerRefused('Approval refused.'))):
+            self.assertEqual(self.http('POST', images.PAGE_PATH, body, held=True, request_id=direct_id)[0], 400)
+            self.assertTrue(posted.wait(TEST_HANG_GUARD_SECS))
+        direct = self.http('GET', images.PAGE_PATH + '?after-approval=' + direct_id)[2]
+        self.assertIn(image, direct)
+        self.assertIn(f'data-handled-approvals="{direct_id}"'.encode(), direct)
 
     def test_images_snapshot_restores_the_card_after_undo_or_send_failure(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")

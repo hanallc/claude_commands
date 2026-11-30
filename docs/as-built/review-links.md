@@ -3028,6 +3028,10 @@ Before each submit, the browser saves the draft and the action and round for an 
 The Images snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
 Images rejects snapshots older than the newest one it has seen.
+After an approval times out, the tab hides that picture until a snapshot acknowledges the request ID.
+The server only acknowledges a request that it handled before it started the snapshot.
+The receipt stays in server memory, and the tab does not store the pending approval across a reload.
+Images and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
