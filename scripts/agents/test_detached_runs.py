@@ -6716,6 +6716,29 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(saved["delivery"], record.get("delivery"))
         self.assertNotIn("delivered_at", saved)
 
+    def test_missing_staff_record_ends_the_director_alert(self) -> None:
+        record = self.record(self.fixture.parent, "missing-alert-staff")
+        path = Path(record["log"]).with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + "fixture refusal"
+        record.update(status="finished", pid=DEAD_PID, exit_code=7, delivery=failure, push_alert_delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        absent = self.fixture.root / "absent-staff.json"
+
+        with (patch.dict(os.environ, {"STAFF_FILE": str(absent)}),
+              patch.object(send, "send") as alert,
+              patch.object(time, "sleep", side_effect=AssertionError("the alert retried")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+        alert.assert_not_called()
+        self.assertEqual(errors.getvalue().count("anomaly:"), 1)
+        self.assertIn(f"'{absent}'", errors.getvalue())
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertNotIn("push_alert_delivery", saved)
+        self.assertEqual((saved["delivery"], saved["exit_code"]), (failure, 7))
+
     def test_retry_reports_a_missing_director_once_per_result(self) -> None:
         row = self.fixture.worker()
         record = self.record(row, "missing-alert-director")
