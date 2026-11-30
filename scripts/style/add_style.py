@@ -274,7 +274,7 @@ def _request(name: str, log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled =
             suffix = f"integration-{name}"
             checkout = build_folders.worktree_path(build_folders.repo_word(repository), merge_unit.name, suffix)
             doc = standing.doc
-            branch = f"{merge_unit.name}-{suffix}"
+            branch = worktrees.extra_unit_branch(merge_unit.name, suffix)
         if isinstance(log, staff.ShowrunnerLogUnfilled):
             log = default
     return StyleProduction(

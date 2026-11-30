@@ -2696,11 +2696,12 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for short in ("awsconfig", "awspage"):
             _ = self.add_linked_tree(main, self.trees / "origin/bob" / short, f"bob-awsrun-{short}")
         queue = self.add_linked_tree(main, self.trees / "origin/queue/holdstart", "queue-holdstart")
+        home = self.add_linked_tree(main, self.trees / "origin/synth/worktree", "synth")
         extras = self.add_linked_tree(main, self.home / "rust/origin_input-modifiers", "extras-input-modifiers")
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
@@ -4318,14 +4319,20 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
     def test_layout_make_records_names_and_lists_output_with_the_source(self) -> None:
         self.layout_fixture()
-        tree = self.make_layout("demo", "probe")
-        self.assertEqual(tree, self.trees / "origin/demo/probe")
-        self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
+        for unit, short_name, branch in (("demo", "probe", "demo-probe"),
+                                         ("pulse-shape", "extra", "pulse-shape-extra")):
+            with self.subTest(unit=unit, short_name=short_name):
+                tree = self.make_layout(unit, short_name)
+                self.assertEqual(tree, self.trees / "origin" / unit / short_name)
+                self.assertEqual(self.git(tree, "branch", "--show-current"), branch)
+                output = self.root / "build/origin" / unit / short_name
+                self.assertEqual((tree / "target").readlink(), output)
+                saved = cast(dict[str, object], json.loads(self.record_path(tree).read_text()))
+                self.assertEqual((saved["unit"], saved["short_name"], saved["output"]),
+                                 (unit, short_name, str(output)))
+                self.assertEqual((saved["owner"], saved["merge_branch"]), ("fixture-unit", "integration"))
+        tree = self.trees / "origin/demo/probe"
         output = self.root / "build/origin/demo/probe"
-        self.assertEqual((tree / "target").readlink(), output)
-        saved = cast(dict[str, object], json.loads(self.record_path(tree).read_text()))
-        self.assertEqual((saved["unit"], saved["short_name"], saved["output"]), ("demo", "probe", str(output)))
-        self.assertEqual((saved["owner"], saved["merge_branch"]), ("fixture-unit", "integration"))
         _ = (output / "artifact").write_text("output")
         with output.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

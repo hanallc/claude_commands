@@ -752,19 +752,28 @@ class AddStyleTests(unittest.TestCase):
                 self.assertEqual((self.git("show-ref"), self.git("worktree", "list", "--porcelain"), (self.repo / ".git/info/exclude").read_text()), before)
 
     def test_check_prints_seven_steps_without_creating_state_or_artifacts(self) -> None:
+        self.merge_name = "style_director"
+        other_parent = self.parent_doc("other")
+        other_branch = "style_director-integration-sample-style"
+        other_checkout = self.checkout.parent.parent / self.merge_name / self.checkout.name
+        other_checkout.parent.mkdir()
+        _ = self.git("worktree", "add", "-qb", other_branch, str(other_checkout), "main")
         before = self.git("show-ref"), (self.repo / ".git/info/exclude").read_text()
 
-        result = self.run_bootstrap("--check")
+        for parent, branch, checkout in ((self.parent, self.style_branch, self.checkout),
+                                         (other_parent, other_branch, other_checkout)):
+            with self.subTest(branch=branch):
+                result = self.run_bootstrap("--check", parent=parent)
 
-        lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 7)
-        self.assertEqual([line.split(".", 1)[0] for line in lines], [str(number) for number in range(1, 8)])
-        for expected in (self.style_branch, "docs/style-production/units", "info/exclude", "add_showrunner.py"):
-            self.assertIn(expected, result.stdout)
-        self.assertFalse((self.checkout / add_style.PLAN_DIRECTORY).exists())
-        self.assertFalse((self.root / "ledger").exists())
-        self.assertEqual(self.calls(), [])
-        self.assertEqual((self.git("show-ref"), (self.repo / ".git/info/exclude").read_text()), before)
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 7)
+                self.assertEqual([line.split(".", 1)[0] for line in lines], [str(number) for number in range(1, 8)])
+                for expected in (branch, str(checkout), "docs/style-production/units", "info/exclude", "add_showrunner.py"):
+                    self.assertIn(expected, result.stdout)
+                self.assertFalse((checkout / add_style.PLAN_DIRECTORY).exists())
+                self.assertFalse((self.root / "ledger").exists())
+                self.assertEqual(self.calls(), [])
+                self.assertEqual((self.git("show-ref"), (self.repo / ".git/info/exclude").read_text()), before)
 
     def test_check_existing_production_describes_attachment_and_preserves_all_state(self) -> None:
         _ = self.run_bootstrap()

@@ -4374,10 +4374,15 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                 unit_move.require_move_destination(record, row, destination)
                 checkout = unit_move.move_checkout(record, row)
                 branch = unit_move.checked_out_branch(checkout) if checkout.exists() else ""
-                renamed_branch = (request.move.branch if isinstance(request.move, UnitBranchMove) else
-                                  _unit_rename_target(branch, row.name, request.name))
-                if layout_destination is not None and not isinstance(request.move, UnitBranchMove):
-                    renamed_branch = request.name + "-" + folder.name if branch == row.name + "-" + folder.name else branch
+                if isinstance(request.move, UnitBranchMove):
+                    renamed_branch = request.move.branch
+                elif branch == worktrees.main_unit_branch(row.name):
+                    renamed_branch = worktrees.main_unit_branch(request.name)
+                elif layout_destination is not None:
+                    renamed_branch = (worktrees.extra_unit_branch(request.name, folder.name)
+                                      if branch == worktrees.extra_unit_branch(row.name, folder.name) else branch)
+                else:
+                    renamed_branch = _unit_rename_target(branch, row.name, request.name)
                 if changed and target is None and layout_destination is None:
                     print(f"anomaly: folder {folder} does not end with -{row.name}", file=sys.stderr)
                 if changed and renamed_branch is None:

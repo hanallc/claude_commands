@@ -29,7 +29,7 @@ from scripts.lib import atomic_file, conf, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, sessions
-from scripts.production import production_admission, production_doc, record_store, showrunners, staff, worker
+from scripts.production import production_admission, production_doc, record_store, showrunners, staff, unit_move, worker
 from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
@@ -179,6 +179,40 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                                                             document=destination, strict=True))
         self.assertEqual((self.git("branch", "--show-current"), self.git("rev-parse", "HEAD"), index.read_bytes()),
                          ("main\n", head, before))
+
+    def test_unit_rename_records_the_main_and_extra_branch_targets(self) -> None:
+        sources = self.root / "sources"
+        output = self.root / "output"
+        config = self.root / "config"
+        _ = write_config_fixture(config / "build_folders.conf",
+            f"roots.workspace={sources}\nroots.build={output}\nroots.build.natedev={output}\n")
+        cases = (
+            ("pulse_shape", "pulse_wave", "worktree", "pulse_shape", "pulse_wave"),
+            ("synth", "voice", "review", "synth-review", "voice-review"),
+            ("oscillator", "tone", "worktree", "oscillator-worktree", "tone-worktree"),
+        )
+
+        def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
+            return staff.rename(row.id, name)
+
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
+              patch.object(shutdown, "rename_owner", side_effect=rename_owner),
+              patch.object(shutdown, "rename_repair_displays", return_value=False),
+              patch.object(shutdown, "rename_send_notice"),
+              patch.object(unit_move, "continue_rename", return_value=False),
+              redirect_stdout(io.StringIO())):
+            for old, new, short_name, branch, expected in cases:
+                with self.subTest(branch=branch):
+                    source = sources / "main" / old / short_name
+                    source.parent.mkdir(parents=True)
+                    _ = self.git("worktree", "add", "-qb", branch, str(source))
+                    row = fixture_member("unit", name=old, parent=self.owner_id,
+                                         worktree=staff.PresentWorktree(remote.local_machine(), source))
+
+                    _ = shutdown.rename_apply_unit(shutdown.rename_plan(row.id, new))
+
+                    self.assertEqual(unit_move.pending_rename(row.id), unit_move.PendingRename(
+                        source, sources / "main" / new / short_name, branch, expected, new, branch_change=True))
 
 
 def pending_resume_row(row: staff.StaffRow) -> staff.StaffRow:

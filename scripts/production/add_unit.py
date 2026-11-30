@@ -427,7 +427,7 @@ def launch_request(args: argparse.Namespace, *,
     member = checked_unit_member(production, name, record,
         identity=session_staff.LiveSession(identity) if identity is not None else session_staff.NO_SESSION)
     worktree = default_worktree(production, name)
-    branch = f"{name}-{worktree.name}"
+    branch = worktrees.main_unit_branch(name)
     if isinstance(member, staff_sources.MemberFound) and isinstance(member.row.worktree, staff.PresentWorktree):
         recorded = unit_lookup.local_worktree(member).path
         if isinstance(session, NewSession) or recorded != worktree or os.path.lexists(recorded):
@@ -441,6 +441,12 @@ def launch_request(args: argparse.Namespace, *,
                     raise Refusal(f"{recorded}: cannot read the recorded worktree branch")
             require_unit_worktree(production, recorded, branch)
             worktree = recorded
+    else:
+        legacy_branch = worktrees.extra_unit_branch(name, worktree.name)
+        if (worktrees.pending_checkout(worktree, production.checkout, legacy_branch)
+                or (os.path.lexists(worktree)
+                    and worktree_records.registered_checkout(worktree, production.checkout, legacy_branch))):
+            branch = legacy_branch
     unit_type = requested_type or "direct"
     if isinstance(member, staff_sources.MemberFound):
         if not isinstance(member.row.unit_type, staff.UnitDetails):
