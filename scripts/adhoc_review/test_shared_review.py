@@ -393,7 +393,7 @@ class SharedReviewTests(unittest.TestCase):
             {"item": 2, "text": "Second choice"},
         ])
 
-    def test_join_sets_the_hold_before_the_first_item_and_refreshes_it_on_busy(self) -> None:
+    def test_join_reports_the_count_before_the_first_item_and_when_busy(self) -> None:
         review = self.start("First choice", "Second choice")
         handle = (review["owner"], review["review"])
         self.assertEqual(json.loads(self.cli(CLONE, "join", "bob"))["remaining"], 2)
@@ -415,7 +415,7 @@ class SharedReviewTests(unittest.TestCase):
             "Read the decisions in the returned `items`.",
             "On `busy`,",
             "On `complete`,",
-            "Set this session's count to zero. Use the held message steps in Step 5.",
+            "Set this session's count to zero with the Step 3 status command.",
         )
         positions = [flow.index(line) for line in contract]
         self.assertEqual(positions, sorted(positions))

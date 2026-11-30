@@ -707,7 +707,7 @@ TEST_CONFIG_DEFAULTS = {
         "caller_margin_seconds=15\n"
         "remote_transport_seconds=30\n"
         "failed_lookup_owners=aws-spending-guard=builds\n"
-        "review_hold=on\n"
+        "producer_batch_minutes=15\n"
     ),
     "send_repeat_guard.conf": (
         "notice_timeout_seconds=15\n"

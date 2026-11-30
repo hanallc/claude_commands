@@ -2332,7 +2332,7 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
-Console words use the urgent send route, so they pass a session's review hold.
+Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
 A question send that stays unconfirmed retries later.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
