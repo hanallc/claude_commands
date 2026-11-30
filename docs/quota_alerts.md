@@ -24,14 +24,16 @@ A known recovery or reset closes it silently.
 Natedev sends both Claude quota pushes.
 The quota check forecasts when each in-use Claude account will run out of weekly usage.
 It divides the weekly percentage left by the hourly usage rate and adds that duration to the current time.
-The rate divides the total usage rise by the observed hours in the window.
+The rate divides the total usage rise by the observed hours in the lookback.
 The setting `rate.lookback_minutes` defaults to 60 minutes.
-The window ends at the current time.
-The rate needs a reading at or before the window start and a newest reading at most 15 minutes old.
-The reading at or before the window start can be any age.
-The rate skips refills and gaps over 15 minutes, including gaps that cross the window start.
+The lookback ends at the current time.
+The rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
+The reading at or before the lookback start can be any age.
+The rate includes valid spans on both sides of a weekly reset.
+It skips refills and gaps over 15 minutes, including gaps that cross the lookback start.
 It also skips spans that start at 100% used or have two readings at 0% used.
 The alert needs a positive rate and a known future reset.
+The weekly balance used for the forecast must come from the current weekly window.
 The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
