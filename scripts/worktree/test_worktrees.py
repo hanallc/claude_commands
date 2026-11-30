@@ -41,7 +41,7 @@ from scripts.buildlog.store import host_name
 from scripts.agents import remote
 from scripts.build_queue import mac_run
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import build_folders, build_copies, cargo_output, conf, git_exclude, git_files, scratch
+from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, git_exclude, git_files, scratch
 from scripts.message import sessions
 from scripts.lint import folder_audit, sweep, tmp_sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -728,6 +728,141 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual((output / "artifact").read_text(), "warm")
         self.assertEqual(list(new.parent.glob(".saved-target-*")), [])
 
+    def add_ended_output_pair(self, checkout: Path, output: Path) -> tuple[Path, Path]:
+        """Give the output the same ended owner as the checkout."""
+        lease = build_folders.lease_path(output)
+        lock = output.with_suffix(".lock")
+        _ = lease.write_bytes(build_folders.lease_path(checkout).read_bytes())
+        with lock.open("x+b") as descriptor:
+            build_folder_lock.mark_lock(descriptor.fileno())
+        return lease, lock
+
+    def test_managed_move_clears_the_ended_worktree_pair_and_empty_output(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        old_output = (old / "target").readlink()
+        new = old.with_name("new")
+        new_output = old_output.with_name("new")
+        lease = build_folders.lease_path(old)
+        lock = old.with_suffix(".lock")
+        self.assertTrue(lease.is_file())
+        self.assertTrue(lock.is_file())
+        self.assertEqual(list(old_output.iterdir()), [])
+        output_lease, output_lock = self.add_ended_output_pair(old, old_output)
+
+        result = self.command(self.root, [sys.executable, str(WORKTREES), "move", str(old), "demo", "new"])
+
+        self.assertEqual((result.returncode, result.stdout), (0, f"{new}\n"), result.stderr)
+        for path in (old, old_output, lease, lock, output_lease, output_lock):
+            self.assertFalse(os.path.lexists(path), str(path))
+        self.assertEqual((new / "target").readlink(), new_output)
+        self.assertTrue(new_output.is_dir())
+
+    def test_managed_move_refuses_a_held_lock_or_live_lease_at_the_old_name(self) -> None:
+        self.layout_fixture()
+        for blocking_path in ("checkout", "output"):
+            for evidence in ("lock", "live owner", "unreadable owner"):
+                with self.subTest(path=blocking_path, evidence=evidence):
+                    unit = f"demo-{blocking_path}-{evidence.replace(' ', '-')}"
+                    old = self.make_layout(unit, "old")
+                    old_output = (old / "target").readlink()
+                    checkout_lease = build_folders.lease_path(old)
+                    checkout_lock = old.with_suffix(".lock")
+                    output_lease, output_lock = self.add_ended_output_pair(old, old_output)
+                    lease = checkout_lease if blocking_path == "checkout" else output_lease
+                    lock = checkout_lock if blocking_path == "checkout" else output_lock
+                    if evidence == "live owner":
+                        fields = cast(dict[str, object], json.loads(lease.read_text()))
+                        fields["pid"] = os.getpid()
+                        _ = fields.pop("released", None)
+                        _ = lease.write_text(json.dumps(fields))
+                    elif evidence == "unreadable owner":
+                        _ = lease.write_text("{")
+                    sidecars = (checkout_lease, checkout_lock, output_lease, output_lock)
+                    originals = {path: (path.stat().st_ino, path.read_bytes()) for path in sidecars}
+                    with lock.open("rb") as descriptor:
+                        if evidence == "lock":
+                            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        result = self.command(self.root,
+                            [sys.executable, str(WORKTREES), "move", str(old), unit, "new"])
+
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("the build folder lock is held. Rerun when idle", result.stderr)
+                    self.assertTrue(old.is_dir())
+                    self.assertEqual((old / "target").readlink(), old_output)
+                    self.assertTrue(old_output.is_dir())
+                    self.assertFalse(os.path.lexists(old.with_name("new")))
+                    self.assertFalse(os.path.lexists(old_output.with_name("new")))
+                    self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in sidecars}, originals)
+
+    def test_managed_move_takes_a_nonempty_output_to_a_free_name(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        old_output = (old / "target").readlink()
+        _ = (old_output / "artifact").write_text("warm output\n")
+        identity = worktree_records.FolderIdentity.read(old_output)
+        new = old.with_name("new")
+        new_output = old_output.with_name("new")
+        sidecars = self.add_ended_output_pair(old, old_output)
+
+        result = self.command(self.root, [sys.executable, str(WORKTREES), "move", str(old), "demo", "new"])
+
+        self.assertEqual((result.returncode, result.stdout), (0, f"{new}\n"), result.stderr)
+        self.assertTrue(identity.matches(new_output))
+        self.assertEqual((new / "target").readlink(), new_output)
+        self.assertEqual((new_output / "artifact").read_text(), "warm output\n")
+        for path in (old, old_output, build_folders.lease_path(old), old.with_suffix(".lock"), *sidecars):
+            self.assertFalse(os.path.lexists(path), str(path))
+
+    def test_managed_move_reports_a_nonempty_output_it_cannot_move(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        old_output = (old / "target").readlink()
+        _ = (old_output / "old-artifact").write_text("old output\n")
+        new = old.with_name("new")
+        new_output = old_output.with_name("new")
+        new_output.mkdir()
+        _ = (new_output / "new-artifact").write_text("new output\n")
+
+        result = self.command(self.root, [sys.executable, str(WORKTREES), "move", str(old), "demo", "new"])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"kept for a manual removal list: {old_output}", result.stderr)
+        self.assertEqual((old_output / "old-artifact").read_text(), "old output\n")
+        self.assertEqual((new_output / "new-artifact").read_text(), "new output\n")
+        self.assertEqual((new / "target").readlink(), new_output)
+        for path in (old, build_folders.lease_path(old), old.with_suffix(".lock")):
+            self.assertFalse(os.path.lexists(path), str(path))
+
+    def test_managed_move_retries_after_an_interrupted_sidecar_removal(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        old_output = (old / "target").readlink()
+        lease = build_folders.lease_path(old)
+        lock = old.with_suffix(".lock")
+        new = old.with_name("new")
+        new_output = old_output.with_name("new")
+        unlink = os.unlink
+
+        def interrupt_lock_removal(path: str | Path, *, dir_fd: int | None = None) -> None:
+            if dir_fd is not None and path == lock.name and os.path.samestat(os.fstat(dir_fd), old.parent.stat()):
+                raise KeyboardInterrupt("stop during old lock removal")
+            unlink(path, dir_fd=dir_fd)
+
+        with patch.dict(os.environ, self.environment, clear=True):
+            with (patch.object(os, "unlink", side_effect=interrupt_lock_removal),
+                  self.assertRaisesRegex(KeyboardInterrupt, "stop during old lock removal")):
+                _ = worktrees.move_worktree(old, "origin", "demo", "new")
+            self.assertFalse(os.path.lexists(old))
+            self.assertFalse(os.path.lexists(lease))
+            self.assertTrue(lock.is_file())
+            self.assertEqual(worktrees.move_worktree(old, "origin", "demo", "new"), new)
+            self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.FINISHED)
+        for path in (old, old_output, lease, lock):
+            self.assertFalse(os.path.lexists(path), str(path))
+        self.assertEqual((new / "target").readlink(), new_output)
+        self.assertTrue(new_output.is_dir())
+
     def test_move_translates_the_old_folder_and_its_child_without_a_link(self) -> None:
         self.layout_fixture()
         old = self.trees / "legacy"
@@ -773,6 +908,28 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 self.assertFalse(os.path.lexists(former))
                 self.assertEqual(worktree_records.resolve_saved_path(former), current)
                 self.assertEqual(self.git(current, "branch", "--show-current"), former.name)
+
+    def test_unit_folder_rename_moves_output_and_clears_both_old_pairs(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "edit")
+        old_output = (old / "target").readlink()
+        _ = (old_output / "artifact").write_text("warm output\n")
+        output_identity = worktree_records.FolderIdentity.read(old_output)
+        output_sidecars = self.add_ended_output_pair(old, old_output)
+        new = old.parent.with_name("renamed") / old.name
+        new_output = old_output.parent.with_name("renamed") / old_output.name
+        with patch.dict(os.environ, self.environment, clear=True):
+            rename = worktrees.unit_folder_rename(old, new)
+            assert rename is not None
+            with rename.hold_copy_allocations(), rename.hold_outputs():
+                rename.finish()
+            self.assertEqual(worktree_records.resolve_saved_path(old), new)
+
+        self.assertTrue(output_identity.matches(new_output))
+        self.assertEqual((new_output / "artifact").read_text(), "warm output\n")
+        self.assertEqual((new / "target").readlink(), new_output)
+        for path in (old, old_output, build_folders.lease_path(old), old.with_suffix(".lock"), *output_sidecars):
+            self.assertFalse(os.path.lexists(path), str(path))
 
     def test_move_retry_refuses_a_real_folder_at_the_old_path(self) -> None:
         self.layout_fixture()
@@ -1141,10 +1298,14 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 _ = worktrees._open_move(move)  # pyright: ignore[reportPrivateUsage]
             with (patch.object(worktrees, "_worktree_copy_required", return_value=True),
                   patch.object(worktrees, "_copy_worktree_source", wraps=copy) as copy_source):
-                for lock in (old.with_name(old.name + ".lock"), scratch.busy_path(old)):
-                    with self.subTest(lock=lock), lock.open("wb") as handle:
+                busy = scratch.busy_path(old)
+                for lock, error, reason in (
+                    (old.with_suffix(".lock"), ValueError, "the build folder lock is held. Rerun when idle"),
+                    (busy, worktree_records.Refused, f"{re.escape(str(busy))} held"),
+                ):
+                    with self.subTest(lock=lock), lock.open("a+b") as handle:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        with self.assertRaisesRegex(worktree_records.Refused, f"{re.escape(str(lock))} held"):
+                        with self.assertRaisesRegex(error, reason):
                             _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
 
                 with self.process_in(nested) as pid:

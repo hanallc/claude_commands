@@ -893,7 +893,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 signaled: list[ProcessLifetime] = []
                 checked: list[Path] = []
 
-                def stop_live(home: Path, *, before_signal: codex_hard_stop.PrepareAccountCleanup) -> codex_hard_stop.HardStopReport:
+                def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
+                              after_signals: codex_hard_stop.AccountCleanupStep) -> codex_hard_stop.HardStopReport:
                     checked.append(home)
 
                     def kill(process: ProcessLifetime) -> None:
@@ -901,7 +902,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                             self.assertIs(move, file_lock.LockResult.BUSY)
                         signaled.append(process)
 
-                    return codex_hard_stop.stop(home, root=proc, kill=kill, before_signal=before_signal)
+                    return codex_hard_stop.stop(home, root=proc, kill=kill,
+                                                before_signal=before_signal, after_signals=after_signals)
 
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
