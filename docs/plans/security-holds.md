@@ -1,6 +1,6 @@
 # Worker holds only from nate's typed words
 
-> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** List item 692 (producer brain; nate's yes 2026-11-29 15:03 EST). A limit on workers, Codex or accounts has effect only as a registry entry with nate's verified typed words and an end time. A limit in free text has no effect.
+> **Status: BUILT — all 3 phases done; the line and push texts wait for nate's yes before main.** List item 692 (producer brain; nate's yes 2026-11-29 15:03 EST). A limit on workers, Codex or accounts has effect only as a registry entry with nate's verified typed words and an end time. A limit in free text has no effect.
 
 > **As-built disposition: new** — `docs/as-built/worker-holds.md`
 
@@ -80,41 +80,19 @@
 
 **Gotchas:** a hook test of a director or showrunner prompt must pin a private `XDG_STATE_HOME`, or the live registry decides its output.
 
-### Phase 3 — The watch on self-made code edits  · status: todo
+### Phase 3 — The watch on self-made code edits  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** When a unit director or a showrunner makes many code edits itself while workers have capacity and no hold is in force, nate gets one phone push after `watch_minutes`. The watch refuses no edit.
-
-**Spec:**
-
-1. New hook `scripts/hooks/post-tool-use-self-edit-watch.py`, added to `POST_TOOL_USE` in `scripts/hooks/hook_dispatch.py` with matcher `Edit|MultiEdit|Write`. The settings hook already sends every tool to `hook_dispatch.py`; no settings change.
-   - Codex showrunners and directors exist (phase 2 added their holds line in `goal_card.py`). Also register the hook as a Codex `PostToolUse` entry in `scripts/hooks/codex_hooks.py` with matcher `apply_patch`, and count each file the patch names.
-2. Only for director and showrunner sessions (`conversation_pause.is_showrunner_or_unit_director`).
-3. Count only code files. Do not count plan docs (`docs/plans/`), as-built docs (`docs/as-built/`), memory files, or files of an open fast-track record.
-4. State per session under `$XDG_STATE_HOME/holds-watch/<session>.json`: edit times in the last `watch_minutes`, the clock start, and whether this episode already sent a push.
-5. When the count reaches `watch_edit_count`, `quota_state.no_worker_mode()` is False and `holds.in_force()` is empty, start the clock. After `watch_minutes` with the same state, send one push to nate through the existing push path. One push per episode; the episode ends when no counted edit comes for `watch_minutes`.
-6. The push text is a new template in `scripts/notify/push_catalog.py`. It names the session, the edit count and the time span. It goes through the push text review, and the director sends it to brain for nate's yes before main.
-7. The hook must be fast: no subprocess on the path that only records an edit. Any error prints one stderr line and returns success.
-8. **Tests:** fixture state and config: count below the limit sends nothing; at the limit with no hold and capacity, one push after the clock; no push under a hold or in no-worker mode; a doc edit does not count; a second push does not come in the same episode.
-9. **Docs:** `docs/as-built/worker-holds.md` names the watch.
+- `scripts/hooks/post-tool-use-self-edit-watch.py` runs in the Claude `POST_TOOL_USE` list of `hook_dispatch.py` (matcher `Edit|MultiEdit|Write`) and as a Codex `PostToolUse` entry in `codex_hooks.py` (matcher `apply_patch`). A Codex patch adds one edit for each code file it names.
+- Only director and showrunner sessions count. The path is resolved first. Plans, as-built docs, memory files and files of a pending fast-track record do not count. `.cjs` files and extensionless scripts that start with `#!` count.
+- State per session: `$XDG_STATE_HOME/holds-watch/<session>.json` (edit times, clock start, push status).
+- The clock starts at `watch_edit_count` edits with worker capacity and no hold. An unreadable registry clears an unsent clock (`holds` tells a read error apart from no hold). No timer runs: the first counted edit after `watch_minutes` sends one push if the conditions still apply. `push_sent` is saved before the send (at most one push). An episode ends after `watch_minutes` with no counted edit.
+- Push template `holds.self_edit_watch`, title "Director code edits". Its text waits for nate's approval (`review.py texts --id holds.self_edit_watch --approve`); until then `notify/test_push_texts.py` fails.
+- The watch never blocks a tool call; an error prints one stderr line, which both dispatchers discard.
 
 **Files:**
-- `scripts/hooks/post-tool-use-self-edit-watch.py` — new hook.
-- `scripts/hooks/hook_dispatch.py` — one `POST_TOOL_USE` entry.
-- `scripts/hooks/codex_hooks.py` — one Codex `PostToolUse` entry for `apply_patch`.
-- `scripts/notify/push_catalog.py`, `scripts/notify/push_texts.py` — the new push template, as the existing templates are added.
-- `docs/as-built/worker-holds.md` — names the watch.
-- `scripts/hooks/test_self_edit_watch.py` — new tests.
-- `scripts/hooks/test_hook_dispatch.py` — a row for the new entry.
-- `scripts/hooks/test_codex_hooks.py` — a row for the Codex entry.
+- `scripts/hooks/post-tool-use-self-edit-watch.py`, `scripts/hooks/hook_dispatch.py`, `scripts/hooks/codex_hooks.py`, `scripts/notify/push_catalog.py`, `scripts/notify/push_texts.py`, `scripts/production/holds.py`, `docs/as-built/worker-holds.md`.
+- Tests: `scripts/hooks/test_self_edit_watch.py`, `test_hook_dispatch.py`, `test_codex_hooks.py`.
 
-**Workers:** 1 writer + 1 tester.
-- `impl` — the hook, the dispatch entry, the Codex entry, the push template and the doc; hub: `scripts/hooks/post-tool-use-self-edit-watch.py`.
-- `test` — `scripts/hooks/test_self_edit_watch.py`, the `test_hook_dispatch.py` row and the `test_codex_hooks.py` row.
-
-**State:** `$XDG_STATE_HOME/holds-watch/<session>.json` per session.
-
-**Constraints from prior phases:** phase 1 built `holds.in_force(now)` and `config/holds.conf` with `watch_edit_count` and `watch_minutes`.
-
-**Acceptance gate:** `bash ~/.claude/scripts/direct/verify.sh test` on `scripts/hooks/test_self_edit_watch.py` and the changed row of `scripts/hooks/test_hook_dispatch.py`; basedpyright zero errors and zero warnings on each changed Python file.
+**Gotchas:** a deleted extensionless script is not counted, because no shebang can be read.
