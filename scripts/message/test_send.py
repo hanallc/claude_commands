@@ -8082,6 +8082,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         keeper = staff.StaffId("morty-fixed")
         self.staff_rows[keeper] = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "showrunner")})))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
         return the_list.add(keeper, "Check the phase files", owner=the_list.UnassignedOwner.NATE, source="morty",
                             changes={}, number=412)
 

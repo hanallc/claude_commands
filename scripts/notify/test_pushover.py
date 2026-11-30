@@ -271,6 +271,7 @@ class PushoverTests(unittest.TestCase):
         for reader in ("snapshot", "authority_snapshot"):
             _ = self.enterContext(mock.patch.object(staff, reader, return_value=members))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.keys.parent / "list-state")})))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
         return the_list.add(keeper, "Check the phase files", owner=the_list.UnassignedOwner.NATE, source="morty",
                             changes={}, number=412)
 

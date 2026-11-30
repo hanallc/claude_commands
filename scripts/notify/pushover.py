@@ -71,7 +71,7 @@ from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllow
                          ActionRequired, ActionUnstated, UserAction, notification_body, notification_header,
                          notification_message, parse_user_action, read_notification, refused_at,
                          NotificationSession, NO_SESSION_LINE, split_session, session_prefix, typed_texts)
-from scripts.production import staff, the_list
+from scripts.production import record_store, staff, the_list
 from scripts.whoami import token_expiry
 
 API_URL = "https://api.pushover.net/1/messages.json"
@@ -298,9 +298,12 @@ def validate_needs_go_values(values: dict[str, str]) -> None:
 def _answerable_go_asks(item: str) -> tuple[the_list.Ask, ...]:
     try:
         members = staff.snapshot()
-        keeper = the_list.producer_id(members, "morty")
+        row = record_store.list_keeper(conf.read_or_repository("console"), members)
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot find the List record for L{item}: {error}") from error
+    if row is None:
+        raise GoListReadFailed(f"Cannot find the List record for L{item}: the List keeper is unavailable")
+    keeper = row.id
     path = the_list.folder(keeper) / f"L{item}.md"
     try:
         record = the_list.load(keeper, f"L{item}")
