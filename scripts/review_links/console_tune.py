@@ -20,6 +20,7 @@ import subprocess
 import sys
 from threading import Lock
 import time
+from typing import Literal
 
 from scripts.build_queue import limits_view
 from scripts.lib import conf, live_settings, user_zone, waiting_rows
@@ -237,10 +238,15 @@ def publish_credit_use(label: str, value: str, *, why: str, user_words: str) -> 
     return _publish((*CREDIT_USE, label, value), why=why, user_words=user_words)
 
 
+def run(command: tuple[str, ...], *, capture_output: bool, text: Literal[True],
+        check: bool) -> subprocess.CompletedProcess[str]:
+    """Run one tune command; a test replaces this name to keep its other commands real."""
+    return subprocess.run(command, capture_output=capture_output, text=text, check=check)
+
+
 def _publish(command: tuple[str, ...], *, why: str, user_words: str) -> Saved | SaveFailed:
     try:
-        done = subprocess.run((*command, "--why", why, "--user-words", user_words),
-                              capture_output=True, text=True, check=False)
+        done = run((*command, "--why", why, "--user-words", user_words), capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
     if done.returncode:

@@ -16331,7 +16331,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = conf.path("build_admission").write_text("# whole: 1..2.5\ngpu_test_slots=2\n")
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(subprocess, "run") as publish):
+              patch.object(console_tune, "run") as publish):
             reply = self.request(f"{console_tune.PAGE_PATH}?page=builds&key=gpu_test_slots")
             self.assertEqual(reply.status, 400)
             form = urlencode({"page": "builds", "key": "gpu_test_slots",
@@ -16360,7 +16360,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(limits_view, "read_history", return_value=frozenset({"https://example.invalid/hana"})),
               patch.object(admission_client, "view", side_effect=OSError("No queue in this test")),
               patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
-              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
+              patch.object(console_tune, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
             for setting, bounds in ((key, ("2", True, "2", "4")),
                                     ("daily_limit_usd", ("35", False, "0.125", None)),
                                     ("max_steps", ("1", True, "1", "1"))):
@@ -16392,7 +16392,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(limits_view, "known_repository", side_effect=[True, False]) as known,
               patch.object(limits_view, "read_history", side_effect=AssertionError("Use shared discovery.")),
-              patch.object(subprocess, "run") as publish):
+              patch.object(console_tune, "run") as publish):
             route = f"{console_tune.PAGE_PATH}?{urlencode({'page': 'builds', 'key': key})}"
             self.assertEqual(self.request(route).status, 200)
             fields = {"page": "builds", "key": key, "value": "3", "token": self.server.new_item_token}
@@ -16428,7 +16428,7 @@ addEventListener('DOMContentLoaded', async () => {
                   {"https://example.invalid/hana", "https://example.invalid/bevy_brp"})),
               patch.object(admission_client, "view", side_effect=OSError("No queue in this test")),
               patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
-              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
+              patch.object(console_tune, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
             for setting, expected in ((new_key, (None, "2", "5", True)), ("gpu_test_slots", ("2", "1", None, False))):
                 reply = self.request(f"{console_tune.PAGE_PATH}?{urlencode({'page': 'builds', 'key': setting})}")
                 self.assertEqual(reply.status, 200)
@@ -16471,7 +16471,7 @@ addEventListener('DOMContentLoaded', async () => {
             with (self.subTest(name=name), patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                   patch.object(limits_view, "known_repository", return_value=True),
                   patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
-                  patch.object(subprocess, "run", side_effect=publish) as run_tune):
+                  patch.object(console_tune, "run", side_effect=publish) as run_tune):
                 status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
                 result = cast(dict[str, object], json.loads(body))
                 self.assertEqual((status, result["reason"], result["live_value"]), (503, "Publication failed.", live))

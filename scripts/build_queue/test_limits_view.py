@@ -117,7 +117,7 @@ class BuildLimitsTests(unittest.TestCase):
               mock.patch.dict(os.environ, {"CONF_DIR": directory, "USER_ZONE": "America/New_York"}),
               mock.patch.object(limits_view, "read_history", return_value=history),
               mock.patch.object(admission_client, "view", return_value=reading),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
+              mock.patch.object(console_tune, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
             _ = conf.path("build_admission").write_text("# whole: 1..\n# removable: max_runs.natedev.\n")
             outcome = console_tune.save("builds", key, "1")
             self.assertEqual(type(outcome.result).__name__, "Saved", outcome.result)
@@ -142,7 +142,7 @@ class BuildLimitsTests(unittest.TestCase):
               mock.patch.dict(os.environ, {"CONF_DIR": directory, "USER_ZONE": "America/New_York"}),
               mock.patch.object(limits_view, "read_history", return_value=frozenset[str]()),
               mock.patch.object(admission_client, "view", return_value=reading),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
+              mock.patch.object(console_tune, "run", return_value=subprocess.CompletedProcess(["tune"], 0)) as publish):
             _ = conf.path("build_admission").write_text("# whole: 1..\n# removable: max_runs.natedev.\n")
             setting = console_tune.build_setting(key)
             self.assertIsInstance(setting, console_tune.BuildSetting)

@@ -3467,7 +3467,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), expected)
                     self.assertEqual(agent_accounts.claude_credits_setting(label),
                                      agent_accounts.CreditsOn() if state == "on" else agent_accounts.CreditsOff())
-                    mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
+                    mac.assert_called_with("accounts", "claude_credit_accounts", waiting_rows.SetValue(expected), order=order,
+                                           added_run_limit=False)
             peer.assert_called_once_with(("status", "--stored", "--json"), machine="mac")
             self.assertEqual(mac.call_count, 4)
             self.assertEqual(publish.call_count, 5)
@@ -3531,7 +3532,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(tune.change(args), 0)
             self.assertEqual(tune.change(args), 0)
         self.assertEqual([call.args for call in stage.call_args_list], [("codex1", True)] * 2)
-        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
+        mac.assert_called_once_with("accounts", "codex_credit_accounts", waiting_rows.SetValue("codex1 codex2"), order=3,
+                                    added_run_limit=False)
         self.assertEqual(publish.call_count, 2)
         publish.assert_called_with(self.review_root.parent, wait=True)
 
@@ -3549,7 +3551,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(tune.change(args), 2)
             self.assertEqual(tune.change(args), 0)
         readers.assert_called_once_with("accounts")
-        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
+        mac.assert_called_once_with("accounts", "codex_credit_accounts", waiting_rows.SetValue("codex1 codex2"), order=3,
+                                    added_run_limit=False)
         self.assertEqual(publish.call_count, 2)
         publish.assert_called_with(self.review_root.parent, wait=True)
 
