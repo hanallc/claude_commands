@@ -3182,8 +3182,10 @@ Publication uses a direct `ListItem.reviews` key when it identifies one item.
 If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
 If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
 A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
-A verdict or withdrawal keeps the cell in Reviewed.
-A list join moves the review key on its holder and keeps the stored report evidence keys.
+A withdrawal keeps the `Item` cell in Reviewed.
+A failed verdict uses a Closed item only while that item holds the review key.
+A list join moves the review key on its holder and records the current key for each report.
+Each report keeps its original evidence key in storage.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
 Backfill can use an exact alias from `joined_rows`.
 It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.

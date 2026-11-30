@@ -881,7 +881,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     for kept, row in dropped:
         _remap_prerequisite(row, names, destination, destination)
         for column, value in row.items():
-            if not value:
+            if not value or column == ITEM:
                 continue
             if not kept.get(column):
                 kept[column] = value
@@ -2637,11 +2637,13 @@ def _verdict_write(
                 saved = _plain(cells.get(ITEM, ""))
                 destination = _list_items_api().file_change_verdict_report(
                     saved, f"{_owner(path)}/{row}", words.strip(), title=title)
-                if isinstance(destination, investigation.ListDestination) and (identity := f"L{destination.number}") != saved:
-                    _add_column(path, lines, REVIEWED, ITEM)
-                    reviewed, at, reviewed_cells = next(_row_locations(path, lines, row, (REVIEWED,)))
-                    reviewed_cells[ITEM] = identity
-                    lines[at] = _row(path, reviewed, reviewed_cells) + "\n"
+                identity = f"L{destination.number}" if isinstance(destination, investigation.ListDestination) else ""
+                if identity == saved:
+                    return
+                _add_column(path, lines, REVIEWED, ITEM)
+                reviewed, at, reviewed_cells = next(_row_locations(path, lines, row, (REVIEWED,)))
+                reviewed_cells[ITEM] = identity
+                lines[at] = _row(path, reviewed, reviewed_cells) + "\n"
 
             if defer_report is None:
                 file_report()

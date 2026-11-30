@@ -1485,7 +1485,8 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
 
 
 def review_version(item: the_list.ListItem) -> str:
-    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews)), quote=True)
+    key = item.report.evidence_key if isinstance(item.report, the_list.ListReport) else ''
+    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,

@@ -3240,6 +3240,22 @@ class ActionTest(unittest.TestCase):
         self.assertIn("already has this verdict", output)
         self.assertEqual(the_list.load(KEEPER_ID, item.id), saved)
 
+    def test_cli_failed_verdict_skips_the_closed_item_after_unlink(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        identity = change_review.pending(self.path)[-1][change_review.ITEM]
+        _ = the_list.unlink(KEEPER_ID, identity, ("change-review/C81",), source="test")
+        closed = the_list.close(KEEPER_ID, identity, "Finished", source="test")
+        verdict = "not works: The shield is missing."
+
+        code, _, error = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C81", "--verdict", verdict)
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, identity), closed)
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed.get(change_review.ITEM, ""), reviewed["Verdict"]), ("", verdict))
+
     def test_add_never_reads_a_list_number_from_the_row_title(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         title = f"List {item.number} rows in the report"
@@ -3530,6 +3546,29 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((saved.reviews, saved.report), (("linus/C1",), report))
         self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
 
+    def test_join_does_not_copy_the_dropped_rows_stale_item_into_a_failed_verdict(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(target),
+                                        "--change", "Panels keep shields", "--check", "Read", "--see", "Result"),
+                         (0, "C1\n", ""))
+        stale_id = change_review.pending(target)[0][change_review.ITEM]
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, current.id, ("linus/C1",), source="test")
+        closed = the_list.close(KEEPER_ID, stale_id, "Finished", source="test")
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        verdict = "not works: The shield is missing."
+        code, _, error = run("verdict", "--production", DOC, "--list", str(target), "--row", "C76", "--verdict", verdict)
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, stale_id), closed)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id).reviews, ())
+        reviewed = change_review.review_snapshot(target).reviewed[0]
+        self.assertEqual((reviewed["#"], reviewed.get(change_review.ITEM, ""), reviewed["Verdict"]), ("C76", "", verdict))
+
     def test_join_moves_the_review_link_and_keeps_the_report_key(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
@@ -3543,7 +3582,10 @@ class ActionTest(unittest.TestCase):
             _ = change_review.join_lists("natedev", "linus")
         moved = the_list.load(KEEPER_ID, item.id)
         self.assertEqual(moved.reviews, ("linus/C1",))
-        self.assertEqual(moved.report, report)
+        expected = replace(report, evidence_key="linus/C1", original_evidence_key="natedev/C1")
+        self.assertEqual(moved.report, expected)
+        _ = the_list.update(KEEPER_ID, item.id, {"latest_status": "Ready for another check."}, source="test")
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).report, expected)
 
     def test_join_keeps_both_report_keys_when_the_rows_join(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
@@ -3565,7 +3607,13 @@ class ActionTest(unittest.TestCase):
         self.assertFalse(source.exists())
         for (identity, report), reviews in zip(items, (("linus/C76",), ())):
             saved = the_list.load(KEEPER_ID, identity)
+            if report.evidence_key != "linus/C76":
+                report = replace(report, evidence_key="linus/C76", original_evidence_key=report.evidence_key)
             self.assertEqual((saved.report, saved.reviews), (report, reviews))
+        kept_id, expected = items[0]
+        routed = the_list.file_report(KEEPER_ID, replace(expected, evidence_key="linus/C76"), "Report",
+                                     owner=staff.StaffId(DEMO_ID), producer=KEEPER_ID, unit="", source="test")
+        self.assertEqual(f"L{routed.number}", kept_id)
 
     def test_join_skips_an_unreadable_unrelated_list_item(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
@@ -3655,8 +3703,11 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(rows["Panels keep shields"], "C76")
         moved = f"linus/{rows['Different change']}"
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, (moved,))
-        self.assertEqual(the_list.load(KEEPER_ID, item.id).report, report)
-        self.assertEqual(the_list.load(KEEPER_ID, other_id).report, other_report)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).report,
+                         replace(report, evidence_key=moved, original_evidence_key="linus/C76"))
+        self.assertEqual(the_list.load(KEEPER_ID, other_id).report,
+                         replace(other_report, evidence_key=f"linus/{rows['Different fonts']}",
+                                 original_evidence_key="linus/C77"))
 
     def test_add_saves_retry_id_on_an_existing_reverse_link(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
