@@ -178,6 +178,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep a fixed size ceiling for each cached scan entry.",
     ),
     InternalLiteral(
+        "scripts/accounts/moves.py", "EARLIER_MOVE_LIMIT",
+        "Keep only the three most recent completed move records.",
+    ),
+    InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
     ),
@@ -188,10 +192,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "NEXTEST_LOG_TAIL_CHUNK_BYTES",
         "Read the nextest tail in fixed chunks.",
-    ),
-    InternalLiteral(
-        "scripts/aws_target/teardown.py", "GATE_BUCKET_DELETE_RETRIES",
-        "Retry each S3 batch delete a fixed number of times.",
     ),
     InternalLiteral(
         "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
@@ -216,6 +216,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/quota_requests.py", "MAX_REQUESTED_VCPUS",
         "Validate AWS response counts against both limits in cloud_gate.conf.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/teardown.py", "GATE_BUCKET_DELETE_RETRIES",
+        "Bound retries when teardown finds objects in the gate bucket.",
     ),
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
@@ -258,16 +262,8 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Set the fixed size of a lint copy allocation id.",
     ),
     InternalLiteral(
-        "scripts/copies/shell_syntax.py", "MAX_SHELL_WORK",
-        "Bound the total work of the shell parser.",
-    ),
-    InternalLiteral(
-        "scripts/copies/shell_syntax.py", "MAX_SYNTAX_DEPTH",
-        "Bound the nesting depth of the shell parser.",
-    ),
-    InternalLiteral(
-        "scripts/hooks/showrunner_guard.py", "MAX_SHELL_TARGET_SCOPES",
-        "Bound the target scopes tracked during shell analysis.",
+        "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
+        "Limit the search for the nearest Claude process to six processes.",
     ),
     InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
@@ -308,14 +304,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
         "Copy command output in fixed chunks.",
-    ),
-    InternalLiteral(
-        "scripts/review_links/new_item_dialog.py", "MAX_LIVE_CAPTURE_BYTES",
-        "Limit the size of compressed data for a live page capture.",
-    ),
-    InternalLiteral(
-        "scripts/review_links/new_item_dialog.py", "MAX_LIVE_CAPTURE_DOCUMENT_BYTES",
-        "Limit the size of the live page document after decompression.",
     ),
     InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",

@@ -170,7 +170,7 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         environment = startup_environment({
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
             "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
-            "XDG_STATE_HOME": str(root / "state"), 
+            "XDG_STATE_HOME": str(root / "state"),
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
             "CLAUDE_PROBE_SESSION": "0",

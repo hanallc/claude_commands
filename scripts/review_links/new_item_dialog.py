@@ -23,9 +23,6 @@ from scripts.review_links import page_frame, reply_proofs, reply_tokens
 
 
 MAX_REQUEST_ID_LENGTH = 210
-MAX_LIVE_CAPTURE_BYTES = 5 * 1024 * 1024
-MAX_LIVE_CAPTURE_DOCUMENT_BYTES = 32 * 1024 * 1024
-MAX_LIVE_CAPTURE_BASE64_LENGTH = 4 * ((MAX_LIVE_CAPTURE_BYTES + 2) // 3)
 BUILD_EVIDENCE_LIMITS = {"title": 300, "label": 200, "text": 4_000, "tipEntries": 64}
 IMAGE_FORMATS = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
 
@@ -39,6 +36,16 @@ class PageDataLimits:
 
 
 @dataclass(frozen=True)
+class LivePageCaptureLimits:
+    compressed_bytes: int
+    document_bytes: int
+
+    @property
+    def base64_chars(self) -> int:
+        return _base64_chars(self.compressed_bytes)
+
+
+@dataclass(frozen=True)
 class NewItemLimits:
     words_chars: int
     images: int
@@ -47,12 +54,18 @@ class NewItemLimits:
     page_data: PageDataLimits
     page_url_chars: int
     active_captures: int
+    capture: LivePageCaptureLimits
+    capture_read_chars: int
     body_bytes: int
     body_read_bytes: int
 
     @property
     def base64_image_chars(self) -> int:
-        return 4 * ((self.image_bytes + 2) // 3)
+        return _base64_chars(self.image_bytes)
+
+
+def _base64_chars(decoded_bytes: int) -> int:
+    return 4 * ((decoded_bytes + 2) // 3)
 
 
 def _page_data_limits(read: Callable[[str], int]) -> PageDataLimits:
@@ -61,13 +74,12 @@ def _page_data_limits(read: Callable[[str], int]) -> PageDataLimits:
 
 
 def _body_budget(total_image_bytes: int, page_data_bytes: int, bug_state_bytes: int) -> int:
-    """Allow encoded images, a live capture, page evidence, and the remaining fields."""
-    return (4 * ((total_image_bytes + 2) // 3) + MAX_LIVE_CAPTURE_BASE64_LENGTH
-            + 256 * 1024 + page_data_bytes + bug_state_bytes)
+    """Allow encoded images, page evidence, and the remaining request fields."""
+    return _base64_chars(total_image_bytes) + 256 * 1024 + page_data_bytes + bug_state_bytes
 
 
 def read_new_item_limits() -> NewItemLimits:
-    """Read the intake values and keep them within the base bounds."""
+    """Read the intake values and the bounds for reading requests."""
     settings = conf.read("review_links")
 
     def limit(key: str) -> int:
@@ -77,7 +89,7 @@ def read_new_item_limits() -> NewItemLimits:
 
 
 def read_saved_item_limits() -> NewItemLimits:
-    """Read the base upper bounds for checks against a saved item."""
+    """Read the effective upper bounds for checks against a saved item."""
     upper_bound = conf.read("review_links").whole_upper_bound
     return _new_item_limits(upper_bound, upper_bound)
 
@@ -85,6 +97,7 @@ def read_saved_item_limits() -> NewItemLimits:
 def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], int]) -> NewItemLimits:
     total_image_key = "new_item.max_total_image_bytes"
     bug_state_key = "new_item.max_bug_page_state_bytes"
+    capture_bytes_key = "new_item.max_capture_bytes"
     total_image_bytes = read(total_image_key)
     page_data = _page_data_limits(read)
     body_bytes = _body_budget(total_image_bytes, page_data.bytes, read(bug_state_key))
@@ -93,13 +106,23 @@ def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], in
     return NewItemLimits(
         read("new_item.max_words_chars"), read("new_item.max_images"), read("new_item.max_image_bytes"),
         total_image_bytes, page_data, read("new_item.max_page_url_chars"), read("page_capture.max_active"),
+        LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes")),
+        _base64_chars(upper_bound(capture_bytes_key)),
         body_bytes, body_read_bytes)
 
 
 def read_stored_image_byte_limit() -> int:
-    """Bound saved image reads by the base limit line."""
+    """Read the effective upper bound for saved images."""
+    return _stored_byte_limit("new_item.max_image_bytes")
+
+
+def read_stored_capture_document_limit() -> int:
+    """Read the effective upper bound for a saved live page."""
+    return _stored_byte_limit("new_item.max_capture_document_bytes")
+
+
+def _stored_byte_limit(key: str) -> int:
     settings = conf.read("review_links")
-    key = "new_item.max_image_bytes"
     bound = settings.whole_upper_bound(key)
     if bound <= 0:
         raise conf.Unusable(f"{settings.source}: {key}: expected a positive upper bound")
@@ -715,24 +738,24 @@ def read_page_capture(value: object) -> PageCaptureRequest:
     return PageCaptureRequest(place, viewport.width, viewport.height, viewport.dark)
 
 
-def read_live_page_capture(value: object) -> LivePageCapture:
+def read_live_page_capture(value: object, *, limits: LivePageCaptureLimits) -> LivePageCapture:
     """Read a gzip snapshot within both size limits."""
     data = _mapping(value, "Live page capture")
     request = read_page_capture(data)
     encoded = data.get("document_gzip")
     if not isinstance(encoded, str) or not encoded:
         raise SubmissionError("Supply a compressed live page.")
-    if len(encoded) > MAX_LIVE_CAPTURE_BASE64_LENGTH:
+    if len(encoded) > limits.base64_chars:
         raise SubmissionError("The live page exceeds the screenshot limit.")
     try:
         compressed = base64.b64decode(encoded, validate=True)
-        if len(compressed) > MAX_LIVE_CAPTURE_BYTES:
+        if len(compressed) > limits.compressed_bytes:
             raise SubmissionError("The live page exceeds the screenshot limit.")
         with gzip.GzipFile(fileobj=BytesIO(compressed)) as stream:
-            document = stream.read(MAX_LIVE_CAPTURE_DOCUMENT_BYTES + 1)
+            document = stream.read(limits.document_bytes + 1)
     except (binascii.Error, EOFError, OSError, zlib.error) as error:
         raise SubmissionError("Invalid compressed live page.") from error
-    if len(document) > MAX_LIVE_CAPTURE_DOCUMENT_BYTES:
+    if len(document) > limits.document_bytes:
         raise SubmissionError("The live page exceeds the screenshot limit.")
     try:
         markup = document.decode("utf-8")
@@ -910,8 +933,9 @@ def _read_capture_intent(value: object) -> DeferredCaptureIntent:
 def read_submission(value: object) -> ReviewSubmission:
     row = _mapping(value, "Review submission")
     image_rows = row.get("images")
-    images = () if image_rows in ((), []) else tuple(read_image_reference(image) for image in _entries(
-        image_rows, "Image references", conf.read("review_links").whole_upper_bound("new_item.max_images")))
+    image_entries = () if image_rows in ((), []) else _entries(
+        image_rows, "Image references", conf.read("review_links").whole_upper_bound("new_item.max_images"))
+    images = tuple(read_image_reference(image) for image in image_entries)
     image_ids = {image.id for image in images}
     image_digests: list[tuple[str, str]] = []
     for identity, digest in _mapping(row.get("image_digests", {}), "Image digests").items():
@@ -1082,12 +1106,14 @@ def render() -> str:
         + f'<span data-kind-label>{label}</span></span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
-                         "imageBytes": settings.image_bytes, "captureBytes": MAX_LIVE_CAPTURE_BYTES,
-                         "captureDocumentBytes": MAX_LIVE_CAPTURE_DOCUMENT_BYTES,
+                         "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
+                         "captureDocumentBytes": settings.capture.document_bytes,
                          "totalImageBytes": settings.total_image_bytes, "pageDataBytes": settings.page_data.bytes,
                          "pageRows": settings.page_data.rows, "pageSections": settings.page_data.sections,
                          "sectionRows": settings.page_data.section_rows,
-                         "pageUrlLength": settings.page_url_chars, "buildEvidence": BUILD_EVIDENCE_LIMITS})
+                         "pageUrlLength": settings.page_url_chars, "buildEvidence": BUILD_EVIDENCE_LIMITS,
+                         "requestTimeoutSeconds": conf.read_or_repository("review_links").whole(
+                             "page_request_timeout_seconds")})
     body = f'''
    <fieldset><legend>Type</legend><div class="new-item-chips">{chips}</div></fieldset>
    <fieldset data-recipient-group><legend>To</legend>
@@ -1823,9 +1849,10 @@ function bindDraft(dialog, fresh = false) {
  async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
-  const response = hold ? heldFetch(endpoint, {...options, holdRequestId, filedReceipt: listFilingReceipt},
-                                   receiver) : fetch(endpoint, options);
-  return response.then(reply => responseData(reply, 'Could not send this item.'));
+  const response = await (hold ? heldFetch(endpoint, {...options, holdRequestId, filedReceipt: listFilingReceipt,
+                                           requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
+                               : fetch(endpoint, options));
+  return responseData(response, 'Could not send this item.');
  }
 
  function clip(value, length = 240) {
@@ -2278,6 +2305,10 @@ function bindDraft(dialog, fresh = false) {
    const prefix = saved?.payload?.kind === 'scheduled' ? 's1-' : 'r6-';
    if (!browserDraftId.test(id) || !id.startsWith(prefix)) throw new Error('Could not restore the submitted New item.');
    if (drafts.some(other => other !== draft && other.id === id)) continue;
+   if (saved.payload.kind === 'scheduled') {
+    delete saved.payload.evidence;
+    delete saved.payload.images;
+   }
    submittedDraft = {...saved, mode: saved.mode || 'retry'};
    submittedStorageKey = key;
    break;
@@ -2668,6 +2699,7 @@ function bindDraft(dialog, fresh = false) {
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
                    ...(type === 'feedback' && {notice: {kind: type}})};
+  if (kind === 'scheduled') return payload;
   if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
    await pageCapture.ready;
    startCapture();
@@ -2719,10 +2751,12 @@ function bindDraft(dialog, fresh = false) {
     posted = true;
     if (usedPreview && captureSession?.preview.key === item.capture_key) captureSession.sent = true;
     const receiver = !hadEarlierSend && recipients?.find(recipient => recipient.id === item.recipient_id)?.name;
+    const hold = item.kind !== 'scheduled';
+    const signal = hold ? undefined : AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
-    return post({...item, ...capture, token}, {hold: item.kind !== 'scheduled', receiver: receiver || undefined,
+    return post({...item, ...capture, token}, {hold, receiver: receiver || undefined, signal,
                 holdRequestId: submittedDraft?.holdRequestId});
    };
    let result;

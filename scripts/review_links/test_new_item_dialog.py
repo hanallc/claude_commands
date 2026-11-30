@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib import conf
 from scripts.production import investigation, record_store, staff
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
@@ -848,9 +849,10 @@ OWNER_OPTIONS_PROBE = r"""
    const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
    send.click();
    await saved;
+   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
+         'Scheduled Send has exactly the fields for a selected recipient.');
    check(posted?.recipient_id === alternate.value && posted.words === words.value &&
-         posted.page_recipient === 'selected' && !('capture_key' in posted),
-         'Scheduled sends the selected owner and words without capture fields.');
+         posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
    check(!hidden(dialog.querySelector('[data-saved-controls]')) && scheduledInput.checked &&
          dialog.querySelector('#new-item-saved').textContent.includes('Saved List item 12.') &&
@@ -983,6 +985,13 @@ RESTORED_SEND_PROBE = r"""
      later.click();
     }
    } else if (!failures.length) {
+    if (kind === 'scheduled') {
+     const key = 'console.new-item.submitted';
+     const draft = JSON.parse(sessionStorage.getItem(key));
+     draft.payload.evidence = {kind:'none'};
+     draft.payload.images = [];
+     sessionStorage.setItem(key, JSON.stringify(draft));
+    }
     sessionStorage.setItem('test-restored-send', JSON.stringify(posted));
     location.reload();
     return;
@@ -1727,7 +1736,7 @@ const open = async () => {
 
   const large = document.createElement('div');
   large.hidden = true;
-  large.textContent = 'A'.repeat(32 * 1024 * 1024);
+  large.textContent = 'A'.repeat(__CAPTURE_DOCUMENT_LIMIT__ + 1);
   main.append(large);
   await open();
   const fallback = dialog.querySelector('[data-fallback]');
@@ -2527,7 +2536,8 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 if "defer_capture" in fields:
                     key = new_item_dialog.read_capture_key(fields["capture_key"])
                     value = fields["defer_capture"]
-                    capture = (new_item_dialog.read_live_page_capture(cast(object, value)).request
+                    capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000)
+                    capture = (new_item_dialog.read_live_page_capture(cast(object, value), limits=capture_limits).request
                                if isinstance(value, dict) and "document_gzip" in value
                                else new_item_dialog.read_page_capture(cast(object, value)))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
@@ -2585,6 +2595,40 @@ class NewItemDialogTests(unittest.TestCase):
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "review_links.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+
+    def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
+        _ = write_config_fixture(
+            conf.path("review_links"),
+            "# whole: 1..2\nnew_item.max_images=2\n"
+            + "# whole: 1..\nnew_item.max_images.testhost=3\n"
+            + "# whole: 1..101\nnew_item.max_image_bytes=101\n"
+            + "# whole: 1..202\nnew_item.max_image_bytes.testhost=199\n"
+            + "# whole: 1..2\nnew_item.max_page_rows=2\n"
+            + "# whole: 1..\nnew_item.max_page_rows.testhost=3\n")
+        evidence = new_item_dialog.PageDataEvidence("Fixture page", (("One",), ("Two",), ("Three",)))
+        fields = new_item_dialog.evidence_fields(evidence)
+        with patch.object(conf, "local_host_key_name", return_value="testhost"):
+            live = new_item_dialog.read_new_item_limits()
+            self.assertEqual((live.images, live.image_bytes), (3, 199))
+            saved = new_item_dialog.read_saved_item_limits()
+            self.assertEqual((saved.images, saved.image_bytes), (3, 202))
+            self.assertEqual(new_item_dialog.read_stored_image_byte_limit(), 202)
+            self.assertEqual(new_item_dialog.read_evidence(fields), evidence)
+        with patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 2)
+            self.assertEqual(new_item_dialog.read_stored_image_byte_limit(), 101)
+            with self.assertRaises(record_store.SubmissionError):
+                _ = new_item_dialog.read_evidence(fields)
+
+    def test_new_item_uses_a_machine_value_without_a_limit_line(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "# whole: 1..20\nnew_item.max_images=10\nnew_item.max_images.natedev=50\n")
+        with patch.object(conf, "local_host_key_name", return_value="natedev"):
+            self.assertEqual(new_item_dialog.read_new_item_limits().images, 50)
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 50)
+        with patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(new_item_dialog.read_new_item_limits().images, 10)
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 20)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_none_assignee_is_first_and_sends_null(self) -> None:
@@ -3013,7 +3057,10 @@ window.fetch = (path, options) => {
     def test_capture_keeps_the_live_view_and_falls_back_over_the_limit(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         fixture = DialogFixture(temporary)
-        page = bug_fixture_page(script=LIVE_VIEW_PROBE)
+        document_limit = 256 * 1024
+        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_capture_document_bytes={document_limit}\n")
+        page = bug_fixture_page(script=LIVE_VIEW_PROBE).replace(
+            b"__CAPTURE_DOCUMENT_LIMIT__", str(document_limit).encode())
         capture_dialogs({1440: fixture}, pages={1440: page})
         self.assertEqual(fixture.results, [])
 
@@ -3261,7 +3308,8 @@ async function checkOtherPage() {
    send.click();
    const undo = () => window.top.document.querySelector('[data-send-undo] button');
    await until(undo, 'The Undo action did not appear.');
-   check(!sends[0].signal && !upload.signal?.aborted, 'The held Send uses a separate request lifetime.');
+   check(sends[0].signal && sends[0].signal !== upload.signal && !upload.signal?.aborted,
+         'The held Send uses a separate request lifetime.');
    undo().click();
    await until(() => dialog.open && notice.textContent.startsWith('Undone.') && !send.disabled,
                'Undo did not restore the draft.');
@@ -3284,7 +3332,8 @@ async function checkOtherPage() {
   await sendWords();
   const first = sends[0].payload;
   if (outcome !== 'list-row') {
-   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip && !sends[0].signal,
+   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
+         sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
   }
   if (['lost','retained','error-close'].includes(outcome)) {

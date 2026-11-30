@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.agents import remote
-from scripts.lib import models_registry
+from scripts.lib import agent_program, models_registry
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -219,7 +219,6 @@ class LocalReviewTests(unittest.TestCase):
             "MODELS_CONFIG_PUBLISH": "0",
             "PATH": str(binary.parent) + os.pathsep + os.environ["PATH"],
         })))
-        _ = self.enterContext(mock.patch.object(shutil, "which", return_value=str(binary)))
 
     def question_record(self, fields: dict[str, str], *, name: str) -> Path:
         folder = self.root / "proposals" / name
@@ -1062,10 +1061,9 @@ class LocalReviewTests(unittest.TestCase):
         _ = binary.write_text("fake reviewer\n")
         binary.chmod(0o700)
         runner = FakeReviewer(verdict(self.draft))
-        with (mock.patch.object(shutil, "which", return_value=None) as which,
+        with (mock.patch.dict(os.environ, {"PATH": str(self.root / "empty")}),
               mock.patch.object(Path, "home", return_value=self.root)):
             outcome = review.review(self.draft, False, runner=runner)
-        which.assert_called_once_with("claude")
         self.assertIsInstance(outcome, review.Approved)
         command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
         self.assertEqual(command[0], str(binary))
@@ -1078,12 +1076,10 @@ class LocalReviewTests(unittest.TestCase):
         _ = binary.write_text("not executable\n")
         binary.chmod(0o600)
         runner = FakeReviewer(verdict(self.draft))
-        with (mock.patch.object(shutil, "which", return_value=None) as which,
+        with (mock.patch.dict(os.environ, {"PATH": str(self.root / "empty"), "USER": "review-test"}),
               mock.patch.object(Path, "home", return_value=self.root),
-              mock.patch.dict(os.environ, {"USER": "review-test"}),
               mock.patch.object(os, "access", return_value=False)):
             outcome = review.review(self.draft, False, runner=runner)
-        which.assert_called_once_with("claude")
         self.assertIsInstance(outcome, review.Unreviewed)
         assert isinstance(outcome, review.Unreviewed)
         self.assertEqual(outcome.why, "no claude binary: PATH: claude, " + str(binary)
@@ -1096,17 +1092,18 @@ class LocalReviewTests(unittest.TestCase):
         candidates = (self.root / ".local/bin/claude",
                       Path("/etc/profiles/per-user/review-test/bin/claude"),
                       Path("/run/current-system/sw/bin/claude"))
+        empty = str(self.root / "empty")
         for index, expected in enumerate(candidates):
-            def executable(path: Path, _mode: int) -> bool:
-                return path in candidates[index:]
+            def executable(tool: str, *, path: str) -> str | None:
+                program = Path(path) / tool
+                return str(program) if program in candidates[index:] else None
             with (self.subTest(expected=expected),
-                  mock.patch.object(shutil, "which", return_value=None),
+                  mock.patch.object(shutil, "which", side_effect=executable) as lookup,
                   mock.patch.object(Path, "home", return_value=self.root),
-                  mock.patch.dict(os.environ, {"USER": "review-test"}),
-                  mock.patch.object(Path, "is_file", return_value=True),
-                  mock.patch.object(os, "access", side_effect=executable) as access):
+                  mock.patch.dict(os.environ, {"PATH": empty, "USER": "review-test"})):
                 self.assertEqual(review.reviewer_binary(), review.ResolvedReviewerBinary(expected))
-                self.assertEqual([call.args[0] for call in access.call_args_list], list(candidates[:index + 1]))
+                self.assertEqual([call.kwargs["path"] for call in lookup.call_args_list],
+                                 [empty, *(str(path.parent) for path in candidates[:index + 1])])
 
     def test_review_config_accepts_positive_finite_seconds_and_logs_fallbacks(self) -> None:
         with (mock.patch.object(subprocess, "run", REAL_PROCESS_RUN),
@@ -2290,9 +2287,9 @@ class LocalReviewTests(unittest.TestCase):
 
     def test_cli_loads_push_rules_once_and_disables_tools_and_settings(self) -> None:
         runner = FakeReviewer(verdict(self.draft))
-        with mock.patch.object(shutil, "which", return_value=str(self.root / "bin/claude")) as which:
+        with mock.patch.object(agent_program, "resolve_program", wraps=agent_program.resolve_program) as resolve:
             _ = review.review(self.draft, False, runner=runner)
-        which.assert_called_once_with("claude")
+        resolve.assert_called_once()
         guide_calls = [call for call in runner.calls if call.argv[0] == "zsh"]
         self.assertEqual(len(guide_calls), 1)
         self.assertEqual(guide_calls[0].argv[-2:], ["--tags", "push,all"])

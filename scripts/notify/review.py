@@ -38,7 +38,7 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import conf, installed_tools, models_registry, nix_env
+from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
@@ -149,9 +149,12 @@ class ReviewerNotResolved:
 
 
 def reviewer_binary() -> ResolvedReviewerBinary | MissingReviewerBinary:
-    if (found := installed_tools.installed_tool("claude")) is not None:
-        return ResolvedReviewerBinary(found.absolute())
-    return MissingReviewerBinary(("PATH: claude", *map(str, installed_tools.profile_tool_paths("claude"))))
+    candidates = installed_tools.profile_tool_paths("claude")
+    path = os.pathsep.join((os.environ.get("PATH", os.defpath), *(str(candidate.parent) for candidate in candidates)))
+    try:
+        return ResolvedReviewerBinary(Path(agent_program.resolve_program("claude", environment={**os.environ, "PATH": path})).absolute())
+    except FileNotFoundError:
+        return MissingReviewerBinary(("PATH: claude", *map(str, candidates)))
 
 
 @dataclass(frozen=True)

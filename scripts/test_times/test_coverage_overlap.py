@@ -225,7 +225,7 @@ class CoverageOverlapTests(unittest.TestCase):
                 _ = shutil.copy2(source, destination)
             _ = (root / "scripts/__init__.py").write_text("")
             _ = write_config_fixture(root / "config" / "test_times.conf",
-                                     "coverage_leaf_programs=git\nmodule_cost.max_output_replay_bytes=1048576\n"
+                                     "coverage_leaf_programs=git\n# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n"
                                      + DIRECT_TEST_LIMIT)
             sources = {
                 "scripts/fixture/product.py": PRODUCT,

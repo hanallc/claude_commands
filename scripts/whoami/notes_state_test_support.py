@@ -1,9 +1,9 @@
 """Private state paths for tests that run the agent notes pass."""
 from __future__ import annotations
 
-import os
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+import os
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch

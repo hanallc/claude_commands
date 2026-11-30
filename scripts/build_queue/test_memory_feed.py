@@ -6673,11 +6673,12 @@ def page_proof_fixture() -> Path:
         folder = Path(tempfile.mkdtemp(prefix="builds-page-fixture-"))
         unittest.addModuleCleanup(shutil.rmtree, folder, ignore_errors=True)
         write_private_build_roots(folder / "build_folders.conf", folder, FIXTURE_MACHINE)
+        _ = write_config_fixture(folder / "review_links.conf")
         builder = ("import sys; from pathlib import Path; "
                    "from scripts.build_queue.test_memory_hover import write_page_proof_fixture; "
                    "write_page_proof_fixture(Path(sys.argv[1]))")
         result = subprocess.run([sys.executable, "-c", builder, str(folder)], cwd=Path(__file__).resolve().parents[2],
-            env={**os.environ, "CONF_DIR": str(folder), "HERDR_BIN": "/nonexistent/herdr"},
+            env={**os.environ, "HOME": str(folder), "CONF_DIR": str(folder), "HERDR_BIN": "/nonexistent/herdr"},
             capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         if result.returncode:
             raise AssertionError("The browser proof fixture failed:\n" + result.stdout + result.stderr)

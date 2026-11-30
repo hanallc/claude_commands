@@ -2727,10 +2727,10 @@ showrunner: before
 
 ## To review
 
-| # | Change | Merged | How to check |
-| --- | --- | --- | --- |
-| C1 | First | 2026-11-01 | Read |
-| C9 | Same \\| words | 2026-11-02 | Old check |
+| # | Change | Merged | How to check | Image |
+| --- | --- | --- | --- | --- |
+| C1 | First | 2026-11-01 | Read | |
+| C9 | Same \\| words | 2026-11-02 | Old check | |
 
 ## Reviewed
 
@@ -2751,12 +2751,12 @@ showrunner: after
 
 ## To review
 
-| # | Change | Urgency | Review log | Producer |
-| --- | --- | --- | --- | --- |
-| C1 | New change | after C2 | | unbound-producer |
-| C2 | Same \\| words | | """ + log + """ | |
-| C4 | Closed duplicate | | | |
-| C41 | Same \\| words | | | |
+| # | Change | Image | Urgency | Review log | Producer |
+| --- | --- | --- | --- | --- | --- |
+| C1 | New change | | after C2 | | unbound-producer |
+| C2 | Same \\| words | c15e81cb1cdd | | """ + log + """ | |
+| C4 | Closed duplicate | | | | |
+| C41 | Same \\| words | | | | |
 
 ## Reviewed
 
@@ -2923,6 +2923,29 @@ showrunner: after
         self.assertEqual([row["#"] for row in snapshot.pending], ["C1", "C9", "C41"])
         self.assertEqual([row["#"] for row in snapshot.reviewed], ["C40", "C42"])
         self.assertIn("Read the new check", snapshot.pending[1]["Review log"])
+
+    def test_join_carries_cells_from_a_dropped_duplicate(self) -> None:
+        _ = self.target.write_text(self.target.read_text().replace(
+            "| after C2 |", "| |").replace("| c15e81cb1cdd | |", "| c15e81cb1cdd | after C1 |"))
+        for options in (("--dry-run",), ()):
+            code, output, error = run("join-lists", "--from", "before", "--to", "after", *options)
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual([line for line in output.splitlines() if line.startswith("carry ")], [
+                "carry image after/C2 -> before/C9",
+                "carry urgency after/C2 -> before/C9",
+                "carry review log after/C2 -> before/C9",
+            ])
+        row = change_review.review_snapshot(self.target).pending[1]
+        self.assertEqual((row["#"], row["Image"], row["Urgency"]), ("C9", "c15e81cb1cdd", "after C41"))
+
+    def test_join_preserves_a_nonempty_image_cell(self) -> None:
+        _ = self.source.write_text(self.source.read_text().replace("| Old check | |", "| Old check | 123456789abc |"))
+
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("drop after/C2 -> after/C9\n", output)
+        self.assertNotIn("carry image", output)
+        self.assertEqual(change_review.review_snapshot(self.target).pending[1]["Image"], "123456789abc")
 
     def test_join_restores_list_and_delivery_files_if_the_staff_rename_fails(self) -> None:
         self.seed_review_state()

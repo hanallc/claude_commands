@@ -9,9 +9,10 @@ except FileNotFoundError:
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
+from importlib import import_module
 import math
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ import re
 import socket
 import sys
 from threading import Lock
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
 
@@ -209,17 +210,17 @@ class ConfigRead:
                  recover_invalid: bool = True, use_file_limits: bool = True,
                  host_override: HostOverride = HostOverride.APPLIES
                  ) -> UsableLiveValue[Result] | RecoveredValue[Result] | UnavailableValue:
-        def read_value(setting: Setting) -> Result:
+        def read_value(selected_key: str, setting: Setting) -> Result:
             if not use_file_limits:
                 return convert(setting.value)
             if allow_blank and not setting.value and not setting.limit.startswith(_LIMIT_PREFIXES):
                 return convert("")
-            return _converted(setting, convert, self.source, key)
+            return _converted(setting, convert, self.source, key, require_whole_limit=selected_key == key)
 
         return self._resolve_setting(key, read_value, warn=warn, default=default, recover_invalid=recover_invalid,
                                      use_file_limits=use_file_limits, host_override=host_override)
 
-    def _resolve_setting(self, key: str, convert: Callable[[Setting], Result], *, warn: bool,
+    def _resolve_setting(self, key: str, convert: Callable[[str, Setting], Result], *, warn: bool,
                          default: Result | UseConfiguredValue = UseConfiguredValue.CURRENT,
                          recover_invalid: bool = True, use_file_limits: bool = True,
                          host_override: HostOverride
@@ -229,8 +230,10 @@ class ConfigRead:
 
         def read_key(settings: dict[str, Setting]) -> tuple[Result, str | None]:
             nonlocal bad
+            selected_key = (_effective_key(settings, key, local_host_key_name())
+                            if host_override is HostOverride.APPLIES else key)
             try:
-                setting = _setting(settings, key, host_override)
+                setting = _setting(settings, selected_key, HostOverride.IGNORED)
             except _MissingKey:
                 if isinstance(default, UseConfiguredValue):
                     raise
@@ -238,7 +241,7 @@ class ConfigRead:
             if isinstance(setting, _ShiftedSetting):
                 setting.origin.record()
             bad = setting.value
-            return convert(setting), setting.value
+            return convert(selected_key, setting), setting.value
 
         repository_allowed = False
         try:
@@ -324,13 +327,17 @@ class ConfigRead:
         return self.value(key, _whole)
 
     def whole_upper_bound(self, key: str) -> int:
-        """Read the upper bound of the base key's whole-number limit."""
-        def read_bound(setting: Setting) -> int:
+        """Read the effective upper bound. Use the machine value if its limit has no upper bound."""
+        def read_bound(selected_key: str, setting: Setting) -> int:
             limit = setting.limit
             if not limit.startswith("# whole:"):
+                if selected_key != key:
+                    return _whole(setting.value)
                 raise ValueError("expected a # whole: limit")
             low, high = _range_bounds(limit, "# whole:")
             if not high:
+                if selected_key != key:
+                    return _converted(setting, _whole, self.source, selected_key)
                 raise ValueError("expected an upper bound")
             upper = _whole(high)
             if low and upper < _whole(low):
@@ -338,7 +345,7 @@ class ConfigRead:
             return upper
 
         result = self._resolve_setting(key, read_bound, warn=True, use_file_limits=False,
-                                       host_override=HostOverride.IGNORED)
+                                       host_override=HostOverride.APPLIES)
         if isinstance(result, UnavailableValue):
             raise Unusable(f"{result.reason}; no usable whole-number upper bound")
         return result.value
@@ -429,8 +436,7 @@ def _live_stem(file: str | Path) -> str | Path:
 
 def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None = None) -> ConfigRead:
     """Read and parse the live file once; resolve faults when a setting is used."""
-    source = path(file)
-    return _read_file(_live_stem(file), source, load=load)
+    return _read_file(_live_stem(file), path(file), load=load)
 
 
 def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
@@ -459,13 +465,15 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
     return ConfigRead(file, source, _read_settings(contents, source), repository_allowed, stamp)
 
 
-def read_or_repository(stem: str) -> ConfigRead:
-    """Use the repository file when the fixture has no copy."""
-    file = _repository_override(stem)
-    if isinstance(file, Path):
-        fixture_stem = stem if conf_reads.shift_reads_enabled() else None
-        return _read_file(file, path(file), fixture_stem=fixture_stem)
-    return read(file)
+def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False) -> ConfigRead:
+    """Use the repository file when the fixture has no copy.
+
+    Allow callers to use repository values for missing fixture keys.
+    """
+    source = _repository_override(stem)
+    fixture_stem = stem if isinstance(source, Path) and conf_reads.shift_reads_enabled() else None
+    config = _read_file(source, path(source), fixture_stem=fixture_stem)
+    return replace(config, repository_allowed=True) if missing_keys_from_repository else config
 
 
 def _repository_override(stem: str) -> str | Path:
@@ -495,7 +503,7 @@ def _repository_path(stem: str) -> Path:
 
 
 # A comment starts with "#" at the start of a line or after white space.
-_COMMENT = re.compile(r"(?:^|\s)#", re.ASCII)
+_COMMENT = re.compile(r"(?:^|\s)#", flags=re.ASCII)
 
 
 def _parse(source: str) -> dict[str, Setting]:
@@ -620,13 +628,17 @@ def _limits(limit: str, value: str, source: Path, key: str) -> None:
             raise ValueError(f"outside range {low}..{high}")
 
 
+class _AgentValueCheck(Protocol):
+    def check_agent_value(self, registry: Path, context: str, family: Literal["claude", "codex"],
+                          value: str) -> None: ...
+
+
 def _agent_limit(family: str, value: str, source: Path, key: str) -> None:
     if family not in ("claude", "codex"):
         raise ValueError(f"unknown agent family {family!r}")
 
     # The registry imports the configuration reader through build_folders.
-    from scripts.lib import models_registry
-
+    models_registry = cast(_AgentValueCheck, cast(object, import_module("scripts.lib.models_registry")))
     registry = path(_repository_override("models"))
     try:
         models_registry.check_agent_value(registry, f"{source.stem}.{key}", family, value)
@@ -717,9 +729,10 @@ def _committed_settings(source: Path) -> Iterator[dict[str, Setting]]:
             yield _read_settings(contents, source)
 
 
-def _converted(setting: Setting, convert: Callable[[str], Result], source: Path, key: str) -> Result:
+def _converted(setting: Setting, convert: Callable[[str], Result], source: Path, key: str, *,
+               require_whole_limit: bool = True) -> Result:
     whole = convert is _whole or convert is positive_whole or convert is positive_whole_seconds
-    if whole and not setting.limit.startswith("# whole:"):
+    if whole and require_whole_limit and not setting.limit.startswith("# whole:"):
         raise ValueError("expected a # whole: limit")
     if convert is _number and not setting.limit.startswith("# range:"):
         raise ValueError("expected a # range: limit")

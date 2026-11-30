@@ -109,8 +109,8 @@ class RegistrationFixture(unittest.TestCase):
         cls.command_snapshot = cls.fixture_root.with_name("command")
         builder = cls()
         try:
-            _ = builder.enterContext(mock.patch.object(os, "fsync", return_value=None))
             cls.fixture_root.mkdir()
+            _ = builder.enterContext(mock.patch.object(os, "fsync", return_value=None))
             builder.bind_fixture(cls.fixture_root)
             builder.build_fixture()
             if cls.needs_command_copy:

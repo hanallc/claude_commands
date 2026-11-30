@@ -4178,6 +4178,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
             'production': True, 'step': 'size', 'attempt': 'candidate-rerun-limit',
             'expires': str(int(time.time()) + 1200),
             'commit': commit, 'tree': tree, 'origin': str(self.repo),
+            'expires': int(time.time()) + 600,
             'mode': gate.SuiteMode.TARGETED.wire, 'module_time_limit_s': 10,
             'log': str(box / 'uploaded.log'), 'result': str(result_file),
         })

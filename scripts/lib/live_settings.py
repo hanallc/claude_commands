@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from typing import Literal
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
@@ -28,7 +29,8 @@ from scripts.lib.waiting_rows import (
     model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
 )
 from scripts.production import producer_map_rows
-from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
+from scripts.whoami import agent_accounts
+from scripts.whoami.note_file import InvalidAccountLabel, NumberedAccountLabel, parse_account_label
 
 SAVE_ORDER_ENV = "LIVE_SETTINGS_SAVE_ORDER"
 CREDIT_USE_STEM = "accounts"
@@ -72,6 +74,15 @@ class UnchangedSave:
 def check_value_line(stem: str, key: str, value: str) -> None:
     if value and value.splitlines() != [value]:
         raise conf.Unusable(f"{stem}: {key}: value must fit on one line")
+    if stem == CREDIT_USE_STEM and key == agent_accounts.CLAUDE_CREDIT_USE_KEY:
+        _ = _claude_credit_accounts(value)
+
+
+def _claude_credit_accounts(value: str) -> agent_accounts.AllClaudeCreditAccounts | agent_accounts.NamedClaudeCreditAccounts:
+    try:
+        return agent_accounts.parse_claude_credit_accounts(value)
+    except ValueError as error:
+        raise conf.Unusable(f"{agent_accounts.CLAUDE_CREDIT_USE_KEY}: {error}") from error
 
 
 @dataclass(frozen=True)
@@ -142,30 +153,56 @@ def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None =
         return _record_save(pending, change, setting)
 
 
-def is_codex_credit_label(label: str) -> bool:
-    """Check the numbered Codex label used in the credit list."""
+def credit_use_account(label: str) -> NumberedAccountLabel | InvalidAccountLabel:
+    """Check the canonical numbered label used in a credit list."""
     try:
         parsed = parse_account_label(label)
     except ValueError:
-        return False
-    return isinstance(parsed, NumberedAccountLabel) and parsed.tool == "codex" and parsed.label == label
+        return InvalidAccountLabel(label)
+    return parsed if isinstance(parsed, NumberedAccountLabel) and parsed.label == label else InvalidAccountLabel(label)
+
+
+def is_credit_account_label(label: str, tool: Literal["claude", "codex"]) -> bool:
+    account = credit_use_account(label)
+    return isinstance(account, NumberedAccountLabel) and account.tool == tool
+
+
+def is_codex_credit_label(label: str) -> bool:
+    return is_credit_account_label(label, "codex")
+
+
+def credit_use_key(tool: Literal["claude", "codex"]) -> str:
+    return agent_accounts.CLAUDE_CREDIT_USE_KEY if tool == "claude" else CREDIT_USE_KEY
 
 
 def stage_credit_use(label: str, enabled: bool, *,
                      describe: Callable[[str, str], str]) -> StagedCreditUse | UnchangedSave:
     """Change one account in the live list under the settings journal lock."""
-    if not is_codex_credit_label(label):
-        raise conf.Unusable("Use a codexN label for credit use.")
-    stem, key = CREDIT_USE_STEM, CREDIT_USE_KEY
+    account = credit_use_account(label)
+    if isinstance(account, InvalidAccountLabel):
+        raise conf.Unusable("Use a codexN label or a claudeN label for credit use.")
+    stem, key = CREDIT_USE_STEM, credit_use_key(account.tool)
     checkout = main_publish.checkout_of(conf.path(stem))
     with locked_journal(journal_path()) as pending:
         pending.restore(checkout, "HEAD")
         line, current = conf.editable_line(stem, key)
-        labels = set(current.split()) - {"none"}
-        if (label in labels) == enabled:
+        all_claude = False
+        labels: set[str]
+        if account.tool == "claude":
+            allowed = _claude_credit_accounts(current)
+            all_claude = isinstance(allowed, agent_accounts.AllClaudeCreditAccounts)
+            labels = set(allowed.labels) if isinstance(allowed, agent_accounts.NamedClaudeCreditAccounts) else set()
+        else:
+            labels = set(current.split()) - {"none"}
+        if (all_claude or label in labels) == enabled:
             return UnchangedSave()
+        if all_claude:
+            from scripts.accounts.accounts import claude_status_labels_on_both_machines
+
+            labels = set(claude_status_labels_on_both_machines())
         updated = labels | {label} if enabled else labels - {label}
         value = " ".join(sorted(updated)) or "none"
+        check_value_line(stem, key, value)
         conf.check(stem, key, value)
         change = WaitingChange(stem, key, value, describe(current, value))
         saved = _record_save(pending, change, ExistingSetting(line, current))

@@ -2831,12 +2831,12 @@ assert not loaded, loaded
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_folder_rules_keep_the_live_config_reader_without_a_private_override(self) -> None:
-        settings = conf.read(Path(__file__).resolve().parents[2] / "config" / "build_folders.conf")
-        with mock.patch.dict(os.environ):
+        home = self.root / "home"
+        _ = write_config_fixture(home / ".claude/config/build_folders.conf",
+                                 "prefixes.verify-hold=private.{owner}.\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
             _ = os.environ.pop("CONF_DIR", None)
-            with mock.patch.object(conf, "read", return_value=settings) as read:
-                self.assertTrue(folders.FOLDER_PREFIXES["verify-hold"])
-            read.assert_called_once_with("build_folders")
+            self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_naming_reads_changed_configuration_at_use(self) -> None:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"

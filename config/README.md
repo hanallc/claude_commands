@@ -83,6 +83,15 @@ With no usable value, it raises `conf.Unusable`.
 `/tune` makes an approved value live on both machines.
 It commits the value on main and pulls main on the Mac.
 
+## accounts.conf
+
+`login_sitting_first` sets the first sitting and its time zone offset.
+`login_sitting_interval_days` sets the number of days between sittings.
+Each sitting selects the account with the earliest unreported login end.
+`login_safety_margin_days` sets the number of days before a login end that requires a safety reminder.
+Only the safety reminder can name more than one account.
+`login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
+
 ## waits.conf
 
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
@@ -130,10 +139,13 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
+`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker at launch.
+
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
 For example, `opus=4.7:1m` sets a window of one million tokens for Opus 4.7 and later.
 Use a finite positive window in tokens. The hook skips windows that it cannot parse.
+The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
 
 ## codex_daemon.conf

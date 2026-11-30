@@ -2238,6 +2238,26 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.tick(START + 3600).returncode, 0)
         self.assertEqual(self.sent(), [])
 
+    def test_missing_watch_status_patterns_recover_from_committed_config(self) -> None:
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(self.root, "Save the watch configuration", "stall_watch.conf", env=git_environment)
+        configuration = self.root / "stall_watch.conf"
+        missing = ("paused_status_pattern=", "external_wait_pattern=", "external_owner_pattern=")
+        _ = configuration.write_text("".join(
+            line for line in configuration.read_text().splitlines(keepends=True) if not line.startswith(missing)))
+        status = "holding: paused until the showrunner says resume"
+        with mock.patch.dict(os.environ, self.environment):
+            self.assertTrue(stall_watch.status_defers_bump(status, (), ()))
+            self.assertFalse(stall_watch.status_defers_bump("holding: waiting on tests", (), ()))
+        self.panes["unit-one"]["pane"] = status + "\n"
+        for at in (START, START + 3600):
+            result = self.tick(at)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("invalid status rule", result.stderr)
+        self.assertEqual(self.sent(), [])
+
     def test_an_invalid_status_rule_reports_the_problem_without_bumping(self) -> None:
         self.panes["unit-one"]["pane"] = "holding: paused until the showrunner says resume\n"
         _ = self.watch_settings(prompt_grace_seconds="0", paused_status_pattern="[")
@@ -2309,8 +2329,12 @@ runpy.run_path(str(script), run_name='__main__')
         self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
         pane = "● — blocked: my context is full; it compacts on the next turn\n"
         self.panes["unit-one"]["pane"] = pane
-        window = 283_800
+        window = 300_000
         self.write_context_usage(context_usage.handoff_threshold(window) - 1, window=window)
+        self.environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "250000"
+        self.write_panes()
+        cmdline = Path(self.environment["HERDR_PROC"]) / str(self.unit_one_pid) / "cmdline"
+        _ = cmdline.write_bytes(b"claude\0--autocompact\x00300000\0")
         self.state.mkdir(exist_ok=True)
         path = self.watches["unit-one"].stretch_path
         stretch = stall_watch.Stretch(pane_hash=hashlib.sha256(pane.strip().encode()).hexdigest(), since=START - 601,
