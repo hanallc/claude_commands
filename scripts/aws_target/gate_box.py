@@ -659,6 +659,23 @@ def log_upload(*, retry: bool = True) -> str:
 MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {printf "%.0f", (total-available)*1024}'
 
 
+# AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
+# so natedev starts the next box before AWS ends this one.
+SPOT_NOTICE_PREFIX = 'Spot notice: '
+
+
+def spot_notice_read() -> str:
+    metadata = 'http://169.254.169.254/latest/'
+    return f'''read_spot_notice() {{
+    [ ! -e "$box_dir/spot-notice" ] || return 0
+    token=$(curl --disable --silent --fail --max-time 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' {metadata}api/token) || return 0
+    notice=$(curl --disable --silent --fail --max-time 2 -H "X-aws-ec2-metadata-token: $token" {metadata}meta-data/spot/instance-action) || return 0
+    printf '%s\\n' "$notice" > "$box_dir/spot-notice"
+    printf '{SPOT_NOTICE_PREFIX}%s\\n' "$notice" >> "$box_dir/timeline.log" || :
+}}
+'''
+
+
 def log_push_loop(links: dict[str, str], interval_s: float) -> str:
     # Each upload holds the upload lock, so the boot failure stop can wait for an upload that runs.
     upload_lock_start = '(\n        flock -x 9\n'
@@ -669,7 +686,8 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
     lock_end = upload_lock_end if paired else ''
     # A paired loop holds the lock for the whole step, so the upload takes no second lock.
     upload = log_upload() if paired else upload_lock_start + '        ' + log_upload() + '\n        ' + upload_lock_end
-    return f'''push_logs() {{
+    notice = spot_notice_read() if links.get('production') else ''
+    return f'''{notice}push_logs() {{
     cpu_ticks() {{ awk '/^cpu / {{for (i=2;i<=9;i++) t+=$i; printf "%.0f %.0f\\n", t, $5+$6+$9; exit}}' /proc/stat; }}
     set -- $(cpu_ticks)
     previous_total=$1 previous_idle=$2
@@ -678,7 +696,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
         printf '%s loadavg=%s %s processes=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
-        {upload}
+        {'read_spot_notice' + chr(10) + '        ' if notice else ''}{upload}
         {lock_end}
     done
 }}

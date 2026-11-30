@@ -580,6 +580,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         quote = "i want white space between config sections"
         for source, action, state, expected in (
             ("nate via List", "tell", "sent", behavior_review.NateRequest),
+            ("nate via Studio", "tell", "sent", behavior_review.NateRequest),
             ("producer", "tell", "sent", behavior_review.NateSpecified),
             ("nate via List", "tell", "pending", behavior_review.NateSpecified),
             ("nate via List", "read", "sent", behavior_review.NateSpecified),

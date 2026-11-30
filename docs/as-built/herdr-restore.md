@@ -139,7 +139,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 ## Restore services
 
 `scripts/maintenance/herdr_upkeep.py` restores admitted producers through the shared resume path.
-`config/herdr_upkeep.toml` sets a 120-second interval and a 60-second run limit.
+`config/herdr_upkeep.conf` sets a 120-second interval and a 60-second run limit.
 
 Each upkeep run uses this order:
 

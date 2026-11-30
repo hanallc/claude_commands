@@ -157,15 +157,16 @@ def capture_matches_page(root: Path, place: str, page: str) -> bool:
     return capture_page_key(root, place) == ("list" if new_item_dialog.is_list_submission_page(page) else page)
 
 
-def owned_document(content: bytes, page: str) -> bytes:
+def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
     try:
         members = staff.local_snapshot()
         owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
-        if isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE:
+        if (isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE
+                and not actions):
             return content
         return page_frame.with_owner(content, page, owner.shown, members, new_item_dialog.render,
-                                     recipient=owner.recipient)
+                                     recipient=owner.recipient, actions=actions)
     except (OSError, ValueError):
         pass
     return content
@@ -1670,7 +1671,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
-            self.html_response(200, owned_document(content, "accounts"), cache_gzip=True)
+            self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
             self.redirect(review_page.legacy_url(route.path, route.query))
@@ -3760,7 +3761,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(server.root, members, server.list_review_records())
+                    content += list_page.render_review_updates(server.root, members, server.linked_review_updates(members))
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -4453,13 +4454,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
 
 class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
-    def linked_records(self) -> list_page.ImmediateReviewRecords:
-        """Return the published records without waiting for a build."""
+    def published(self) -> review_page.ReviewSnapshot | None:
+        """Return the published snapshot without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
-        if isinstance(snapshot, review_page.SnapshotUnavailable):
-            return list_page.LinkedReviewRead.FROM_DISK
-        return snapshot.records
+        return None if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot
+
+    def linked_records(self) -> list_page.ImmediateReviewRecords:
+        """Return the published records without waiting for a build."""
+        snapshot = self.published()
+        return list_page.LinkedReviewRead.FROM_DISK if snapshot is None else snapshot.records
+
+
+@dataclass(frozen=True)
+class StoredLinkedReviews:
+    """Keep one full Review read with the snapshot and staff rows it was read with."""
+
+    snapshot: review_page.ReviewSnapshot
+    members: tuple[staff.StaffRow, ...]
+    read: list_page.FullReviewRead
 
 
 @dataclass(frozen=True)
@@ -4496,6 +4509,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.studio_notice_recovery: threading.Thread | None = None
         self.branch_deletions: set[Path] = set()
         self.branch_deletions_lock: threading.Lock = threading.Lock()
+        self._linked_reviews_lock: threading.Lock = threading.Lock()
+        self._linked_reviews: StoredLinkedReviews | None = None
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
@@ -4762,6 +4777,21 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
             return cache.linked_records()
         return list_page.LinkedReviewRead.FROM_DISK
+
+    def linked_review_updates(self, members: staff.StaffSnapshot
+                              ) -> list_page.FullReviewRead | list_page.ImmediateReviewRecords:
+        """Reuse one full Review read until the Review snapshot changes."""
+        cache = self.review_cache
+        snapshot = cache.published() if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root else None
+        if snapshot is None:
+            return self.list_review_records()
+        with self._linked_reviews_lock:
+            stored = self._linked_reviews
+            if stored is None or stored.snapshot is not snapshot or stored.members != members.rows:
+                records = {review.key: review for review in list_page.read_linked_reviews(self.root, members=members)}
+                stored = StoredLinkedReviews(snapshot, members.rows, list_page.FullReviewRead(records))
+                self._linked_reviews = stored
+            return stored.read
 
     def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture, *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""

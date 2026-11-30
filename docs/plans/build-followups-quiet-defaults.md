@@ -1,13 +1,16 @@
 # Quiet defaults: no timer or footer unless asked, and phase-note pruning on the snapshot timer
 
-Current maintenance: snapshot-removal replaces the historical snapshot-timer wiring below with `agent-notes` (`scripts/maintenance/agent_notes_job.py`, runtime schedules and limits in `config/agent_notes.toml`). `herdr-upkeep` owns layout saves and detection-rule refreshes, using `config/herdr_upkeep.toml`. The desktop note and shutdown recovery snapshots are deleted. Historical phase notes below describe the earlier implementation.
+The `agent-notes` job in `scripts/maintenance/agent_notes_job.py` replaces the snapshot timer.
+It reads `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` in `config/agent_notes.conf`.
+`herdr-upkeep` handles layout saves and detection rules.
+It reads `job.interval_seconds` and `job.timeout_seconds` in `config/herdr_upkeep.conf`.
+The project removed the desktop note and shutdown recovery snapshots.
+The phase notes below describe the earlier implementation.
 
-> Scheduler update (2026-10-31): the agent-notes job in
-> `scripts/maintenance/agent_notes_job.py` now owns notes, quota alerts, the
-> pacer, refusal moves, crash recovery, phase-note pruning, the hierarchy note
-> and its vault commit. Runtime schedules and limits are in
-> `config/agent_notes.toml`. Earlier snapshot-timer descriptions below record
-> the previous implementation; the watchdog no longer sends notices or pushes.
+> Scheduler update (2026-10-31). The agent-notes job handles notes, quota alerts, the pacer and refusal moves.
+> It also handles crash recovery, phase-note pruning, the hierarchy note and its vault commit.
+> `job.timeout_seconds` in `config/agent_notes.conf` limits each pass.
+> The watchdog no longer sends notices or pushes.
 
 
 > **Status: IMPLEMENTATION PLAN — both phases built; the nix change waits on the showrunner and the user's rebuild.**
