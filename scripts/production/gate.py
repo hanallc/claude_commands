@@ -4303,15 +4303,18 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
     try:
         repo = Path(args.repo).expanduser().resolve()
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
-            # Read the copy owner only when the caller and its process family have no owner.
-            unowned = isinstance(admission_records.request_owner(""), admission_records.OwnerNotGiven)
-            owner = copies.source_owner(repo) if unowned else ""
+            caller = admission_records.request_owner("")
+            if isinstance(caller, admission_records.QueueCaller):
+                owner = f"session:{caller.session_id}" if caller.session_id else caller.name
+            else:
+                owner = copies.source_owner(repo)
             _ = cleanup.enter_context(gate_recovery(repo))
-            _ = cleanup.enter_context(admission_records.default_owner(owner))
+            _ = cleanup.enter_context(admission_records.default_owner(
+                owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
                                      mode=mode, gate_job=args.gate_job, target=target, named=args.modules)
             if result.time_limit_report:
-                tell_time_limit(copies.source_owner(repo), repo, result)
+                tell_time_limit(owner, repo, result)
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise
