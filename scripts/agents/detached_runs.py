@@ -177,6 +177,13 @@ class NotDetachedWorker:
 
 
 @dataclass(frozen=True)
+class ReadOnlyReviewerCaller:
+    """A registered reviewer whose seat cannot start a detached run."""
+
+    name: str
+
+
+@dataclass(frozen=True)
 class PaneCaller:
     """A worker with a published staff parent."""
 
@@ -193,7 +200,7 @@ class DirectorCaller:
     staff_id: staff.StaffId
 
 
-Caller = PaneCaller | DirectorCaller | NotDetachedWorker
+Caller = ReadOnlyReviewerCaller | PaneCaller | DirectorCaller | NotDetachedWorker
 
 
 def caller_from_environment(environment: dict[str, str]) -> Caller:
@@ -206,6 +213,8 @@ def caller_from_environment(environment: dict[str, str]) -> Caller:
     if member is not None and member.kind == "worker":
         from scripts.herdr import worker_panes
 
+        if isinstance(member.role, staff.KnownWorkerRole) and member.role.value in worker_panes.REVIEW_ROLES:
+            return ReadOnlyReviewerCaller(member.name)
         parent = membership.parent_of(member)
         if parent is not None:
             return PaneCaller(str(worker_panes.worker_run(member, record=membership)), member.name, member.id)
@@ -1257,6 +1266,8 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 current.get("completion_pending") is True
                 and current.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT)):
             return CompletionReplay.RETRY
+    except conf.Unusable:
+        raise
     except (Exception, SystemExit) as error:
         detail = " ".join(str(error).splitlines())
         print(f"anomaly: {record['run_id']}: completion event failed: {detail}", file=sys.stderr)
@@ -2674,6 +2685,10 @@ def command_start(args: argparse.Namespace) -> int:
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
     caller = caller_from_environment(environment)
+    if isinstance(caller, ReadOnlyReviewerCaller):
+        print(f"detached_runs: {caller.name} is a read-only worker. Send run work to a worker with write access.",
+              file=sys.stderr)
+        return 2
     target: PaneRunSeat | DirectorCaller | UnregisteredRunSeat
     if isinstance(caller, PaneCaller):
         if requested_name and requested_name != caller.name:
@@ -3717,6 +3732,8 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
                                               "--timeout", str(send_budget.seconds()), "--text", text]))
             if alert.outcome not in ("sent", "queued", "kept", "skipped"):
                 raise RuntimeError(f"{alert.outcome}: {alert.detail}")
+    except conf.Unusable:
+        raise
     except (Exception, SystemExit) as error:
         _report_push_alert_failure(path, error)
         return
@@ -3777,6 +3794,8 @@ def _check_pane_attempt(path: Path, record: RunRecord, membership: staff.StaffSn
                 if _save_delivery(path, confirmed, if_current=record.get("delivery", "")) == confirmed:
                     return PaneAttemptFollowUp.RECEIPT_FOUND
                 return PaneAttemptFollowUp.CHECK_AGAIN
+        except conf.Unusable:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             receipt_readable = False
     if isinstance(member, RunOwnerUnavailable) or member.kind != "worker" or _result_pass_changed(record):
@@ -3856,6 +3875,8 @@ def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
                 if _needs_pane_input_retry(current) or _awaits_pane_receipt(current):
                     continue
                 return current
+        except conf.Unusable:
+            raise
         except (OSError, ValueError, SystemExit) as error:
             detail = " ".join(str(error).splitlines())
             print(f"detached_runs: {path.stem}: result retry record is unavailable: {detail}", file=sys.stderr)
@@ -3895,6 +3916,8 @@ def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
                                 updated["push_retries"] = updated.get("push_retries", 0) + 1
                                 write_text_atomic(path, json.dumps(updated, indent=2, sort_keys=True))
                 _send_staged_push_alert(path, check_receipt=True)
+        except conf.Unusable:
+            raise
         except (Exception, SystemExit) as error:
             detail = " ".join(str(error).splitlines())
             print(f"detached_runs: {path.stem}: result retry failed: {detail}", file=sys.stderr)
@@ -3964,6 +3987,8 @@ def _continue_orphan_result(path: Path, *, replay_completion: bool) -> None:
         # The director owns the result after accepting the alert for a failed prompt.
         if current is None or (_failed_pane_attempt(current) and current.get("push_alert_attempted")):
             return
+    except conf.Unusable:
+        raise
     except (Exception, SystemExit) as error:
         detail = " ".join(str(error).splitlines())
         print(f"detached_runs: {path.stem}: deferred result delivery failed: {detail}", file=sys.stderr)
@@ -3992,7 +4017,7 @@ def deliver_in_fresh_process(record_path: Path) -> int:
         return 1
     if completed.stderr:
         _ = sys.stderr.write(completed.stderr)
-        if completed.returncode:
+        if completed.returncode and completed.returncode != os.EX_CONFIG:
             record = _read_record(record_path)
             detail = completed.stderr.strip().splitlines()
             if detail and not _cancels_pass(record):
@@ -4280,9 +4305,13 @@ def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
         record = _save_finish_time(record_path)
         try:
             delivery_exit = deliver_in_fresh_process(record_path)
+        except conf.Unusable:
+            raise
         except (OSError, ValueError) as error:
             print(f"detached_runs: {record_path.stem}: result delivery is unavailable: {error}", file=sys.stderr)
             delivery_exit = 1
+        if delivery_exit == os.EX_CONFIG:
+            return delivery_exit
         while True:
             try:
                 current = _read_record_if_present(record_path)
@@ -4307,6 +4336,8 @@ def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
                     _ = _save_delivery(record_path, _result_send_not_started(record, detail), if_current="")
                 completion = _finish_record(record_path, record)
                 break
+            except conf.Unusable:
+                raise
             except (OSError, ValueError, SystemExit) as error:
                 print(f"detached_runs: {record_path.stem}: result completion read failed: {error}", file=sys.stderr)
                 time.sleep(retry_delay)
@@ -4491,7 +4522,11 @@ def main(argv: list[str] | None = None) -> int:
     reap.set_defaults(handler=command_reap)
     args = parser.parse_args(argv)
     handler = cast("Callable[[argparse.Namespace], int]", getattr(args, "handler"))
-    return handler(args)
+    try:
+        return handler(args)
+    except conf.Unusable as error:
+        print(f"detached_runs: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return os.EX_CONFIG
 
 
 if __name__ == "__main__":
