@@ -291,6 +291,49 @@ def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob 
         store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
 
 
+class _GateAttemptCliTimings:
+    """Keep one attempt's completed CLI calls until its next launch record."""
+
+    def __init__(self, directory: Path, request: dict[str, object], clock: Callable[[], float]) -> None:
+        self.directory: Path = directory
+        self.gate_job: StepJob | GateJobNotRecorded = _saved_gate_job(request)
+        self.clock: Callable[[], float] = clock
+        self._pending: list[ledger.GateAwsCliCall] = []
+
+    def timed_api(self, api: AwsCli) -> AwsCli:
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool,
+                    timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            started_at = self.clock()
+            started = time.monotonic()
+            try:
+                if env is None:
+                    return api.execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check)
+                return api.execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+            finally:
+                if len(arguments) >= 7 and arguments[0] == 'aws' and arguments[1] == '--profile' and arguments[3] == '--region':
+                    ended_at = started_at + (time.monotonic() - started)
+                    # CPython list append is atomic across the parallel price readers.
+                    self._pending.append(ledger.GateAwsCliCall(arguments[5], arguments[6], started_at, ended_at))
+
+        return AwsCli(api.profile, api.region, api.timeout_s, execute)
+
+    def append(self, row: dict[str, object]) -> None:
+        # Only the worker removes calls. Keep calls that complete during this append.
+        calls = self._pending[:]
+        if calls:
+            row[ledger.GATE_CLI_CALLS_FIELD] = [
+                {'service': call.service, 'operation': call.operation,
+                 'started_at': call.started_at, 'ended_at': call.ended_at}
+                for call in sorted(calls, key=lambda call: call.started_at)]
+        append_launch(self.directory, row, gate_job=self.gate_job)
+        del self._pending[:len(calls)]
+
+
+@dataclass(frozen=True)
+class _NoGateCliTiming:
+    """This worker has no active execution to record."""
+
+
 def capacity_error(reason: str) -> bool:
     return any(code in reason for code in ('InsufficientInstanceCapacity', 'InsufficientSpotCapacity',
                                            'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded', 'SpotMaxPriceTooLow',
@@ -627,6 +670,7 @@ class GateWorker:
         self.dispatch = dispatch
         self.size_vcpus: int = 0
         self.price_read_evidence: tuple[dict[str, object], ...] = ()
+        self._cli_timing: _GateAttemptCliTimings | _NoGateCliTiming = _NoGateCliTiming()
 
     def regional_api(self, region: str) -> AwsCli:
         if region not in self.apis:
@@ -841,7 +885,10 @@ class GateWorker:
             row['gate_s'] = gate_s
         else:
             row.update({'availability_zone': zone, 'error_code': error_code, 'reason': reason})
-        append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
+        if isinstance(self._cli_timing, _GateAttemptCliTimings):
+            self._cli_timing.append(row)
+        else:
+            append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
         if result == 'refused':
             if error_code in run_cost.QUOTA_REFUSALS:
                 pool = ledger.SpotQuotaPool(self.box_region, ledger.spot_quota_class(size))
@@ -863,6 +910,7 @@ class GateWorker:
         deadline = started + values.number('spot_price_live_read_timeout_s')
         read_at = int(self.clock())
         call_started: dict[str, float] = {}
+        api = self.api
 
         def fetch(region: str) -> RegionalLiveSpotRead:
             begin = time.monotonic()
@@ -871,9 +919,9 @@ class GateWorker:
                 remaining = deadline - begin
                 if remaining <= 0:
                     return RegionalLiveSpotRead(region, 0, False)
-                reply = self.api.in_region(region).call('describe-spot-price-history', '--instance-types', *sizes,
+                reply = api.in_region(region).call('describe-spot-price-history', '--instance-types', *sizes,
                     '--product-descriptions', 'Linux/UNIX', '--start-time', datetime.fromtimestamp(read_at, UTC).isoformat(),
-                    '--no-paginate', '--max-results', '1000', timeout_s=min(self.api.timeout_s, remaining))
+                    '--no-paginate', '--max-results', '1000', timeout_s=min(api.timeout_s, remaining))
                 prices = tuple(row for row in ledger.regional_spot_prices(region, reply, sizes, read_at)
                                if (row.region, row.instance_type, row.zone) in deployed)
                 ended = time.monotonic()
@@ -1229,6 +1277,18 @@ class GateWorker:
         return self.launch(folder, request, deployment)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
+        timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)
+        api, apis = self.api, self.apis
+        self._cli_timing = timing
+        self.api = timing.timed_api(api)
+        self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
+        try:
+            return self._execute(folder, request, deployment)
+        finally:
+            self.api, self.apis = api, apis
+            self._cli_timing = _NoGateCliTiming()
+
+    def _execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         attempt = ledger.text(request, 'attempt')
         row: dict[str, object] = {}
         interruption_code = ''
