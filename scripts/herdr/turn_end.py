@@ -491,6 +491,14 @@ def _result_notice_type(outcome: TurnOutcome, reply: str, delivery: pass_recorde
     return outcome
 
 
+def _clear_pending_done(run: Path, row: staff.StaffRow, instance: str,
+                        delivery: pass_recorder.DispatchDelivery) -> None:
+    path = worker.pending_done_path(run, row.id)
+    pending = worker_lifecycle.read_json_object(path)
+    if pending.get("instance") == instance and pending.get("stage") == (delivery.completion_id or instance):
+        path.unlink(missing_ok=True)
+
+
 def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
                        instance: str, delivery: pass_recorder.DispatchDelivery,
                        completion: progress_history.HookCompletion,
@@ -529,8 +537,11 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
                                notice_type=_result_notice_type(outcome, reply, delivery),
                                defer_notice=not isinstance(pane, worker.CloseCompletedPane))
     if outcome != TurnOutcome.LATE_DONE and passed.get("status") in ("active", "refused"):
-        progress_history.complete_dispatch(run, str(passed.get("team_slot", row.name)), instance,
+        slot = str(passed.get("team_slot", row.name))
+        progress_history.complete_dispatch(run, slot, instance,
                                            status="completed" if outcome == TurnOutcome.DONE else "error")
+        if outcome == TurnOutcome.DONE and progress_history.dispatch_completed(run, slot, instance):
+            _clear_pending_done(run, row, instance, delivery)
     after_pass_recorded()
     if isinstance(pane, worker.KeepCompletedPane):
         return decision
@@ -668,6 +679,15 @@ def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.Dispa
         _ = staff.retire(row.id)
 
 
+def _retry_saved_done_notice(run: Path, name: str, instance: str) -> None:
+    try:
+        record = pass_notices.read(run, instance)
+        if record is not None and (notice := record.notices.get(TurnOutcome.DONE)) is not None and not notice.settled:
+            pass_notices.retry(run, name)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        unit_runs.report_anomaly(" ".join(f"anomaly: {name}: pass notice retry failed: {error}".splitlines()))
+
+
 def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                        hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
                        pane: worker.CloseCompletedPane | worker.ReuseCompletedPane | worker.KeepCompletedPane = worker.CloseCompletedPane.CLOSE,
@@ -678,11 +698,16 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     instance = str(passed.get("instance_id", ""))
     if not instance:
         return worker.CompletionRecovery.NO_PENDING_NOTICE
-    stopped = progress_history.hook_completion(passed)
-    if isinstance(stopped, progress_history.HookCompletion) and stopped.outcome == TurnOutcome.STOPPED:
+    saved = progress_history.hook_completion(passed)
+    delivery = pass_recorder.dispatch_delivery(passed)
+    if isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.DONE and passed.get("status") == "completed":
+        _clear_pending_done(run, row, instance, delivery)
+        if isinstance(pane, worker.ReuseCompletedPane):
+            _retry_saved_done_notice(run, row.name, instance)
+    if isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.STOPPED:
         if passed.get("status") == "canceled":
             receipt = progress_history.stopped_pass_receipt(run, passed)
-            recovered = _record_stopped_reply(row, parent, run, receipt, stopped)
+            recovered = _record_stopped_reply(row, parent, run, receipt, saved)
             if isinstance(recovered, worker.DispatchEvidenceUnknown):
                 raise ValueError(recovered.reason)
             if recovered == StoppedReplyRecovery.WAITING_ON_RUNS:
@@ -696,7 +721,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                     return wait
             if recovered == StoppedReplyRecovery.WAITING_ON_REAP:
                 return worker.CompletionRecovery.WAITING_ON_REAP
-            completion = recovered if isinstance(recovered, progress_history.HookCompletion) else stopped
+            completion = recovered if isinstance(recovered, progress_history.HookCompletion) else saved
             close = isinstance(pane, worker.CloseCompletedPane)
             _ = _stopped_notice(row, parent, run, passed, completion, defer_notice=not close).send_notice()
             if close and isinstance(recovered, progress_history.HookCompletion):
@@ -704,7 +729,6 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                 return _finalize_stopped(row, parent, run, instance, pass_recorder.dispatch_delivery(passed),
                                          receipt, completion, state, hold, pane)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
-    delivery = pass_recorder.dispatch_delivery(passed)
     event = WorkerEvent(str(row.current_session), EventKind.RUN_FINISHED)
     completion = _recover_pass(event, row, parent, run, passed, delivery, require_transcript=True)
     if isinstance(completion, worker.DispatchEvidenceUnknown):

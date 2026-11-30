@@ -2345,7 +2345,7 @@ def _waiting_on_done(row: staff.StaffRow, detached: session_state.RunningDetache
     if not pending:
         return False
     passed = worker_panes.worker_pass(row, run, record=record)
-    return (passed.get("status") != "canceled"
+    return (passed.get("status") in ("active", "refused")
             and pending.get("instance") == passed.get("instance_id")
             and pending.get("stage") == pass_recorder.dispatch_delivery(passed).completion_id)
 
