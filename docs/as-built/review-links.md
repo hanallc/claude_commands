@@ -3670,6 +3670,9 @@ After a visible Undo window, the browser waits for the remaining grace period be
 The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
+A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
+A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
+A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server does not hold the send and handles it at once.
 

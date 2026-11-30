@@ -4392,7 +4392,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": refusal or "Read the send from the console page."})
             return
         preview = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
-        wait = 0.25 if preview else send_hold.RESULT_WAIT_SECONDS
+        page_limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        wait = 0.25 if preview else send_hold.result_wait(page_limit)
         result = server.send_holds.result(hold_id, wait=wait) if send_hold.valid_hold_id(hold_id) else send_hold.HoldState.MISSING
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}
