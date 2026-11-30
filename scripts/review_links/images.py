@@ -57,9 +57,6 @@ class ImageReview:
             return any(not delivery.waits for delivery in self.open_questions.values())
         return "feedback_at" not in self.record
 
-    def refresh(self) -> bool:
-        return any(delivery.waits for delivery in self.open_questions.values())
-
 
 class AnswerNotSent(Exception):
     """The server could not save or send the answer."""
@@ -557,7 +554,6 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     inactive_drafts: set[str] = set()
     confirmed: ConfirmedDrafts = {}
     cards: list[str] = []
-    refresh_needed = bool(held)
     list_records = ImageListRecords()
     directory = images_root(root)
     for record in records(root):
@@ -581,10 +577,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                     print(f"review-links image {identity}: {error}", file=sys.stderr)
                 else:
                     add_confirmed_drafts(directory, image_token, saved, confirmed)
-        refresh_needed |= review.refresh()
     cards.extend(_pending_answer_cards(root, token, members, list_records, held, confirmed))
-    answer_refresh_seconds = settings.number("page_refresh_seconds")
-    refresh_seconds = answer_refresh_seconds if refresh_needed else 0
+    refresh_seconds = settings.number("page_refresh_seconds")
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
     request_timeout = settings.whole("page_request_timeout_seconds")
     content = (STYLE + page_frame.title("Images", "images", SCRIPT_VERSION)
@@ -597,7 +591,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f' data-suppress-drafts="{" ".join(sorted(suppress_drafts))}"'
                + f' data-inactive-drafts="{" ".join(sorted(inactive_drafts))}"'
                + f' data-confirmed-drafts="{html.escape(json.dumps(confirmed), quote=True)}"'
-               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}">'
+               + f' data-waiting-images="{" ".join(waiting)}">'
                + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
                + _answer_form("", "", "", rows, question=False) + '</article></template>'
@@ -948,7 +942,7 @@ let list = document.querySelector('[data-images]');
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
 const pendingAnswers = () => [...pictureStates.values()].filter(state => state.answer);
-const refreshSeconds = () => pendingAnswers().length ? list.dataset.answerRefreshSeconds : list.dataset.refreshSeconds;
+const refreshSeconds = () => list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
 const currentImageSnapshot = snapshotOrder();
 // The server process that served the newest snapshot. A restart loses its record of finished sends.
@@ -1229,9 +1223,7 @@ async function submit(event) {
     if (question) {
       card.remove();
       list.dataset.waitingImages += ' ' + card.dataset.image;
-      list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
       apply();
-      pageRefresh.restart();
     } else {
       if (request.key) state.attempts.delete(request.key);
       if (hold.restore()) {
@@ -1247,8 +1239,6 @@ async function submit(event) {
       state.answer = answerId;
       state.answerGeneration = serverGeneration;
       hold.hide();
-      list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
-      pageRefresh.restart();
     } else hold.restore();
     const message = undone ? error.message : saveTimeoutWords(error) || 'Not sent: ' + error.message;
     if (request.key) state.attempts.set(request.key, message);

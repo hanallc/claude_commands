@@ -44,7 +44,7 @@ from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOU
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
 from scripts.lib import cancellation, git_index, process_stop
 from scripts.build_targets import target_config
-from scripts.buildlog import store
+from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.process_start import process_start, Started, Unreadable
@@ -186,8 +186,11 @@ class _AvailabilitySpending(local):
 _availability_spending = _AvailabilitySpending()
 
 
-def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable:
-    """Check local deployment, capacity and spending evidence without reserving resources."""
+def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable | placement.EvidenceNeeded:
+    """Check local deployment, capacity and spending evidence without reserving resources.
+
+    A cost file that changes during the spending check gives no answer, so the next reading reads the files again.
+    """
     try:
         values = settings()
         switch = aws_switch(values)
@@ -230,9 +233,13 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
         try:
             reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
+        except ledger.SpendingInputsChanged:
+            raise
         except (OSError, ValueError, ArithmeticError) as error:
             return Unavailable(str(error) or 'The gate booking cost is unavailable')
         return Unavailable(reason) if reason else Available()
+    except ledger.SpendingInputsChanged as error:
+        return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
         return Unavailable('The local AWS gate evidence is unavailable')
 
@@ -686,6 +693,18 @@ def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> fl
         except (ValueError, OverflowError):
             continue
     return median(seconds) if seconds else GateStartupUnmeasured()
+
+
+def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
+    """Read each module's median wall time from earlier AWS gate runs, so the box starts the slowest module first.
+
+    No readable record gives an empty map, and the box then starts the modules in name order.
+    """
+    try:
+        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+            return gate_record.module_seconds(connection, modules, store.CLOUD_GATE_PLACE)
+    except (OSError, sqlite3.Error):
+        return {}
 
 
 @final
@@ -1201,6 +1220,8 @@ class GateWorker:
                 links['source'] = url('GET', ledger.text(request, 'source_key'))
             if request.get('task') == 'paired':
                 links['paired'] = 'true'
+            if (folder / 'module_seconds.json').is_file():
+                links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
             policy = read_settings(self.settings_path)
             tags = [{'Key': 'GateDeployment', 'Value': ledger.text(deployment, 'deployment_id')},
                     {'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'Name', 'Value': 'cloud-claude-gate'}, {'Key': 'GateAttempt', 'Value': ledger.text(request, 'attempt')},
@@ -1352,6 +1373,10 @@ class GateWorker:
                     self.upload(bucket, ledger.text(request, 'source_key'), folder / 'source.bundle')
                 self.upload(bucket, 'requests/' + attempt + '.json', folder / 'request.json')
                 self.upload(bucket, 'requests/' + attempt + '.guest.py', guest)
+                if seconds := recorded_module_seconds(cast(list[str], request['modules'])):
+                    timings = folder / 'module_seconds.json'
+                    _ = timings.write_text(json.dumps(seconds, sort_keys=True))
+                    self.upload(bucket, 'requests/' + attempt + '.module_seconds.json', timings)
         return self.launch(folder, request, deployment)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:

@@ -547,6 +547,19 @@ class LaunchSettingsTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"{self.path}: producer_defaults.model: [^\n]+$"):
                         _ = models_registry.producer_defaults()
 
+    def test_cli_model_uses_the_worker_catalog_in_python_and_bash(self) -> None:
+        from scripts.lint.memory_test_support import write_config_fixture
+
+        _ = write_registry(self.path, {"assignments": {"cli": "claude"},
+                                      "claude.agents": ExactRows({"sonnet": "high"})})
+        pinned = write_registry(self.root / "worker.conf", {"assignments": {"cli": "claude"},
+                                                           "claude.agents": ExactRows({"opus": "high"})})
+        _ = write_config_fixture(self.root / "cli.conf", "merge_branch.claude.model=opus:high")
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(pinned)}):
+            expected = ("claude", "opus", "high", "")
+            self.assertEqual(models_registry.launch_settings("cli", "merge_branch"), expected)
+            self.assertEqual(self.shell_settings("cli", "merge_branch"), expected)
+
     def test_launch_settings_match_shell_role_resolution_and_tier_precedence(self) -> None:
         from scripts.lib import models_registry
 
