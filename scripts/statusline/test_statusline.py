@@ -1825,6 +1825,35 @@ class RoleTests(ConfiguredShellTests):
         self.assertEqual(lines[1], "claude4")
 
 
+# The counts path imports each of these modules inside the function that uses it, and no render runs those functions.
+COUNTS_PATH_UNLOADED = (
+    "scripts.direct.phase_table", "scripts.direct.progress_history", "scripts.lib.scratch",
+    "scripts.production.producer_map", "scripts.production.production_admission", "scripts.review_links.change_page",
+    "scripts.review_links.images", "scripts.review_links.page_question", "scripts.usage.agents_log",
+    "scripts.worktree.worktrees",
+)
+
+
+@final
+class CountsPathImportTests(unittest.TestCase):
+    """A counts refresh loads only the modules that it runs."""
+
+    def test_the_counts_path_leaves_the_deferred_modules_unloaded(self) -> None:
+        # review_items loads answer_sources when a render applies the List handoffs.
+        command = """import sys
+from pathlib import Path
+with open(Path(sys.argv[1]) / "scripts/lib/package_root.py") as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.statusline import assignment, counts_row
+from scripts.review_links import answer_sources
+print("\\n".join(name for name in sys.argv[2:] if name in sys.modules))
+"""
+        root = Path(__file__).resolve().parents[2]
+        result = subprocess.run([str(root / "scripts/lib/py"), "-I", "-c", command, str(root), *COUNTS_PATH_UNLOADED],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [], "a top-level import loads these modules on the counts path again")
+
 
 class OutstandingItem(TypedDict):
     since: str

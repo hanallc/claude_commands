@@ -17,6 +17,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.lib import origin_deletion
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.source_scan_test_support import module_nodes
 from scripts.production import production_doc, staff
 from scripts.production.staff_test_support import fixture_member
 
@@ -126,7 +127,7 @@ def python_mutations(source: str) -> Iterator[tuple[int, list[str]]]:
 
 
 def python_tree_mutations(tree: ast.AST) -> Iterator[tuple[int, list[str]]]:
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if isinstance(node, ast.Call):
             items = node.args
         elif isinstance(node, (ast.List, ast.Tuple)):

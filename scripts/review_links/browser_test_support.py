@@ -94,7 +94,7 @@ class Chrome(_Browser):
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
                  "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, shared_browser_environment())
         super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
@@ -698,6 +698,42 @@ def _close_page_chrome(key: tuple[str, ...], browser: PageChrome) -> None:
     browser.close()
     if _SharedPageChrome.browsers.get(key) is browser:
         del _SharedPageChrome.browsers[key]
+
+
+class _SharedChrome:
+    """Hold the fixture Chrome that the browser tests of this test module share."""
+
+    browser: Chrome | None = None
+
+
+def shared_chrome(case: unittest.TestCase) -> Chrome:
+    """Return the module's fixture Chrome; start it on first use and again after it stopped.
+
+    A Chrome start costs about 1 s of CPU. The cleanup of each test closes the extra tabs and clears cookies, cache,
+    storage and emulation, so a test sees no state of an earlier test.
+    """
+    browser = _SharedChrome.browser
+    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
+        browser.close()
+        browser = None
+    if browser is None:
+        root = Path(tempfile.mkdtemp(prefix="fixture-chrome-"))
+        try:
+            browser = Chrome(root)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        unittest.addModuleCleanup(_close_shared_chrome, browser)
+        _SharedChrome.browser = browser
+    case.addCleanup(browser.close_test_pages)
+    return browser
+
+
+def _close_shared_chrome(browser: Chrome) -> None:
+    browser.close()
+    shutil.rmtree(browser.root, ignore_errors=True)
+    if _SharedChrome.browser is browser:
+        _SharedChrome.browser = None
 
 
 def firefox_until_complete(destination: str, complete: threading.Event, *,

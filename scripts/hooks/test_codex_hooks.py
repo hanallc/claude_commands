@@ -150,19 +150,18 @@ elif stop_point in registry_stop:
 else:
     atomic_file.write_text_atomic = write_then_stop
 
+# run_module reads the installer bytecode; run_path compiles the source again in each child.
 sys.argv = installer
-runpy.run_path(installer[0], run_name="__main__")
+runpy.run_module("scripts.hooks.codex_hooks", run_name="__main__", alter_sys=True)
 """
 
 STUB = BASE_STUB.replace(
-    '#!__PYTHON__\n', '#!__PYTHON__ -IS\n', 1,
-).replace(
-    '    user_config = str(hooks_file.with_name("config.toml"))',
+    '    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")',
     '''    for key in state.get("disabled", []):
         config["hooks"]["state"].setdefault(key, {})["enabled"] = False
     for key, fields in state.get("extra_settings", {}).items():
         config["hooks"]["state"].setdefault(key, {}).update(fields)
-    user_config = str(hooks_file.with_name("config.toml"))''',
+    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")''',
 ).replace(
     '            else:\n                state["trust"][key] = value["trusted_hash"]',
     '''            elif "trusted_hash" in value:
