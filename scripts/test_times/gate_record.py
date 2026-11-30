@@ -705,7 +705,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     A full run counts only when it ran test modules: a run of the type check alone is shorter.
     """
     factor = conf.read("gate").number("gate_time_limit_factor")
-    count = conf.read("test_times").whole("top_runs")
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
     if not targeted:
         walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
             """SELECT wall_s FROM gate_runs

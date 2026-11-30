@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime
@@ -2479,26 +2479,39 @@ def require_drop_absent(checkout: ResetBatchCheckout, tip: str) -> None:
                                    "resolve the ancestor before you resend this checkpoint")
 
 
-def run_batch_probe(red: BatchRed, commit: str = "") -> subprocess.CompletedProcess[str]:
-    """Test selected modules in a numbered copy of the pinned main commit."""
+def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.CompletedProcess[str], ...]:
+    """Test selected modules at one time, one numbered copy of the pinned main commit for each commit.
+
+    An empty commit probes main alone. Each probe places like a checkpoint gate step, so AWS can run it.
+    """
     checkout = red.rollback.production.checkout
-    merge = copies.MergeRevision(commit) if commit else copies.NO_MERGE
+    outer = copies.COMMAND_LOCKS.get()
     try:
         owner = copies.source_owner(checkout)
-        with copies.standing(owner, checkout, copies.CommittedSource(red.main_tip),
-                             merge=merge, step="test-modules") as tree:
-            command = checkpoint_gate.batch_module_command(red.red[0], checkout, tree)
-            assert command is not None
-            submitted = checkpoint_gate.gate_step_command(command, tree, ("natedev",))
-            result = checkpoint_gate.run_gate_step_command(submitted, tree, copies.COMMAND_LOCKS.get())
+        with ExitStack() as held:
+            probes: list[tuple[str, checkpoint_gate.CheckpointTestStep, checkpoint_gate.GateStepLaunch]] = []
+            for commit in commits:
+                before = copies.COMMAND_LOCKS.get()
+                merge = copies.MergeRevision(commit) if commit else copies.NO_MERGE
+                tree = held.enter_context(copies.standing(owner, checkout, copies.CommittedSource(red.main_tip),
+                                                          merge=merge, step="test-modules"))
+                # Each probe holds only its own copy lease; the copy sets its environment until the next copy.
+                locks = (*outer, *(fd for fd in copies.COMMAND_LOCKS.get() if fd not in before))
+                command = checkpoint_gate.batch_module_command(red.red[0], checkout, tree)
+                assert command is not None
+                targets = checkpoint_gate.checkpoint_gate_targets(command, tree)
+                submitted = checkpoint_gate.gate_step_command(command, tree, targets, locks)
+                probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
+                               checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
+            results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
             with red.log.open("a", encoding="utf-8") as output:
-                _ = output.write(f"\nProbe {commit or 'main'} on {red.main_tip}\n")
-                _ = output.write(result.stdout + result.stderr)
-                _ = output.write(f"\nPROBE_EXIT={result.returncode}\n")
-            checkpoint_gate.stop_test_without_result(
-                checkpoint_gate.CheckpointTestStep("batch module probe", command, tree), result, red.log,
-                merge_head="")
-            return result
+                for (commit, _, _), result in zip(probes, results, strict=True):
+                    _ = output.write(f"\nProbe {commit or 'main'} on {red.main_tip}\n")
+                    _ = output.write(result.stdout + result.stderr)
+                    _ = output.write(f"\nPROBE_EXIT={result.returncode}\n")
+            for (_, step, _), result in zip(probes, results, strict=True):
+                checkpoint_gate.stop_test_without_result(step, result, red.log, merge_head="")
+            return results
     except (copies.CopyError, scratch.ScratchError) as error:
         raise checkpoint_gate.Stop("batch probe", "held", str(error), str(error)) from error
 
@@ -2516,14 +2529,13 @@ def probe_batch_rows(red: BatchRed) -> MergeRequest | None:
     if not candidates:
         return None
     command = red.red[0].step.command
-    base = run_batch_probe(red)
-    if base.returncode or checkpoint_gate.gate_rerun_red(command, base.stdout + base.stderr):
-        return None
     module_paths = red.modules | {f"scripts/{name}" for name in red.modules}
     candidates.sort(key=lambda row: -len(module_paths.intersection(red.paths.get(row.commit, ()))))
+    base, *results = run_batch_probes(red, ("", *(row.commit for row in candidates)))
+    if base.returncode or checkpoint_gate.gate_rerun_red(command, base.stdout + base.stderr):
+        return None
     owner = None
-    for row in candidates:
-        result = run_batch_probe(red, row.commit)
+    for row, result in zip(candidates, results, strict=True):
         output = result.stdout + result.stderr
         if checkpoint_gate.gate_rerun_red(command, output):
             return None

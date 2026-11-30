@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -5810,6 +5810,40 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(Math.abs(summary.getBoundingClientRect().top-top)<2 && scrollY>scroll,
   'Close restores the row position in the updated table.');
  check(bounds.top>=0 && bounds.bottom<=innerHeight,'The source link is visible.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        with patch.object(answer_sources, "file_saved_investigation"):
+            _ = investigation.answer(review.owner, review.id, "The timeout was too short.")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
+ await until(link);
+ const doc=await open(link());
+ check(!!doc.querySelector('[data-review-form] button[value="read"]'),'The linked answer starts unread.');
+""")
+            _ = investigation.mark_read(review.owner, review.id)
+            self.studio_review_check(r"""
+ const doc=dialog.querySelector('iframe').contentDocument;
+ const unread=()=>doc.querySelector('[data-review-form] button[value="read"]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  const timeout=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The linked card still offers Mark read.'));
+  },5000);
+  function check(){
+   if(!unread()){clearTimeout(timeout);observer.disconnect();resolve();}
+  }
+  observer.observe(doc.body,{subtree:true,childList:true,attributes:true});check();
+ });
+ check(dialog.open,'The linked card stays open after its update.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -13697,6 +13731,314 @@ window.fetch=async(_url,options)=>{
         sent = [call.args[0] for call in send.call_args_list if "Two choices are still missing." in call.args[2]]
         self.assertCountEqual(sent, [OWNER.id, DWIGHT.id])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_not_fixed_shows_working_before_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        owner_receipt: Future[None] = Future()
+        producer_receipt: Future[None] = Future()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: object) -> None:
+            if "Not fixed for item" not in message:
+                return
+            if recipient == OWNER.id:
+                timer = threading.Timer(30, owner_receipt.set_result, args=(None,))
+                timer.daemon = True
+                timer.start()
+                owner_receipt.result(timeout=35)
+            elif recipient == DWIGHT.id:
+                producer_receipt.set_result(None)
+
+        selector = f'[data-number="{item.number}"]'
+        row = f"document.querySelector({json.dumps(selector)})"
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_click(f'{row}.querySelector(".list-toggle")')
+            result = self.studio_evaluate(f'''(async()=>{{
+ const item=()=>{row};
+ const button=recordDetails(item()).querySelector('[value="not works"]');
+ const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
+ const held=()=>item().hasAttribute("data-send-held");
+ let duringUndo,afterUndo;
+ const observer=new MutationObserver(()=>{{
+  if(undo()) duringUndo=held();
+  else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+ }});
+ observer.observe(document.body,{{subtree:true,childList:true,attributes:true,attributeFilter:["data-send-held"]}});
+ button.click();
+ await new Promise(resolve=>setTimeout(resolve,12000));
+ observer.disconnect();
+ const working=document.querySelector("#filter-show-working");
+ const all=[item().dataset.state,Boolean(item().getClientRects().length),undo(),
+            held(),working.dataset.filterCount];
+ working.click();
+ const inWorking=Boolean(item().getClientRects().length);
+ document.querySelector("#filter-show-needs-me").click();
+ const inNeedsMe=Boolean(item().getClientRects().length);
+ document.querySelector("#filter-show-all").click();
+ if(!recordIsOpen(item()) && item().getClientRects().length) item().querySelector(".list-toggle").click();
+ return [all,inWorking,inNeedsMe,duringUndo,afterUndo];
+}})()''')
+            at_twelve = not owner_receipt.done()
+            pending = self.studio_evaluate(f'''(async()=>{{
+ await new Promise(resolve=>setTimeout(resolve,16000));
+ return recordDetails({row}).querySelector("[data-send-status]")?.textContent;
+}})()''')
+            at_twenty_eight = not owner_receipt.done()
+            owner_receipt.result(timeout=36)
+            producer_receipt.result(timeout=5)
+            self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+            self.assertTrue(at_twelve and at_twenty_eight)
+            self.assertEqual(pending, "Saved. Delivery is pending.")
+            self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent.startsWith("sent to ")')
+
+    def open_not_fixed_probe(self, origin: str, item: the_list.ListItem, *, show: str = "all") -> None:
+        self.open_studio_review_fixture(origin, f"?show={show}")
+        selector = json.dumps(f'[data-number="{item.number}"]')
+        _ = self.studio_evaluate(f"""
+ window.repairRow=()=>document.querySelector({selector});
+ window.repairForm=()=>recordDetails(repairRow()).querySelector('[data-feedback-form]');
+ window.repairButton=()=>repairForm().querySelector('[value="not works"]');
+ window.repairStatus=()=>repairForm().querySelector('[data-send-status]').textContent;
+ repairRow().querySelector('.list-toggle').click();
+ repairForm().elements.words.value='The last choice is still missing.';
+ repairForm().elements.words.dispatchEvent(new Event('input'));
+""")
+
+    def check_late_not_fixed_undo(self, *, check_row: bool) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        started, release = threading.Event(), threading.Event()
+
+        def send(*_args: object, **_options: object) -> None:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actual=window.fetch;
+ window.repairResult=Promise.withResolvers();
+ window.fetch=async(path,options)=>{
+  if(String(path).endsWith('/undo')){
+   await actual(path.replace(/undo$/,'send'),options);
+   return Response.json({outcome:'already sent'},{status:409});
+  }
+  if(String(path).startsWith('/send-hold/')) await repairResult.promise;
+  return actual(path,options);
+ };
+ repairButton().click();
+""")
+                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().hasAttribute('data-send-held')")
+                _ = self.studio_evaluate("document.querySelector('[data-send-undo] button').click()")
+                self.studio_wait("document.querySelector('[data-send-undo]').textContent.includes('Checking the result')")
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                if check_row:
+                    self.assertIs(self.studio_evaluate("""!repairRow().hasAttribute('data-send-held') &&
+                                                          !repairRow().hidden"""), True)
+                _ = self.studio_evaluate("repairResult.resolve()")
+                self.studio_wait("repairStatus() || document.querySelector('[data-send-undo]')?.textContent.includes('Sent to')")
+                if check_row:
+                    self.assertEqual(self.studio_evaluate("repairRow().dataset.state"), "Working")
+                else:
+                    self.assertEqual(self.studio_evaluate("document.querySelector('[data-send-undo]').textContent"),
+                                     "Too late to undo. Saved. Delivery is pending.")
+                release.set()
+                self.studio_wait("repairStatus().startsWith('sent to ')")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_late_undo_reports_pending_until_confirmation(self) -> None:
+        self.check_late_not_fixed_undo(check_row=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_rejected_undo_restores_the_row_before_delivery(self) -> None:
+        self.check_late_not_fixed_undo(check_row=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_retry_follows_the_original_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as sent,
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actualFetch=window.fetch;
+ window.repairPosts=0;
+ window.followedRepairChecks=[];
+ window.fetch=async(path,options)=>{
+  const heldResult=String(path).startsWith('/send-hold/') && !options?.method;
+  if(heldResult && window.originalRepairCheck) followedRepairChecks.push(path);
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='not works')
+   window.repairPosts++;
+  const response=await actualFetch(path,options);
+  if(heldResult && response.headers.get('X-Send-Hold')==='pending' && !window.originalRepairCheck){
+   const result=await response.clone().json();
+   if(result.delivery_pending){
+    window.originalRepairCheck=path;
+    return Response.json({reason:'The fixture lost the held result.'},{status:503});
+   }
+  }
+  return response;
+ };
+ repairButton().click();
+""")
+                self.studio_wait("window.originalRepairCheck && repairStatus().includes('lost the held result')")
+                _ = self.studio_evaluate("repairButton().click()")
+                self.studio_wait("followedRepairChecks.length && repairRow().dataset.state==='Working'")
+                self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
+                              True)
+                release.set()
+                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+            finally:
+                release.set()
+        self.assertCountEqual([call.args[0] for call in sent.call_args_list], [OWNER.id, DWIGHT.id])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_delivery_after_the_status_window(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=0\npage_request_timeout_seconds=4\npage_delivery_window_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actualFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  const response=await actualFetch(path,options);
+  if(String(path).startsWith('/send-hold/') && response.headers.get('X-Send-Hold')==='pending'){
+   const result=await response.clone().json();
+   if(result.delivery_pending) window.repairSavedBeforeDelivery=true;
+  }
+  return response;
+ };
+ repairButton().click();
+""")
+                self.studio_wait("window.repairSavedBeforeDelivery && repairStatus()==='Saved. Delivery is pending.'")
+                self.assertEqual(self.studio_evaluate("""(async()=>{
+ await new Promise(resolve=>setTimeout(resolve,5500));
+ return repairStatus();
+})()"""), "Saved. Delivery is pending.")
+                self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairRow().hidden"), True)
+                release.set()
+                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\ndelivery_tries=1\n")
+        reason = "The owner cannot receive messages."
+        outcomes = (
+            (change_page.UnconfirmedSend("Sender timed out."), "Saved. The sender has not confirmed delivery."),
+            (RuntimeError(reason), f"Delivery failed: {reason}"),
+        )
+        status = 'document.querySelector("[data-hidden-action-status]")'
+        for error, message in outcomes:
+            with self.subTest(message=message):
+                item = self.file_repaired_report("Fix the menu")
+                release = threading.Event()
+
+                def send(*_args: object, **_options: object) -> None:
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    raise error
+
+                with (patch.object(change_page, "send_to_staff", side_effect=send),
+                      patch.object(change_page, "alert_delivery_failures", return_value=False),
+                      self.studio_review_server() as origin):
+                    try:
+                        self.open_not_fixed_probe(origin, item, show="needs-me")
+                        self.studio_click("repairButton()")
+                        self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
+                        self.assertEqual(self.studio_evaluate(f'[{status}.hidden,{status}.textContent]'),
+                                         [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                        release.set()
+                        final = f"Item #{item.number}: {message}"
+                        self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
+                    finally:
+                        release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_pending_after_another_card_opens_during_undo(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\ndelivery_tries=1\n")
+        item = self.file_repaired_report("Fix the menu")
+        other = self.file_repaired_report("Fix the toolbar")
+        release = threading.Event()
+        reason = "The owner cannot receive messages."
+
+        def send(*_args: object, **_options: object) -> None:
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            raise RuntimeError(reason)
+
+        status = 'document.querySelector("[data-hidden-action-status]")'
+        other_toggle = f'document.querySelector(\'[data-number="{other.number}"] .list-toggle\')'
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item, show="needs-me")
+                self.studio_click("repairButton()")
+                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                self.studio_click(other_toggle)
+                self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
+                                                   + "repairRow().hasAttribute('data-send-held')"), True)
+                self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
+                pending = self.studio_evaluate(f"[{status}.hidden,{status}.textContent]")
+                release.set()
+                final = f"Item #{item.number}: Delivery failed: {reason}"
+                self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
+                self.assertEqual(pending, [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("Sender timed out.")),
+              self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("repairButton().click()")
+            self.studio_wait("repairStatus().includes('has not confirmed delivery')")
+            self.assertEqual(self.studio_evaluate("repairStatus()"), "Saved. The sender has not confirmed delivery.")
+            self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairButton().disabled"), True)
+            self.assertIs(self.studio_evaluate('document.querySelector("[data-hidden-action-status]").hidden'), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_the_sender_refusal_reason(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("repairButton().click()")
+            self.studio_wait("repairStatus() && repairStatus()!=='Saved. Delivery is pending.'")
+            self.assertEqual(self.studio_evaluate("repairStatus()"), f"Delivery failed: {reason}")
+            self.assertEqual(self.studio_evaluate("repairRow().dataset.state"), "Working")
+
     def test_repair_and_not_fixed_keep_links_in_the_open_item(self) -> None:
         repair_url = "https://example.test/repair"
         feedback_url = "https://example.test/feedback"
@@ -13865,7 +14207,7 @@ window.fetch=async(_url,options)=>{
    return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   retryPost=timeout;
-  check(!new Headers(options.headers).has('X-Undo-Hold'),'An accepted send retries without a new hold.');
+  check(!new Headers(options.headers).has('X-Undo-Hold'),'An accepted send retries without Undo.');
   return Response.json({reason:'The fixture did not confirm delivery.'},{status:503});
  };
  form.elements.words.value='The last menu choice still disappears.';
@@ -13931,7 +14273,9 @@ window.fetch=async(_url,options)=>{
   throw new Error('Both lost responses must refer to the same hold.');
  button.click();
  await settled();
- return {posts:postedHolds.length,state:result?.not_fixed_receipt?.state ?? 'no result'};
+ const current=document.querySelector('[data-number="ITEM_NUMBER"]');
+ const stored=Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
+ return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored};
 })()
 """.replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
         script = script.replace("WAIT_SECONDS", str(wait_seconds))
@@ -13951,7 +14295,7 @@ window.fetch=async(_url,options)=>{
                                        "returnByValue": True}, chrome.session)
                 self.assertNotIn("exceptionDetails", reply)
                 self.assertEqual(cast(dict[str, object], reply["result"])["value"],
-                                 {"posts": 2, "state": "delivered"})
+                                 {"posts": 2, "receipt": "delivered", "state": "Working", "stored": False})
             finally:
                 chrome.navigate("about:blank")
                 server.shutdown()
@@ -14182,19 +14526,26 @@ window.fetch=async(_url,options)=>{
   let result;
   view.fetch=async(url,options)=>{
    const response=await actual.call(view,url,options);
-   if(String(url).startsWith('/send-hold/') && !options?.method){
+   if(String(url).startsWith('/send-hold/') && !options?.method &&
+      response.headers.get('X-Send-Hold')!=='pending'){
     holdReads.push(url);
     if(loseResult && response.status===200){
      result={status:503,fields:{reason:'The hold result was lost.'}};
      return Response.json(result.fields,{status:result.status});
     }
-   }else if(options?.method==='POST') result={status:response.status,fields:await response.clone().json()};
+    result={status:response.status,fields:await response.clone().json()};
+   }else if(options?.method==='POST' && response.status!==202){
+    result={status:response.status,fields:await response.clone().json()};
+   }
    return response;
   };
   try{
    check(!button.disabled && button.getClientRects().length,'Not fixed is available on the card.');
    button.click();
-   await until(()=>result && !target.dataset.sending,'Not fixed did not finish.');
+   await until(()=>{
+    const current=form()?.querySelector('[value="not works"]');
+    return result && !target.dataset.sending && current && (!current.disabled || !current.getClientRects().length);
+   },'Not fixed did not finish.');
    return result;
   }finally{view.fetch=actual;}
  };
@@ -14205,7 +14556,8 @@ window.fetch=async(_url,options)=>{
   if(loseHoldResult){
    check(first.status===503 && holdReads.length===1,'The first held result is lost.');
   }else{
-   check(first.status===200 && first.fields.send_failure && receipt?.state==='accepted','The first send saves without delivery.');
+   check(first.status===200 && !first.fields.delivery_pending && receipt?.state==='accepted',
+    'The first held result confirms the save and reports the unconfirmed delivery.');
    check(row().dataset.state==='Working' && words().value===SUBMITTED_WORDS,'Working keeps the submitted words.');
   }
   edit('');
@@ -14224,10 +14576,17 @@ window.fetch=async(_url,options)=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resumed=await click();
-  check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
-   'The original request confirms delivery after reload.');
-  if(loseHoldResult) check(holdReads.length===2 && holdReads[0]===holdReads[1],'The retry reads the original hold.');
-  else check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
+  if(loseHoldResult){
+   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='accepted',
+    'The first retry reads the original result without another send.');
+   check(holdReads.length===2 && holdReads[0]===holdReads[1],'The retry reads the original hold.');
+   const retried=await click();
+   check(retried.fields.not_fixed_receipt?.state==='delivered','The next retry confirms delivery.');
+  }else{
+   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
+    'The original request confirms delivery after reload.');
+   check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
+  }
   check(words().value===expectedDraft,'Confirmation keeps the current draft.');
   check(!form().querySelector('[value="not works"]').getClientRects().length,'The confirmed request leaves the card.');
   await until(()=>!beforeRefresh.isConnected,'The List did not refresh after the confirmed retry.');

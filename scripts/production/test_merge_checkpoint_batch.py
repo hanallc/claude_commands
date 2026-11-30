@@ -10,7 +10,7 @@ import shlex
 import shutil
 import subprocess
 import unittest
-from typing import NamedTuple, final, override
+from typing import NamedTuple, cast, final, override
 from unittest.mock import patch
 
 from scripts.buildlog import record as build_record
@@ -1047,12 +1047,66 @@ raise SystemExit(1)
 
     @contextmanager
     def mock_row_drop_gate(self, run: Callable[..., subprocess.CompletedProcess[str]]) -> Generator[None]:
-        def run_probe(command: list[str], folder: Path, _locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
-            return run(command, folder)
+        def run_probes(launches: list[checkpoint_gate.GateStepLaunch]) -> tuple[subprocess.CompletedProcess[str], ...]:
+            return tuple(run(launch.command, launch.folder) for launch in launches)
 
         with (patch.object(checkpoint_gate, "run_test_command", side_effect=run),
-              patch.object(checkpoint_gate, "run_gate_step_command", side_effect=run_probe)):
+              patch.object(checkpoint_gate, "run_gate_step_commands", side_effect=run_probes)):
             yield
+
+    def test_batch_probes_start_together_on_the_checkpoint_gate_targets(self) -> None:
+        start, _, beta, rows = self.prepare_row_drop()
+        runs: list[RowDropRun] = []
+        gate = self.row_drop_gate(runs)
+        events: list[str] = []
+        targets: list[str] = []
+        popen = cast(Callable[..., object], subprocess.Popen)
+        gate_targets = checkpoint_gate.checkpoint_gate_targets
+
+        def select(command: list[str], folder: Path) -> tuple[str, ...]:
+            # Only the probes select AWS here; other steps keep their real selection.
+            return ("aws", "natedev") if "--module" in command else gate_targets(command, folder)
+
+        class Supervisor:
+            """Stand in for one copies.py gate-step supervisor."""
+
+            def __init__(self, command: list[str], folder: Path) -> None:
+                self.command: list[str] = command
+                self.folder: Path = folder
+                self.returncode: int | None = None
+
+            def __enter__(self) -> Supervisor:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def communicate(self) -> tuple[str, str]:
+                result = gate(self.command, self.folder)
+                events.append("end")
+                self.returncode = result.returncode
+                return result.stdout, result.stderr
+
+        def supervise(command: list[str], *arguments: object, **options: object) -> object:
+            if "gate-step" not in command:
+                return popen(command, *arguments, **options)
+            events.append("start")
+            targets.append(command[command.index("--targets") + 1])
+            return Supervisor(command, Path(str(options["cwd"])))
+
+        with (patch.object(checkpoint_gate, "run_test_command", side_effect=gate),
+              patch.object(checkpoint_gate, "checkpoint_gate_targets", side_effect=select),
+              patch.object(subprocess, "Popen", side_effect=supervise)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _ = self.assert_landed(start, [beta])
+        # The base probe and both row probes start before any one ends.
+        self.assertEqual(events, ["start"] * 3 + ["end"] * 3)
+        # Each probe asks for the targets a checkpoint gate step selects, so AWS can run it.
+        self.assertEqual(targets, ["aws,natedev"] * 3)
+        self.assertEqual(sorted(runs[1:4]), sorted([RowDropRun(True, False, False, False),
+                                                    RowDropRun(True, True, False, False),
+                                                    RowDropRun(True, False, True, False)]))
 
     def test_persistent_red_drops_only_its_owner_and_full_gates_survivors(self) -> None:
         start, _, beta, rows = self.prepare_row_drop()
@@ -1082,7 +1136,8 @@ raise SystemExit(1)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assert_rolled_back(start)
                 self.assertEqual(runs[1:2], [RowDropRun(True, False, False, False)])
-                self.assertEqual(len(runs), 2 if red_base else 4)
+                # All probes start at one time, so a red base still runs both row probes.
+                self.assertEqual(len(runs), 4)
                 self.assertIn("send alpha:", result.stdout)
                 self.assertIn("send beta:", result.stdout)
 

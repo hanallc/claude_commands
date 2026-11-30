@@ -113,7 +113,7 @@ gate_failure_log_kib=64
 # range: 0..
 slow_test_s=0.5
 # whole: 1..
-top_runs=5
+slowest.claude_commands.runs=5
 """,
     "build_steps": """names.gate=gate
 names.integrate=integrate
