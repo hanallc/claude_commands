@@ -2096,29 +2096,31 @@ Before its checks, the scratch guard uses the session-start path helper to resto
 
 The launchers set `TMPDIR` to `/session/<folder>` on natedev and `~/session/<folder>` on the Mac.
 They set `CLAUDE_SESSION_FOLDER` to the folder name.
-Claude Code creates its `claude-<uid>` scratch tree in that folder.
-The launchers give new conversations a UUID with `--session-id`.
-Claude keeps its selection behavior for `--continue` and the resume picker.
-The launcher keeps an inherited folder if its record names the session ID or the admitted member.
-The launcher otherwise selects a folder from the staff member, the session index, or the working folder.
-The launcher and the SessionStart hook check the index link against the folder record under the root lock.
-The hook can bind a folder prepared for `--continue` to the session Claude selects if the claim still matches.
+Claude Code puts its `claude-<uid>` scratch tree in that folder.
 
-Herdr prefixes the Claude command in the pane with both environment variables.
-Herdr uses the same deadline for folder setup and startup.
+Each launcher takes an exclusive lock on the folder's `.hold` file before it starts Claude.
+It passes the lock descriptor to Claude across exec.
+The kernel releases the lock when the last process with that descriptor exits.
+A busy lock makes the launcher select another folder.
+The launcher uses a member name or a working folder name as the base name.
+
+Launchers give new conversations a UUID with `--session-id`.
+A resume with a known ID uses its indexed folder when the record matches and the lock is free.
+Claude selects the conversation for `--continue` and the resume picker.
+The launcher uses the normal folder name when Claude selects the ID.
+
+Herdr runs `nix_env.py exec-claude` in the pane and passes the member as an argument.
+The helper uses the pane's environment and working folder.
 Background workers use the member from admission.
-The Nix launcher uses the requested agent kind to select the Claude launch path.
 
 `session.lock_wait_seconds` in `build_folders.conf` sets the root lock wait.
 The default is two seconds.
-`session.claim_start_seconds` in `build_folders.conf` sets how long a folder record holds the folder before its session registers.
-The default is 30 seconds.
-A start that exceeds this window can lose its folder to another launch with the same folder name.
-A hook that must claim a folder also respects the claim window.
-A launcher stops scanning folder names at its preparation deadline.
-A folder error prints one line and Claude starts without a session folder in its environment.
-The SessionStart hook reports starts without the session folder and exports a temporary folder for Bash tools.
-If the session root is unavailable, those tools use the former `/tmp/claude/session/<session id>` root.
+The SessionStart hook updates the record and index under the root lock.
+A `/clear` records the new ID for the same folder.
+A timeout prints one line to stderr and skips the update.
+Bash tools inherit `TMPDIR` from Claude.
+For a raw start, the hook exports `/tmp/claude/session/<session id>` for Bash tools.
+A folder setup error prints one line and Claude starts with the raw fallback.
 A run and `verify.sh --session-dir` use the run's own `tmp` folder.
 The sweep lists eligible temporary entries after four idle hours.
 It uses folder modification time in temporary roots because systemd can change folder ctime.

@@ -642,7 +642,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             outcome = herdr.start_agent(client.session, pending.pane, kind,
                 trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
                 int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name,
-                claude_pane=herdr.ClaudePaneLaunch(request.folder, {}, folder_member, pending.terminal))
+                claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
             if isinstance(outcome, herdr.PromptNotSubmitted):
                 raise OSError(outcome.reason)
         entry = client.producer_admission_launch(pending.pane, kind)
@@ -1459,9 +1459,10 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         if kind == "claude":
             member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
             launch = session_folder.claude_launch(command[1:])
-            command = [program, *launch.arguments]
-            child_env = session_folder.prepare_launch(launch, child_env, Path(entry["cwd"]), member=member)
-        os.execvpe(program, command, child_env)
+            with session_folder.prepare_launch(launch, child_env, Path(entry["cwd"]), member=member) as folder:
+                os.execvpe(program, [program, *launch.arguments], folder)
+        else:
+            os.execvpe(program, command, child_env)
     except OSError:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)

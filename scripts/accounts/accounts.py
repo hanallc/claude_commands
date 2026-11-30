@@ -1769,8 +1769,8 @@ def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[
                 environment: dict[str, str]) -> int:
     if tool == "claude" and session_folder.claude_starts_session(arguments):
         launch = session_folder.claude_launch(arguments)
-        arguments = launch.arguments
-        environment = session_folder.prepare_launch(launch, environment, Path.cwd())
+        with session_folder.prepare_launch(launch, environment, Path.cwd()) as folder:
+            return _exec_program(tool, program, launch.arguments, folder)
     return _exec_program(tool, program, arguments, environment)
 
 

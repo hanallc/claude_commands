@@ -1,22 +1,19 @@
 """Test the session folder: its name, a live clash, the index link and its restore."""
 
-import math
 import os
 import tempfile
-import time
+import subprocess
+import sys
 import unittest
 from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from pathlib import Path
-from typing import cast, override
+from typing import TextIO, cast, override
 from unittest.mock import patch
 from uuid import UUID
 
 from scripts.lib import file_lock, session_folder
 from scripts.lib.session_folder import Member
-from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import session_records
-from scripts.message.session_records import session_liveness
 from scripts.production import staff
 
 
@@ -24,7 +21,6 @@ class SessionFolderTests(unittest.TestCase):
     root: Path = Path()
     former: Path = Path()
     member: Member | None = None
-    live: frozenset[str] = frozenset()
 
     @override
     def setUp(self) -> None:
@@ -36,14 +32,7 @@ class SessionFolderTests(unittest.TestCase):
         for name in (session_folder.FOLDER_ENV, "TMPDIR"):
             _ = os.environ.pop(name, None)
         self.member = None
-        self.live = frozenset()
         _ = cast(object, self.enterContext(patch.object(session_folder, "member_of", side_effect=self.member_of)))
-        _ = cast(object, self.enterContext(patch.object(session_records, "session_liveness", side_effect=self.liveness)))
-
-    def liveness(self, session_id: str, *, deadline: float = math.inf
-                 ) -> session_records.LiveSessionProcess | session_records.SessionNotLive:
-        del deadline
-        return session_records.LiveSessionProcess(1) if session_id in self.live else session_records.SessionNotLive()
 
     def member_of(self, session_id: str) -> Member | None:
         del session_id
@@ -60,8 +49,7 @@ class SessionFolderTests(unittest.TestCase):
                                ("stale index", "checkout"),
                                ("same session", "prepared"), ("same member", "prepared"),
                                ("child", "checkout-2"), ("no root", ""), ("write fails", ""),
-                               ("root locked", ""), ("parallel start", "checkout-2"),
-                               ("expired claim", "checkout")):
+                               ("root locked", ""), ("parallel start", "checkout-2")):
             with self.subTest(case=case):
                 root = self.root / case
                 cwd = self.root / "checkout"
@@ -86,28 +74,23 @@ class SessionFolderTests(unittest.TestCase):
                     stale = root / "previous"
                     stale.mkdir()
                     session_folder.write_record(stale, {"owner": "replacement", "session_id": "replacement"})
-                    os.utime(stale / session_folder.RECORD, (0, 0))
                     session_folder.link(root, launch.session_id, stale)
-                if case in ("child", "parallel start", "expired claim"):
-                    first_launch = session_folder.claude_launch([])
-                    first = session_folder.prepare_launch(first_launch, environment, cwd)
-                    self.assertEqual(first["TMPDIR"], str(root / "checkout"))
-                    launch = session_folder.claude_launch([])
-                    if case == "child":
-                        self.live = frozenset({first_launch.session_id})
-                        environment = first
                 diagnostic = StringIO()
                 with ExitStack() as contexts:
                     _ = contexts.enter_context(redirect_stderr(diagnostic))
-                    if case == "expired claim":
-                        config = root / "config"
-                        _ = write_config_fixture(config / "build_folders.conf", "session.claim_start_seconds=0\n")
-                        _ = cast(object, contexts.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+                    if case in ("child", "parallel start"):
+                        first_launch = session_folder.claude_launch([])
+                        first = contexts.enter_context(session_folder.prepare_launch(first_launch, environment, cwd))
+                        self.assertEqual(first["TMPDIR"], str(root / "checkout"))
+                        launch = session_folder.claude_launch([])
+                        if case == "child":
+                            environment = first
                     if case == "root locked":
                         self.assertIs(contexts.enter_context(file_lock.exclusive(root / session_folder.LOCK)),
                                       file_lock.LockResult.ACQUIRED)
-                    prepared = session_folder.prepare_launch(launch, environment, cwd, member=member,
-                                                             deadline=0.0 if case == "root locked" else float("inf"))
+                    prepared = contexts.enter_context(session_folder.prepare_launch(
+                        launch, environment, cwd, member=member,
+                        deadline=0.0 if case == "root locked" else float("inf")))
                 if expected:
                     self.assertEqual(prepared, {**environment, "TMPDIR": str(root / expected),
                                                 session_folder.FOLDER_ENV: expected})
@@ -125,42 +108,42 @@ class SessionFolderTests(unittest.TestCase):
                     if case == "root locked":
                         self.assertIn("timed out waiting for the session root lock", diagnostic.getvalue())
 
-    def test_launch_stops_the_same_name_scan_at_the_preparation_deadline(self) -> None:
+    def test_claude_holds_its_folder_across_exec_until_exit(self) -> None:
         self.root.mkdir()
         cwd = self.root / "checkout"
-        cwd.mkdir()
-        session_folder.write_record(cwd, {"owner": "older", "session_id": "older"})
-        os.utime(cwd / session_folder.RECORD, (0, 0))
-        registry = self.root / "registry"
-        registry.mkdir()
-        incomplete = registry / "unfinished.json"
-        _ = incomplete.write_text("{")
-        now = 0.0
-        retries: list[float] = []
-        read_text = Path.read_text
+        setup = """import os, sys
+from pathlib import Path
+from scripts.lib import session_folder
+with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.environ), Path(sys.argv[1])) as folder:
+    os.execvpe(sys.executable, [sys.executable, "-u", "-c", sys.argv[2]], folder)
+"""
+        agent = 'import os, sys; print(os.environ["TMPDIR"]); _ = sys.stdin.readline()'
+        launch = session_folder.claude_launch([])
+        with subprocess.Popen([sys.executable, "-c", setup, str(cwd), agent],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+            assert child.stdout is not None and child.stdin is not None
+            stdout = cast(TextIO, child.stdout)
+            try:
+                self.assertEqual(stdout.readline().strip(), str(cwd))
+                with session_folder.prepare_launch(launch, dict(os.environ), cwd) as folder:
+                    self.assertEqual(Path(folder["TMPDIR"]), self.root / "checkout-2")
+            finally:
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=5), 0)
+        with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.environ), cwd) as folder:
+            self.assertEqual(Path(folder["TMPDIR"]), cwd)
 
-        def read(path: Path, *args: str, **kwargs: str) -> str:
-            nonlocal now
-            text = read_text(path, *args, **kwargs)
-            if path == incomplete:
-                now += 0.05
-            return text
-
-        def retry(seconds: float) -> None:
-            nonlocal now
-            retries.append(seconds)
-            now += seconds
-
-        environment = {"KEEP": "yes"}
-        launch = session_folder.claude_launch(["--session-id", "new-id"])
-        with (patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(registry)}),
-              patch.object(time, "monotonic", lambda: now), patch.object(time, "sleep", retry),
-              patch.object(Path, "read_text", read), patch.object(session_records, "session_liveness", session_liveness),
-              redirect_stderr(StringIO()) as diagnostic):
-            self.assertEqual(session_folder.prepare_launch(launch, environment, cwd, deadline=0.05), environment)
-        self.assertEqual(retries, [])
-        self.assertEqual(diagnostic.getvalue(), "session folder: timed out selecting a session folder\n")
-        self.assertEqual(session_folder.read_record(cwd), {"owner": "older", "session_id": "older"})
+    def test_resume_selects_another_folder_when_the_indexed_folder_is_held(self) -> None:
+        self.root.mkdir()
+        cwd = self.root / "checkout"
+        launch = session_folder.claude_launch(["--session-id", "conversation"])
+        resume = session_folder.claude_launch(["--resume", "conversation"])
+        with session_folder.prepare_launch(launch, {}, cwd) as first:
+            with session_folder.prepare_launch(resume, {}, cwd) as second:
+                self.assertEqual(Path(first["TMPDIR"]), cwd)
+                self.assertEqual(Path(second["TMPDIR"]), self.root / "checkout-2")
+                self.assertEqual(session_folder.folder_for(self.root, "conversation"), self.root / "checkout-2")
+                self.assertEqual(session_folder.read_record(cwd), {"owner": "conversation", "session_id": "conversation"})
 
     def test_claude_launch_adds_an_id_only_for_a_new_conversation(self) -> None:
         for options in (["--", "--resume"], ["--resume", "source", "--fork-session"]):
@@ -189,40 +172,30 @@ class SessionFolderTests(unittest.TestCase):
 
     def test_a_name_gets_a_number_only_while_a_live_session_holds_it(self) -> None:
         self.root.mkdir()
-        self.assertEqual(session_folder.launch_folder(Member("m1", "verify"), "a"), self.root / "verify")
-        self.live = frozenset({"a"})
-        self.assertEqual(session_folder.launch_folder(Member("m2", "verify"), "b"), self.root / "verify-2")
-        self.live = frozenset({"a", "b"})
-        self.assertEqual(session_folder.launch_folder(Member("m3", "verify"), "c"), self.root / "verify-3")
-        self.live = frozenset()
+        first = session_folder.claude_launch(["--session-id", "a"])
+        second = session_folder.claude_launch(["--session-id", "b"])
+        with session_folder.prepare_launch(first, {}, self.root, member=Member("m1", "verify")) as one:
+            self.assertEqual(Path(one["TMPDIR"]), self.root / "verify")
+            with session_folder.prepare_launch(second, {}, self.root, member=Member("m2", "verify")) as two:
+                self.assertEqual(Path(two["TMPDIR"]), self.root / "verify-2")
+                self.assertEqual(session_folder.launch_folder(Member("m3", "verify"), "c"), self.root / "verify-3")
         self.assertEqual(session_folder.launch_folder(Member("m4", "verify"), "d"), self.root / "verify")
         self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "m4", "session_id": "d"})
 
     def test_selector_and_launcher_choose_the_same_available_folder(self) -> None:
         self.root.mkdir()
         first = self.root / "verify"
-        first.mkdir()
-        record = session_folder.FolderRecord(owner="m1", session_id="live")
-        session_folder.write_record(first, record)
-        (self.root / "verify-2").symlink_to(first, target_is_directory=True)
-        self.live = frozenset({"live"})
-        before = sorted(self.root.iterdir())
+        launch = session_folder.claude_launch(["--session-id", "live"])
+        with session_folder.prepare_launch(launch, {}, self.root, member=Member("m1", "verify")):
+            (self.root / "verify-2").symlink_to(first, target_is_directory=True)
+            before = sorted(self.root.iterdir())
 
-        selected = session_folder.select_folder(self.root, "verify", "next")
+            selected = session_folder.select_folder(self.root, "verify", "next")
 
-        self.assertEqual(selected, self.root / "verify-3")
-        self.assertEqual(sorted(self.root.iterdir()), before)
-        self.assertEqual(session_folder.read_record(first), record)
-        with patch.object(session_folder, "select_folder", wraps=session_folder.select_folder) as select:
+            self.assertEqual(selected, self.root / "verify-3")
+            self.assertEqual(sorted(self.root.iterdir()), before)
+            self.assertEqual(session_folder.read_record(first), {"owner": "m1", "session_id": "live"})
             self.assertEqual(session_folder.launch_folder(Member("m2", "verify"), "next"), selected)
-        select.assert_called_once_with(self.root, "verify", "next")
-
-    def test_unknown_liveness_counts_as_live(self) -> None:
-        self.root.mkdir()
-        _ = session_folder.launch_folder(Member("m1", "verify"), "a")
-        with patch.object(session_records, "session_liveness",
-                          return_value=session_records.SessionLivenessUnknown("registry unreadable")):
-            self.assertEqual(session_folder.launch_folder(Member("m2", "verify"), "b"), self.root / "verify-2")
 
     def test_a_session_without_staff_takes_its_working_folder_name(self) -> None:
         self.root.mkdir()
@@ -243,17 +216,6 @@ class SessionFolderTests(unittest.TestCase):
     def test_an_unsafe_member_name_is_cleaned(self) -> None:
         self.assertEqual(session_folder.folder_name(Member("m1", "../a b"), "x"), "a-b")
         self.assertEqual(session_folder.folder_name(Member("m1", "///"), "abcdefgh"), "session-abcdef")
-
-    def test_the_hook_adopts_the_folder_a_launcher_made(self) -> None:
-        self.root.mkdir()
-        launch = session_folder.claude_launch(["--continue"])
-        prepared = session_folder.prepare_launch(launch, {}, self.root, member=Member("m1", "builds"))
-        made = self.root / "builds"
-        self.member = Member("other", "other")
-        with patch.dict(os.environ, prepared):
-            self.assertEqual(session_folder.session_folder("new-id", use=session_folder.FolderUse.SESSION_START), made)
-        self.assertEqual(session_folder.read_record(made), {"owner": "m1", "session_id": "new-id"})
-        self.assertFalse((self.root / "other").exists())
 
     def test_the_caller_folder_follows_the_codex_thread_then_the_claude_session(self) -> None:
         self.root.mkdir()
@@ -279,10 +241,23 @@ class SessionFolderTests(unittest.TestCase):
         self.assertEqual(session_folder.folder_for(self.root, "abc"), self.root / "verify")
         self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "m1", "session_id": "abc"})
 
-    def test_restore_without_a_link_makes_the_former_folder(self) -> None:
-        session_folder.restore("abc")
-        self.assertTrue((self.former / "abc").is_dir())
-        self.assertEqual((self.former / "abc").stat().st_mode & 0o777, 0o700)
+    def test_restore_without_an_owned_link_makes_the_former_folder(self) -> None:
+        self.root.mkdir()
+        for case in ("no link", "stale link"):
+            with self.subTest(case=case):
+                if case == "stale link":
+                    occupied = self.root / "occupied"
+                    occupied.mkdir()
+                    record = session_folder.FolderRecord(owner="current", session_id="current")
+                    session_folder.write_record(occupied, record)
+                    session_folder.link(self.root, "abc", occupied)
+                session_folder.restore("abc")
+                folder = self.former / "abc"
+                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+                folder.rmdir()
+                if case == "stale link":
+                    self.assertEqual(session_folder.read_record(self.root / "occupied"),
+                                     {"owner": "current", "session_id": "current"})
 
 
 if __name__ == "__main__":

@@ -453,8 +453,9 @@ class ProcessRunner(Protocol):
 
 def run_process(argv: list[str], *, timeout: float,
                 env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pass_fds = env.pass_fds if isinstance(env, session_folder.ClaudeLaunchEnvironment) else ()
     return subprocess.run(argv, capture_output=True, text=True, check=False,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=env, pass_fds=pass_fds)
 
 
 @dataclass(frozen=True)
@@ -525,9 +526,9 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
                "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
     try:
         launch = session_folder.claude_launch(command[1:])
-        environment = session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline)
-        result = runner([command[0], *launch.arguments],
-                        timeout=max(0.001, deadline - time.monotonic()), env=environment)
+        with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
+            result = runner([command[0], *launch.arguments], timeout=max(0.001, deadline - time.monotonic()),
+                            env=folder)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())
     except (OSError, ValueError) as error:

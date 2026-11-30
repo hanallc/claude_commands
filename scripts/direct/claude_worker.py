@@ -193,29 +193,31 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                      if name in environment})
     _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
     conversation = session_folder.claude_launch([])
-    start_env = session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
-                                              turn.cwd, member=member)
-    for name in ("TMPDIR", session_folder.FOLDER_ENV):
-        if name in start_env:
-            settings[name] = start_env[name]
-        elif session_folder.FOLDER_ENV in loaded.env:
-            _ = settings.pop(name, None)
-    arguments = [binary, *conversation.arguments, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
-                 json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
-    if prepared.model:
-        arguments += ["--model", prepared.model]
-    if turn.effort:
-        arguments += ["--effort", turn.effort]
-    arguments += prepared.compact_window
-    for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
-        _ = start_env.pop(name, None)
-    if isinstance(loaded, nix_env.Loaded):
-        start_env["NIX_ENV_ENVRC"] = str(loaded.envrc.resolve())
-    else:
-        _ = start_env.pop("NIX_ENV_ENVRC", None)
     try:
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
-            process = subprocess.Popen(arguments, cwd=turn.cwd, env=start_env, stdout=output, stderr=subprocess.STDOUT)
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output,
+              session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
+                                            turn.cwd, member=member) as folder):
+            start_env = folder.copy()
+            for name in ("TMPDIR", session_folder.FOLDER_ENV):
+                if name in start_env:
+                    settings[name] = start_env[name]
+                elif session_folder.FOLDER_ENV in loaded.env:
+                    _ = settings.pop(name, None)
+            arguments = [binary, *conversation.arguments, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
+                         json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
+            if prepared.model:
+                arguments += ["--model", prepared.model]
+            if turn.effort:
+                arguments += ["--effort", turn.effort]
+            arguments += prepared.compact_window
+            for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
+                _ = start_env.pop(name, None)
+            if isinstance(loaded, nix_env.Loaded):
+                start_env["NIX_ENV_ENVRC"] = str(loaded.envrc.resolve())
+            else:
+                _ = start_env.pop("NIX_ENV_ENVRC", None)
+            process = subprocess.Popen(arguments, cwd=turn.cwd, env=start_env, pass_fds=folder.pass_fds,
+                                       stdout=output, stderr=subprocess.STDOUT)
             try:
                 _ = process.wait()
             except BaseException:

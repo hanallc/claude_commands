@@ -173,13 +173,13 @@ def run(argv: list[str]) -> int:
     def launch_and_wait() -> None:
         try:
             if launch.get():
-                child_env = environment
-                command = argv
                 if argv and Path(argv[0]).name == "claude" and session_folder.claude_starts_session(argv[1:]):
                     claude = session_folder.claude_launch(argv[1:])
-                    command = [argv[0], *claude.arguments]
-                    child_env = session_folder.prepare_launch(claude, environment, Path.cwd())
-                child = subprocess.Popen(command, env=child_env, restore_signals=False)
+                    with session_folder.prepare_launch(claude, environment, Path.cwd()) as folder:
+                        child = subprocess.Popen([argv[0], *claude.arguments], env=folder,
+                                                 pass_fds=folder.pass_fds, restore_signals=False)
+                else:
+                    child = subprocess.Popen(argv, env=environment, restore_signals=False)
                 result.append(child.wait())
         except BaseException as error:
             result.append(error)

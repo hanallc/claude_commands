@@ -72,8 +72,10 @@ Direct starts outside the desktop (`herdr_sessions.py start` and `resume`) refus
 
 - `open_tab(name, space, title, cwd, environment) -> pane_id` opens a tab in the workspace `space`, then renames its pane to the title. Every pane also gets `HERDR_AGENT_PANE=1`. herdr 0.9.0 sets these variables in each pane: `HERDR_PANE_ID`, `HERDR_SESSION`, `HERDR_SOCKET_PATH`, `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`, `HERDR_BIN_PATH`, `HERDR_ENV=1`.
 - The `start_agent` function names the agent with its `agent` parameter. The `Herdr.start_agent` method takes the name directly. The `timeout_ms` limit covers folder preparation, startup, and the opening prompt. The library normalizes agent names to meet Herdr's 32-character limit.
-- For a Claude command with a session folder prefix, the library submits one line with `pane run`. It waits for Claude's composer in the same terminal and then names the agent. Other starts use `agent start` with an attempt timeout of at most 300000 ms. The library retries `agent_pane_busy` every 0.1 s within the shared deadline. A retry never passes a timeout at or below `_AGENT_START_TIMEOUT_MINIMUM_MS` (3000).
-- Both paths find the pane shell with `pane process-info` before submission. On Linux the library reads each thread's `children` file. It follows the agent across exec and reparenting by PID and start ticks. When it observes the agent exit and the shell regain control, it reports `AgentExited`. If process reads fail, it uses Herdr observations at most twice a second.
+- For Claude, the library submits `nix_env.py exec-claude` with `pane run`. The helper takes the session folder lock inside the pane. The helper reads the pane's environment and working folder. Herdr passes the member as an argument.
+- The library reads Herdr's agent state and pane output during Claude startup. Each read has at most 0.5 seconds. The command prints a unique line when it exits. The line reports `AgentExited` even if Herdr did not see Claude start.
+- The library waits for Claude's composer in the same terminal, then names the agent. Codex uses `agent start` with an attempt timeout of at most 300000 ms. The library retries `agent_pane_busy` every 0.1 s within the shared deadline.
+- The Codex start observes the foreground state that Herdr reports. The library reports `AgentExited` if Herdr sees Codex and then reports that the shell has control. Each observation has at most 0.5 seconds.
 - If `PromptNotSubmitted` has `never_typed` set, `add_unit` closes the new session with `close_untyped_session`. The staff row and worktree let the same command start the session again.
 - `agent_not_ready` reads the visible screen and raises `AgentNotReady(screen)`. No key is sent.
 - After a ready start, `OpeningPrompt(text)` is sent once with `agent prompt`. `NoOpeningPrompt` sends nothing.
@@ -498,11 +500,10 @@ Every pane keeps its shell when its agent ends.
 - A failed `herdr server stop` does not mean the session still runs. Read `live_sessions()`.
 - An attach-started server's argv says `default`, so only the socket names its session. `HERDR_SESSION` is inherited and only selects a bare client's session.
 - systemd adds `.service` to a bare unit name, so the suffix is explicit, or `a` and `a.service` would share a unit.
-- herdr's `launch_pending` can stay true after the agent exits. A name-based `/proc` watch reports a false exit on a healthy start, because the Nix wrapper execs and forks. Follow the pid and its start ticks instead.
 - herdr reopens `session.json` panes when a server starts. A window still attached through `server stop` gets a new empty shell workspace in front, so anything restored afterwards sits behind it until focused. The attach client makes its `~` workspace after the server answers, so `_clear_restored_workspaces` never sees it, which is why `close_startup_workspaces` exists.
 - herdr 0.9.0 and 0.9.5 nest the scroll offset under `scroll`, and 0.9.5 omits `scroll` when unset. Fakes in the flat form passed while the real run failed.
 - Linux discovery skips a process whose cwd no longer resolves, so callers that hold a registry pid place it with `herdr_place_of`.
-- natedev's `claude` alias adds `--remote-control` and `--settings`. herdr types a bare `claude` at the pane prompt, so without the `HERDR_AGENT_PANE` guard every session would get those flags twice.
+- natedev's `claude` alias adds `--remote-control` and `--settings`. The pane helper resolves the Claude executable and passes the requested flags.
 - Account moves use `stop_resume.resume` and run the account exec command through `Herdr.run_in_pane`.
   The exec path prepares the target environment and removes conflicting account variables.
   Pane variables alone do not replace account admission.

@@ -276,33 +276,56 @@ def main(arguments: list[str]) -> int:
         print(json.dumps(outcome.env))
         return 0
     if len(arguments) >= 2 and arguments[0] in ("exec", "exec-claude"):
-        from scripts.lib import session_folder
-        from scripts.lib.models_registry import agent_environment
+        return _exec(arguments)
+    print("nix_env: usage: nix_env.py ensure DIR | {exec,exec-claude} ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
+    return 2
 
-        mode, program, *options = arguments
-        if not Path(program).is_absolute():
-            print("nix_env: exec requires an absolute program path", file=sys.stderr)
+
+def _exec(arguments: list[str]) -> int:
+    from scripts.lib import session_folder
+    from scripts.lib.agent_program import resolve_program
+    from scripts.lib.models_registry import agent_environment
+
+    mode, *options = arguments
+    member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
+    prepared = mode == "exec-claude" and options[0] == "--prepared"
+    if prepared:
+        options = options[1:]
+        if len(options) >= 3 and options[0] == "--member":
+            member = session_folder.Member(options[1], options[2])
+            options = options[3:]
+        if len(options) < 2 or options[0] != "--":
+            print("nix_env: --prepared requires -- PROGRAM [ARGS...]", file=sys.stderr)
             return 2
+        options = options[1:]
+    program, *options = options
+    if not Path(program).is_absolute() and not (prepared and program == "claude"):
+        print("nix_env: exec requires an absolute program path", file=sys.stderr)
+        return 2
+    environment = dict(os.environ)
+    if not prepared:
         outcome = ensure(Path.cwd())
         if isinstance(outcome, Refused):
             print(outcome.reason, file=sys.stderr)
             return 1
+        environment = outcome.env
         if isinstance(outcome, Loaded):
-            outcome.env["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
+            environment["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
         else:
-            _ = outcome.env.pop("NIX_ENV_ENVRC", None)
-        try:
-            environment = agent_environment(outcome.env)
-            if mode == "exec-claude" and session_folder.claude_starts_session(options):
-                launch = session_folder.claude_launch(options)
-                options = launch.arguments
-                environment = session_folder.prepare_launch(launch, environment, Path.cwd())
+            _ = environment.pop("NIX_ENV_ENVRC", None)
+    try:
+        environment = agent_environment(environment)
+        if program == "claude":
+            program = resolve_program("claude", environment=environment)
+        if mode == "exec-claude" and session_folder.claude_starts_session(options):
+            launch = session_folder.claude_launch(options)
+            with session_folder.prepare_launch(launch, environment, Path.cwd(), member=member) as folder:
+                os.execvpe(program, [program, *launch.arguments], folder)
+        else:
             os.execvpe(program, [program, *options], environment)
-        except OSError as error:
-            print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
-            return 1
-    print("nix_env: usage: nix_env.py ensure DIR | {exec,exec-claude} ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
-    return 2
+    except OSError as error:
+        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

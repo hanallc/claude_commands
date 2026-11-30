@@ -211,9 +211,12 @@ class EnsureTests(NixFixture):
         self.env["SESSION_TEMP_ROOT"] = str(session_root)
         claude = self.bin / "claude-code"
         self.script(claude, 'import json, os\nprint(json.dumps([os.environ["TMPDIR"], os.environ["CLAUDE_SESSION_FOLDER"]]))\n')
-        result = self.cli("exec-claude", str(claude), "--session-id", "conversation")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), [str(session_root / self.work.name), self.work.name])
+        for options, name in (([str(claude)], self.work.name),
+                              (["--prepared", "--member", "member-id", "worker name", "--", str(claude)], "worker-name")):
+            with self.subTest(options=options):
+                result = self.cli("exec-claude", *options, "--session-id", "conversation-" + name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [str(session_root / name), name])
 
     def test_cli_exec_names_the_resolved_loaded_envrc(self) -> None:
         target = self.envrc(self.home / "rust/source")
