@@ -47,6 +47,7 @@ from scripts.direct import progress_history, recorder_state
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr import herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
 from scripts.herdr.worker_panes import worker_run
@@ -143,6 +144,7 @@ class DetachedRunsTests(unittest.TestCase):
         for name in ("detached_runs", "send", "postmaster", "codex_daemon", "direct", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
                                          config / f"{name}.conf")
+        write_session_retries_fixture(config)
         self.stack.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         self.sent = []
         _ = self.stack.enter_context(patch.object(treekey, "tree_key", return_value="key-1"))
