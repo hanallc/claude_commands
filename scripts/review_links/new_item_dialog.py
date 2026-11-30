@@ -1498,7 +1498,7 @@ function bindDraft(dialog, fresh = false) {
  let selectedRecipient = '';
  let pageOwner = '';
  let assignees, selectedAssignee = null;
- let captureSession, pageContext, savedItem, laterDraft, laterBase;
+ let captureSession, pageContext, savedItem;
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
  let draftDatabase, submittedStorageKey;
@@ -1578,10 +1578,6 @@ function bindDraft(dialog, fresh = false) {
   return submittedDraft?.mode === 'retry' || submittedDraft?.mode === 'screenshot-expired';
  }
 
- function isEditingLater() {
-  return submittedDraft?.mode === 'edit-later';
- }
-
  function pendingPayload() {
   if (isRecovering()) return submittedDraft.payload;
  }
@@ -1604,17 +1600,16 @@ function bindDraft(dialog, fresh = false) {
   for (const button of previews.querySelectorAll('button')) button.disabled = sending || locked;
   for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || locked;
   send.textContent = sending ? 'Sending…' : recovering ? 'Retry' : 'Send';
-  laterButton.hidden = !canEditSeparateListDraft() && !['retry', 'edit-later'].includes(submittedDraft?.mode);
+  laterButton.hidden = !canEditSeparateListDraft();
   laterButton.disabled = sending;
-  laterButton.textContent = isEditingLater() ? 'Return to Retry' : 'Edit a separate draft';
   sentDetails.hidden = scheduled;
   scheduledHelp.hidden = !scheduled || !!savedItem;
   words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
   for (const input of kindInputs) {
    input.disabled = sending || locked || !!savedItem ||
-     (input.value === 'scheduled' && awaitingEarlierSend && !isEditingLater());
+     (input.value === 'scheduled' && awaitingEarlierSend);
   }
-  send.disabled = !!savedItem || sending || !token || isEditingLater() || submittedDraft?.mode === 'screenshot-expired' ||
+  send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
     (scheduled && awaitingEarlierSend && !recovering) ||
     (!pendingPayload() && (!recipient || !words.value.trim() || words.value.length > words.maxLength));
   renewButton.disabled = sending || !token || !canCapturePage();
@@ -1693,8 +1688,8 @@ function bindDraft(dialog, fresh = false) {
   if (sending || isRecovering()) return;
   if (event?.target.name === 'kind') {
    discardCapture();
-   if (!awaitingNativeRecovery || isEditingLater()) {
-    if (!awaitingEarlierSend && !isEditingLater()) forgetListDraft();
+   if (!awaitingNativeRecovery) {
+    if (!awaitingEarlierSend) forgetListDraft();
     draftId = undefined;
    }
    ensureDraftId();
@@ -1814,6 +1809,19 @@ function bindDraft(dialog, fresh = false) {
    throw new Error('Could not load recipients.');
   }
   return data;
+ }
+
+ async function draftIsFiled(id, signal) {
+  if (!id) return false;
+  try {
+   const path = endpoint + '?' + new URLSearchParams({request_id: id});
+   const deadline = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
+   const response = await fetch(path, {cache: 'no-store', signal: AbortSignal.any([signal, deadline]),
+                                       headers: {'X-New-Item-Route': 'producer'}});
+   return response.ok && (await response.json())?.filed === true;
+  } catch (_) {
+   return false;
+  }
  }
 
  function setOptions(data, newDraft = false, recipientName = '') {
@@ -2160,7 +2168,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function startCapture(renewed = false) {
-  if (isScheduled() || isRecovering() || isEditingLater() || (savedItem && !renewed) ||
+  if (isScheduled() || isRecovering() || (savedItem && !renewed) ||
       !includesPageCapture() || !token || captureSession || pageCapture.status !== 'prepared') return;
   const requestKey = ensureDraftId() + randomNonce();
   const session = {token, renewed, requestKey, sent: false, page: ownerPage,
@@ -2246,7 +2254,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function storeListDraft() {
-  if (!isListPage() || !draftId || isEditingLater() ||
+  if (!isListPage() || !draftId ||
       separateFromNativeDraft || !sendNotice.hidden) return;
   try {
    const saved = assignees ? JSON.stringify({recipient: selectedRecipient || null, assignee: selectedAssignee})
@@ -2291,7 +2299,7 @@ function bindDraft(dialog, fresh = false) {
   submittedDraft = draft;
  }
 
- async function restoreSubmittedDraft() {
+ async function restoreSubmittedDraft(signal) {
   if (submittedDraft) return submittedDraft;
   const keys = draftId ? [submittedPrefix + draftId, submittedKey] :
    [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
@@ -2300,6 +2308,7 @@ function bindDraft(dialog, fresh = false) {
    if (!stored) continue;
    const saved = browserDraftId.test(stored)
     ? await draftTransaction('readonly', store => store.get(stored)) : JSON.parse(stored);
+   if (signal.aborted) return;
    const id = saved?.payload?.request_id || '';
    const prefix = saved?.payload?.kind === 'scheduled' ? 's1-' : 'r6-';
    if (!browserDraftId.test(id) || !id.startsWith(prefix)) throw new Error('Could not restore the submitted New item.');
@@ -2346,6 +2355,20 @@ function bindDraft(dialog, fresh = false) {
   awaitingEarlierSend = awaitingNativeRecovery = false;
  }
 
+ function discardRecovery(id) {
+  const page = submittedDraft?.payload.page;
+  if (id) {
+   try {
+    sessionStorage.removeItem(listDraftPrefix + id);
+    sessionStorage.removeItem(listStatePrefix + id);
+    sessionStorage.removeItem(reportDraftPrefix(page ? 'page:' + page : source) + id);
+   } catch (_) {}
+  }
+  clearSubmittedDraft();
+  draftId = undefined;
+  awaitingEarlierSend = awaitingNativeRecovery = false;
+ }
+
  function replaceImages(files) {
   for (const image of images) URL.revokeObjectURL(image.url);
   images = [];
@@ -2356,12 +2379,6 @@ function bindDraft(dialog, fresh = false) {
  function editSnapshot() {
   return {kind: form.elements.kind.value, recipient: selectedRecipient, assignee: selectedAssignee, words: words.value,
           include: includePage.checked, files: images.map(image => image.file), pageContext, ownerPage, id: draftId};
- }
-
- function showLaterDraft() {
-  const draft = laterDraft;
-  laterDraft = undefined;
-  if (draft) showEdit(draft);
  }
 
  function showEdit(draft) {
@@ -2387,15 +2404,6 @@ function bindDraft(dialog, fresh = false) {
 
  function showSubmittedDraft(draft) {
   const original = draft.payload;
-  const editingLater = isEditingLater();
-  if (editingLater) {
-   const draft = editSnapshot();
-   const sameFiles = draft.files.length === laterBase.files.length &&
-    draft.files.every((file, index) => file === laterBase.files[index]);
-   if (draft.words !== laterBase.words || draft.kind !== laterBase.kind || draft.recipient !== laterBase.recipient ||
-       draft.assignee !== laterBase.assignee || draft.include !== laterBase.include || !sameFiles) laterDraft = draft;
-   laterBase = undefined;
-  }
   draft.mode = draft.mode === 'screenshot-expired' ? 'screenshot-expired' : 'retry';
   draftId = original.request_id;
   ownerPage = original.page === 'studio' ? 'list' : original.page ?? '';
@@ -2421,7 +2429,7 @@ function bindDraft(dialog, fresh = false) {
    place: original.defer_capture?.place || (url ? url.pathname + url.search + url.hash : ''),
    viewport: original.defer_capture || original.page_state?.viewport || viewport()
   };
-  if (editingLater || images.length !== (original.images?.length || 0)) {
+  if (images.length !== (original.images?.length || 0)) {
    replaceImages(decodePastedFiles(original.images || []));
   }
   if (!keepDraft || error.hidden || draft.mode === 'screenshot-expired') {
@@ -2434,37 +2442,19 @@ function bindDraft(dialog, fresh = false) {
  }
 
  laterButton.addEventListener('click', () => {
-  if (canEditSeparateListDraft()) {
-   discardCapture();
-   if (awaitingNativeRecovery) {
-    nativeListEdit = editSnapshot();
-    separateFromNativeDraft = true;
-    awaitingEarlierSend = awaitingNativeRecovery = false;
-   }
-   showEdit(separateListEdit || {...nativeListEdit, kind: 'scheduled', id: undefined, words: '', files: []});
-   separateListEdit = undefined;
-   ensureDraftId();
-   setError('');
-   showSentDetails();
-   startCapture();
-   words.focus();
-   return;
-  }
-  if (isEditingLater()) {
-   showSubmittedDraft(submittedDraft);
-   setError('Retry to confirm the save.');
-   send.focus();
-   return;
-  }
-  if (!isRecovering()) return;
-  laterBase = editSnapshot();
-  submittedDraft.mode = 'edit-later';
+  if (!canEditSeparateListDraft()) return;
   discardCapture();
-  draftId = undefined;
-  showLaterDraft();
+  if (awaitingNativeRecovery) {
+   nativeListEdit = editSnapshot();
+   separateFromNativeDraft = true;
+   awaitingEarlierSend = awaitingNativeRecovery = false;
+  }
+  showEdit(separateListEdit || {...nativeListEdit, kind: 'scheduled', id: undefined, words: '', files: []});
+  separateListEdit = undefined;
   ensureDraftId();
-  setError('Confirm the earlier Send before you send these edits.');
+  setError('');
   showSentDetails();
+  startCapture();
   words.focus();
  });
 
@@ -2534,29 +2524,19 @@ function bindDraft(dialog, fresh = false) {
    if (!acknowledged) return;
    discardCapture();
    finishDraft();
-   if (laterDraft) {
-    showConfirmation();
-    showLaterDraft();
-    showSentDetails();
-    startCapture();
-    updateSend();
-    words.focus();
-    dialog.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: result}));
-    return;
-   }
   }
-  if (isEditingLater()) showSubmittedDraft(submittedDraft);
+  const cancelRecovery = !sent && !result && Boolean(submittedDraft || awaitingEarlierSend);
+  if (cancelRecovery) discardRecovery(submittedDraft?.payload.request_id || draftId);
   const returnToNative = separateFromNativeDraft && !submittedDraft;
   if (returnToNative) {
-   if (!sent && !result) separateListEdit = editSnapshot();
+   if (!sent && !result && !cancelRecovery) separateListEdit = editSnapshot();
    separateFromNativeDraft = false;
    draftId = undefined;
    awaitingEarlierSend = false;
   }
   releasePageCapture();
   if (dialog.open) hideDialog();
-  keepDraft = !returnToNative && !sent && !result &&
-    Boolean(submittedDraft || awaitingEarlierSend || words.value || images.length);
+  keepDraft = !returnToNative && !sent && !result && !cancelRecovery && Boolean(words.value || images.length);
   if (!keepDraft) {
    if (!returnToNative) finishDraft();
    if (result) showConfirmation();
@@ -2592,6 +2572,7 @@ function bindDraft(dialog, fresh = false) {
    return;
   }
   if (sending) return;
+  const initialKind = kind;
   source = key;
   if (!keepDraft) {
    evidence = structuredClone(capture);
@@ -2611,7 +2592,7 @@ function bindDraft(dialog, fresh = false) {
     if (stored.kind) kind = stored.kind;
     selectedAssignee = stored.assignee || null;
     // The shipped List dialog stores no Send state.
-    awaitingNativeRecovery = ownerPage === 'list' && isShippedListDraft(stored);
+    awaitingNativeRecovery = isListPage() && isShippedListDraft(stored);
     awaitingEarlierSend = awaitingNativeRecovery || Boolean(stored.kind) || stored.awaitingSend === true;
    }
   }
@@ -2630,7 +2611,7 @@ function bindDraft(dialog, fresh = false) {
     nativeListEdit = undefined;
    }
   }
-  await openDraftForm({focus: keepDraft ? words : heading, newDraft, recipientName, resetScroll: true});
+  await openDraftForm({focus: keepDraft ? words : heading, newDraft, recipientName, resetScroll: true, initialKind});
  }
 
  function canCapturePage() {
@@ -2638,7 +2619,7 @@ function bindDraft(dialog, fresh = false) {
     isListPage() && ['list', 'studio'].includes(launcherPage));
  }
 
- async function openDraftForm({focus, newDraft = false, recipientName = '', resetScroll = false}) {
+ async function openDraftForm({focus, newDraft = false, recipientName = '', resetScroll = false, initialKind = 'bug'}) {
   token = '';
   sendNotice.hidden = true;
   sendNotice.textContent = '';
@@ -2664,13 +2645,32 @@ function bindDraft(dialog, fresh = false) {
   initialFocus.focus({preventScroll: true});
   if (resetScroll) body.scrollTop = 0;
   try {
-   const restored = await restoreSubmittedDraft();
+   let restored = await restoreSubmittedDraft(signal);
    if (signal.aborted) return;
-   const original = restored?.payload;
-   if (original) showSubmittedDraft(restored);
+   const id = restored?.payload.request_id || (awaitingEarlierSend ? draftId : undefined);
+   const filed = await draftIsFiled(id, signal);
+   if (signal.aborted) return;
+   if (filed) {
+    discardRecovery(id);
+    restored = undefined;
+    keepDraft = false;
+    newDraft = true;
+    ownerPage = launcherPage;
+    form.reset();
+    form.elements.kind.value = initialKind;
+    replaceImages([]);
+    setError('');
+    showAssigneeChoices(false);
+    pageContext = canCapturePage() ? collectPageContext() : null;
+    if (pageContext && pageCapture.status === 'unavailable') prepareCapture(signal);
+    showEvidence();
+    showBugPage();
+    showSentDetails();
+   }
+   if (restored) showSubmittedDraft(restored);
    const data = await loadOptions(signal);
    if (signal.aborted) return;
-   setOptions(data, newDraft && !original, recipientName);
+   setOptions(data, newDraft && !restored, recipientName);
    if (focus === send && document.activeElement === initialFocus) send.focus({preventScroll: true});
    if (pageCapture.status === 'preparing') await pageCapture.ready;
    if (signal.aborted) return;
@@ -2801,7 +2801,6 @@ function bindDraft(dialog, fresh = false) {
      const recovering = isRecovering();
      clearSubmittedDraft();
      if (recovering) {
-      showLaterDraft();
       showRecipients();
       showBugPage();
       showSentDetails();
@@ -2840,17 +2839,10 @@ function bindDraft(dialog, fresh = false) {
    showConfirmation(saved);
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
   } else if (saved) {
-   const keepEdits = Boolean(laterDraft);
    releasePageCapture(usedPreview);
    finishDraft();
-   showLaterDraft();
    showSentDetails();
-   if (keepEdits) {
-    const place = onList && listFilingSkipped(saved) ? ' in Review. No List row was filed.' : '.';
-    void openDraftForm({focus: send});
-    setError('Saved ' + saved.id + place + ' Your edits are still in the dialog.');
-    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-   } else if (onList && listFilingSkipped(saved)) {
+   if (onList && listFilingSkipped(saved)) {
     words.value = '';
     replaceImages([]);
     if (!dialog.open) dialog.showModal();

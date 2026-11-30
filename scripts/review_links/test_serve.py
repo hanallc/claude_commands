@@ -2211,6 +2211,145 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once_with(f"session:{other.current_session}", change_page.SENDER, ANY)
         self.assertEqual(len(investigation.records(other.id)), 1)
 
+    def test_new_item_filed_check_only_reads_published_receipts(self) -> None:
+        case, owner, body = self.held_new_item()
+        request_id = cast(str, json.loads(body)["request_id"])
+        folder = self.submission_draft_folder(request_id)
+        query = f"?request_id={request_id}"
+        headers = {"X-New-Item-Route": "producer"}
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        with (patch.object(self.server, "delivery_status", case.status),
+              capture_sender("send_message") as send):
+            self.assertEqual(self.new_item_http(query=query).status, 403)
+            self.assertEqual(self.new_item_http(query=query, headers=headers | {"Origin": "http://foreign.invalid"}).status, 403)
+            self.assertEqual(self.new_item_http(query="?request_id=../other", headers=headers).status, 400)
+            missing = self.new_item_http(query=query, headers=headers)
+            self.assertEqual((missing.status, json.loads(missing.body)), (200, {"filed": False}))
+            self.assertFalse(folder.exists())
+            status, _, result = self.held_http("POST", review_page.NEW_ITEM_PATH, body,
+                                               headers={send_hold.HOLD_HEADER: "1"})
+            self.assertEqual(status, 202, result)
+            hold = f"{send_hold.HOLD_PATH}/{result['hold']}"
+            pending = self.new_item_http(query=query, headers=headers)
+            self.assertEqual((pending.status, json.loads(pending.body)), (200, {"filed": False}))
+            self.assertEqual(self.hold_states(), ["pending"])
+            self.assertFalse(folder.exists())
+            self.assertEqual(investigation.records(owner.id), [])
+            send.assert_not_called()
+            self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", hold)[0], 200)
+            records = investigation.records(owner.id)
+            self.assertEqual(len(records), 1)
+            filed = self.new_item_http(query=query, headers=headers)
+            self.assertEqual((filed.status, json.loads(filed.body)), (200, {"filed": True}))
+            self.assertEqual(investigation.records(owner.id), records)
+            send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the New item browser test.")
+    def test_browser_new_item_discards_retry_for_a_question_filed_on_page_close(self) -> None:
+        _ = self.review_fixture()
+        keeper = self.configure_list_keeper()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        self.server.verified_tailscale_address = self.server.bound_address
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
+        words = "Can the queue show the next check?"
+
+        def evaluate(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {
+                "expression": expression, "awaitPromise": True, "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        with capture_sender("send_message") as send:
+            browser.navigate(url)
+            held = evaluate(r"""
+(async () => {
+ const dialog = document.querySelector('#review-new-item');
+ const form = dialog.querySelector('form');
+ const producer = () => [...form.querySelectorAll('[name="recipient_id"]')]
+  .find(input => input.value === __KEEPER__);
+ document.querySelector('[data-owner-new]').click();
+ if (!producer()) await new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (producer()) { observer.disconnect(); resolve(); }
+  });
+  observer.observe(dialog, {childList:true, subtree:true});
+ });
+ form.querySelector('[name="kind"][value="question"]').click();
+ producer().click();
+ if (form.elements.include_page.checked) form.elements.include_page.click();
+ form.elements.words.value = __WORDS__;
+ form.elements.words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+ const realFetch = window.fetch;
+ const held = Promise.withResolvers();
+ window.fetch = async (url, options) => {
+  const response = await realFetch(url, options);
+  if (response.headers.get('X-Send-Hold') === 'held') held.resolve(await response.clone().json());
+  return response;
+ };
+ const send = form.querySelector('[type="submit"]');
+ if (send.disabled) throw new Error('Send is disabled.');
+ send.click();
+ const result = await held.promise;
+ return {hold:result.hold, request:JSON.parse(sessionStorage.getItem('console.new-item.submitted')).payload.request_id};
+})()
+""".replace("__KEEPER__", json.dumps(keeper.id)).replace("__WORDS__", json.dumps(words)))
+            self.assertIsInstance(held, dict)
+            draft = cast(dict[str, str], held)
+            self.assertEqual(the_list.records(keeper.id), [])
+
+            browser.navigate("about:blank")
+            status, _, filed = self.held_http("GET", f"{send_hold.HOLD_PATH}/{draft['hold']}")
+            self.assertEqual(status, 200, filed)
+            self.finish_new_item_posts()
+            self.assertRegex(cast(str, filed["id"]), r"^Q[1-9][0-9]*$")
+            saved_rows = the_list.records(keeper.id)
+            self.assertEqual(len(saved_rows), 1)
+            send_count = send.call_count
+            for storage in ("submitted", "shipped List pointer"):
+                with self.subTest(storage=storage):
+                    browser.navigate(url)
+                    if storage == "shipped List pointer":
+                        _ = evaluate(f"""(() => {{
+ sessionStorage.removeItem('console.new-item.submitted');
+ sessionStorage.removeItem('console.list.pending-send.' + {json.dumps(draft["request"])});
+ sessionStorage.removeItem('console.list.pending-send.state.' + {json.dumps(draft["request"])});
+ sessionStorage.setItem('console.list.pending-send', {json.dumps(draft["request"])});
+}})()""")
+                    restored = evaluate(r"""
+(async () => {
+ const requestId = __ID__;
+ const lookups = [];
+ const actualFetch = window.fetch;
+ window.fetch = (url, options) => {
+  const id = new URL(url, location.href).searchParams.get('request_id');
+  if (id) lookups.push(id);
+  return actualFetch(url, options);
+ };
+ document.querySelector('[data-owner-new]').click();
+ const dialog = document.querySelector('dialog:modal');
+ const send = dialog.querySelector('[type="submit"]');
+ const waiting = dialog.querySelector('[data-recipients-loading]');
+ if (!waiting.hidden) await new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (waiting.hidden) { observer.disconnect(); resolve(); }
+  });
+  observer.observe(waiting, {attributes:true});
+ });
+ return {button:send.textContent, words:dialog.querySelector('textarea').value, lookups,
+  separate:!dialog.querySelector('[data-later-draft]').hidden,
+  submitted:sessionStorage.getItem('console.new-item.submitted') !== null,
+  pointer:sessionStorage.getItem('console.list.pending-send.' + requestId) !== null};
+})()
+""".replace("__ID__", json.dumps(draft["request"])))
+                    self.assertEqual(restored, {"button": "Send", "words": "", "separate": False, "submitted": False,
+                                                "pointer": False, "lookups": [draft["request"]]})
+            self.finish_new_item_posts()
+            self.assertEqual(the_list.records(keeper.id), saved_rows)
+            self.assertEqual(send.call_count, send_count)
+
     def test_a_retried_post_reuses_the_hold(self) -> None:
         case, other, body = self.held_new_item()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -6459,6 +6598,10 @@ addEventListener('DOMContentLoaded', async () => {
         item, = the_list.records(keeper.id)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
+        draft = item.new_item_draft_id
+        assert isinstance(draft, review_submissions.NewItemDraft)
+        filed = self.new_item_http(query=f"?request_id={draft.id.value}", headers={"X-New-Item-Route": "producer"})
+        self.assertEqual((filed.status, json.loads(filed.body)), (200, {"filed": True}))
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
