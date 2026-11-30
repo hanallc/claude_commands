@@ -414,6 +414,25 @@ class DocUnfilled:
     """The transitional record has no production document fact yet."""
 
 
+@dataclass(frozen=True)
+class ShowrunnerLog:
+    """Name the log relative to the checkout that contains the staff document."""
+
+    path: Path
+
+    def __post_init__(self) -> None:
+        if not self.path.parts or self.path.is_absolute() or ".." in self.path.parts:
+            raise StaffRefused("showrunner_log must name a file relative to the showrunner folder")
+
+
+@dataclass(frozen=True)
+class ShowrunnerLogUnfilled:
+    """The staff row has no log path."""
+
+
+SHOWRUNNER_LOG_UNFILLED = ShowrunnerLogUnfilled()
+
+
 def _keep_location_fields[Location: PresentWorktree | RemovedWorktree | LiveDoc | WrappedDoc](
     new: Location,
     current: PresentWorktree | RemovedWorktree | LiveDoc | WrappedDoc | WorktreeUnfilled | DocUnfilled,
@@ -635,6 +654,7 @@ class StaffRow:
 
     worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = field(default_factory=WorktreeUnfilled)
     doc: LiveDoc | WrappedDoc | DocUnfilled = field(default_factory=DocUnfilled)
+    showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = field(default=SHOWRUNNER_LOG_UNFILLED, kw_only=True)
 
     paused: Paused | Active = field(default_factory=Active)
     exited: Exited | Active = field(default_factory=Active)
@@ -683,6 +703,10 @@ class StaffRow:
         if not isinstance(self.doc, DocUnfilled):
             value["doc"] = {**self.doc.unknown_fields, "machine": self.doc.machine, "path": str(self.doc.path),
                             "state": "live" if isinstance(self.doc, LiveDoc) else "wrapped"}
+        if isinstance(self.showrunner_log, ShowrunnerLog):
+            if self.kind != "showrunner":
+                raise StaffRefused(f"{self.kind} cannot hold showrunner_log")
+            value["showrunner_log"] = self.showrunner_log.path.as_posix()
         if isinstance(self.paused, Paused):
             value["paused"] = self.paused.to_json()
         if isinstance(self.exited, Exited):
@@ -777,6 +801,16 @@ class StaffRow:
             # _clean_parse finds this print from the data; a new parse print must update it too.
             print(f"anomaly: {staff_id}: unknown staff fields: {', '.join(invalid)}", file=sys.stderr)
         worktree, doc = _row_locations(kind, fields)
+        showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED
+        if "showrunner_log" in fields:
+            raw_log = fields["showrunner_log"]
+            if kind != "showrunner" or not isinstance(raw_log, str):
+                raise StaffUnreadable("invalid showrunner_log")
+            try:
+                showrunner_log = ShowrunnerLog(Path(raw_log))
+            except StaffRefused as error:
+                raise StaffUnreadable(str(error)) from error
+            known_fields.add("showrunner_log")
         launch_folder: SessionLaunchFolder | NoSessionLaunchFolder = NoSessionLaunchFolder()
         if kind == "session":
             launch_folder = SessionLaunchFolder.from_json(fields.get("launch_folder"))
@@ -789,7 +823,7 @@ class StaffRow:
                    exited=Exited.from_json(fields["exited"]) if "exited" in fields else Active(),
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
-                   clone_of=clone_of, design_claim=design_claim,
+                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log,
                    unknown_fields=_unknown_fields(fields, known_fields))
 
 
@@ -2600,6 +2634,20 @@ def _transaction(edit: Callable[[list[StaffRow]], _Result]) -> _Result:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows))
 
 
+def migrate_showrunner_logs() -> int:
+    """Copy legacy log paths into the staff record on its owner machine."""
+    if not is_owner():
+        raise StaffRefused(f"run migrate-showrunner-logs on {OWNER_MACHINE}")
+    edit = cast(Callable[[list[StaffRow]], tuple[list[str], list[str]]],
+                import_module("scripts.production.session_staff").fill_legacy_showrunner_logs)
+    filled, failed = _transaction(edit)
+    for message in filled:
+        print(message)
+    for message in failed:
+        print(message, file=sys.stderr)
+    return int(bool(failed))
+
+
 def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
     row = _row_by_id(rows, staff_id)
     if row is None:
@@ -2630,6 +2678,7 @@ def _document_for_owner(rows: list[StaffRow], owner: StaffId,
 def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot, *,
                 worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
                 doc: LiveDoc | WrappedDoc | DocUnfilled = DOC_UNFILLED,
+                showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
                 runtime_id: str = "", unit_type: UnitType | None = None) -> StaffRow:
     if unit_type is not None and (kind != "unit" or unit_type not in UNIT_TYPES):
         raise StaffRefused(f"{kind}: invalid unit_type")
@@ -2637,6 +2686,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         raise StaffRefused(f"{kind} cannot hold worktree")
     if kind not in ("showrunner", "producer") and not isinstance(doc, DocUnfilled):
         raise StaffRefused(f"{kind} cannot hold doc")
+    if kind != "showrunner" and isinstance(showrunner_log, ShowrunnerLog):
+        raise StaffRefused(f"{kind} cannot hold showrunner_log")
     existing = next((row for row in rows
                      if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
     if kind == "showrunner" and not isinstance(doc, DocUnfilled):
@@ -2653,9 +2704,13 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
             raise StaffRefused(f"{existing.id}: existing worktree conflicts with admission")
         if not isinstance(doc, DocUnfilled) and not isinstance(existing.doc, DocUnfilled) and existing.doc != doc:
             raise StaffRefused(f"{existing.id}: existing doc conflicts with admission")
+        if (isinstance(showrunner_log, ShowrunnerLog) and isinstance(existing.showrunner_log, ShowrunnerLog)
+                and existing.showrunner_log != showrunner_log):
+            raise StaffRefused(f"{existing.id}: existing showrunner_log conflicts with admission")
         admitted = replace(existing, current_session=native_id(runtime_id) if runtime_id else existing.current_session,
                            worktree=existing.worktree if isinstance(worktree, WorktreeUnfilled) else worktree,
-                           doc=existing.doc if isinstance(doc, DocUnfilled) else doc)
+                           doc=existing.doc if isinstance(doc, DocUnfilled) else doc,
+                           showrunner_log=showrunner_log if isinstance(showrunner_log, ShowrunnerLog) else existing.showrunner_log)
         rows[rows.index(existing)] = admitted
         return admitted
     if kind == "unit":
@@ -2666,7 +2721,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
     if _row_by_id(rows, staff_id) is not None or any(row.current_session == staff_id for row in rows):
         raise StaffRefused(f"{staff_id}: runtime identity already belongs to another member")
     details = UnitDetails(unit_type or "direct") if kind == "unit" else NotUnit()
-    row = StaffRow(staff_id, kind, name, parent, worktree, doc, current_session=staff_id, unit_type=details)
+    row = StaffRow(staff_id, kind, name, parent, worktree, doc, current_session=staff_id, unit_type=details,
+                   showrunner_log=showrunner_log)
     rows.append(row)
     return row
 
@@ -2674,7 +2730,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
 def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
            doc: LiveDoc | WrappedDoc | DocUnfilled = DOC_UNFILLED,
-                runtime_id: str = "", unit_type: UnitType | None = None) -> StaffRow:
+           showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
+           runtime_id: str = "", unit_type: UnitType | None = None) -> StaffRow:
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
@@ -2689,10 +2746,12 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
                               "present" if isinstance(worktree, PresentWorktree) else "removed"))
         if not isinstance(doc, DocUnfilled):
             arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
+        if isinstance(showrunner_log, ShowrunnerLog):
+            arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
         return _remote_row(arguments)
 
     return _transaction(lambda rows: _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc,
-                                               runtime_id=runtime_id, unit_type=unit_type))
+                                               runtime_id=runtime_id, unit_type=unit_type, showrunner_log=showrunner_log))
 
 
 def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: SessionHome) -> StaffRow:
@@ -2934,6 +2993,7 @@ class ShowrunnerRole:
     name: str
     parent: StaffId
     doc: LiveDoc
+    log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED
 
 
 @dataclass(frozen=True)
@@ -2955,6 +3015,8 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
                             "--machine", location.machine, "--path", str(location.path)]
         if isinstance(destination, UnitRole):
             arguments.extend(("--unit-type", destination.unit_type))
+        elif isinstance(destination.log, ShowrunnerLog):
+            arguments.append(f"--showrunner-log={destination.log.path.as_posix()}")
         return _remote_row(arguments)
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
@@ -2962,10 +3024,13 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
         source = "unit" if promoting else "showrunner"
         doc = (_document_for_owner(rows, row.id, destination.doc)
                if isinstance(destination, ShowrunnerRole) else DOC_UNFILLED)
+        log = SHOWRUNNER_LOG_UNFILLED
+        if isinstance(destination, ShowrunnerRole):
+            log = destination.log if isinstance(destination.log, ShowrunnerLog) else row.showrunner_log
         changed = replace(row, kind=kind, name=destination.name, parent=ReportsTo(destination.parent),
                           unit_type=NotUnit() if promoting else UnitDetails(cast(UnitRole, destination).unit_type),
                           worktree=WORKTREE_UNFILLED if promoting else cast(UnitRole, destination).worktree,
-                          doc=doc)
+                          doc=doc, showrunner_log=log)
         if row.kind == kind:
             if row != changed:
                 raise StaffRefused(f"{identity}: director destination conflicts")
@@ -2983,9 +3048,10 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
     return _transaction(edit)
 
 
-def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc) -> StaffRow:
+def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc,
+                 showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED) -> StaffRow:
     """Promote the same session through the shared director writer."""
-    return change_director(identity, ShowrunnerRole(name, parent, doc))
+    return change_director(identity, ShowrunnerRole(name, parent, doc, showrunner_log))
 
 
 def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, StaffId],
@@ -3019,12 +3085,18 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
     return _record_transaction(edit)
 
 
-def rename(staff_id: StaffId, new_name: str) -> StaffRow:
+def rename(staff_id: StaffId, new_name: str, *,
+           showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED) -> StaffRow:
     if not is_owner():
-        renamed = _remote_row(["rename", staff_id, f"--name={new_name}"])
+        arguments = ["rename", staff_id, f"--name={new_name}"]
+        if isinstance(showrunner_log, ShowrunnerLog):
+            arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
+        renamed = _remote_row(arguments)
     else:
         def edit(rows: list[StaffRow]) -> StaffRow:
             row = _required(rows, staff_id)
+            if isinstance(showrunner_log, ShowrunnerLog) and row.kind != "showrunner":
+                raise StaffRefused(f"{row.kind} cannot hold showrunner_log")
             if row.kind == "unit":
                 validate_unit_name_for_write(new_name)
             if row.kind == "producer":
@@ -3033,7 +3105,8 @@ def rename(staff_id: StaffId, new_name: str) -> StaffRow:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
                 if any(other.id != row.id and other.name.casefold() == new_name.casefold() for other in rows):
                     raise StaffRefused(f"{new_name}: another staff row has this name")
-            renamed = replace(row, name=new_name)
+            renamed = replace(row, name=new_name, showrunner_log=showrunner_log
+                              if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
             rows[rows.index(row)] = renamed
             return renamed
 
@@ -4199,6 +4272,10 @@ class _Arguments:
     expected_branch: str = ""
     worktree: list[str] | None = None
     doc: list[str] | None = None
+    showrunner_log: str = ""
+
+    def log_binding(self) -> ShowrunnerLog | ShowrunnerLogUnfilled:
+        return ShowrunnerLog(Path(self.showrunner_log)) if self.showrunner_log else SHOWRUNNER_LOG_UNFILLED
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -4206,6 +4283,7 @@ def _parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
+    _ = verbs.add_parser("migrate-showrunner-logs", help="copy legacy production log paths into staff")
     seal_design_start = verbs.add_parser("seal-design-start", help=argparse.SUPPRESS)
     _ = seal_design_start.add_argument("target")
     _ = seal_design_start.add_argument("--json", action="store_true")
@@ -4254,6 +4332,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = add.add_argument("--unit-type", choices=UNIT_TYPES)
     _ = add.add_argument("--worktree", nargs=3, metavar=("MACHINE", "PATH", "STATE"))
     _ = add.add_argument("--doc", nargs=3, metavar=("MACHINE", "PATH", "STATE"))
+    _ = add.add_argument("--showrunner-log", default="")
     _ = add.add_argument("--row-write", action="store_true", help=argparse.SUPPRESS)
     for verb in ("create-session", "create-producer-clone"):
         create = verbs.add_parser(verb, help=argparse.SUPPRESS)
@@ -4309,9 +4388,12 @@ def _parser() -> argparse.ArgumentParser:
         _ = director.add_argument("--json", action="store_true")
         if command == "demote-showrunner":
             _ = director.add_argument("--unit-type", choices=UNIT_TYPES, default="direct")
+        else:
+            _ = director.add_argument("--showrunner-log", default="")
     rename_parser = verbs.add_parser("rename", help=argparse.SUPPRESS)
     _ = rename_parser.add_argument("target")
     _ = rename_parser.add_argument("--name", required=True)
+    _ = rename_parser.add_argument("--showrunner-log", default="")
     move_parser = verbs.add_parser("move", help="move a unit and its live tab to another showrunner")
     _ = move_parser.add_argument("target", help="<showrunner production_name>/<unit>")
     _ = move_parser.add_argument("destination", nargs="?", help="new showrunner production_name")
@@ -4477,17 +4559,18 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                 value[key] = {"machine": machine, "path": path, "state": state}
         worktree, doc = _row_locations(arguments.kind, value)
         return ensure(arguments.kind, name=arguments.name, parent=_parent(arguments.parent),
-                      worktree=worktree, doc=doc, runtime_id=arguments.runtime_id, unit_type=arguments.unit_type)
+                      worktree=worktree, doc=doc, runtime_id=arguments.runtime_id, unit_type=arguments.unit_type,
+                      showrunner_log=arguments.log_binding())
     if arguments.verb == "promote-unit":
         assert arguments.parent is not None
         return promote_unit(StaffId(arguments.target), name=arguments.name, parent=StaffId(arguments.parent),
-                            doc=LiveDoc(arguments.machine, Path(arguments.path)))
+                            doc=LiveDoc(arguments.machine, Path(arguments.path)), showrunner_log=arguments.log_binding())
     if arguments.verb == "demote-showrunner":
         assert arguments.parent is not None
         return change_director(StaffId(arguments.target), UnitRole(arguments.name, StaffId(arguments.parent),
                                PresentWorktree(arguments.machine, Path(arguments.path)), arguments.unit_type or "direct"))
     if arguments.verb == "rename":
-        return rename(StaffId(arguments.target), arguments.name)
+        return rename(StaffId(arguments.target), arguments.name, showrunner_log=arguments.log_binding())
     if arguments.verb == "move":
         return move(StaffId(arguments.target), _parent(arguments.parent))
     if arguments.verb == "remove-unit-record":
@@ -4511,6 +4594,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
 
 
 def _main(arguments: _Arguments) -> int:
+    if arguments.verb == "migrate-showrunner-logs":
+        return migrate_showrunner_logs()
     if arguments.verb == "retirement-cleanup":
         if not is_owner():
             raise StaffRefused("the staff owner must write the retirement cleanup receipt")

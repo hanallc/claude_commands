@@ -524,6 +524,8 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
+NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 """Production readers use explicit names and one document format."""
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -17,10 +18,11 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, integration: Path, *, log: str = "production.log") -> None:
+def enrolled_document(doc: Path, integration: Path, *, log: str = "") -> None:
+    """Write an enrolled document; a log writes the legacy Log line that the staff fallback reads."""
     doc.parent.mkdir(parents=True, exist_ok=True)
-    _ = doc.write_text(
-        f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n- **Log:** `{log}`\n")
+    legacy_log = f"- **Log:** `{log}`\n" if log else ""
+    _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n{legacy_log}")
 
 
 class ProductionUnitsSourceTests(unittest.TestCase):
@@ -43,6 +45,23 @@ class ProductionUnitsSourceTests(unittest.TestCase):
                     findings.append(f"{path.relative_to(scripts)}:{number}")
         self.assertEqual(findings, [], "Read unit membership from staff.")
 
+    def test_scripts_do_not_read_or_write_production_log_lines(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        references = re.compile(r'''(?:\\?\*){2}Log:(?:\\?\*){2}|\b(?:production_field|optional_field)\([^)]*["']Log["']''')
+        fallback_source, first = inspect.getsourcelines(session_staff.showrunner_log_binding)
+        fallback = range(first, first + len(fallback_source))
+        findings: list[str] = []
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root)
+            if ({"test", "tests", "fixtures", "__pycache__"}.intersection(relative.parts)
+                    or "test" in path.stem.split("_") or not path.is_file()
+                    or path.suffix not in {"", ".py", ".sh", ".zsh", ".bash", ".rs", ".js", ".ts"}):
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if references.search(line) and not (relative == Path("production/session_staff.py") and number in fallback):
+                    findings.append(f"{relative.as_posix()}:{number}")
+        self.assertEqual(findings, [], "Read showrunner_log from staff.")
+
 
 class ProductionDocumentTests(StaffTestCase):
     def test_showrunner_folder_uses_git_and_refuses_a_document_outside_git(self) -> None:
@@ -62,9 +81,7 @@ class ProductionDocumentTests(StaffTestCase):
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
-        with document.open("a") as stream:
-            _ = stream.write("\n- **Log:** `log.md`\n")
-        production = production_doc.read_new_production(document, "new-showrunner")
+        production = production_doc.read_new_production(document, "new-showrunner", log=staff.ShowrunnerLog(Path("log.md")))
         self.assertEqual((production.name, production.doc, production.checkout, production.log),
                          ("new-showrunner", document, self.root, self.root / "log.md"))
         self.assertIsNone(staff.initial_snapshot().by_path("new-showrunner"))
@@ -72,29 +89,35 @@ class ProductionDocumentTests(StaffTestCase):
     def test_existing_document_uses_the_same_fields_with_its_staff_name(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "release")
         document = self.root / "different-production.md"
-        _ = document.write_text("- **Log:** `nested/log.md`\n")
-        row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
+        _ = document.write_text("# Existing production\n")
+        row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document),
+                             showrunner_log=staff.ShowrunnerLog(Path("nested/log.md")))
         expected = production_doc.Production(document, row.name, "release", self.root,
                                              self.root / "nested/log.md", user_zone(), row)
         self.assertEqual(production_doc.read_production(row.name, staff.snapshot()), expected)
         wrapped = staff.set_doc(row.id, staff.WrappedDoc("natedev", document))
         self.assertEqual(production_doc.read_production(row.name, staff.snapshot()), replace(expected, owner=wrapped))
 
-    def test_both_readers_refuse_an_absolute_log_path(self) -> None:
+    def test_staff_log_must_name_a_separate_file_below_the_checkout(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
-        _ = document.write_text("- **Log:** `/outside/log.md`\n")
+        _ = document.write_text("# Production\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
-        with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
-            _ = production_doc.read_new_production(document, row.name)
-        with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
-            _ = production_doc.read_production(row.name, staff.snapshot())
+        for log in ("/outside/log.md", "../log.md", "."):
+            with self.subTest(log=log), self.assertRaisesRegex(staff.StaffUnreadable, "must name a file relative"):
+                _ = staff.StaffRow.from_json({**row.to_json(), "showrunner_log": log})
+        (self.root / "escape").symlink_to(self.root.parent, target_is_directory=True)
+        for log in ("escape/log.md", document.name):
+            binding = staff.ShowrunnerLog(Path(log))
+            with self.subTest(log=log), self.assertRaisesRegex(production_doc.Refusal, "must name a separate file"):
+                _ = production_doc.read_production(replace(row, showrunner_log=binding))
+        with self.assertRaisesRegex(production_doc.Refusal, "production doc lacks Log"):
+            _ = production_doc.read_production(replace(row, showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED))
 
     def test_old_checkout_field_does_not_select_the_showrunner_folder(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "old-production.md"
-        _ = document.write_text(f"- **Showrunner checkout:** `{self.root / 'old-folder'}`\n"
-                                + "- **Log:** `production.log`\n")
+        _ = document.write_text(f"- **Showrunner checkout:** `{self.root / 'old-folder'}`\n")
         row = fixture_member("showrunner", name="old", doc=staff.LiveDoc("natedev", document))
         production = production_doc.read_production(row)
         self.assertEqual((production.checkout, production.log), (self.root, self.root / "production.log"))
@@ -121,7 +144,8 @@ class ProductionDocumentTests(StaffTestCase):
                 document = repository / f"{name}-production-live.md"
                 old = integration / f"{name}-production.md"
                 _ = old.write_text("# Legacy production\n")
-                owner = fixture_member("showrunner", name=name, parent=parent.id, doc=staff.LiveDoc("natedev", old))
+                owner = fixture_member("showrunner", name=name, parent=parent.id, doc=staff.LiveDoc("natedev", old),
+                                       showrunner_log=staff.ShowrunnerLog(Path(f"logs/{name}.md")))
                 legacy_server = staff.serving_merge_unit(owner.id)
                 assert legacy_server is not None
                 self.assertEqual(legacy_server.id, merge_unit.id)
@@ -131,7 +155,7 @@ class ProductionDocumentTests(StaffTestCase):
                 if staged:
                     notes.mkdir(parents=True)
                     self.assertEqual(production_doc.staged_notes_directory(old), notes)
-                enrolled_document(document, integration, log=f"logs/{name}.md")
+                enrolled_document(document, integration)
                 paths = production_doc.EnrolledPaths(repository, document, repository / f"logs/{name}.md",
                                                      notes, integration)
                 self.assertEqual(production_doc.resolve_production_paths(document), paths)
