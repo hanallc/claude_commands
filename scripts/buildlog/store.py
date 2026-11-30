@@ -245,6 +245,32 @@ def read_last_whole_row_end(path: Path) -> int:
         return 0
 
 
+def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line: True) -> Iterator[dict[str, object]]:
+    """Decode complete object rows one line at a time; an absent file has no rows.
+
+    A month file can hold many GB, so only one line is in memory at a time. The shared flock covers
+    only the capture of the last whole row end, so a long read never holds back an append. Only bytes
+    after that end can be cut. A row whose bytes fail `may_match` is skipped before it is decoded.
+    """
+    end = read_last_whole_row_end(path)
+    if not end:
+        return
+    position = 0
+    with path.open("rb") as handle:
+        for line in handle:
+            position += len(line)
+            if position > end:
+                return
+            if not may_match(line):
+                continue
+            try:
+                decoded = cast(object, json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(decoded, dict):
+                yield cast(dict[str, object], decoded)
+
+
 @contextmanager
 def locked_append(path: Path) -> Generator[BinaryIO]:
     """Keep tail repair, any recovery scan and publication under one file lock."""
