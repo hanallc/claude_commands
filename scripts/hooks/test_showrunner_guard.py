@@ -43,31 +43,32 @@ AGENT_REASON = (
     "Skills that need built-in `Agent` use the review worker route."
 )
 
-STUB = r'''#!__PYTHON__
+STUB = r'''#!__PYTHON__ -IS
 import hashlib
 import json
 import os
 import re
 import signal
 import sys
-from pathlib import Path
 
 home = os.environ["CODEX_HOME"]
 state_files = json.loads(os.environ.get("STUB_ACCOUNT_STATES", "{}"))
-state_file = Path(state_files.get(home, os.environ["STUB_STATE"]))
-hooks_file = Path(home) / "hooks.json"
+state_file = state_files.get(home, os.environ["STUB_STATE"])
+hooks_file = os.path.join(home, "hooks.json")
 
 def load_state():
-    if state_file.exists():
-        return json.loads(state_file.read_text())
+    if os.path.exists(state_file):
+        with open(state_file) as source:
+            return json.load(source)
     return {"trust": {}, "calls": []}
 
 def save_state(state):
-    state_file.write_text(json.dumps(state))
+    with open(state_file, "w") as target:
+        target.write(json.dumps(state))
 
 def read_config(state, params):
     config = {"hooks": {"state": {key: {"trusted_hash": value} for key, value in state["trust"].items()}}}
-    user_config = str(hooks_file.with_name("config.toml"))
+    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")
     layer = {"name": {"type": "user", "file": user_config}, "version": "fixture",
              "config": config, "disabledReason": None}
     return {"config": config, "origins": {}, "layers": [layer] if params.get("includeLayers") else None}
@@ -88,9 +89,10 @@ def write_trust(state, edits):
             raise RuntimeError("unexpected trust edit")
 
 def hooks_list(state):
-    if not hooks_file.exists():
+    if not os.path.exists(hooks_file):
         return {"data": [{"hooks": []}]}
-    config = json.loads(hooks_file.read_text())
+    with open(hooks_file) as source:
+        config = json.load(source)
     for kind in ("warnings", "errors"):
         message = os.environ.get("STUB_LIST_" + kind.upper())
         if message:
@@ -117,7 +119,7 @@ def hooks_list(state):
                     "handlerType": handler.get("type"),
                     "command": handler.get("command"),
                     "timeoutSec": handler.get("timeout"),
-                    "sourcePath": str(hooks_file),
+                    "sourcePath": hooks_file,
                     "currentHash": current_hash, "trustStatus": status,
                     "enabled": os.environ.get("STUB_DISABLED") != "1" and
                                os.environ.get("STUB_DISABLED_COMMAND") != handler.get("command"),
