@@ -1691,13 +1691,9 @@ def step_page_owner(step: admission_records.RunningStep | admission_records.Wait
 def between_steps_run_row(step: admission_records.RunningStep, memory: admission_records.UnownedSliceMemory,
                           owner: StepPageOwner, names: StepNames,
                           row_progress_reading: RowProgress | TokenWaitProgress | NoProgress) -> RunRow:
-    """Show a live queue run between its steps under its owner, as a hold between steps shows."""
-    assert isinstance(memory.activity, ScopeProcesses) and isinstance(run := memory.activity.run, LiveBuildRun)
-    display_name = QueueRowName.owner_only(owner.caller)
-    parts = (staff_names.text_parts(staff_names.StaffReference(owner.unit))
-             if isinstance(owner.unit, StaffUnitName) and owner.unit == display_name else [])
-    return {**queue_row_labels(display_name, display_name, unit=owner.unit, caller=owner.caller),
-            "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
+    """Show a live queue run between its steps with its owner, in the form of a hold between steps."""
+    assert isinstance(activity := memory.activity, ScopeProcesses) and isinstance(run := activity.run, LiveBuildRun)
+    return {**process_row_labels(ProcessName(leftover_program(step.pid, activity.program))),
             **owner.fields(), "between_steps": True, "state": "", "pid": run.pid,
             "detail": SWAP_NAMES["between"], "used": gib(memory.bytes), "run_folder": RunFolderNotReported(),
             "counted": 0.0, "reserved": 0.0, "started_at": step.started_at, "progress": row_progress_reading,
@@ -3764,6 +3760,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
             walk[index]["program_memory"] = view
     groups: dict[str, list[RunRow]] = {}
+    # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
+    run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
     remote_groups: set[str] = set()
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
@@ -3851,6 +3849,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 continue
             if isinstance(memory.activity, ScopeProcesses) and isinstance(memory.activity.run, LiveBuildRun):
                 # A live queue run between steps is the queue's own work, not an unowned process (List 718).
+                if memory.activity.run.pid in run_rows:
+                    continue
                 walk.append(between_steps_run_row(step, memory, owner, names,
                                                   row_progress((step,), progress.TOKEN_WAIT_REASON,
                                                                memory_paused=memory_paused)))

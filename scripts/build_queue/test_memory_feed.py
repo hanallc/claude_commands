@@ -3516,7 +3516,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(row.get("name_parts"), [{"kind": "staff", "text": "panes"}])
         self.assertIn('data-color-text="role.unit-director"', page.get("staff_names", {}).get("panes", ""))
 
-    def test_live_run_between_steps_shows_under_its_owner_not_unowned_processes(self) -> None:
+    def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
         # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
         live = leftover_step(30, small=True)
         memory = live.measured
@@ -3533,7 +3533,7 @@ const refresh = createPageRefresh(tick);
             page = memory_feed.reading()
         row, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("between_steps")]
         self.assertEqual((row["pid"], row["name"], row["unit"], row["detail"], row["keep_text"]),
-                         (70, "phases", "builder", "between steps", ""))
+                         (70, "python3", "builder", "between steps", ""))
         grouped, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("group")]
         self.assertEqual([part["pid"] for part in grouped["parts"]], [45])
 
