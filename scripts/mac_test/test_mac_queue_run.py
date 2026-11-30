@@ -1325,6 +1325,10 @@ esac
             write_stdlib_tool(py, """
 import json, os, sys
 from pathlib import Path
+if sys.argv[1] == "-c":
+    # The SSH option loader of mac_run.sh.
+    print("-o\\nBatchMode=yes")
+    sys.exit(0)
 root = Path(os.environ["FAKE_QUEUE_STATE"])
 with (root / "legacy-actions").open("a") as stream:
     print(json.dumps([Path(sys.argv[1]).name, *sys.argv[2:]]), file=stream)

@@ -63,7 +63,7 @@ from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.message import process_table, sessions
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.mac_test import eligibility, floor_claims
+from scripts.mac_test import floor_claims
 if TYPE_CHECKING:
     from scripts.build_queue import first_step
     from scripts.lint import tmp_sweep
@@ -2716,14 +2716,16 @@ class RemoteHostUnreachable(CopyError):
 def remove_remote_mirror(mirror: RemoteMirror) -> None:
     command = remote_copies_command("mirror-remove", mirror, "--host", mirror.host)
     command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
-    # A slow removal runs to its end; the SSH keepalive ends it only when the host stops answering.
-    answer = subprocess.run(["ssh", *eligibility.mac_ssh_options(), mirror.host, command],
-                            capture_output=True, text=True)
+    try:
+        answer = subprocess.run(["ssh", "-o", "BatchMode=yes", mirror.host, command],
+                                capture_output=True, text=True, timeout=load_config().git_timeout_seconds)
+    except subprocess.TimeoutExpired as error:
+        raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
     if answer.returncode:
-        failure = (RemoteHostUnreachable if answer.returncode == 255 and (any(
+        failure = (RemoteHostUnreachable if answer.returncode == 255 and any(
             text in answer.stderr.lower() for text in (
                 "ssh: connect to host ", "ssh: connect to address ", "ssh: could not resolve hostname ",
-            )) or any(map(eligibility.ssh_keepalive_expired, answer.stderr.splitlines()))) else CopyError)
+            )) else CopyError)
         raise failure(f"{mirror.host}:{mirror.path}: {failure_detail(answer)}")
     status = next((line for line in reversed(answer.stdout.splitlines()) if line.startswith("rc=")), "")
     if status != "rc=0":
