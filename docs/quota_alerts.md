@@ -202,6 +202,7 @@ After it takes the state lock, the pass checks the current time, account, credit
 On Linux, the quota pass compares the device and inode of the account home with those of `CODEX_HOME` in the process root.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 The process must run Codex or descend from a Codex process on that account.
+The ancestry check follows the parent of a wrapper with an empty command line.
 The quota pass scans the process table once.
 It pins each match by pidfd and verifies its account home, lifetime, and Codex tree.
 It skips Claude processes and processes from other users.
@@ -210,15 +211,26 @@ It reports the number of unverified processes and the first PID for each account
 It reports each signal and each signal or exit check failure.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Each eligible quota pass retries the stop.
-Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
-It retains each available worker lock from capture through the stop.
-It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
-If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Before the first signal for an account, the quota pass checks eligibility again under the state lock.
+It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+A shared Codex server's rollout does not identify a worker.
+After it sends SIGKILL for all accounts, it checks each saved leader in Herdr with the state lock released.
+The quota pass uses the saved session when Herdr cannot read the same process lifetime.
+It takes the state lock again to save the workers and their open passes.
+It uses each available worker lock while it reads the worker and pass records.
+It keeps requests for workers with busy locks.
+The quota pass retains one exit record for each leader whose session it cannot read.
+Each worker request tracks exits for its captured session.
 Each worker's cleanup can start once its recorded processes have exited.
+The quota pass marks the worker killed after the leader receives SIGKILL and the recorded processes exit.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
+It checks pane evidence for the recorded worker.
+An unknown pane that belongs to the worker keeps its request open.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The cleanup records its own completion. The quota pass retries cleanup until it completes.
+The cleanup retains the report until the message service accepts each notice.
+The cleanup uses a stable message key for each notice.
+Only a zero cleanup result records completion.
+The quota pass retries a failed cleanup.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.
 The notice `quota.codex_workers_stay` is one line: `<account> is empty; we're in self-actualize mode; worker work moves to <units>`.

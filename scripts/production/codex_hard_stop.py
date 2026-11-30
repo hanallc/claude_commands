@@ -13,7 +13,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
+from uuid import UUID
 
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import conf, process_start
@@ -41,6 +42,7 @@ class WorkerCleanupTarget(TypedDict):
     session: str
     run: str
     open_pass: NotRequired[str]
+    killed: NotRequired[Literal[True]]
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,56 @@ class CodexTreeProcess:
     leader: ProcessLifetime
 
 
+@dataclass(frozen=True)
+class RecordedCodexSession:
+    session: str
+
+
+class CodexSessionUnreadable(Enum):
+    CURRENT = "the leader has no proved current session"
+
+
+def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession | CodexSessionUnreadable:
+    """Read the leader's writable rollout from the Linux process table."""
+    from scripts.production.staff_sources import codex_thread_host
+
+    root = proc_root()
+    started = process_start.Started(leader.start)
+    try:
+        observed = _process_identity(root, leader.pid)
+    except OSError:
+        return CodexSessionUnreadable.CURRENT
+    if (not isinstance(observed, AccountProcess) or observed.lifetime != leader or not observed.runs_codex()
+            or not observed.arguments or codex_thread_host(list(observed.arguments))):
+        return CodexSessionUnreadable.CURRENT
+    entry = root / str(leader.pid)
+    sessions: set[str] = set()
+    try:
+        for descriptor in (entry / "fd").iterdir():
+            try:
+                rollout = descriptor.readlink()
+                if (not rollout.is_relative_to(home / "sessions") or rollout.suffix != ".jsonl"
+                        or not rollout.name.startswith("rollout-")):
+                    continue
+                session = rollout.stem[-36:]
+                if str(UUID(session)) != session:
+                    continue
+            except (FileNotFoundError, ValueError):
+                continue
+            try:
+                fields = (entry / "fdinfo" / descriptor.name).read_text().splitlines()
+                flags = next((line.split()[1] for line in fields if line.startswith("flags:\t")), "0")
+                if (int(flags, 8) & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR) and descriptor.readlink() == rollout:
+                    sessions.add(session)
+            except FileNotFoundError:
+                continue
+    except (OSError, ValueError, IndexError):
+        return CodexSessionUnreadable.CURRENT
+    if len(sessions) != 1 or process_start.proc_table_start(leader.pid, root) != started:
+        return CodexSessionUnreadable.CURRENT
+    return RecordedCodexSession(sessions.pop())
+
+
 def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligible:
     entry = root / str(pid)
     if entry.stat().st_uid != os.getuid():
@@ -120,8 +172,6 @@ def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligib
     if not isinstance(start, process_start.Started):
         return ProcessNotEligible.NO_LIVE_MATCH
     arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
-    if not arguments:
-        raise OSError("the command line is unavailable")
     executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
     if Path(executable).name == "claude" or is_claude_process(arguments):
         return ProcessNotEligible.NO_LIVE_MATCH
@@ -154,6 +204,8 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
     member = _process_identity(root, pid)
     if isinstance(member, ProcessNotEligible):
         return member
+    if not member.arguments:
+        raise OSError("the command line is unavailable")
     branch = member
     visited = {pid}
     member_home_verified = False
@@ -285,11 +337,21 @@ def stop_live(home: Path, *,
     scan = _scan_account(account, root)
     unverified = list(scan.unverified)
     with ExitStack() as pins:
-        checked: dict[CodexTreeProcess, int] = {}
+        pinned: dict[CodexTreeProcess, int] = {}
         for member in scan.matches:
             process = member.member.lifetime
             try:
-                descriptor = pins.enter_context(pin_process(process))
+                pinned[member] = pins.enter_context(pin_process(process))
+            except OSError as error:
+                unverified.append(ProcessStopFailure(process.pid, str(error)))
+        if pinned and not isinstance(before_signal, StopWithoutCleanup):
+            before_signal(tuple(pinned))
+            if _account_directory(home) != account:
+                raise OSError("the account home changed before the stop")
+        checked: dict[CodexTreeProcess, int] = {}
+        for member, descriptor in pinned.items():
+            process = member.member.lifetime
+            try:
                 if _codex_tree_process(root, process.pid, account) != member:
                     raise PermissionError("the process no longer matches the account and Codex tree")
             except OSError as error:
@@ -300,7 +362,7 @@ def stop_live(home: Path, *,
             return HardStopReport((), (), unverified=tuple(unverified))
 
         report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),
-                                 before_signal, after_signals)
+                                 StopWithoutCleanup.REQUESTED, after_signals)
 
         killed = set(report.killed)
         pending = {fd: member.member.lifetime for member, fd in checked.items() if member.member.lifetime.pid in killed}

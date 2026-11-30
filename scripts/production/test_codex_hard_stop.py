@@ -60,9 +60,11 @@ class CodexHardStopTests(unittest.TestCase):
             (32, 1, b"/opt/codex", b"HOME=" + os.fsencode(remote)),
             (33, 1, b"/opt/codex", other + b"\0HOME=" + os.fsencode(root / "legacy")),
             (34, 25, b"/usr/bin/git", account),
+            (35, 10, b"", other),
+            (36, 35, b"/usr/bin/git", account),
         ):
             environ = write_process(root, pid, parent, command, environment,
-                                     executable="/bin/bash" if pid == 27 else "")
+                                     executable="/bin/bash" if pid in (27, 35) else "")
             if pid == 19:
                 environ.unlink()
                 environ.mkdir()
@@ -81,13 +83,14 @@ class CodexHardStopTests(unittest.TestCase):
 
         report = codex_hard_stop.stop(home, root=root, kill=kill)
 
-        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31])
-        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31])
+        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31, 36])
+        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31, 36])
         unverified = {failure.pid: failure.reason for failure in report.unverified}
-        self.assertEqual(set(unverified), {19, 24, 30})
+        self.assertEqual(set(unverified), {19, 24, 30, 35})
         self.assertIn("cannot read process", unverified[19])
         self.assertIn("CODEX_HOME is relative", unverified[24])
         self.assertIn("cannot read process", unverified[30])
+        self.assertIn("the command line is unavailable", unverified[35])
         self.assertEqual([failure.pid for failure in report.failures], [20])
         self.assertIn("fixture refused the signal", report.failures[0].reason)
 

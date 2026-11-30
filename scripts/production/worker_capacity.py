@@ -2,7 +2,7 @@
 """Stop Codex workers when capacity ends.
 
 At weekly zero with credits off, the quota pass kills the account's processes.
-This command uses pane proof to finish the worker records of that account.
+This command checks each recorded worker before it finishes the worker's records.
 Other stops use pane proof before they signal a worker.
 
 No command starts workers again. When capacity returns, quota_alert.py sends
@@ -17,6 +17,8 @@ try:
 except FileNotFoundError:
     pass
 
+import hashlib
+import json
 import os
 import sys
 import time
@@ -26,12 +28,12 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from threading import Event, Lock
-from typing import Literal
+from typing import Literal, cast
 
 from scripts.agents import detached_runs, restart
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
 from scripts.whoami import quota_state
 
@@ -78,6 +80,47 @@ class WorkerNotStopped:
 class ExhaustedAccountCleanup:
     home: Path
     workers: dict[str, codex_hard_stop.WorkerCleanupTarget]
+
+
+@dataclass(frozen=True)
+class CleanupNotice:
+    recipient: str
+    text: str
+    key: str
+
+
+@dataclass(frozen=True)
+class AccountCleanupReport:
+    complete: bool
+    notices: tuple[CleanupNotice, ...]
+
+    @classmethod
+    def read(cls, path: Path) -> AccountCleanupReport:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(value, dict):
+            raise ValueError(f"{path}: expected a cleanup report")
+        fields = cast(dict[str, object], value)
+        complete = fields.get("complete")
+        notices = fields.get("notices")
+        if not isinstance(complete, bool) or not isinstance(notices, list):
+            raise ValueError(f"{path}: invalid cleanup report")
+        parsed: list[CleanupNotice] = []
+        for notice in cast(list[object], notices):
+            if not isinstance(notice, dict):
+                raise ValueError(f"{path}: invalid cleanup notice")
+            entry = cast(dict[str, object], notice)
+            recipient, text, key = entry.get("recipient"), entry.get("text"), entry.get("key")
+            if not isinstance(recipient, str) or not isinstance(text, str) or not isinstance(key, str):
+                raise ValueError(f"{path}: invalid cleanup notice")
+            parsed.append(CleanupNotice(recipient, text, key))
+        return cls(complete, tuple(parsed))
+
+    def save(self, path: Path) -> None:
+        atomic_file.write_text_atomic(path, json.dumps({
+            "complete": self.complete,
+            "notices": [{"recipient": notice.recipient, "text": notice.text, "key": notice.key}
+                        for notice in self.notices],
+        }), new_file_mode=0o600)
 
 
 class StopAllWorkers(Enum):
@@ -131,6 +174,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             return WorkerNotStopped(row.name, hold.blocker)
         record = staff.local_snapshot()
         cancel_pass = True
+        killed = False
         scope = sweep.scope if isinstance(sweep, StopSweep) else StopAllWorkers.IN_NO_WORKER_MODE
         if isinstance(scope, ExhaustedAccountCleanup):
             target = scope.workers.get(row.id)
@@ -144,7 +188,12 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             if not isinstance(backend, staff.CodexBackend) or backend.codex_home != scope.home:
                 return StopSkipped.WORKER_MOVED
             row = current
-        state = _observe(parent, row, record)
+            state = worker_panes.observe_worker(parent.id, row, record)
+            if isinstance(state, worker_panes.WorkerNotObserved):
+                return WorkerNotStopped(row.name, state.value)
+            killed = target.get("killed") is True
+        else:
+            state = _observe(parent, row, record)
         run = worker_panes.worker_run(row, record=record)
         if isinstance(scope, ExhaustedAccountCleanup):
             target = scope.workers[row.id]
@@ -156,7 +205,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             cancel_pass = isinstance(dispatch, progress_history.ActiveDispatch)
             if isinstance(dispatch, progress_history.ActiveDispatch) and dispatch.instance_id != target.get("open_pass"):
                 return StopSkipped.PASS_CHANGED
-            if not cancel_pass and isinstance(state, worker_panes.ClosedWorker):
+            if not killed and not cancel_pass and isinstance(state, worker_panes.ClosedWorker):
                 return StopSkipped.NO_OPEN_WORK
         if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return WorkerNotStopped(row.name, state.reason)
@@ -167,7 +216,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 _ = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
         except recorder_state.OldRecorderState as error:
             return WorkerNotStopped(row.name, str(error))
-        process: Literal["stopped", "absent"] = "absent"
+        process: Literal["stopped", "absent"] = "stopped" if killed else "absent"
         for _ in range(STOP_ATTEMPTS):
             if not isinstance(state, worker_panes.OpenWorker):
                 break
@@ -250,8 +299,8 @@ def _fault_lines(parent: staff.StaffRow, outcomes: list[WorkerStopped | WorkerNo
             + [f"{parent.name}: {_pane_line(item, item.pane)}" for item in stopped if item.pane is not None])
 
 
-def _send(recipient: str, text: str) -> bool:
-    failure = broadcast.send(recipient, SENDER, text)
+def _send(recipient: str, text: str, *options: str) -> bool:
+    failure = broadcast.send(recipient, SENDER, text, *options)
     if failure:
         with _PANE_RECOVERY:
             print(f"worker-capacity: report to {recipient} failed: {failure}", file=sys.stderr, flush=True)
@@ -262,8 +311,7 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
                    scanned: dict[str, list[str]], client: herdr.Herdr, sweep: StopSweep,
                    ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
     try:
-        if (not isinstance(sweep.scope, ExhaustedAccountCleanup)
-                and isinstance(state, worker_panes.ClosedWorker) and isinstance(progress_history.active_dispatch(
+        if (isinstance(state, worker_panes.ClosedWorker) and isinstance(progress_history.active_dispatch(
                 state.row.id, worker_panes.worker_run(state.row, record=record, scanned=scanned)),
                 progress_history.NoActiveDispatch)):
             return StopSkipped.NO_OPEN_WORK
@@ -274,9 +322,9 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))
 
 
-def stop(scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_WORKER_MODE) -> int:
-    """Stop workers in the selected scope and report to each affected director."""
-    sweep = StopSweep(scope)
+def stop() -> int:
+    """Stop local Codex workers in no-worker mode."""
+    sweep = StopSweep()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
         return 0
@@ -286,8 +334,7 @@ def stop(scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_
     scanned = worker_panes.parent_run_index(record)
     client = herdr.Herdr(herdr.shared_session())
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
-               if (state.row.id in scope.workers if isinstance(scope, ExhaustedAccountCleanup)
-                   else isinstance(record.backends.get(state.row.id), staff.CodexBackend))]
+               if isinstance(record.backends.get(state.row.id), staff.CodexBackend)]
     if not targets:
         return 0
     delivered = True
@@ -326,6 +373,82 @@ def stop(scope: ExhaustedAccountCleanup | StopAllWorkers = StopAllWorkers.IN_NO_
     return 0 if delivered and not faults else 1
 
 
+def _account_report(scope: ExhaustedAccountCleanup, request: str) -> AccountCleanupReport:
+    record = staff.local_snapshot()
+    sweep = StopSweep(scope)
+    notices: list[CleanupNotice] = []
+    faults: list[str] = []
+    for identity, target in scope.workers.items():
+        row = record.by_id(staff.StaffId(identity))
+        if row is None or row.current_session != target["session"]:
+            continue
+        parent = record.parent_of(row)
+        if parent is None:
+            faults.append(f"{row.name}: the worker owner is unavailable")
+            continue
+        try:
+            outcome = stop_worker(parent, row, herdr.Herdr(herdr.shared_session()), sweep=sweep)
+        except (herdr_types.HerdrFailure, staff.StaffRefused, OSError, ValueError, recorder_state.OldRecorderState) as error:
+            outcome = WorkerNotStopped(row.name, " ".join(str(error).split()))
+        if isinstance(outcome, StopSkipped):
+            continue
+        faults.extend(_fault_lines(parent, [outcome]))
+        if text := report_text([outcome]):
+            # A fault can clear on retry. Give the later stop notice its own key.
+            detail = ("stopped" if isinstance(outcome, WorkerStopped) else hashlib.sha256(text.encode()).hexdigest())
+            notices.append(CleanupNotice(str(parent.id), text, f"{request}:{identity}:{detail}"))
+    if faults:
+        heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
+        text = "\n".join([heading, *faults])
+        print(text, file=sys.stderr, flush=True)
+        recipient = showrunners.load_settings_from(showrunners.CONFIG)["faults_to"]
+        notices.append(CleanupNotice(recipient, text, f"{request}:faults:{hashlib.sha256(text.encode()).hexdigest()}"))
+    return AccountCleanupReport(not faults, tuple(notices))
+
+
+def _deliver_account_report(report_path: Path, scope: ExhaustedAccountCleanup, request: str) -> int:
+    try:
+        report = AccountCleanupReport.read(report_path)
+    except FileNotFoundError:
+        report = _account_report(scope, request)
+        if not report.notices:
+            return 0 if report.complete else 1
+        report.save(report_path)
+    delivered = True
+    for notice in report.notices:
+        print(notice.text, flush=True)
+        delivered = _send(notice.recipient, notice.text, "--key", notice.key, "--once-per-key") and delivered
+    if delivered and not report.complete:
+        report_path.unlink()
+    return 0 if delivered and report.complete else 1
+
+
+def _run_account_cleanup(home: Path, token: str) -> int:
+    from scripts.whoami import quota_alert
+
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    reports = quota_alert.STATE.parent / "quota-stop-reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    report_path = reports / f"{digest}.json"
+    request = f"worker-capacity:{digest}"
+    with file_lock.exclusive(reports / f"{digest[:2]}.lock", wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return 1
+        delivered = False
+
+        def cleanup(workers: list[codex_hard_stop.WorkerCleanupTarget]) -> int:
+            nonlocal delivered
+            scope = ExhaustedAccountCleanup(home, {target["worker"]: target for target in workers})
+            result = _deliver_account_report(report_path, scope, request)
+            delivered = result == 0
+            return result
+
+        result = quota_alert.run_weekly_zero_cleanup(home, token, cleanup)
+        if result == 0 and delivered:
+            report_path.unlink(missing_ok=True)
+        return result
+
+
 def main(arguments: list[str]) -> int:
     if arguments != ["stop"]:
         print(USAGE, file=sys.stderr, flush=True)
@@ -336,10 +459,7 @@ def main(arguments: list[str]) -> int:
             if not path.is_absolute():
                 raise ValueError("the account stop requires an absolute Codex home")
             if token := os.environ.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
-                from scripts.whoami.quota_alert import run_weekly_zero_cleanup
-
-                return run_weekly_zero_cleanup(path, token, lambda workers: stop(ExhaustedAccountCleanup(
-                    path, {target["worker"]: target for target in workers})))
+                return _run_account_cleanup(path, token)
             raise ValueError("the account stop requires a cleanup request")
         return stop()
     except (staff.StaffUnreadable, herdr_types.HerdrFailure, OSError, ValueError) as error:

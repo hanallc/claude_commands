@@ -711,19 +711,30 @@ The quota watcher checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
+The ancestry check can pass through a wrapper with an empty command line.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
-It holds each available worker lock through the stop.
-It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
-If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Before the first signal for an account, the quota pass checks eligibility again under the state lock.
+It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+A shared Codex server's rollout does not identify a worker.
+After it sends SIGKILL for all accounts, it checks each saved leader in Herdr with the state lock released.
+The quota pass uses the saved session when Herdr cannot read the same process lifetime.
+It takes the state lock again to save the workers and their open passes.
+It uses each available worker lock while it reads the worker and pass records.
+It keeps requests for workers with busy locks.
+It retains one record for each leader whose session it cannot read.
+Each worker request tracks exits for its captured session.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
+It uses pane evidence for that worker.
+An unknown pane that belongs to the worker keeps its request open.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The cleanup records completion after success. A later quota pass retries incomplete cleanup.
+The cleanup saves its report before it sends the report.
+Each notice has a stable key so a retry can use the first delivery receipt.
+The cleanup records completion after it finishes the worker records and delivers the report.
+A nonzero result leaves the request open for a later pass.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;
 - `worker.py add` and `worker.py assign`;

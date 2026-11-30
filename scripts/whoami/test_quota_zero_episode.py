@@ -931,10 +931,17 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 self.broadcasts.finish_account_cleanups()
                 if move != "journal write failed":
                     self.swap.assert_called_once()
-                self.assertEqual((self.worker_mode_texts(), self.broadcasts.stops),
-                                 ([], [["worker_capacity.py", "stop"]] * len(killed)))
+                self.assertEqual(self.worker_mode_texts(), [])
+                self.assertEqual(self.broadcasts.stops, [])
                 with quota_alert.state_file() as state:
                     self.assertFalse(state.get("no_worker_mode", False))
+                    requests = state.get("weekly_zero_stop_cleanups", {}).values()
+                    self.assertEqual([request.get("unreadable_owner") for request in requests],
+                                     [{"pid": process.pid, "start": process.start} for process in killed])
+                    for request in requests:
+                        self.assertEqual(request["home"], str(source))
+                        self.assertEqual(request["workers"], [])
+                        self.assertIsNone(request.get("completed"))
 
     def test_credits_off_with_a_failed_workers_move_starts_no_worker_mode(self) -> None:
         """A failed move to an account with room is treated like no room."""

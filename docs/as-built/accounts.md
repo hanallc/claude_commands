@@ -465,6 +465,7 @@ It skips the stop if it cannot take the lock without waiting.
 The quota pass checks the current time and saved weekly reading under the state lock.
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
+It reads the parent of a wrapper with an empty command line to find the Codex ancestor.
 If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
 It scans the process table once and skips Claude processes and processes from other users.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
@@ -472,16 +473,23 @@ It sends SIGKILL to each verified process.
 It reports each signal and each signal or exit check failure.
 It reports the number of unverified processes and the first PID for each account.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
-It holds each available worker lock through the stop.
-It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
-If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Before the first signal for an account, the quota pass checks eligibility again under the state lock.
+It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+A shared Codex server's rollout does not identify a worker.
+After it sends SIGKILL for all accounts, it checks each saved leader in Herdr with the state lock released.
+The quota pass uses the saved session when Herdr cannot read the same process lifetime.
+It takes the state lock again to save the workers and their open passes.
+It uses each available worker lock while it reads the worker and pass records.
+It keeps requests for workers with busy locks.
+The quota pass saves a separate record for each leader whose session it cannot read.
+A worker gets exit checks only for its captured session.
 Each worker's cleanup can start once its recorded processes have exited.
+The cleanup marks the worker killed only when its leader received SIGKILL and the recorded processes exited.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
-The cleanup records completion after success. A later quota pass retries incomplete cleanup.
+The cleanup records completion only when the worker cleanup returns zero.
+A later quota pass retries a failed cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
 Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.
