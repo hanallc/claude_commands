@@ -10635,8 +10635,18 @@ addEventListener('DOMContentLoaded', async () => {
             origin_url = f'http://127.0.0.1:{self.port}'
             native_path = review_items.source_path(snapshot.records[key])
             closed_response = native_path.read_bytes()
+            retrying = self.server.review_attempts.retrying
+
+            @contextmanager
+            def retrying_with_a_slow_end(attempt: str) -> Generator[serve.ReviewSaveOutcome]:
+                # A busy server can still hold a retry after its reply arrives; the next retry must not read pending.
+                with retrying(attempt) as receipt:
+                    yield receipt
+                    time.sleep(0.2)
+
             with (patch.object(cache, 'save') as save,
-                  patch.object(change_page, 'send_to_staff', return_value='sent') as send):
+                  patch.object(change_page, 'send_to_staff', return_value='sent') as send,
+                  patch.object(self.server.review_attempts, 'retrying', retrying_with_a_slow_end)):
                 other = review_page.review_fields(case.card_body(snapshot, 'page-owner/C1', 'works'))
                 wrong_card = urlencode({'row': other['row'][0], 'token': other['token'][0], 'failure_attempt': attempt})
                 self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, wrong_card, origin=origin_url)[0], 404)
@@ -14080,11 +14090,16 @@ addEventListener('DOMContentLoaded', async () => {
         case = self.review_fixture(changes=1)
         members = staff.snapshot()
         keeper = fixture_member('producer', name='morty').id
-        _ = the_list.add(keeper, 'Read the linked review', owner=the_list.UnassignedOwner.NATE,
-                         source='nate', changes={})
+        item = the_list.add(keeper, 'Read the linked review', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        # The read loads only the List rows that the handoff index names for a Review key (List 391).
+        index: the_list.HandoffIndex = {'version': 1, 'rows': {item.id: {
+            'keeper': keeper, 'id': item.id, 'exchange_keys': ['page-owner/C1'], 'report_keys': []}}}
         cache = list_page.LinkedReviewCache()
-        with patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')):
+        with (patch.object(the_list, '_current_handoff_index', return_value=index),
+              patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')) as load):
             self.assertIn('page-owner/C1', cache.read(case.root, members))
+            load.assert_called()
         self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
         self.assertIn('page-owner/C1', cache.read(case.root, members))
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)

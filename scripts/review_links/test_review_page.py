@@ -10590,8 +10590,11 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
- scrollTo(0,4800);await nextFrame(2);
- const row=rows().find(node=>top(node)>120 && top(node)<420);
+ scrollTo(0,4800);
+ // The list draws its window on a later frame. Under load, nextFrame can end at its time limit before that frame.
+ const inView=()=>rows().find(node=>top(node)>120 && top(node)<420);
+ for(let frame=0;frame<120 && !inView();frame++) await nextFrame(1);
+ const row=inView();
  if(!row) throw new Error('A card must be in the viewport.');
  const panel=motionKey(row),next=row.nextElementSibling;
  const before=top(row);

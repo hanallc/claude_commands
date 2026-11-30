@@ -3179,6 +3179,33 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(filed.report, report)
                 self.assertEqual(filed.state, the_list.ItemState.WORKING)
 
+    def test_the_handoff_index_names_only_rows_with_a_wanted_key(self) -> None:
+        plain, held = self.add("Plain item"), self.add("Report item")
+        _ = the_list.file_change_verdict_report(held.id, "runner/C11", "Check the margin.", title=held.title)
+        index = the_list.handoff_index_path()
+        sources: list[Path] = []
+        rows = the_list.handoff_list_records({"runner/C11"}, sources=sources)
+        self.assertEqual([(row.keeper, row.item.id) for row in rows], [(MORTY.id, held.id)])
+        self.assertEqual(sources, [index, the_list.folder(MORTY.id) / f"{held.id}.md"])
+        self.assertEqual(the_list.handoff_list_records({"runner/C99"}), [])
+        saved = (index.read_bytes(), index.stat().st_mtime_ns)
+        _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, new title"}, source="nate")
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), saved,
+                         "a save that changes no handoff key must not expire the status line")
+        with patch.object(the_list, "_record_handoffs"):
+            _ = the_list.file_change_verdict_report(plain.id, "runner/C12", "Check the gap.", title=plain.title)
+        rows = the_list.handoff_list_records({"runner/C12"})
+        self.assertEqual([row.item.id for row in rows], [plain.id], "an unrecorded write must cause a rebuild")
+        scanned = json.dumps(the_list._scanned_handoff_index(), ensure_ascii=False, indent=1,  # pyright: ignore[reportPrivateUsage]
+                             sort_keys=True) + "\n"
+        self.assertEqual(index.read_text(encoding="utf-8"), scanned)
+        index.unlink()
+        self.assertEqual([row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})],
+                         [plain.id, held.id])
+        self.assertFalse(index.exists(), "a reader does not create the index")
+        _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, third title"}, source="nate")
+        self.assertEqual(index.read_text(encoding="utf-8"), scanned, "the next save writes the index")
+
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")
         item = self.add()
@@ -4223,6 +4250,22 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertRegex(returned, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
         self.assertIn('data-open-question="false"', returned)
         self.assertEqual(answered.unread_since, START)
+
+    def test_studio_lines_name_the_studio_and_old_list_lines_still_read(self) -> None:
+        # nate, List 503: the log says Studio, not List, for what nate does on the Studio. Old lines keep their name.
+        item = self.add()
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        parked = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source=the_list.PAGE_SOURCE)
+        self.assertEqual(parked.log[-1].source, "nate via Studio")
+        self.assertIn('"source": "nate via Studio"', path.read_text())
+        feedback = {"request": "old", "action": "tell", "words": "Read this.", "state": "pending"}
+        row = {"time": (START + timedelta(minutes=1)).isoformat(), "source": "nate via List", "feedback": feedback}
+        _ = path.write_text(path.read_text().removesuffix("\n") + "\n- " + json.dumps(row) + "\n")
+        old = the_list.load(MORTY.id, item.id)
+        self.assertEqual(old.log[-1].source, "nate via List")
+        self.assertEqual(set(the_list.feedback_requests(old)), {"old"})
+        self.assertTrue(the_list.is_page_source(old.log[-1].source))
+        self.assertFalse(the_list.is_page_source("nate via Review"))
 
     def test_typed_log_refuses_invalid_fields(self) -> None:
         item = self.add()

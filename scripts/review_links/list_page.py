@@ -1356,6 +1356,17 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     return '<section class="item-links"><h3>Links</h3><ul>' + ''.join(blockers) + ''.join(links.values()) + '</ul></section>'
 
 
+def linked_rows(entry: ListRecord) -> list[ListRecord]:
+    """Read the rows that one item links to. A removed row stays out, so its link shows not found."""
+    rows: list[ListRecord] = []
+    for number in sorted(entry.item.related_to):
+        try:
+            rows.append(ListRecord(entry.keeper, the_list.load(entry.keeper, f"L{number}")))
+        except (FileNotFoundError, the_list.ListError):
+            continue
+    return rows
+
+
 def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str) -> str:
     rows: list[str] = []
     closed = 0
@@ -2195,19 +2206,19 @@ class TagRemoval:
     request: str
     tag: the_list.Tag
 
-    def source_prefix(self) -> str:
+    def source_prefix(self, source: str = the_list.PAGE_SOURCE) -> str:
         fingerprint = hashlib.sha256(json.dumps((self.request, self.tag.text)).encode()).hexdigest()
-        return f"{the_list.PAGE_SOURCE} tag removal {fingerprint}."
+        return f"{source} tag removal {fingerprint}."
 
     def recover_removed_tags(self, item: the_list.ListItem) -> list[str]:
         if self.tag in item.tags:
             return []
-        prefix = self.source_prefix()
+        prefixes = tuple(self.source_prefix(source) for source in the_list.PAGE_SOURCES)
         for entry in reversed(item.log):
             if isinstance(entry.what, the_list.TagsChanged):
                 if self.tag in entry.what.tags:
                     break
-                if entry.source.startswith(prefix):
+                if entry.source.startswith(prefixes):
                     return [self.tag.text]
         return []
 
@@ -2432,7 +2443,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
     with exclusive(the_list.folder(keeper) / f".{identity}.ask.lock"):
         item = the_list.load(keeper, identity)
         receipt = next((entry.what for entry in item.log
-                        if entry.source == the_list.PAGE_SOURCE and isinstance(entry.what, the_list.QuestionRequestReceipt)
+                        if the_list.is_page_source(entry.source) and isinstance(entry.what, the_list.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
             return the_list.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
@@ -3448,7 +3459,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
-    linked_records = {key: entry for entry in snapshot
+    # One shown item has no full snapshot, so its links read their own rows.
+    linked_snapshot = snapshot if version_item is None else [version_item, *linked_rows(version_item)]
+    linked_records = {key: entry for entry in linked_snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     if version_item is not None:
         linked_records = related_records(version_item)

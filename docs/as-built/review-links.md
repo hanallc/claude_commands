@@ -1429,10 +1429,10 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
-The **Moves** card precedes the Accounts table when a move is in progress or an earlier move exists.
-The card reads batch progress from `~/.local/state/accounts/move-progress/`.
-The page shows progress only while a move is in progress.
-**Earlier moves** appears when at least one batch has ended.
+The **Moves** card precedes the Accounts table only while a move is in progress.
+The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
+The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
+The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 The Now line shows which members move now.
@@ -1446,7 +1446,7 @@ It shows that a member stopped only when the result confirms the stop.
 The holder note appears in the progress and the earlier result.
 The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
-Each refresh adds or removes move sections as their content changes.
+Each refresh adds or removes the card and replaces the dialog history, also while the dialog is open.
 The page preserves open move details that still exist.
 The writer saves the current batch with each result and saves the full batch at the end.
 The page offers retry when the member is off the target account and no operation holds it.
@@ -2053,6 +2053,8 @@ On a narrow page, the log is below the current fields.
 A refresh restores open Evidence Details by item and log entry.
 Each Details summary has a stable ID based on its item and log entry.
 Each log writer saves a typed event.
+A log line for an action of nate on the Studio names the source `nate via Studio`.
+Old lines keep `nate via List`, and each reader accepts both names.
 The table and log use the same format for staff names, local ETAs, and field values.
 The table, log, and Park response show parking times in the user zone.
 At local midnight, the Park notice shows only the date. The table, log, and Park response show the time `00:00`.

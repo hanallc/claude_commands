@@ -1409,6 +1409,24 @@ if(example.filterOn){
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                      open_number=6, window_size=(1280, 800))
 
+    def test_version_notice_item_lists_its_linked_items_with_titles(self) -> None:
+        missing = self.add("Remove this fixture record", number=406)
+        closed = self.add("Close this check", number=512)
+        _ = self.add("Check the notice", number=713)
+        shown = self.add("Close works after a feedback button", number=716)
+        shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
+        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
+        (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
+        markup = list_page.render(self.root / "reviews", include_counts=False,
+                                  version_item=list_page.ListRecord(MORTY.id, shown)).decode()
+        section = markup.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
+        parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
+                                        + '</section>')
+        self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 3 closed')
+        self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in parsed.findall('ul/li')], [
+            ('#406 not found', None), ('#512 Close this check', 'Closed'), ('#713 Check the notice', 'Working'),
+        ])
+
     def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
         closed = self.add("Close this check", number=210)
         missing = self.add("Remove this fixture record", number=406)

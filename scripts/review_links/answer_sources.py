@@ -2261,7 +2261,10 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
     index: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
     reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
     failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
-    entries = the_list.display_list_records(include_closed=True, sources=sources, on_read_error=(
+    wanted = {*by_key, *(item.key for item in items),
+              *(source.record.submission_scope for item in items
+                if isinstance(source := item.source, review_items.InvestigationSource) and source.record.submission_scope)}
+    entries = the_list.handoff_list_records(wanted, sources=sources, on_read_error=(
         (lambda path, error: failures.skipped(path, '', error)) if failures is not None else None))
     for entry in sorted(entries, key=lambda row: the_list.order(row.item)):
         for key in {exchange.source_key for exchange in entry.item.filed_exchanges} & by_key:

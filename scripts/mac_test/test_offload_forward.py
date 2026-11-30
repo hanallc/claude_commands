@@ -18,7 +18,7 @@ from scripts.mac_test import eligibility, nextest_log, offload
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture
-from scripts.lib import conf, test_hang_guard
+from scripts.lib import conf, free_space, test_hang_guard
 
 
 class OffloadForwardTests(OffloadCommandFixture):
@@ -133,7 +133,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertTrue(fetch.startswith("cd .local/state/mac-test/test-mirror/hana && { find "))
         self.assertIn(" || :; } && rm -rf -- target/shots && run_nextest_logged() ", fetch)
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
-        self.assertNotIn("df -g", fetch)
+        self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, fetch)
         self.assertNotIn("rm -rf -- target/shots", command)
 
     def test_nextest_setup_failure_declines_without_fetching(self) -> None:

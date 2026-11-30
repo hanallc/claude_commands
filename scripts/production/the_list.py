@@ -584,7 +584,9 @@ class Ask:
         return isinstance(self.status, AskOpen)
 
 
-PAGE_SOURCE = "nate via List"
+PAGE_SOURCE = "nate via Studio"
+# Log lines saved before List 503 name the Studio by its old name. They keep that name.
+PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
 _IMAGE_ANSWER_SOURCE = "nate via Images"
 _LEGACY_RECEIPT = "List request receipt: "
 _LEGACY_FEEDBACK = "Feedback to morty: "
@@ -1084,11 +1086,11 @@ def original_question_link(item: ListItem) -> str:
     if not item.log or isinstance(item.report, ListReport):
         return ""
     added = item.log[0]
-    if added.source not in (PAGE_SOURCE, "nate via New item", "nate via /new_item"):
+    if not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item"):
         return ""
     if key := _added_review_link(added):
         return key
-    if added.source != PAGE_SOURCE and len(item.log) > 1:
+    if not is_page_source(added.source) and len(item.log) > 1:
         link = item.log[1]
         if (link.time == added.time and link.source == added.source and isinstance(link.what, ReviewLinksChanged)
                 and link.what.action == "Linked reviews" and len(link.what.keys) == 1):
@@ -2278,7 +2280,7 @@ def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callab
                         return ChangeVerdict(key, words)
     action, _, fields = note.partition(" ")
     try:
-        if source == PAGE_SOURCE and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
+        if is_page_source(source) and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
             receipt = note.startswith(_LEGACY_RECEIPT)
             prefix = _LEGACY_RECEIPT if receipt else _LEGACY_FEEDBACK
             activity = _json_fields(cast(object, json.loads(note.removeprefix(prefix))))
@@ -2693,6 +2695,7 @@ def _goal_status(item: ListItem) -> goal.ItemStatus:
 
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     _validate(item)
+    before = _folder_stamp(store.folder())
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
               "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
@@ -2748,6 +2751,7 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
     with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
                                same_item=_same_list_item):
         store.write(item.id, fields, body)
+    _record_handoffs(store.owner, item, before)
 
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
@@ -2835,6 +2839,233 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
             continue
         seen.add(physical)
         found.extend(ScannedListRow(keeper, item) for item in items)
+    return found
+
+
+class HandoffIndexRow(TypedDict):
+    keeper: str
+    id: str
+    exchange_keys: list[str]
+    report_keys: list[str]
+
+
+class HandoffIndex(TypedDict):
+    version: int
+    rows: dict[str, HandoffIndexRow]
+
+
+HANDOFF_INDEX_VERSION = 1
+
+
+def handoff_index_path() -> Path:
+    """Name the one file that lists each List row with a filed exchange or a report key (List 391)."""
+    return record_store.state_root() / ".list-handoffs.json"
+
+
+def _handoff_index_lock() -> Path:
+    return record_store.state_root() / ".list-handoffs.lock"
+
+
+def _handoff_stamps_path() -> Path:
+    return record_store.state_root() / ".list-handoffs.stamps"
+
+
+def _folder_stamp(path: Path) -> str:
+    try:
+        status = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    return f"{status.st_dev}:{status.st_ino}:{status.st_mtime_ns}"
+
+
+def _list_folder_stamps() -> dict[str, str]:
+    """Stamp each List folder that display_list_records reads.
+
+    A folder stamp changes with each row write, so a write the index did not record shows as a changed stamp.
+    """
+    stamps: dict[str, str] = {}
+    try:
+        owners = sorted(record_store.state_root().iterdir())
+    except FileNotFoundError:
+        return stamps
+    for owner in owners:
+        if owner.is_symlink() or not owner.is_dir():
+            continue
+        path = folder(staff.StaffId(owner.name))
+        if stamp := _folder_stamp(path):
+            stamps[str(path)] = stamp
+    return stamps
+
+
+def _read_handoff_stamps() -> dict[str, str] | None:
+    try:
+        value = cast(object, json.loads(_handoff_stamps_path().read_text(encoding="utf-8")))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    stamps = {key: stamp for key, stamp in cast(dict[str, object], value).items() if isinstance(stamp, str)}
+    return stamps if len(stamps) == len(cast(dict[str, object], value)) else None
+
+
+def _write_handoff_stamps(stamps: dict[str, str]) -> None:
+    # Write in place: a replace would change the state folder, and status line renders can watch that folder.
+    # A reader that sees a part-written file cannot parse it and rebuilds under the lock.
+    with _handoff_stamps_path().open("a+", encoding="utf-8") as stream:
+        _ = stream.seek(0)
+        _ = stream.truncate()
+        _ = stream.write(json.dumps(stamps, sort_keys=True))
+
+
+def _index_keeper(keeper: staff.StaffId) -> staff.StaffId:
+    # The index names the keeper that display_list_records reads, not an alias folder.
+    physical = list_folder_identity(keeper)
+    return staff.StaffId(physical.parent.name) if physical.parent.parent == record_store.state_root().resolve() else keeper
+
+
+def _handoff_row(keeper: staff.StaffId, item: ListItem) -> HandoffIndexRow | None:
+    exchange_keys = sorted({exchange.source_key for exchange in item.filed_exchanges})
+    report_keys: list[str] = []
+    if isinstance(report := item.report, ListReport):
+        report_keys = sorted({report.evidence_key, *([report.submission_scope] if report.submission_scope else [])})
+    if not exchange_keys and not report_keys:
+        return None
+    return {"keeper": keeper, "id": item.id, "exchange_keys": exchange_keys, "report_keys": report_keys}
+
+
+def _handoff_key(keeper: staff.StaffId, identity: str) -> str:
+    return f"{keeper}/{identity}"
+
+
+def _string_list(value: object) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    strings = [entry for entry in cast(list[object], value) if isinstance(entry, str)]
+    return strings if len(strings) == len(cast(list[object], value)) else None
+
+
+def _decoded_handoff_index(text: str) -> HandoffIndex | None:
+    try:
+        value = cast(object, json.loads(text))
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    saved = cast(dict[str, object], value)
+    rows = saved.get("rows")
+    if saved.get("version") != HANDOFF_INDEX_VERSION or not isinstance(rows, dict):
+        return None
+    decoded: dict[str, HandoffIndexRow] = {}
+    for key, row in cast(dict[str, object], rows).items():
+        if not isinstance(row, dict):
+            return None
+        fields = cast(dict[str, object], row)
+        keeper, identity = fields.get("keeper"), fields.get("id")
+        exchange_keys, report_keys = _string_list(fields.get("exchange_keys")), _string_list(fields.get("report_keys"))
+        if not isinstance(keeper, str) or not isinstance(identity, str) or exchange_keys is None or report_keys is None:
+            return None
+        decoded[key] = {"keeper": keeper, "id": identity, "exchange_keys": exchange_keys, "report_keys": report_keys}
+    return {"version": HANDOFF_INDEX_VERSION, "rows": decoded}
+
+
+def _read_handoff_index() -> HandoffIndex | None:
+    try:
+        text = handoff_index_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    return _decoded_handoff_index(text)
+
+
+def _scanned_handoff_index() -> HandoffIndex:
+    rows: dict[str, HandoffIndexRow] = {}
+    for entry in display_list_records(include_closed=True):
+        if (row := _handoff_row(entry.keeper, entry.item)) is not None:
+            rows[_handoff_key(entry.keeper, entry.item.id)] = row
+    return {"version": HANDOFF_INDEX_VERSION, "rows": rows}
+
+
+def _write_handoff_index(index: HandoffIndex) -> None:
+    # Write only a changed index: each write expires every status line render that reads it.
+    text = json.dumps(index, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+    path = handoff_index_path()
+    with suppress(FileNotFoundError):
+        if path.read_text(encoding="utf-8") == text:
+            return
+    # The index has its own writer, apart from the writer of List rows and receipts.
+    write_bytes_atomic(path, text.encode())
+
+
+def _rebuilt_handoff_index() -> HandoffIndex:
+    # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
+    stamps = _list_folder_stamps()
+    index = _scanned_handoff_index()
+    _write_handoff_index(index)
+    _write_handoff_stamps(stamps)
+    return index
+
+
+def _current_handoff_index() -> HandoffIndex:
+    index = _read_handoff_index()
+    if index is None:
+        # The first List save writes the index. A render that made the file would change the watched state
+        # folder and expire its own cache.
+        return _scanned_handoff_index()
+    if _read_handoff_stamps() == _list_folder_stamps():
+        return index
+    with exclusive(_handoff_index_lock()):
+        index = _read_handoff_index()
+        if index is not None and _read_handoff_stamps() == _list_folder_stamps():
+            return index
+        return _rebuilt_handoff_index()
+
+
+def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None:
+    """Keep the handoff index equal to the saved row; the caller holds the List lock of the row.
+
+    before is the stamp of the List folder before this save. The new stamp is recorded only when the index
+    already held that stamp, so an earlier write the index did not record still causes a rebuild.
+    """
+    keeper = _index_keeper(keeper)
+    key, row = _handoff_key(keeper, item.id), _handoff_row(keeper, item)
+    path = folder(keeper)
+    with exclusive(_handoff_index_lock()):
+        index, stamps = _read_handoff_index(), _read_handoff_stamps()
+        if index is None or stamps is None:
+            _ = _rebuilt_handoff_index()
+            return
+        rows = dict(index["rows"])
+        if row is None:
+            _ = rows.pop(key, None)
+        else:
+            rows[key] = row
+        _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
+        if stamps.get(str(path), "") == before:
+            _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+
+
+def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
+                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
+    """Read only the List rows whose filed exchange or report key is in keys.
+
+    The status line reads and watches the one index file, not every List row (List 391).
+    on_read_error gets the path of each row that cannot be read, so a caller does not keep a result without it.
+    """
+    if sources is not None:
+        sources.append(handoff_index_path())
+    if not record_store.saved_path_exists(record_store.state_root()):
+        return []
+    wanted = set(keys)
+    found: list[ScannedListRow] = []
+    for row in _current_handoff_index()["rows"].values():
+        if wanted.isdisjoint(row["exchange_keys"]) and wanted.isdisjoint(row["report_keys"]):
+            continue
+        keeper = staff.StaffId(row["keeper"])
+        try:
+            found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
+        except (OSError, ListError) as error:
+            if on_read_error is not None:
+                on_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
+            print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
     return found
 
 
@@ -5906,7 +6137,7 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
     if log[index].what != _WORKING_CHANGE or index + 1 == len(log):
         return False
     feedback = log[index + 1]
-    return (feedback.source == PAGE_SOURCE and feedback.time == log[index].time
+    return (is_page_source(feedback.source) and feedback.time == log[index].time
             and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
 
 
@@ -5940,8 +6171,8 @@ def _own_page_entry(entry: ItemChange) -> bool:
     """Find nate's own page entries. They do not change the unread update."""
     if entry.source == _IMAGE_ANSWER_SOURCE:
         return True
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
-                                            or _is_feedback(entry) or is_page_request_receipt(entry))
+    return is_page_source(entry.source) and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
+                                             or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
@@ -6368,18 +6599,23 @@ def _next_step_notice(keeper: staff.StaffId, request: str, done: str, item: List
 
 
 def is_page_request_receipt(entry: ItemChange) -> bool:
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, PageReceipt)
+    return is_page_source(entry.source) and (isinstance(entry.what, PageReceipt)
         or isinstance(entry.what, str) and entry.what.startswith(_LEGACY_RECEIPT))
 
 
 def _is_feedback(entry: ItemChange) -> bool:
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, PageFeedback)
+    return is_page_source(entry.source) and (isinstance(entry.what, PageFeedback)
         or isinstance(entry.what, str) and entry.what.startswith(_LEGACY_FEEDBACK))
 
 
+def is_page_source(source: str) -> bool:
+    """Tell if a log line records an action of nate on the Studio, also under its old name."""
+    return source in PAGE_SOURCES
+
+
 def _validate_page_source(source: str) -> None:
-    if source != PAGE_SOURCE:
-        raise ListError("a List page request must use the List page source")
+    if not is_page_source(source):
+        raise ListError("a Studio request must use the Studio source")
 
 
 def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool) -> PageActivity:
@@ -6454,7 +6690,7 @@ def _page_requests(item: ListItem) -> dict[str, PageActivity]:
     requests: dict[str, PageActivity] = {}
     for entry in item.log:
         content = entry.what
-        if entry.source == PAGE_SOURCE and isinstance(content, PageActivity):
+        if is_page_source(entry.source) and isinstance(content, PageActivity):
             identity = content.request if isinstance(content, (PageRequest, PageFeedback)) else content.request.request
             requests[identity] = content
     return requests
@@ -6519,7 +6755,7 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
     if previous is NoPageRequest.ABSENT:
         log = (*item.log, ItemChange(now(), notice, PAGE_SOURCE))
     else:
-        log = tuple(replace(entry, what=notice) if entry.source == PAGE_SOURCE and entry.what == previous else entry
+        log = tuple(replace(entry, what=notice) if is_page_source(entry.source) and entry.what == previous else entry
                     for entry in item.log)
     changed = replace(item, log=log)
     try:
@@ -7093,7 +7329,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
 def feedback_notice_time(item: ListItem) -> Timestamp:
     """Keep the feedback notice until the next writer adds a log entry."""
     for entry in reversed(item.log):
-        if entry.source != PAGE_SOURCE:
+        if not is_page_source(entry.source):
             break
         if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver():
             return entry.time

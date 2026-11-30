@@ -7247,9 +7247,29 @@ class LaunchClientSource(Enum):
     NEW = "create a client for this launch"
 
 
-def agent_alias_script(kind: str) -> str:
-    """Clear the agent alias before the shell starts the agent."""
-    return f"unalias {kind} 2>/dev/null; "
+def agent_alias_script(kind: str, environment: Mapping[str, str]) -> str:
+    """Clear the agent alias, and for Codex an inherited session folder, before the shell starts the agent."""
+    script = f"unalias {kind} 2>/dev/null; "
+    if kind == "codex":
+        marker = session_folder.FOLDER_ENV
+        script += f'if [ -n "${{{marker}:-}}" ]; then unset TMPDIR {marker}; '
+        if "TMPDIR" in environment:
+            script += f'export TMPDIR={shlex.quote(environment["TMPDIR"])}; '
+        script += "fi; "
+    return script
+
+
+def codex_environment(prepared: PreparedAgentEnvironment) -> PreparedAgentEnvironment:
+    """A Codex agent never uses a Claude session folder: drop the folder TMPDIR and its marker."""
+    environment = dict(prepared.env)
+    inherited = (os.environ.get(session_folder.FOLDER_ENV)
+                 and environment.get("TMPDIR") == os.environ.get("TMPDIR"))
+    if not (environment.get(session_folder.FOLDER_ENV) or inherited):
+        return prepared
+    _ = environment.pop("TMPDIR", None)
+    _ = environment.pop(session_folder.FOLDER_ENV, None)
+    return replace(prepared, env=environment,
+                   unset_environment=prepared.unset_environment | {"TMPDIR", session_folder.FOLDER_ENV})
 
 
 def _resume_prompt_failure(outcome: PromptNotSubmitted, pane: str) -> PromptNotSubmitted:
@@ -7269,14 +7289,9 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
     with reboot_lock():
         environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
-        removals = prepared.unset_environment - {"PYTHONPATH"}
-        if kind == "codex" and (environment.get(session_folder.FOLDER_ENV) or
-                               (os.environ.get(session_folder.FOLDER_ENV) and
-                                environment.get("TMPDIR") == os.environ.get("TMPDIR"))):
-            removals |= {"TMPDIR", session_folder.FOLDER_ENV}
-            _ = environment.pop("TMPDIR", None)
-            _ = environment.pop(session_folder.FOLDER_ENV, None)
-        prepared = replace(prepared, env=environment, unset_environment=removals)
+        prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {"PYTHONPATH"})
+        if kind == "codex":
+            prepared = codex_environment(prepared)
         return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
                                       codex=codex, client=client)
@@ -7366,13 +7381,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     try:
         if isinstance(destination, SplitPane):
             client.label_pane(pane, destination.label)
-        script = agent_alias_script(kind)
-        if kind == "codex":
-            marker = session_folder.FOLDER_ENV
-            script += f'if [ -n "${{{marker}:-}}" ]; then unset TMPDIR {marker}; '
-            if "TMPDIR" in prepared.env:
-                script += f'export TMPDIR={shlex.quote(prepared.env["TMPDIR"])}; '
-            script += "fi; "
+        script = agent_alias_script(kind, prepared.env)
         if isinstance(destination, (ExistingPane, ForkTab)) or isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
             # Set the environment in the selected shell before the agent starts.
             environment = _pane_environment(prepared.env)
