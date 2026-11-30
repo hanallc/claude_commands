@@ -2853,7 +2853,7 @@ def question_visibility(keeper: staff.StaffId, item: ListItem,
     """Read the published state of each unanswered question."""
     unanswered = tuple(question for question in item.questions if question.answer is None)
     if not unanswered:
-        return QuestionAttention()
+        return WaitingForAnswer() if _native_answer_pending(item) else QuestionAttention()
     waiting = (item.question_kind is NoQuestionItem.ORDINARY
                or not question_can_mark_read(item, unread_answer_ids(item)))
     failed: set[str] = set()
@@ -5726,16 +5726,20 @@ def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recip
 
 
 def has_open_question(item: ListItem) -> bool:
-    return any(question.answer is None for question in item.questions)
+    """Check if a List question or a native question item waits for an answer to nate."""
+    return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
+
+
+def _native_answer_pending(item: ListItem) -> bool:
+    """Check if a working native question item waits for a producer answer to nate."""
+    return item.state is ItemState.WORKING and any(
+        exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in question_item_exchanges(item))
 
 
 def has_open_followup(item: ListItem) -> bool:
-    """Check if a question item waits for a producer answer to nate, to a follow-up or to the first question."""
     if item.state is not ItemState.WORKING or item.question_kind is NoQuestionItem.ORDINARY:
         return False
-    if any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
-           and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in question_item_exchanges(item)):
-        return True
     pending = {question.question_id for question in item.questions if question.answer is None}
     return bool(pending) and any(isinstance(entry.what, QuestionRequestReceipt)
                                  and entry.what.followup and entry.what.question_id in pending for entry in item.log)
