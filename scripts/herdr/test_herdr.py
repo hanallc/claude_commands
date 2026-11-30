@@ -6842,6 +6842,43 @@ class HerdrTests(unittest.TestCase):
         self.assertLessEqual(len(calls), 1 + int(clock.elapsed * 2))
         self.assertTrue(all(later[0] - earlier[0] >= 0.5 for earlier, later in zip(calls, calls[1:])))
 
+    def test_prefixed_start_reports_the_agent_exit_before_the_deadline(self) -> None:
+        self.startup_process(10, ["zsh"])
+        root = self.root / "session"
+        root.mkdir()
+        pane = "pane-1"
+        terminal = "terminal"
+        self.configure_herdr(["pane", "process-info", "--pane", pane], self.startup_observation(["zsh"]))
+        self.configure_herdr(["agent", "get", pane], json.dumps({"result": {"agent": {
+            "terminal_id": terminal, "agent": "claude", "agent_status": "unknown",
+        }}}))
+        children = self.proc / "10/task/10/children"
+        clock = StartupClock()
+        client = self.herdr
+
+        def submit(_pane: str, _command: list[str], *, terminal: str) -> None:
+            del terminal
+            self.startup_process(11, ["claude"])
+            _ = children.write_text("11")
+
+        def advance(seconds: float) -> None:
+            clock.advance(seconds)
+            if (self.proc / "11").is_dir():
+                shutil.rmtree(self.proc / "11")
+                _ = children.write_text("")
+
+        launch = herdr.ClaudePaneLaunch(self.root, {"SESSION_TEMP_ROOT": str(root)},
+                                        session_folder.FolderOwner.UNSTAFFED, terminal)
+        with (patch.object(client, "run_in_pane", side_effect=submit),
+              patch.object(time, "monotonic", lambda: clock.elapsed), patch.object(time, "sleep", advance),
+              redirect_stderr(io.StringIO())):
+            outcome = client.start_agent("worker", pane, "claude", [], herdr.NoOpeningPrompt(), 5_000,
+                                         claude_pane=launch)
+        assert isinstance(outcome, herdr.AgentNotStarted)
+        self.assertIn("agent process exited before startup completed", outcome.reason)
+        self.assertLess(clock.elapsed, 1)
+        self.assertEqual(self.start_commands(), [])
+
 
     def test_start_collects_cli_completion_after_a_slow_observation_crosses_deadline(self) -> None:
         clock = StartupClock()

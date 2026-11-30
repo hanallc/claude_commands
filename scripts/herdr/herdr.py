@@ -1135,6 +1135,14 @@ class PaneStartupObservation:
     activity: AgentProcessPresent | PaneAtShell | PaneRunning
 
 
+@dataclass
+class _StartupProcessWatch:
+    shell: PaneShell | PaneShellUnknown
+    next_observation: float
+    tracked: set[AgentProcessIdentity] = field(default_factory=set[AgentProcessIdentity])
+    agent_seen: bool = False
+
+
 class SessionEntry(TypedDict):
     name: str
     running: bool
@@ -2981,10 +2989,13 @@ class Herdr:
             print(f"herdr {name}: session folder: {error}", file=sys.stderr)
             return []
         if session_folder.FOLDER_ENV in environment:
-            return ["env", f"TMPDIR={environment['TMPDIR']}",
-                    f"{session_folder.FOLDER_ENV}={environment[session_folder.FOLDER_ENV]}"]
+            claim = session_folder.PENDING_CLAIM_ENV
+            unset = ["-u", claim] if claim in source.environment and claim not in environment else []
+            names = ("TMPDIR", session_folder.FOLDER_ENV, claim)
+            return ["env", *unset, *(f"{key}={environment[key]}" for key in names if key in environment)]
         if session_folder.FOLDER_ENV in source.environment:
-            return ["env", "-u", "TMPDIR", "-u", session_folder.FOLDER_ENV]
+            unset = ["-u", session_folder.PENDING_CLAIM_ENV] if session_folder.PENDING_CLAIM_ENV in source.environment else []
+            return ["env", "-u", "TMPDIR", "-u", session_folder.FOLDER_ENV, *unset]
         return []
 
     def _start_prefixed_claude(self, name: str, pane: str, command: list[str], terminal: str, deadline: float) -> None:
@@ -2992,8 +3003,11 @@ class Herdr:
         try:
             with operation_deadline.within(deadline):
                 terminal = terminal or self.command_terminal(pane)
+                watch = self._watch_startup(pane, "claude", deadline)
                 self.run_in_pane(pane, command, terminal=terminal)
                 while True:
+                    if self._startup_agent_exited(watch, pane, "claude", deadline):
+                        raise AgentExited(self.session, pane)
                     try:
                         agent = json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
                     except HerdrFailure as error:
@@ -3142,20 +3156,41 @@ class Herdr:
             print(f"herdr {name}:{pane}: {unavailable}; pane retained", file=sys.stderr)
         return PromptNotSubmitted(reason, state=opening.unconfirmed_state())
 
+    def _watch_startup(self, pane: str, kind: str, deadline: float) -> _StartupProcessWatch:
+        """Find the pane shell before the launch can create a process."""
+        shell: PaneShell | PaneShellUnknown = PaneShellUnknown()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            try:
+                shell = self.startup_processes(pane, kind, min(0.5, remaining)).shell
+            except (HerdrFailure, subprocess.TimeoutExpired):
+                pass
+        return _StartupProcessWatch(shell, time.monotonic() + 0.5)
+
+    def _startup_agent_exited(self, watch: _StartupProcessWatch, pane: str, kind: str, deadline: float) -> bool:
+        """Return true when the observed agent has exited and the shell has control."""
+        activity: AgentProcessPresent | PaneAtShell | PaneRunning | PaneProcessesUnreadable = PaneProcessesUnreadable()
+        if isinstance(watch.shell, PaneShell):
+            activity = _startup_processes(watch.shell, kind, watch.tracked, _ProcessReadDeadline(deadline))
+        now = time.monotonic()
+        if isinstance(activity, PaneProcessesUnreadable) and watch.next_observation <= now < deadline:
+            try:
+                observation = self.startup_processes(pane, kind, min(0.5, deadline - now))
+                watch.shell, activity = observation.shell, observation.activity
+            except (HerdrFailure, subprocess.TimeoutExpired):
+                pass
+            watch.next_observation = time.monotonic() + 0.5
+        if isinstance(activity, AgentProcessPresent):
+            watch.agent_seen = True
+            for identity in activity.identities:
+                _track_startup_identity(watch.tracked, identity)
+        return watch.agent_seen and not watch.tracked and isinstance(activity, PaneAtShell)
+
     def start_command(self, argv: list[str], kind: str, pane: str,
                       timeout: float) -> subprocess.CompletedProcess[str]:
         """Observe a submitted agent while its CLI waits for interactive readiness."""
         deadline = time.monotonic() + operation_deadline.remaining(timeout)
-        shell: PaneShell | PaneShellUnknown = PaneShellUnknown()
-        agent_seen = False
-        tracked: set[AgentProcessIdentity] = set()
-        # Locate the shell before submitting the command, so a short-lived agent
-        # cannot run entirely during the first herdr observation.
-        try:
-            shell = self.startup_processes(pane, kind, min(0.5, timeout)).shell
-        except (HerdrFailure, subprocess.TimeoutExpired):
-            pass
-        next_observation = time.monotonic() + 0.5
+        watch = self._watch_startup(pane, kind, deadline)
         operation_deadline.check()
         try:
             process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -3182,23 +3217,7 @@ class Herdr:
                         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
                     except subprocess.TimeoutExpired:
                         pass
-                    activity: AgentProcessPresent | PaneAtShell | PaneRunning | PaneProcessesUnreadable = PaneProcessesUnreadable()
-                    if isinstance(shell, PaneShell):
-                        activity = _startup_processes(shell, kind, tracked, _ProcessReadDeadline(deadline))
-                    remaining = deadline - time.monotonic()
-                    if (isinstance(activity, PaneProcessesUnreadable)
-                            and time.monotonic() >= next_observation and remaining > 0):
-                        try:
-                            observation = self.startup_processes(pane, kind, min(0.5, remaining))
-                            shell, activity = observation.shell, observation.activity
-                        except (HerdrFailure, subprocess.TimeoutExpired):
-                            pass
-                        next_observation = time.monotonic() + 0.5
-                    if isinstance(activity, AgentProcessPresent):
-                        for identity in activity.identities:
-                            _track_startup_identity(tracked, identity)
-                    agent_seen = agent_seen or isinstance(activity, AgentProcessPresent)
-                    if agent_seen and not tracked and isinstance(activity, PaneAtShell):
+                    if self._startup_agent_exited(watch, pane, kind, deadline):
                         if process.poll() is not None:
                             stdout, stderr = process.communicate()
                             return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)

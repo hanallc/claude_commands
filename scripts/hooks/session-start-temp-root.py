@@ -54,12 +54,14 @@ def main() -> int:
             root = session_folder.session_root()
             if root is None:
                 print("session temp root: Claude started while the session root was unavailable", file=sys.stderr)
-            elif session_folder.adopted(root) is None:
+            elif session_folder.inherited_claim(root) is None:
                 print("session temp root: Claude started without a session folder in TMPDIR", file=sys.stderr)
         if not env_file:
             return 0
         # The session uses this TMPDIR after the startup hook exits.
-        path = session_folder.session_folder(session_id, cwd if isinstance(cwd, str) else "") or build_folders.create_build_folder(
+        path = session_folder.session_folder(
+            session_id, cwd if isinstance(cwd, str) else "", use=session_folder.FolderUse.SESSION_START)
+        path = path or build_folders.create_build_folder(
             build_folders.StableOwnerFolder(
                 session_id, build_folders.ExplicitBuildParent(session_folder.former_root()), mode=0o700))
         line = export_line(path)

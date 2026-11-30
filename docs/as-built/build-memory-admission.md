@@ -2101,6 +2101,8 @@ The launchers give new conversations a UUID with `--session-id`.
 Claude keeps its selection behavior for `--continue` and the resume picker.
 The launcher keeps an inherited folder if its record names the session ID or the admitted member.
 The launcher otherwise selects a folder from the staff member, the session index, or the working folder.
+The launcher and the SessionStart hook check the index link against the folder record under the root lock.
+The hook can bind a folder prepared for `--continue` to the session Claude selects if the claim still matches.
 
 Herdr prefixes the Claude command in the pane with both environment variables.
 Herdr uses the same deadline for folder setup and startup.
@@ -2112,6 +2114,8 @@ The default is two seconds.
 `session.claim_start_seconds` in `build_folders.conf` sets how long a folder record holds the folder before its session registers.
 The default is 30 seconds.
 A start that exceeds this window can lose its folder to another launch with the same folder name.
+A hook that must claim a folder also respects the claim window.
+A launcher stops scanning folder names at its preparation deadline.
 A folder error prints one line and Claude starts without a session folder in its environment.
 The SessionStart hook reports starts without the session folder and exports a temporary folder for Bash tools.
 If the session root is unavailable, those tools use the former `/tmp/claude/session/<session id>` root.
