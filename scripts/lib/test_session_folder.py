@@ -227,6 +227,27 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
             self.assertEqual(session_folder.read_record(first), {"owner": "m1", "session_id": "live"})
             self.assertEqual(session_folder.launch_folder(Member("m2", "verify"), "next"), selected)
 
+    def test_first_selection_moves_legacy_records_before_a_folder_is_removed(self) -> None:
+        self.root.mkdir()
+        reserved = self.root / "verify"
+        updated = self.root / "updated"
+        legacy = {"owner": "m1", "session_id": "prior"}
+        current = session_folder.staff_folder_record("m2", "current")
+        for folder in (reserved, updated):
+            folder.mkdir()
+            _ = (folder / session_folder.LEGACY_RECORD).write_text(json.dumps(legacy), encoding="utf-8")
+        session_folder.write_record(updated, current)
+
+        self.assertEqual(session_folder.session_folder("independent", "/checkout"), self.root / "checkout")
+        reserved.rmdir()
+        self.assertEqual(session_folder.read_record(reserved), legacy)
+        self.assertEqual(session_folder.read_record(updated), current)
+
+        launch = session_folder.claude_launch(["--session-id", "next"])
+        with session_folder.prepare_launch(launch, {}, self.root, member=Member("m1", "verify")) as folder:
+            self.assertEqual(folder["TMPDIR"], str(self.root / "verify-2"))
+        self.assertEqual(session_folder.read_record(reserved), legacy)
+
     def test_a_session_without_staff_takes_its_working_folder_name(self) -> None:
         self.root.mkdir()
         self.assertEqual(session_folder.session_folder("abcdef123", "/home/x/worktrees/hana-fix"),

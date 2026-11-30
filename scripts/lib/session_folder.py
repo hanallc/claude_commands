@@ -47,6 +47,7 @@ FORMER_ROOT = Path("/tmp/claude/session")
 # Set by a launcher to the folder name it made; read by the session-start hook.
 FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
 LEGACY_RECORD = ".session.json"
+LEGACY_RECORDS_MOVED = ".legacy-records-moved"
 INDEX = ".id"
 LOCK = ".lock"
 HOLDS = ".holds"
@@ -188,7 +189,7 @@ def session_folders(root: Path) -> list[SessionFolder]:
 def write_record(folder: Path, record: FolderRecord) -> None:
     name = record_path(folder).name
     temporary = f".{name}.{os.getpid()}"
-    holds = _open_holds(folder, create=True)
+    holds = _open_holds(folder.parent, create=True)
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
         fd = os.open(temporary, flags, 0o600, dir_fd=holds)
@@ -253,17 +254,46 @@ class FolderHold(Enum):
     ABSENT = "the folder has no lock file"
 
 
-def _open_holds(folder: Path, *, create: bool) -> int:
-    directory = folder.parent / HOLDS
+def _open_holds(root: Path, *, create: bool) -> int:
+    directory = root / HOLDS
     if create:
         directory.mkdir(mode=0o700, exist_ok=True)
     return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
+def _move_legacy_records(root: Path) -> None:
+    """Move legacy records once per root. Hold the root lock."""
+    if (root / HOLDS / LEGACY_RECORDS_MOVED).is_file():
+        return
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            folder = Path(entry.path)
+            legacy = folder / LEGACY_RECORD
+            if not os.path.lexists(record_path(folder)) and (record := read_record_at(legacy)) is not None:
+                write_record(folder, record)
+                legacy.unlink(missing_ok=True)
+    holds = _open_holds(root, create=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        os.close(os.open(LEGACY_RECORDS_MOVED, flags, 0o600, dir_fd=holds))
+    finally:
+        os.close(holds)
+
+
+@contextmanager
+def selection_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
+    """Hold the root lock and move legacy records before selecting a folder."""
+    with root_lock(root, deadline=deadline):
+        _move_legacy_records(root)
+        yield
+
+
 def _take_hold(folder: Path, *, create: bool) -> int | FolderHold:
     flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
     try:
-        holds = _open_holds(folder, create=create)
+        holds = _open_holds(folder.parent, create=create)
         try:
             fd = os.open(f"{folder.name}.lock", flags, 0o600, dir_fd=holds)
         finally:
@@ -341,7 +371,7 @@ def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
 
 def _unheld_folder(root: Path, member: Member | None, session_id: str, cwd: str = "") -> Path:
     """Find or create a folder for a caller without a Claude launch."""
-    with root_lock(root):
+    with selection_lock(root):
         indexed = _indexed_folder(root, session_id)
         if indexed is not None:
             return indexed
@@ -474,7 +504,7 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
     resolved_member = owner if isinstance(owner, Member) else None
     claimant = (staff_folder_record(resolved_member.id, session_id) if resolved_member is not None
                 else FolderRecord(owner=session_id, session_id=session_id))
-    with root_lock(root, deadline=deadline):
+    with selection_lock(root, deadline=deadline):
         for folder in _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline):
             _check_selection_deadline(deadline)
             hold = _take_hold(folder, create=False)

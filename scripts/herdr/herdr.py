@@ -2967,10 +2967,9 @@ class Herdr:
                 else session_folder.FolderOwner.UNSTAFFED)
 
     def _start_claude(self, name: str, pane: str, arguments: list[str],
-                      source: ClaudePaneLaunch | ClaudePaneData, deadline: float) -> None:
+                      source: ClaudePaneLaunch | ClaudePaneData, deadline: float, *, program: str) -> None:
         """Start Claude in the pane and observe its composer or command exit."""
         with operation_deadline.within(deadline):
-            program = nix_env.caller_claude_program("claude")
             member = source.member if isinstance(source, ClaudePaneLaunch) else self._claude_pane_member(name, arguments)
             terminal = source.terminal if isinstance(source, ClaudePaneLaunch) else ""
             agent_name = _agent_name(name)
@@ -3038,7 +3037,11 @@ class Herdr:
         try:
             if kind == "claude":
                 try:
-                    self._start_claude(name, pane, agent_arguments, claude_pane, deadline)
+                    program = nix_env.caller_claude_program("claude")
+                except OSError as error:
+                    return AgentNotStarted(str(error))
+                try:
+                    self._start_claude(name, pane, agent_arguments, claude_pane, deadline, program=program)
                 except (TimeoutError, HerdrLaunchRefused) as error:
                     raise HerdrFailure(f"{name}: Claude did not become ready before the deadline", "agent_not_ready") from error
             else:

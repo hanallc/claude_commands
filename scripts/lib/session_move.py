@@ -1907,7 +1907,7 @@ def moves(roots: MoveRoots, summary: MoveSummary, *, dry_run: bool) -> None:
     scratch_settings = conf.read("scratch")
     holds_path = scratch.holds_file(scratch_settings=scratch_settings)
     with (open_directory(roots.sessions) as root,
-          nullcontext() if dry_run else session_folder.root_lock(roots.sessions),
+          nullcontext() if dry_run else session_folder.selection_lock(roots.sessions),
           nullcontext() if dry_run else scratch.locked_holds(scratch_settings=scratch_settings)):
         move_candidates(
             roots, root, DestinationNames(roots.sessions), open_scratch_holds(holds_path),

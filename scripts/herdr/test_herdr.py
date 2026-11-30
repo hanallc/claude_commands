@@ -7007,6 +7007,33 @@ class HerdrTests(unittest.TestCase):
                     self.assertNotIn("pane closed", errors.getvalue())
                 self.assertFalse(any(command[2:4] == ["agent", "prompt"] for command in commands))
 
+    def test_invalid_claude_override_closes_the_new_tab(self) -> None:
+        self.share()
+        pane = "w1:p2"
+        self.configure_startup_shell(pane)
+        sibling = {"pane_id": "w1:p1", "tab_id": "w1:t1"}
+        self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": [
+            sibling, {"pane_id": pane, "tab_id": "w1:t2"}]}}))
+        closed_responses = {**self.responses, "--session fixture pane list": {
+            "stdout": json.dumps({"result": {"panes": [sibling]}}), "code": 0}}
+        self.responses["--session fixture tab close w1:t2"] = {
+            "stdout": "", "code": 0,
+            "write_files": {str(self.responses_path): json.dumps(closed_responses)}}
+        write_text_atomic(self.responses_path, json.dumps(self.responses))
+        override = str(self.root / "missing-claude")
+        prepared = herdr.PreparedAgentEnvironment(self.root, {})
+
+        with (patch.dict(os.environ, {"CLAUDE_BIN": override}),
+              patch.object(herdr, "open_tab", return_value=pane),
+              redirect_stderr(io.StringIO()) as errors):
+            launched = herdr.launch_prepared_agent("fixture", herdr.NewTab("workers", "worker"),
+                prepared, "claude", [], herdr.NoOpeningPrompt(), 5_000, agent="worker")
+
+        self.assertEqual(launched.outcome, herdr.AgentNotStarted(f"CLAUDE_BIN is not executable: {override}"))
+        self.assertIn(["--session", "fixture", "tab", "close", "w1:t2"], self.commands())
+        self.assertEqual([row["pane_id"] for row in self.herdr.panes()], [sibling["pane_id"]])
+        self.assertIn("pane closed", errors.getvalue())
+
     def test_pane_activity_distinguishes_shell_from_foreground_commands(self) -> None:
         for foreground, names, expected in (
             (3392858, ("zsh",), herdr.PaneAtShell()),
