@@ -19,7 +19,7 @@ from io import StringIO
 from itertools import chain
 from pathlib import Path
 from threading import Lock, local
-from typing import Literal, NamedTuple, TextIO, cast
+from typing import Literal, NamedTuple, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import exclusive
@@ -1035,19 +1035,6 @@ def split_section(body: str, length: int, name: str) -> tuple[str, str]:
 
 
 @dataclass(frozen=True)
-class _CachedListRecord:
-    text: str
-    fields: tuple[tuple[str, str], ...]
-    body: str
-
-
-_LIST_RECORD_CACHE_ENTRIES = 256
-_LIST_RECORD_CACHE_MAX_BYTES = 64 * 1024
-_list_record_cache: OrderedDict[Path, _CachedListRecord] = OrderedDict()
-_list_record_cache_lock = Lock()
-
-
-@dataclass(frozen=True)
 class NumberedRecords:
     owner: staff.StaffId
     collection: str
@@ -1201,41 +1188,17 @@ class NumberedRecords:
         return self.error_type(f"{identity}: invalid {self.noun}: {error}")
 
     def read(self, identity: str, *, sources: list[Path] | None = None, path: Path | None = None) -> RecordText:
-        list_row = path is None and self.collection == "list" and self.prefix == "L"
         path = self.path(identity) if path is None else path
         if sources is not None:
             sources.append(path)
         try:
             with path.open(encoding="utf-8", newline="") as stream:
-                if list_row:
-                    return self._read_list_record(identity, path, stream)
                 text = stream.read()
         except FileNotFoundError:
             raise self.error_type(f"{identity}: no {self.noun} for owner {self.owner}") from None
         except UnicodeDecodeError as error:
             raise self.invalid(identity, error) from None
         return self.parse_text(identity, text)
-
-    def _read_list_record(self, identity: str, path: Path, stream: TextIO) -> RecordText:
-        """Reuse parsed fields when the current file text matches."""
-        text = stream.read()
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            return self.parse_text(identity, text)
-        with _list_record_cache_lock:
-            saved = _list_record_cache.get(path)
-            if saved is not None and saved.text == text:
-                _list_record_cache.move_to_end(path)
-                return RecordText(dict(saved.fields), saved.body)
-        record = self.parse_text(identity, text)
-        if (len(text) <= _LIST_RECORD_CACHE_MAX_BYTES
-                and (text.isascii() or len(text.encode("utf-8")) <= _LIST_RECORD_CACHE_MAX_BYTES)):
-            cached = _CachedListRecord(text, tuple(record.fields.items()), record.body)
-            with _list_record_cache_lock:
-                _list_record_cache[path] = cached
-                _list_record_cache.move_to_end(path)
-                if len(_list_record_cache) > _LIST_RECORD_CACHE_ENTRIES:
-                    _ = _list_record_cache.popitem(last=False)
-        return record
 
     def parse_text(self, identity: str, text: str) -> RecordText:
         try:
