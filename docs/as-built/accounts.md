@@ -343,7 +343,9 @@ The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
-The writer prunes after it saves the end mark. It keeps unended batches and the three newest end marks.
+No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
+`moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.
+An interrupted batch has no live writer, so it is ended and can be cleared.
 If an unended batch loses its writer, unfinished members show as interrupted.
 The Accounts page starts a standard hand move of one failed member to its recorded destination.
 The retry uses the same queue and wait limit as a hand move from a terminal.
