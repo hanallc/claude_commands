@@ -171,7 +171,7 @@ class ConfigFixtureTests(unittest.TestCase):
             settle(committed, 1)
             # With no settle time, the first state of each file is kept, so only a changed state reads it again.
             with (mock.patch.object(memory_test_support, "_template", side_effect=template),
-                  mock.patch.object(memory_test_support, "_SETTLED_TEMPLATE_NS", 0)):
+                  mock.patch.object(conf_fixture, "_SETTLED_TEMPLATE_NS", 0)):
                 _ = config_environment(root / "before")
                 _ = source.write_text("# whole: 1..\nfixture_count=40\n")
                 _ = (committed / "lint.conf").write_text("# whole: 1..\nlimit=7\n")
@@ -202,8 +202,7 @@ class ConfigFixtureTests(unittest.TestCase):
                 os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
                 self.assertEqual(source.stat().st_size, before.st_size)
                 # A recent change time keeps the template out of the process cache, whatever the rest of its state.
-                settled_state = cast(Callable[[Path], object], getattr(memory_test_support, "_settled_state"))
-                self.assertIsNone(settled_state(source))
+                self.assertIsNone(conf_fixture.settled_state(source))
                 _ = config_environment(root / "after")
             self.assertEqual(conf.read(root / "before" / "copies.conf").whole("fixture_count"), 5)
             self.assertEqual(conf.read(root / "after" / "copies.conf").whole("fixture_count"), 8)

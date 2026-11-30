@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import io
 import json
 import os
@@ -550,7 +550,8 @@ print("SENT: delivered")
 
         def run_child(command: list[str], *, capture_output: bool = False,
                       text: bool = False, check: bool = False,
-                      timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+                      timeout: float | None = None,
+                      env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             script = Path(command[0])
             if script.is_relative_to(self.root) and script.suffix == ".py":
                 result = self.execute_script(script, command[1:], dict(os.environ))
@@ -558,7 +559,7 @@ print("SENT: delivered")
                     result.check_returncode()
                 return result
             return real_run(command, capture_output=capture_output, text=text,
-                            check=check, timeout=timeout)
+                            check=check, timeout=timeout, env=env)
 
         children: list[subprocess.Popen[str] | subprocess.Popen[bytes]] = []
         try:

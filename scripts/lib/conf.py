@@ -491,6 +491,12 @@ def test_config_path(stem: str) -> Path:
     return _TEST_CONFIG / f"{stem}.conf"
 
 
+def test_owned_or(path: Path) -> Path:
+    """In a test run, return the test-owned twin of a repository config file when the checkout has one."""
+    owned = test_config_path(path.stem)
+    return owned if "CONF_DIR" in os.environ and owned.is_file() else path
+
+
 def directory() -> Path:
     """Return the live configuration folder, or the test fixture override."""
     return Path(os.environ.get("CONF_DIR") or "~/.claude/config").expanduser()

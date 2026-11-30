@@ -5,7 +5,10 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 import math
+from pathlib import Path
 import re
+import shutil
+import time
 from typing import Protocol
 
 from scripts.lib import conf_reads
@@ -956,3 +959,66 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
             else:
                 lines.extend(part for part in (mark, limit, raw) if part)
     return lines
+
+
+def test_owned(source: Path) -> Path:
+    """Return the test-owned twin of a checkout config file, which /tune never changes, when it has one."""
+    if source.parent.name != "config":
+        return source
+    owned = source.parent.with_name("test_config") / source.name
+    return owned if owned.is_file() else source
+
+
+# A file timestamp moves in coarse ticks, so a file changed this recently can change again with the same state.
+# Such a template is read each time; only a settled template keeps its text in the process.
+_SETTLED_TEMPLATE_NS = 2_000_000_000
+_TEMPLATE_TEXTS: dict[tuple[str, int, int, int, int], str] = {}
+
+
+def settled_state(path: Path) -> tuple[str, int, int, int, int] | None:
+    """Name a settled file by its state. A new or a recently changed file has no name and is read again."""
+    try:
+        state = path.stat()
+    except OSError:
+        return None
+    if time.clock_gettime_ns(time.CLOCK_REALTIME) - max(state.st_mtime_ns, state.st_ctime_ns) < _SETTLED_TEMPLATE_NS:
+        return None
+    return str(path), state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+
+def _template_text(source: Path) -> str:
+    """Read a template once for each of its settled states: every fixture copies the same templates."""
+    key = settled_state(source)
+    if key is not None and (text := _TEMPLATE_TEXTS.get(key)) is not None:
+        return text
+    try:
+        text = source.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    if key is not None:
+        _TEMPLATE_TEXTS[key] = text
+    return text
+
+
+@lru_cache(maxsize=256)
+def _copied_config_text(name: str, text: str, explicit: bool, settings: SettingsReader, decimal: NumberReader) -> str:
+    """Keep each merged copy by its source text: every fixture copies the same templates many times."""
+    return "\n".join(config_lines(name, text, settings=settings, decimal=decimal, explicit=explicit)) + "\n"
+
+
+def copy_config_file(source: Path, destination: Path, *, settings: SettingsReader, decimal: NumberReader,
+                     explicit: bool = False) -> Path:
+    """Copy one config, from its test-owned twin when it has one, with shifted numbers and pinned words."""
+    text = _copied_config_text(source.name, _template_text(test_owned(source)), explicit, settings, decimal)
+    _ = destination.write_text(text, encoding="utf-8")
+    return destination
+
+
+def copy_config_folder(source: Path, destination: Path, *, settings: SettingsReader, decimal: NumberReader) -> Path:
+    """Copy a configuration folder into a private fixture. The test runner and test support both use it."""
+    def copy_file(original: str, target: str) -> str:
+        if original.endswith(".conf"):
+            return str(copy_config_file(Path(original), Path(target), settings=settings, decimal=decimal))
+        return shutil.copy2(original, target)
+
+    return Path(shutil.copytree(source, destination, symlinks=True, copy_function=copy_file))

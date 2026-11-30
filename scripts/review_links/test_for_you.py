@@ -1,6 +1,7 @@
 """Test the shared action reader with fixture stores and comparison caches."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 import subprocess
@@ -501,8 +502,10 @@ class ForYouTests(unittest.TestCase):
         self.config.unlink()
         environment = {**fixture_git_environment(self.root), "GIT_CEILING_DIRECTORIES": str(self.root.parent)}
 
-        def find_checkout(command: list[str], *, capture_output: bool, text: Literal[True],
-                          check: bool) -> subprocess.CompletedProcess[str]:
+        def find_checkout(command: list[str], *, capture_output: bool, text: Literal[True], check: bool,
+                          env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            # The caller's environment does not matter: the fixture Git environment selects the checkout.
+            del env
             self.assertEqual(command, ["git", "-C", str(self.root), "rev-parse", "--show-toplevel"])
             return run_fixture_git(command, capture_output=capture_output, text=text, check=check, env=environment)
 

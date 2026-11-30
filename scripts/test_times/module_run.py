@@ -929,7 +929,8 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
 @contextmanager
 def private_run_roots(owner: RunnerFolderOwner) -> Generator[Path]:
     """Keep the test config, run roots and child processes under one private folder."""
-    from scripts.lint.memory_test_support import copy_config_fixture
+    from scripts.lib import conf
+    from scripts.lib.conf_fixture import copy_config_folder
 
     names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR", "CONF_DIR")
     previous = {name: os.environ[name] for name in names if name in os.environ}
@@ -945,7 +946,7 @@ def private_run_roots(owner: RunnerFolderOwner) -> Generator[Path]:
         root = cleanup.enter_context(runner_folder(owner, "test-run-roots"))
         if isinstance(owner, GateModuleLease):
             _ = cleanup.enter_context(runner_folder(owner, "config-reads"))
-        config = copy_config_fixture(CHECKOUT / "config", root / "config")
+        config = copy_config_folder(CHECKOUT / "config", root / "config", settings=conf.settings, decimal=conf.decimal)
         os.environ.update(SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"),
                           CONF_DIR=str(config))
         yield root

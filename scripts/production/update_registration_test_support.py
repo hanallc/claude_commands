@@ -17,6 +17,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 from pathlib import Path
+from collections.abc import Mapping
 from typing import ClassVar, TypedDict, cast, override
 
 
@@ -215,7 +216,8 @@ class RegistrationFixture(unittest.TestCase):
         notifier = self.home / ".claude/scripts/message/notifier.sh"
 
         def run(command: list[str], *, cwd: Path | None = None, capture_output: bool = False,
-                text: bool = False, check: bool = False, timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
+                text: bool = False, check: bool = False, timeout: float = TEST_HANG_GUARD_SECS,
+                env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if command[:2] == ["zsh", str(notifier)]:
                 stub = ModuleType("registration_notifier_fixture")
                 stub.__file__ = str(notifier)
@@ -226,7 +228,8 @@ class RegistrationFixture(unittest.TestCase):
                     return 0
 
                 return invoke_cli(stub, main, command[2:], dict(os.environ), Path.cwd())
-            return real_run(command, cwd=cwd, capture_output=capture_output, text=text, check=check, timeout=timeout)
+            return real_run(command, cwd=cwd, capture_output=capture_output, text=text, check=check, timeout=timeout,
+                            env=env)
 
         with (mock.patch.object(subprocess, "run", run),
               mock.patch.object(showrunners, "SCRATCH_ROOT", Path(environment.get("SHOWRUNNER_SCRATCH_ROOT", "/tmp")))):

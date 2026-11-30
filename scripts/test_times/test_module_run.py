@@ -595,8 +595,8 @@ except AssertionError:
                 module = root / f"module-{index}"
                 module.mkdir()
                 with module_run.private_run_roots(module_run.GateModuleLease(module)) as run_root:
-                    folder = Path(os.environ["CONF_DIR"])
-                    self.assertEqual(folder, run_root / "config")
+                    folder = run_root / "config"
+                    self.assertEqual(os.environ["CONF_DIR"], str(folder))
                     # Main omits unpinned words from a fixture copy; the live word never reaches it.
                     self.assertNotIn("live", (folder / "example.conf").read_text())
                     self.assertEqual((folder / "plain.conf").read_bytes(), (config / "plain.conf").read_bytes())

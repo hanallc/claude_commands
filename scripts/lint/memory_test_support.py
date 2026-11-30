@@ -6,8 +6,7 @@ import os
 import re
 import shutil
 import tempfile
-import time
-from functools import cache, lru_cache
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -47,15 +46,7 @@ _CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
 def _template(name: str) -> Path:
     if name == ADMISSION_CONFIG_FIXTURE.name:
         return ADMISSION_CONFIG_FIXTURE
-    return test_owned(_CONFIG_ROOT / name)
-
-
-def test_owned(source: Path) -> Path:
-    """Return the test-owned twin of a checkout config file, which /tune never changes, when it has one."""
-    if source.parent.name != "config":
-        return source
-    owned = source.parent.with_name("test_config") / source.name
-    return owned if owned.is_file() else source
+    return conf_fixture.test_owned(_CONFIG_ROOT / name)
 
 
 # Every SSH route reads these build target registry keys: the unreachable wait, and for an rsync copy
@@ -97,46 +88,16 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one config, from its test-owned twin when it has one, with shifted numbers and pinned words."""
-    text = _copied_config_text(source.name, _template_text(test_owned(source)), source == ADMISSION_CONFIG_FIXTURE)
-    _ = destination.write_text(text, encoding="utf-8")
-    return destination
+    return conf_fixture.copy_config_file(source, destination, settings=conf.settings, decimal=conf.decimal,
+                                         explicit=source == ADMISSION_CONFIG_FIXTURE)
 
 
-# A file timestamp moves in coarse ticks, so a file changed this recently can change again with the same state.
-# Such a template is read each time; only a settled template keeps its text in the process.
-_SETTLED_TEMPLATE_NS = 2_000_000_000
-_TEMPLATE_TEXTS: dict[tuple[str, int, int, int, int], str] = {}
 _TEMPLATE_NAMES: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
-
-
-def _settled_state(path: Path) -> tuple[str, int, int, int, int] | None:
-    """Name a settled file by its state. A new or a recently changed file has no name and is read again."""
-    try:
-        state = path.stat()
-    except OSError:
-        return None
-    if time.clock_gettime_ns(time.CLOCK_REALTIME) - max(state.st_mtime_ns, state.st_ctime_ns) < _SETTLED_TEMPLATE_NS:
-        return None
-    return str(path), state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
-
-
-def _template_text(source: Path) -> str:
-    """Read a template once for each of its settled states: every fixture copies the same templates."""
-    key = _settled_state(source)
-    if key is not None and (text := _TEMPLATE_TEXTS.get(key)) is not None:
-        return text
-    try:
-        text = source.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ""
-    if key is not None:
-        _TEMPLATE_TEXTS[key] = text
-    return text
 
 
 def _template_names(folder: Path) -> tuple[str, ...]:
     """List the config templates of a folder once for each of its settled states."""
-    key = _settled_state(folder)
+    key = conf_fixture.settled_state(folder)
     if key is not None and (names := _TEMPLATE_NAMES.get(key)) is not None:
         return names
     names = tuple(sorted({source.name for source in folder.glob("*.conf")} | {ADMISSION_CONFIG_FIXTURE.name}))
@@ -145,22 +106,9 @@ def _template_names(folder: Path) -> tuple[str, ...]:
     return names
 
 
-@lru_cache(maxsize=256)
-def _copied_config_text(name: str, text: str, explicit: bool) -> str:
-    """Keep each merged copy by its source text: every fixture copies the same templates many times."""
-    return "\n".join(conf_fixture.config_lines(name, text, settings=conf.settings, decimal=conf.decimal,
-                                              explicit=explicit)) + "\n"
-
-
 def copy_config_fixture(source: Path, destination: Path) -> Path:
     """Copy the committed configuration folder into a private fixture."""
-    def copy_file(original: str, target: str) -> str:
-        path = Path(original)
-        if path.name.endswith(".conf"):
-            return str(copy_config_file_fixture(path, Path(target)))
-        return shutil.copy2(original, target)
-
-    return shutil.copytree(source, destination, symlinks=True, copy_function=copy_file)
+    return conf_fixture.copy_config_folder(source, destination, settings=conf.settings, decimal=conf.decimal)
 
 
 def write_config_fault(path: Path, source: str) -> int:
@@ -292,7 +240,7 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
     folder = root.resolve()
     owner = _private_fixture_directory(folder)
     made = False
-    for name in _template_names(_CONFIG_ROOT):
+    for name in _template_names(_template("build_targets.conf").parent):
         # Each fixture call checks every template, so the check uses plain strings.
         if not os.path.lexists(path := os.path.join(folder, name)):
             destination = Path(path)

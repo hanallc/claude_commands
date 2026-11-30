@@ -130,6 +130,11 @@ class ConfTests(unittest.TestCase):
             return repository / "accounts.conf" if stem == "accounts" else original(stem)
 
         _ = self.enterContext(mock.patch.object(conf, "_repository_path", side_effect=repository_path))
+        def no_twin(stem: str) -> Path:
+            return self.root / "test_config" / f"{stem}.conf"
+
+        # These tests model the repository fallback, so the checkout's test-owned twins stay out of the way.
+        _ = self.enterContext(mock.patch.object(conf, "test_config_path", side_effect=no_twin))
         self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.directory), "HOME": str(self.root / "home"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
