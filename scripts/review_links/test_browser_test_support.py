@@ -40,24 +40,24 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
 
 
 def dev_shm_files(group: int) -> set[str]:
-    """Name the shared memory files that the processes of one group map or hold open."""
-    files: set[str] = set()
+    """Name the files directly in /dev/shm that the processes of one group map or hold open.
+
+    A gate TMPDIR can be under /dev/shm. Files in that TMPDIR are not shared memory files.
+    """
+    paths: set[str] = set()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
             continue
         try:
             if int((entry / "stat").read_text().rsplit(") ", 1)[1].split()[2]) != group:
                 continue
-            files.update(line.split(maxsplit=5)[5].removesuffix(" (deleted)")
-                         for line in (entry / "maps").read_text().splitlines()
+            paths.update(line.split(maxsplit=5)[5] for line in (entry / "maps").read_text().splitlines()
                          if f" {DEV_SHM}" in line)
-            for descriptor in (entry / "fd").iterdir():
-                target = os.readlink(descriptor).removesuffix(" (deleted)")
-                if target.startswith(DEV_SHM):
-                    files.add(target)
+            paths.update(os.readlink(descriptor) for descriptor in (entry / "fd").iterdir())
         except (OSError, IndexError, ValueError):
             continue
-    return files
+    files = {path.removesuffix(" (deleted)") for path in paths}
+    return {file for file in files if file.startswith(DEV_SHM) and "/" not in file.removeprefix(DEV_SHM)}
 
 
 @unittest.skipUnless(shutil.which("google-chrome") and Path("/proc/self/maps").exists(), "The test needs Chrome on Linux")
