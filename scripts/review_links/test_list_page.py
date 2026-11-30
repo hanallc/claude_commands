@@ -4293,7 +4293,9 @@ async function inspect(){
  search.value='linked reviews';search.dispatchEvent(new win.Event('input',{bubbles:true}));
  await changed(doc.body,()=>link('sdlc/C1') && link('sdlc/C2'),'the List loads the linked cards');
  const waitingRow=doc.querySelector('[data-number="113"]');
- const waitingLink=waitingRow.querySelector('[data-label="State"] a[data-list-review-card]');
+ const waitingSummaryLink=()=>waitingRow.querySelector('[data-label="State"] a[data-list-review-card]');
+ await changed(doc.body,waitingSummaryLink,'the List loads the linked Waiting summary');
+ const waitingLink=waitingSummaryLink();
  const heading=()=>doc.getElementById(dialog.getAttribute('aria-labelledby')).textContent;
  check(!win.recordIsOpen(waitingRow),'The waiting item starts closed.');
  waitingLink.scrollIntoView({block:'center',behavior:'instant'});
@@ -4392,6 +4394,8 @@ async function inspect(){
   close.click();
   const extra=doc.querySelector('[data-number="112"]');
   extra.querySelector('.list-toggle').click();
+  await changed(doc.body,()=>link('sdlc/C3',extra) && link('sdlc/C4',extra) && link('sdlc/C5',extra),
+   'the short List row loads its linked cards');
   const tall=await readCard(link('sdlc/C3',extra));
   await animationFrames(tall.defaultView);
   const box=tall.querySelector('.review-box'),scroll=tall.querySelector('.review-box-scroll');
@@ -14531,9 +14535,10 @@ window.fetch=async(_url,options)=>{
  const load=action=>new Promise(resolve=>{frame.addEventListener('load',resolve,{once:true});action();});
  const win=()=>frame.contentWindow;
  const row=()=>win().document.querySelector('[data-number="ITEM_NUMBER"]');
- const form=()=>win().recordDetails(row()).querySelector('[data-feedback-form]');
- const open=()=>{
+ const form=()=>win().recordDetails(row())?.querySelector('[data-feedback-form]');
+ const open=async()=>{
   if(!win().recordIsOpen(row())) row().querySelector('.list-toggle').click();
+  await until(form,'The item did not load its feedback form.');
  };
  const words=()=>form().elements.words;
  const edit=value=>{words().value=value;words().dispatchEvent(new (win().Event)('input'));};
@@ -14560,7 +14565,8 @@ window.fetch=async(_url,options)=>{
  };
  try{
   await load(()=>{frame.src=location.pathname;document.body.append(frame);});
-  open();edit(SUBMITTED_WORDS);
+  await open();
+  edit(SUBMITTED_WORDS);
   const first=await click({loseResult:loseHoldResult}),receipt=first.fields.not_fixed_receipt;
   if(loseHoldResult){
    check(first.status===503 && holdReads.length===1,'The first held result is lost.');
@@ -14580,7 +14586,7 @@ window.fetch=async(_url,options)=>{
    check(second.status===503,'The second send has a temporary failure.');
   }
   await load(()=>win().location.reload());
-  open();
+  await open();
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resumed=await click();
@@ -15269,17 +15275,32 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
 <iframe></iframe><img hidden src="/complete"><script>
 const frame=document.querySelector('iframe'), errors=[];
 const check=(ok,message)=>{if(!ok) errors.push(message);};
-// A new fixture value makes each open a full page load, even when only the address fragment changes.
-const open=(show,key='',fresh='')=>new Promise(resolve=>{
- frame.onload=resolve;
- frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
-});
+// Use a new fixture value to load a new page when only the fragment changes.
+const open=async(show,key='',fresh='')=>{
+ await new Promise(resolve=>{
+  frame.onload=resolve;
+  frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
+ });
+ if(key) await waitForDetail(row());
+};
 const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
 const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
+async function waitForDetail(item){
+ const end=performance.now()+5000;
+ while(!recordIsOpen(item) || !recordDetails(item)?.querySelector('[data-feedback-form]')){
+  if(performance.now()>end) throw new Error('The item did not load its feedback form.');
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }
+}
+async function openDetail(item){
+ if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
+ await waitForDetail(item);
+}
 const hasDot=()=>Boolean(row().querySelector('.list-dot'));
 const act=async (action,words='')=>{
  const win=frame.contentWindow, current=row();
+ await openDetail(current);
  const form=recordDetails(current).querySelector('form'), input=form.elements.words;
  const fetch=win.fetch.bind(win);
  let post, observer;
@@ -15291,7 +15312,6 @@ const act=async (action,words='')=>{
   ? (post=fetch(url,options))
   : Promise.resolve(new win.Response('',{status:503}));
  try{
-  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
   input.value=words;input.dispatchEvent(new win.Event('input'));
   form.querySelector('[value="'+action+'"]').click();
   if(!post || !(await post).ok) throw new Error('The List POST must succeed.');
@@ -15325,6 +15345,7 @@ const change=async path=>{
    'the waiting question shows the asked time in the user zone');
   await change('/answer');
   await open('answers','','1');
+  await openDetail(row());
   const unreadQuestion=recordDetails(row()).querySelector('.list-panel [data-question="Q1"]');
   check(!row().hidden && hasDot() && unreadQuestion?.textContent.includes('Which check passed?') &&
    unreadQuestion.textContent.includes('The gate passed.') && !row().querySelector('[data-open-question-note]'),
@@ -15344,6 +15365,7 @@ const change=async path=>{
    'the log shows both parts of the read question with their authors');
   await change('/update');
   await open('working','','1');
+  await openDetail(row());
   await change('/newer');
   check(await act('question','Which check is next?')==='',
    'the saved question shows no status message for a newer unread update');
@@ -15360,8 +15382,6 @@ const change=async path=>{
   const {loggedAt}=await change('/second-answer');
   await open('answers');
   const original=row(), doc=frame.contentDocument,win=frame.contentWindow;
-  const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
-  const askedAt=Date.parse(panelQuestion.querySelector('time').dateTime);
   let posts=0;
   const fetchList=win.fetch.bind(win);
   win.fetch=(url,options)=>{
@@ -15376,7 +15396,9 @@ const change=async path=>{
     currentDoc.getElementById('filter-show-answers').dataset.filterCount==='1' &&
     currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you · 2 unread',message);
   };
-  original.querySelector('.list-toggle').click();
+  await openDetail(original);
+  const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
+  const askedAt=Date.parse(panelQuestion.querySelector('time').dateTime);
   const answer=panelQuestion.querySelector('p:last-child');
   answer.scrollIntoView({block:'center',behavior:'instant'});
   await new Promise(resolve=>{
@@ -15571,6 +15593,7 @@ const settle=async (done,message)=>{
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=doc.querySelector('[data-number="1"]');
   await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
+  await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
   const box=win.recordDetails(row).querySelector('[data-ask]');
   const button=box?.querySelector('[data-go-form] button');
   const note=button && doc.getElementById(button.getAttribute('aria-describedby'));
@@ -15681,7 +15704,7 @@ const frame=document.querySelector('iframe'),errors=[];
 const navigate=action=>new Promise(resolve=>{frame.onload=resolve;action();});
 const current=number=>frame.contentDocument.querySelector('[data-number="'+number+'"]');
 const detail=number=>frame.contentWindow.recordDetails(current(number));
-const retries=number=>[...detail(number).querySelectorAll('[data-words-retry]')];
+const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]') ?? [])];
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
@@ -15707,6 +15730,7 @@ async function openItem(number){
 }
 async function pressWithWords(number,words,count,press){
  openIfClosed(number);
+ await until(()=>detail(number)?.querySelector('textarea[name=words]'),'Load the words field.');
  draft(number,words);
  press(detail(number));
  await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]

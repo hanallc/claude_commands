@@ -5970,6 +5970,8 @@ function bindFeedbackForm(form,view=tableView){
 // A words retry uses the saved delivery identity and never submits the action again.
 const unresolvedActionWords=new Map();
 const readingSavedWords=new Map();
+// Only the last started check of a delivery applies, so a late status reply cannot undo a newer retry.
+const latestActionWordsChecks=new Map();
 const priorityWordsStorage='studio-priority-words/';
 function retainPriorityWords(data){
  const key=data.get('keeper')+'/'+data.get('id'),identity=data.get('request');
@@ -6074,6 +6076,8 @@ async function restoreSavedWordsRetries(item,source){
 async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,
  priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
+ const latestKey=key+'\n'+identity,latest={};
+ latestActionWordsChecks.set(latestKey,latest);
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
  const previous=previousRecords.get(identity);
  const checking=priority || previous ? {data,path,go,priority,preview:previous?.preview} : undefined;
@@ -6109,6 +6113,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    return;
   }
  }catch(failure){error=failure.message;}
+ if(latestActionWordsChecks.get(latestKey)!==latest) return;
+ latestActionWordsChecks.delete(latestKey);
  const records=unresolvedActionWords.get(key) ?? new Map();
  if(checking && records.get(identity)!==checking) return;
  readingSavedWords.get(key)?.add(identity);

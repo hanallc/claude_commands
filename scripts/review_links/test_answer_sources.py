@@ -513,7 +513,9 @@ class AnswerSourceTests(unittest.TestCase):
 
         def read_during_retry(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
-                list_html = list_page.render(self.review, include_counts=False)
+                current = the_list.load(KEEPER.id, row.id)
+                list_html = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, current),
+                    status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
                 snapshot = review_page.build_snapshot(self.review)
                 observed.append((list_html, {entry["key"] for entry in snapshot.entries}))
             atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
@@ -1979,7 +1981,9 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
         page = list_page.render(self.review, include_counts=False, query="show=answers")
         self.assertIn(b'data-question-read', page)
-        self.assertIn(b'value="read">Mark read</button>', page)
+        detail = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, answered),
+            status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
+        self.assertIn(b'value="read">Mark read</button>', detail)
         read = the_list.mark_read(KEEPER.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertIs(read.state, the_list.ItemState.WORKING)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
