@@ -55,6 +55,13 @@ A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
+Only a showrunner session can ask for named machines (List 845).
+A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `verify.sh --target` pin.
+The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
+The staff record of that session must have the kind `showrunner`.
+A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record gets one refusal line.
+The configured default needs no proof. `--mac` and `--local` are not named machines.
+Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
 `GateTargets` records candidate names in registry order and reasons for excluded machines.

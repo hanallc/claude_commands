@@ -1,0 +1,170 @@
+"""List 845: only a showrunner session can ask the queue for a run on named machines."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import unittest
+import uuid
+
+from scripts.build_queue import admission_service as service
+from scripts.build_queue import admission_protocol as wire
+from scripts.build_queue import named_machines, placement
+from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.placement_test_support import placement_request
+from scripts.build_queue.queue_fixture import write_process
+from scripts.build_targets import target_config
+from scripts.production import staff
+
+SHOWRUNNER_SESSION = str(uuid.UUID(int=1))
+UNIT_SESSION = str(uuid.UUID(int=2))
+UNKNOWN_SESSION = str(uuid.UUID(int=3))
+# Fixture pids sit far above a live pid range, so no real relay or process matches them.
+CLAUDE_PID = 4_100_001
+SHELL_PID = 4_100_002
+CODEX_PID = 4_100_003
+TOOL_PID = 4_100_004
+
+
+def staff_row(kind: staff.Kind, name: str, session: str) -> staff.StaffRow:
+    return staff.StaffRow(staff.StaffId(str(uuid.uuid5(uuid.NAMESPACE_URL, name))), kind, name, staff.STAFF_ROOT,
+                          current_session=staff.StaffId(session))
+
+
+ROWS = {SHOWRUNNER_SESSION: staff_row("showrunner", "builds", SHOWRUNNER_SESSION),
+        UNIT_SESSION: staff_row("unit", "verify", UNIT_SESSION)}
+
+
+@dataclass(frozen=True)
+class ProcessChain:
+    """A private /proc tree and session registry."""
+
+    proc: Path
+    sessions: Path
+
+    def claude(self, session: str, *, record_start: str = "500", entrypoint: str = "cli") -> None:
+        write_process(self.proc, CLAUDE_PID, parent=1, start="500", name="claude")
+        _ = (self.sessions / f"{CLAUDE_PID}.json").write_text(json.dumps({
+            "sessionId": session, "name": "fixture", "pid": CLAUDE_PID, "procStart": record_start,
+            "messagingSocketPath": "", "updatedAt": 1, "formerNames": [], "tmux": "", "entrypoint": entrypoint}))
+
+    def role(self, pid: int) -> named_machines.CallerRole:
+        return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get)
+
+
+class CallerRoleTests(unittest.TestCase):
+    def chain(self) -> ProcessChain:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "sessions").mkdir()
+        return ProcessChain(folder / "proc", folder / "sessions")
+
+    def test_a_showrunner_session_on_the_chain_is_proved(self) -> None:
+        chain = self.chain()
+        chain.claude(SHOWRUNNER_SESSION)
+        write_process(chain.proc, SHELL_PID, parent=CLAUDE_PID, name="zsh")
+        write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+        self.assertEqual(chain.role(TOOL_PID), named_machines.ShowrunnerCaller("builds"))
+
+    def test_a_unit_session_is_named_by_kind_and_name(self) -> None:
+        chain = self.chain()
+        chain.claude(UNIT_SESSION)
+        write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner("the unit verify"))
+
+    def test_a_codex_worker_below_a_showrunner_is_refused(self) -> None:
+        chain = self.chain()
+        chain.claude(SHOWRUNNER_SESSION)
+        write_process(chain.proc, CODEX_PID, parent=CLAUDE_PID, name="codex-code-mode")
+        write_process(chain.proc, TOOL_PID, parent=CODEX_PID, name="python3")
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner("a Codex worker"))
+
+    def test_no_proof_is_refused(self) -> None:
+        cases = {
+            "no staff row": (UNKNOWN_SESSION, "500", "cli", "a session with no staff row"),
+            "a reused pid": (SHOWRUNNER_SESSION, "999", "cli", "no Claude session on its process chain"),
+            "a headless run": (SHOWRUNNER_SESSION, "500", "sdk-cli", "no Claude session on its process chain"),
+        }
+        chain = self.chain()
+        for label, (session, record_start, entrypoint, reason) in cases.items():
+            with self.subTest(label):
+                chain.claude(session, record_start=record_start, entrypoint=entrypoint)
+                write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
+                self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner(reason))
+        with self.subTest("a gone process"):
+            self.assertEqual(chain.role(TOOL_PID + 1),
+                             named_machines.NotShowrunner("a process that is gone or unreadable"))
+
+
+@dataclass
+class ServiceCase:
+    """An admission service whose caller role the test sets, and the peer pids it read."""
+
+    fixture: AdmissionFixture
+    peers: list[int] = field(default_factory=list)
+
+    def role_for(self, role: named_machines.CallerRole) -> None:
+        def read(pid: int) -> named_machines.CallerRole:
+            self.peers.append(pid)
+            return role
+
+        self.fixture.caller_role = read
+
+    def request(self, *, caller_supplied: bool = False,
+                route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET,
+                names: tuple[str, ...] | None = ("natedev", "mac-linux")) -> wire.PlacementRequest:
+        request = placement_request(self.fixture)
+        targets = None if names is None else placement.GateTargets(names, (), caller_supplied)
+        return replace(request, identity=replace(request.identity, gate_targets=targets), route=route)
+
+    def replies(self, request: wire.PlacementRequest) -> list[wire.Reply]:
+        peer, other = socket.socketpair()
+        with peer, other:
+            return self.fixture.server.handle_request(request, service.Connection(peer))
+
+
+def named_refusals(replies: list[wire.Reply]) -> list[str]:
+    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "need a showrunner" in reply.reason]
+
+
+class NamedMachineServiceTests(unittest.TestCase):
+    def service(self) -> ServiceCase:
+        return ServiceCase(self.enterContext(AdmissionFixture()))
+
+    def test_a_unit_that_names_machines_is_refused_with_one_line(self) -> None:
+        case = self.service()
+        case.role_for(named_machines.NotShowrunner("the unit verify"))
+        self.assertEqual(case.replies(case.request(caller_supplied=True)), [wire.Refused(
+            "named machines (natedev, mac-linux) need a showrunner; the caller is the unit verify. "
+            + "Ask your showrunner for this run.")])
+        self.assertEqual(case.peers, [os.getpid()])
+
+    def test_a_verify_target_pin_is_a_named_machine(self) -> None:
+        case = self.service()
+        case.role_for(named_machines.NotShowrunner("a Codex worker"))
+        request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"))
+        self.assertEqual(case.replies(request), [wire.Refused(
+            "named machines (mac-linux) need a showrunner; the caller is a Codex worker. "
+            + "Ask your showrunner for this run.")])
+
+    def test_the_configured_default_and_a_showrunner_pass(self) -> None:
+        cases = {
+            "configured default": (named_machines.NotShowrunner("the unit verify"), False),
+            "showrunner": (named_machines.ShowrunnerCaller("builds"), True),
+        }
+        for label, (role, caller_supplied) in cases.items():
+            with self.subTest(label):
+                case = self.service()
+                case.role_for(role)
+                self.assertEqual(named_refusals(case.replies(case.request(caller_supplied=caller_supplied))), [])
+
+    def test_an_internal_call_reads_no_caller(self) -> None:
+        case = self.service()
+        case.role_for(named_machines.NotShowrunner("the unit verify"))
+        self.assertEqual(named_refusals(case.fixture.server.handle_request(case.request(caller_supplied=True))), [])
+        self.assertEqual(case.peers, [])
+
+if __name__ == "__main__":
+    _ = unittest.main()

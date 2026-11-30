@@ -27,6 +27,7 @@ from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.queue_place import queue_place
 from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate
 from scripts.build_targets import target_config
+from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
@@ -138,7 +139,7 @@ class CheckpointGateTests(unittest.TestCase):
                 run.assert_called_once()
                 argv = cast(list[str], run.call_args.args[0])
                 self.assertEqual(run.call_args.args[1:], (folder, (descriptor,)))
-                self.assertEqual(argv[2:], ["gate-step", "--repo", str(folder), "--targets", "natedev,mac-linux",
+                self.assertEqual(argv[2:], ["gate-step", "--repo", str(folder),
                     "--lease-fd", str(descriptor), "--", *GATE])
 
             process = folder / "42"
@@ -147,7 +148,9 @@ class CheckpointGateTests(unittest.TestCase):
             self.assertEqual(gate_job_from_process("gate", process, start_time="123"), StepJob("test-all"))
 
             write_gate(folder, GATE, 0, lease_fd=descriptor)
-            with mock.patch.object(first_step, "admitted_run") as place:
+            # gate-step reads the caller's names from the environment it inherits (List 845).
+            with (mock.patch.object(first_step, "admitted_run") as place,
+                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,mac-linux"})):
                 handoff = mock.Mock()
                 admitted = mock.Mock(spec=first_step.FirstStepAdmission, handoff=handoff,
                                      grant=first_step.HandedOff())
@@ -250,14 +253,20 @@ class CheckpointGateTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
             write_gate(fixture.root, GATE, 0)
             local = local_candidate(fixture)
+            # The checkpoint passes no names (List 845): gate-step reads the config default, or the
+            # caller's own BUILDLOG_GATE_TARGETS, which stays a caller choice.
+            expected = {
+                "": placement.GateTargets(("natedev",), (("mac-linux", TARGET_NOT_CONFIGURED),
+                                                         ("aws", TARGET_NOT_CONFIGURED))),
+                "natedev": placement.GateTargets(("natedev",), (("mac-linux", placement.GATE_CALLER_EXCLUSION),
+                    ("aws", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True),
+            }
+            requested = ""
 
             def grant(request: admission_wire.PlacementRequest) -> admission_wire.Assignment:
                 self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
                 self.assertEqual(request.constraints.candidates, (local,))
-                # The checkpoint names its targets, so the gate step reads them as the caller's.
-                reason = placement.GATE_CALLER_EXCLUSION
-                self.assertEqual(request.identity.gate_targets, placement.GateTargets(("natedev",),
-                    (("mac-linux", reason), ("aws", reason)), caller_supplied=True))
+                self.assertEqual(request.identity.gate_targets, expected[requested])
                 return admission_wire.Assignment(placement.PlacementAssignment(request.episode, "attempt",
                     local.destination, request.constraints.source_key, request.owner, request.constraints.session,
                     request.since))
@@ -276,8 +285,7 @@ class CheckpointGateTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0)
                     run.assert_called_once()
                     argv = cast(list[str], run.call_args.args[0])
-                    self.assertEqual(argv[2:], ["gate-step", "--repo", str(fixture.root), "--targets", "natedev",
-                                                "--", *GATE])
+                    self.assertEqual(argv[2:], ["gate-step", "--repo", str(fixture.root), "--", *GATE])
                     gate_result = run_gate_step(self, argv[2:])
                     self.assertEqual(gate_result.returncode, 0, gate_result.stderr)
                     place.assert_called_once()
