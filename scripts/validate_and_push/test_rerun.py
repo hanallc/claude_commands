@@ -153,7 +153,9 @@ else:
         self.install_gh()
         state = self.root / "review-state"
         astra = self.root / "astra"
-        self.environment.update(SHOWRUNNER_STATE_DIR=str(state), ASTRA_REVIEW_DIR=str(astra))
+        config = self.root / "config"
+        _ = self.write(config / "behavior_check.conf", "# one of: true, false\nenabled = true\n")
+        self.environment.update(CONF_DIR=str(config), SHOWRUNNER_STATE_DIR=str(state), ASTRA_REVIEW_DIR=str(astra))
         script = "validate_and_push/push_pr_branch_and_merge.sh"
         refused = self.script(script, "retry-pr")
         self.assertNotEqual(refused.returncode, 0)
