@@ -142,7 +142,7 @@ class GateRecordTests(unittest.TestCase):
                 (selected, 8, 1), (selected, 8, 2), (selected, 1, 3),
                 ((*selected, "lib/test_z_missing.py", "lib/test_a_missing.py"), 2, 2)):
             with self.subTest(modules=modules, jobs=jobs, count=count):
-                _ = write_config_fixture(self.config / "test_times.conf", f"top_runs={count}")
+                _ = write_config_fixture(self.config / "test_times.conf", f"slowest.claude_commands.runs={count}")
                 expected = old_limit(modules, jobs, count)
                 queries: list[str] = []
                 connection.set_trace_callback(queries.append)
@@ -154,7 +154,7 @@ class GateRecordTests(unittest.TestCase):
 
     def test_targeted_time_limit_stops_reading_after_the_first_missing_module(self) -> None:
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=2")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=3")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=3")
         connection = self.enterContext(closing(sqlite3.connect(":memory:")))
         index.create_schema(connection)
         connection.execute("""INSERT INTO gate_runs (id, started_at, vcpus, status, aborted, selection)

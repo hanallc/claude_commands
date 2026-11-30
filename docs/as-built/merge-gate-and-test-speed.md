@@ -563,7 +563,7 @@ This record changes no selection and refuses no run.
 ### Gate time limits from history
 
 The targeted time limit reads all selected module keys in one SQLite statement.
-For each key, it takes up to `top_runs` positive wall times from passing attempts without a hold restart.
+For each key, it takes up to `slowest.claude_commands.runs` positive wall times from passing attempts without a hold restart.
 The parent run must pass on the same vCPU count, without an abort or a reused selection.
 The module index orders samples by run start, run ID, and attempt, newest first.
 The indexer copies the run start into each module row.
