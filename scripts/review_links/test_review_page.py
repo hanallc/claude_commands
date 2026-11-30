@@ -7267,7 +7267,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertIn(answer, detail.get('detail_html', ''))
                 self.assertNotIn('data-list-review-card', detail.get('detail_html', ''))
 
-    def test_feedback_reply_follows_its_change_when_a_join_reuses_the_key(self) -> None:
+    def test_feedback_reply_stays_with_its_change_after_a_join(self) -> None:
         keeper = fixture_member('producer', name='morty').id
         key = 'page-owner/C1'
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -7296,7 +7296,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         detail = list_page.saved_action_state(keeper, report_item.id, status=self.status, include_detail=True)
         self.assertIn(review_page.answer_section(reply), detail.get('detail_html', ''))
         self.assertNotIn(review_page.answer_section(other_reply), detail.get('detail_html', ''))
-        other_report = the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Check the shield again.')
+        moved, = (row['#'] for row in change_review.pending(self.fixture.review_list) if row['Change'] == 'Another change')
+        self.assertNotEqual(moved, 'C1')
+        other_report = the_list.ListReport(the_list.ReportKind.CHANGE, f'page-owner/{moved}', 'Check the shield again.')
         filed = the_list.file_report(keeper, other_report, 'Another change', owner=self.fixture.unit.id,
                                      producer=keeper, unit='', source='test')
         self.assertNotEqual(filed.number, report_item.number)

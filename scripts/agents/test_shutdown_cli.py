@@ -5398,7 +5398,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertIn("| C20 | Kept change |", content)
             recovered = list(folder.glob(source.name + ".backup-*"))
             if action == "join":
-                self.assertIn("| C21 | Joined change |", content)
+                self.assertIn("| C1 | Joined change |", content)
                 self.assertEqual([path.read_text() for path in recovered], [before])
             else:
                 self.assertEqual(recovered, [])
@@ -5406,7 +5406,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertEqual(change_review.list_path(self.doc, record=record), target)
             rows = change_review.append_rows(target, pictured_changes([change_review.Visible("Next", "Read", "See")]),
                                              change_review.today(), "", self.doc, record=record)
-            self.assertEqual([change_review.row_id(row) for row in rows], ["C22" if action == "join" else "C21"])
+            self.assertEqual([change_review.row_id(row) for row in rows], ["C21"])
 
     def test_taken_staff_name_refuses_before_sources_change(self) -> None:
         _ = fixture_member("showrunner", name=NEW)
