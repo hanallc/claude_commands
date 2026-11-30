@@ -111,7 +111,7 @@ class StaffRoutingTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         _ = doc.write_text("# Top")
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=top\n")
+        _ = write_config_fixture(self.root / "fixture-config/review_links.conf", "unrouted_alert_recipient=top\n")
         return doc
 
     def test_a_stored_unit_id_routes_without_history_and_ignores_production_and_merge(self) -> None:
@@ -647,7 +647,7 @@ class StaffRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with routing_fixture_environment(root):
-                _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+                _ = write_config_fixture(root / "fixture-config/review_links.conf", "delivery_pause_seconds=0\n")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
                 checkout = root / "checkout"
