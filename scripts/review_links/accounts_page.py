@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 import html
 import json
+from math import ceil
 import re
 from pathlib import Path
 from statistics import median
@@ -1403,14 +1404,26 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
     return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + archive + "</section>"
 
 
+def _login_read_seconds(settings: conf.ConfigRead) -> float:
+    peer_seconds = settings.whole("login_peer_read_timeout_seconds")
+    local_seconds = conf.read("review_links").number("accounts_page_seconds")
+    return peer_seconds + local_seconds
+
+
 def logins_board(reading: accounts.StatusReading) -> str:
     heading = '<section class="card lg-card"><h2>Logins</h2>'
     try:
         settings = conf.read("accounts")
         requests = login_sittings.login_requests(reading, settings)
         if not requests.current:
-            return heading + '<p class="lg-next next-muted">No login request.</p></section>'
+            return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
+        if requests.can_read_now:
+            timeout_ms = ceil(_login_read_seconds(settings) * 1000)
+            heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
+                       f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
+                       'Read now</button></div>'
+                       '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
     colors = accounts.role_colors()
@@ -1435,6 +1448,24 @@ def logins_board(reading: accounts.StatusReading) -> str:
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")
+
+
+def read_logins_now() -> Saved | Refused | SaveFailed:
+    """Read login dates in a child process."""
+    try:
+        done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
+                              capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return SaveFailed("The login dates could not be read.")
+    if done.returncode == login_sittings.LoginReadExit.SAVED:
+        return Saved()
+    if done.returncode == login_sittings.LoginReadExit.PEER_FAILED:
+        return SaveFailed("The Mac login dates could not be read.")
+    if done.returncode == login_sittings.LoginReadExit.BUSY:
+        return Refused("A login date read is in progress.")
+    if done.returncode == login_sittings.LoginReadExit.WRONG_HOST:
+        return Refused("Read login dates on the reminder host.")
+    return SaveFailed("The login dates could not be read.")
 
 
 def page() -> bytes:
@@ -1502,16 +1533,21 @@ h2{margin:16px 0 4px}
 .mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
 .mv-failed{background:var(--error)}
 .mv-current+.mv-current,.mv-units,.mv-current+.mv-earlier{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
-.mv-fault button{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
+.mv-fault button,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
-.mv-fault button:disabled{opacity:.5;cursor:default}
+.mv-fault button:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary,.mv-earlier>summary{font-size:.93rem}
 .mv-earlier .mv-line{white-space:normal;min-width:16ch}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card{box-sizing:border-box;width:895px;max-width:100%}
+.lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.lg-heading h2{margin:0}
+[data-read-logins]{font-size:.86rem}
+[data-read-logins]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .lg-next{margin:10px 0 0;font-size:.93rem}
+[data-login-read-error]{margin:0 0 8px}
 .models-card,.tokens-card{margin-top:24px}
 .token-steps{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);font-size:var(--table-font-size)}
 .token-steps summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;
@@ -1846,11 +1882,13 @@ const movePercent=moveForm.elements.namedItem('percent');
 let moveButton=null, moveSaving=false;
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
+let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
+ : loginReading ? 'Login dates are being read.'
  : quotaSaving ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
 const sortSelector='th[aria-sort]';
 const sortKey=header=>header.dataset.accountSort ?? header.dataset.modelSort ?? header.dataset.roleSort;
@@ -1947,6 +1985,10 @@ function keepStepFocus(){
 function creditSwitches(label){
  return [...view.querySelectorAll('[data-credit-account]')].filter(button=>button.dataset.creditAccount===label);
 }
+function showLoginReadError(){
+ const status=view.querySelector('[data-login-read-error]');
+ if(status){status.textContent=loginReadError;status.hidden=!loginReadError;}
+}
 async function refresh(supersede=false,current=()=>true) {
   const request = ++newestRequest;
   const response = await fetch(location.pathname, {cache: 'no-store'});
@@ -1959,6 +2001,7 @@ async function refresh(supersede=false,current=()=>true) {
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
   const creditAccount = document.activeElement?.dataset.creditAccount;
+  const loginFocused = document.activeElement?.matches('[data-read-logins]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
@@ -1968,6 +2011,8 @@ async function refresh(supersede=false,current=()=>true) {
   hoveredCountCell=null;
   restoreFocus?.();
   if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
+  if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
+  showLoginReadError();
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
@@ -2199,6 +2244,34 @@ document.addEventListener('click',async event=>{
   if(focused && document.activeElement===document.body) focused.focus({preventScroll:true});
   updates.changed();
   if(saved && !hold()) void updates.refresh(true);
+ }
+});
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-read-logins]') : null;
+ if(!button || loginReading) return;
+ const focused=button===document.activeElement;
+ const deadline=AbortSignal.timeout(Number(button.dataset.loginReadTimeoutMs));
+ loginReading=true;
+ button.disabled=true;
+ loginReadError='';
+ showLoginReadError();
+ updates.abandon();
+ try{
+  const response=await fetch(location.pathname,{method:'POST',signal:deadline,
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({read_logins:'now'})});
+  const result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'The login dates could not be read.');
+ }catch(error){
+  loginReadError=deadline.aborted ? 'The read timed out. Try again.'
+   : error.message || 'The login dates could not be read.';
+  showLoginReadError();
+ }finally{
+  loginReading=false;
+  button.disabled=false;
+  if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
+  updates.changed();
+  if(!loginReadError && !hold()) void updates.refresh(true);
  }
 });
 document.addEventListener('click',event=>{

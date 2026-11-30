@@ -699,7 +699,7 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(next_moves.resolve_hold(next_moves.FixedHold(7.5), "claude1", NOW),
                              next_moves.ResolvedHold(7.5, next_moves.FixedHold(7.5)))
 
-    def test_half_point_hold_uses_the_page_rate_after_a_weekly_reset(self) -> None:
+    def test_half_point_hold_uses_the_page_rate_across_a_weekly_reset(self) -> None:
         lookback, pace_minutes, default = 60, 42, 48
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n"
                                  + f"half_point_pace_minutes={pace_minutes}\nhold_default_minutes={default}\n")
@@ -709,17 +709,18 @@ class NextMovesTests(unittest.TestCase):
         row = accounts.StatusRow("claude1", "claude", status.folder, status.login, (), 60, reset,
                                  accounts.StatusUnavailable(), "", False, NOW, agent_accounts.UsageReadOutcome.OK,
                                  accounts.StatusUnavailable(), stored_weekly_reset=reset)
-        self.save_pace_history([("claude1", 5, 61), ("claude1", 0, 60)])
+        self.save_pace_history([("claude1", age, left) for age, left in
+                                ((60, 27), (45, 25), (30, 23), (15, 21), (7, 19), (5, 61), (0, 60))])
         with patch.object(accounts, "account_statuses", return_value=[status]):
             inputs = accounts.read_account_usage_rate_inputs((row,), NOW, account_config=settings, role_arrivals=())
             rate = accounts.account_usage_rate("claude1", NOW, account_config=settings, inputs=inputs)
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
-        assert isinstance(rate, run_out.PartialWindowRate)
-        self.assertEqual(rate.points_per_hour, 12.0)
+        assert isinstance(rate, run_out.WholeWindowRate)
+        self.assertEqual(rate.usage, run_out.ObservedUsage(9, timedelta(minutes=58), NOW - timedelta(hours=1), NOW))
         self.assertEqual(hold, next_moves.ResolvedHold(math.ceil(pace_minutes / rate.points_per_hour),
                                                       next_moves.PaceEstimate(rate.points_per_hour)))
 
-    def test_half_point_hold_uses_the_default_for_a_zero_page_rate(self) -> None:
+    def test_half_point_hold_uses_the_default_for_zero_usage_across_a_reset(self) -> None:
         lookback, default = 60, 48
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
@@ -728,11 +729,11 @@ class NextMovesTests(unittest.TestCase):
         row = accounts.StatusRow("claude1", "claude", status.folder, status.login, (), 60, reset,
                                  accounts.StatusUnavailable(), "", False, NOW, agent_accounts.UsageReadOutcome.OK,
                                  accounts.StatusUnavailable(), stored_weekly_reset=reset)
-        self.save_pace_history([("claude1", 5, 60), ("claude1", 0, 60)])
+        self.save_pace_history([("claude1", age, 40.0) for age in (60, 45, 30, 15, 7)]
+                               + [("claude1", 5, 60.0), ("claude1", 0, 60.0)])
         with patch.object(accounts, "account_statuses", return_value=[status]):
             inputs = accounts.read_account_usage_rate_inputs((row,), NOW, account_config=settings, role_arrivals=())
             rate = accounts.account_usage_rate("claude1", NOW, account_config=settings, inputs=inputs)
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
-        assert isinstance(rate, run_out.PartialWindowRate)
-        self.assertEqual(rate.points_per_hour, 0)
+        self.assertEqual(rate, run_out.NoUsageRate())
         self.assertEqual(hold, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
