@@ -180,6 +180,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("praxis is stopped.", board)
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
+        self.assertNotIn("Earlier moves", board)
 
     def test_pruning_keeps_unended_batches_and_the_three_newest_end_marks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -321,7 +322,7 @@ class MovesBoardTests(unittest.TestCase):
                                        moves.MemberMoved(AT, timedelta(), "operation", "claude1"))
         noncanonical = identity.upper()
         named = replace(row, member=moves.MoveMember(noncanonical, noncanonical))
-        move = replace(move, initiator=moves.HandMoveSession(identity), members=(row, named))
+        move = replace(move, initiator=moves.HandMoveSession(identity), members=(row, named, move.members[3]))
         moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         saved = moves.read_tracked_move(move.batch_id).progress
         board = accounts_page.moves_board((saved,), AT, timezone.utc, 75)
@@ -332,7 +333,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("a hung task held unnamed session.", board)
         self.assertIn("after a hung task", board)
 
-    def test_completed_moves_show_the_end_and_earlier_origins(self) -> None:
+    def test_completed_moves_show_the_duration_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
         ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
         finished = replace(move, members=ended)
@@ -342,14 +343,17 @@ class MovesBoardTests(unittest.TestCase):
                             initiator=moves.MoveInitiator.AUTOMATIC, reason="claude3 at 0%")
         zone = ZoneInfo("America/Los_Angeles")
         board = accounts_page.moves_board((finished, earlier, automatic), AT, zone, 75)
-        self.assertIn("done Sun 07:01 PST · 1 min", board)
         self.assertIn("<summary>Earlier moves</summary>", board)
+        self.assertIn("units → claude1", board)
+        self.assertIn('<td class="right">1 min</td>', board)
         self.assertIn("producers → claude2", board)
         self.assertIn("by hand · console page", board)
         self.assertIn("automatic · claude3 at 0%", board)
+        self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
+        self.assertNotIn('class="mv-current"', board)
         self.assertNotIn(">Now:", board)
         self.assertNotIn(">Next:", board)
-        self.assertIn("No move in progress.", accounts_page.moves_board((), AT, zone, 75))
+        self.assertEqual(accounts_page.moves_board((), AT, zone, 75), "")
 
 
 MENU_SETUP = '''<script>
@@ -509,6 +513,61 @@ class AccountsPageTests(unittest.TestCase):
             page = accounts_page.page()
         self.assertLess(page.index(b'aria-label="Moves"'), page.index(b'aria-label="Accounts"'))
         self.assertIn(b"The move ended it after 1 min 15 s and moved lfo.", page)
+        self.assertNotIn(b'<summary>Earlier moves</summary>', page)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_refresh_shows_only_the_move_sections_with_content(self) -> None:
+        move = move_progress_fixture()
+        active = replace(move, members=move.members[2:])
+        finished = replace(move, members=move.members[:1])
+        next_move = replace(active, batch_id="e" * 32)
+        histories = ((), (active,), (finished,), (next_move, finished))
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(moves, "read_move_progress", side_effect=histories)):
+            pages = [accounts_page.AccountsRender(accounts_page.page(), .1, AT.timestamp())
+                     .with_recent_times((.1,)).decode() for _ in histories]
+        setup = """<script>
+const movePages=PAGES, realFetch=fetch;
+let movePage=0;
+window.fetch=(path,options)=>path===location.pathname
+ ? Promise.resolve(new Response(movePages[movePage])) : realFetch(path,options);
+</script>""".replace("PAGES", json.dumps(pages).replace("</", "<\\/"))
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const card=()=>document.querySelector('.mv-card');
+ const current=()=>document.querySelector('.mv-current');
+ const earlier=()=>document.querySelector('.mv-earlier');
+ const refresh=index=>new Promise((resolve,reject)=>{
+  movePage=index;
+  const view=document.querySelector('[data-accounts]');
+  const observer=new MutationObserver(()=>{
+   if(view.isConnected) return;
+   observer.disconnect();clearTimeout(deadline);resolve();
+  });
+  const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
+  observer.observe(view.parentElement,{childList:true});
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ });
+ try{
+  check(!card(),'hide the Moves card when there are no moves');
+  await refresh(1);
+  check(card() && current() && !earlier(),'show progress for the first move');
+  await refresh(2);
+  check(card() && !current() && earlier()?.open &&
+   earlier().querySelector('tbody').rows.length===1,'show the completed move in Earlier moves');
+  earlier().open=false;
+  await refresh(3);
+  check(current() && earlier() && !earlier().open,'show the next move and keep Earlier moves closed');
+  await refresh(1);
+  check(current() && !earlier(),'remove Earlier moves when its records are gone');
+  await refresh(0);
+  check(!card() && document.querySelector('.accounts-table .credit-switch'),'remove the empty card');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = pages[0].replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_moves_page_hides_retry_on_the_target_or_while_an_operation_holds_the_member(self) -> None:
         from scripts.agents import inventory

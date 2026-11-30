@@ -1379,8 +1379,10 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
-The **Moves** section precedes the Accounts table.
-The section reads batch progress from `~/.local/state/accounts/move-progress/`.
+The **Moves** card precedes the Accounts table when a move is in progress or an earlier move exists.
+The card reads batch progress from `~/.local/state/accounts/move-progress/`.
+The page shows progress only while a move is in progress.
+**Earlier moves** appears when at least one batch has ended.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 The Now line shows which members move now.
@@ -1391,9 +1393,11 @@ A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.
 **Earlier moves** includes the three newest ended batches and any interrupted batches.
-The holder note uses `move.stuck_seconds` in `config/shutdown.conf`.
+The holder note appears in the progress and the earlier result.
+The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
-The page preserves open move details during refresh.
+Each refresh adds or removes move sections as their content changes.
+The page preserves open move details that still exist.
 The writer saves the current batch with each result and saves the full batch at the end.
 The page offers retry when the member is off the target account and no operation holds it.
 The page uses the board's local session read to check the account, including sessions outside counted roles.
