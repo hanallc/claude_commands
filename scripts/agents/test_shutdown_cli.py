@@ -4421,7 +4421,7 @@ fi
                     if args[:4] == ["ssh", "-o", "BatchMode=yes", "natedev"] and "staff.py show" in args[-1]:
                         with mock.patch.dict(os.environ, {"STAFF_FILE": staff_file}):
                             with redirect_stdout(io.StringIO()) as reply:
-                                status = staff.main(["show", "--snapshot", "--json"])
+                                status = staff.main(["show", "--snapshot", "--gzip", "--json"])
                         return subprocess.CompletedProcess(args, status, reply.getvalue(), "")
                     return cast(Callable[..., subprocess.CompletedProcess[str]], run)(args, **kwargs)
 
