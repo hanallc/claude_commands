@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, BinaryIO, Self, cast, override
 import unittest
 from unittest import mock
 
+from scripts.agents import remote
 from scripts.lib import conf, file_lock
 from scripts.aws_target import ledger
 from scripts.production import staff
@@ -955,16 +957,49 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
         self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
 
-    def test_top_reads_history_from_a_remote_showrunner_folder(self) -> None:
-        machine = "fixture-remote-host"
-        checkout = self.root / "remote" / "builds"
-        document = checkout / "docs" / "plans" / "builds-production.md"
+    def remote_showrunner(self, checkout: Path, *, error: str = "") -> tuple[str, Path]:
+        _ = write_config_fixture(self.config / "machines.conf")
+        machine = remote.other_machine()
+        document = checkout.parent / "staff alias" / "docs" / "plans" / "builds-production.md"
         row, = staff.snapshot().find(kind="showrunner")
         _ = staff.set_doc(row.id, staff.LiveDoc(machine, document))
-        self.assertFalse(checkout.exists())
+        self.assertFalse(document.parent.exists())
+        command = shlex.join(["git", "--no-optional-locks", "-C", str(document.parent),
+                              "rev-parse", "--show-toplevel"])
+        expected = ["-o", "BatchMode=yes", machine, command]
+        output = str(checkout) + "\n" if not error else ""
+        ssh = self.root / "ssh"
+        _ = ssh.write_text("\n".join((
+            f"#!{sys.executable}",
+            "import sys",
+            f"if sys.argv[1:] != {expected!r}:",
+            "    sys.exit(f'Unexpected SSH command {sys.argv[1:]!r}')",
+            f"sys.stdout.write({output!r})",
+            f"sys.stderr.write({error!r})",
+            f"sys.exit({255 if error else 0})",
+            "",
+        )), encoding="utf-8")
+        ssh.chmod(0o700)
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {"PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"})))
+        return machine, document
+
+    def test_top_skips_parent_history_when_the_remote_checkout_has_no_runs(self) -> None:
+        checkout = self.root / "remote" / "builds"
+        machine, _ = self.remote_showrunner(checkout)
+        self.write_run([module_run("test_alpha.py", 99.0)], host=machine, checkout=str(checkout.parent))
+
+        output = self.report("top", "--host", machine, "--repo", str(self.repo))
+
+        self.assertIn("no modules recorded yet", output)
+
+    def test_top_matches_the_exact_checkout_reported_by_remote_git(self) -> None:
+        checkout = self.root / "remote" / "canonical builds"
+        machine, document = self.remote_showrunner(checkout)
         self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
         self.write_run([module_run("test_alpha.py", 99.0)], host=machine, checkout=str(checkout.parent))
-        self.write_run([module_run("test_alpha.py", 100.0)], host=machine, checkout=str(checkout.with_name("other")))
+        self.write_run([module_run("test_alpha.py", 100.0)], host=machine, checkout=str(document.parents[2]))
+        self.write_run([module_run("test_alpha.py", 102.0)], host=machine, checkout=str(checkout / "nested"))
         self.write_run([module_run("test_alpha.py", 101.0)], checkout=str(checkout))
 
         output = self.report("top", "--host", machine, "--repo", str(self.repo))
@@ -972,6 +1007,18 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         alpha = self.line(output, "tools/test_alpha.py")
         self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
         self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
+
+    def test_top_reports_the_machine_and_document_when_remote_git_fails(self) -> None:
+        checkout = self.root / "remote" / "builds"
+        machine, document = self.remote_showrunner(checkout, error="ssh: Could not connect\n")
+        self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
+
+        status, output, errors = run("top", "--host", machine, "--repo", str(self.repo))
+
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertEqual(errors, f"module ranks unavailable: {machine} {document}: "
+                                 + "cannot read the Git checkout: ssh: Could not connect\n")
 
     def test_top_reads_the_named_showrunner_and_age_limit_at_each_report(self) -> None:
         other, _ = self.repository("other")

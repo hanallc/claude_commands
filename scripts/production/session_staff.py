@@ -281,19 +281,44 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
     return Path.cwd()
 
 
-def showrunner_folder(document: Path) -> Path:
-    """Find the Git top level that contains the production document."""
+def showrunner_folder(document: Path, *, machine: str = "") -> Path:
+    """Find the Git top level on the machine that holds the document."""
     from scripts.production.production_doc import Refusal
 
-    parent = document.parent.resolve()
+    target: remote.MachineAlias | None = None
+    location = str(document)
+    if machine and machine.casefold() != remote.local_machine().casefold():
+        location = f"{machine} {document}"
+        try:
+            route = remote.machine_alias(machine)
+            current = remote.machine_alias(remote.local_machine())
+        except (OSError, ValueError) as error:
+            raise Refusal(f"{location}: cannot route the Git checkout lookup: {error}") from error
+        if isinstance(route, remote.MachineNameRefused):
+            raise Refusal(f"{location}: {route.reason}")
+        if route != current:
+            target = route
+
+    parent = document.parent if target else document.parent.resolve()
+    command = ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"]
+    if target:
+        command = ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)]
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=False,
+            command, capture_output=True, text=True, check=False,
+            stdin=subprocess.DEVNULL if target else None,
+            timeout=remote.STANDARD_TIME_LIMIT["seconds"] if target else None,
         )
-    except (OSError, UnicodeError) as error:
-        raise Refusal(f"{document}: cannot read the Git checkout: {error}") from error
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
     folder = result.stdout.rstrip("\n")
+    if target:
+        if result.returncode:
+            detail = result.stderr.strip() or f"SSH exited {result.returncode}"
+            raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
+        if not Path(folder).is_absolute():
+            raise Refusal(f"{location}: Git did not report an absolute checkout path")
+        return Path(folder)
     if result.returncode or not folder:
         raise Refusal(f"{document}: the production document must be in a Git checkout")
     return Path(folder).resolve()
