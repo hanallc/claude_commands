@@ -5226,14 +5226,16 @@ print('200', end='')
                 self.assertTrue(outcome.reason.endswith('cloud gates are off (cloud_gate.conf enabled=off)'))
 
     def off_route_with_gate(self, start: str, service: mock.Mock) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
-        """Run the route with the switch off and one open gate whose worker has the given start."""
+        self.configure_disabled_gate_with_worker(start)
+        return self.off_route(service)
+
+    def configure_disabled_gate_with_worker(self, start: str) -> None:
         self.configure_gate('enabled=off')
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(int(time.time()), (), 'fixture', builder_removed=True))
         self.assertIsInstance(book.reserve_gate(self.settings, ledger.GateReservation(
             'gate-worker', int(time.time()), int(time.time()) + 1200, Decimal('.8'), Decimal('.02'))), ledger.GateReserved)
         book.gate_owner('gate-worker', ledger.GateWorkerOwner(os.getpid(), start, str(self.root / 'gate-worker')))
-        return self.off_route(service)
 
     def off_route(self, service: mock.Mock) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
         mode = gate.SuiteMode.GATE
@@ -5270,6 +5272,24 @@ print('200', end='')
         self.assertNotIn('--worker', command)
         self.assertNotIn('--sidecar', command)
         self.assertFalse(any(part.startswith('--property=ExecStopPost=') for part in command))
+
+    def test_default_service_supplies_the_runtime_directory_for_sync_reconcile(self) -> None:
+        self.configure_disabled_gate_with_worker('dead-worker-start')
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(subprocess, 'call', return_value=0) as start,
+              mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('The session must not call AWS'))):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=False, module_time_limit_s=1800)
+            self.assertNotIn('XDG_RUNTIME_DIR', os.environ)
+
+        self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (cloud_gate.conf enabled=off)'))
+        start.assert_called_once()
+        command = cast(list[str], start.call_args.args[0])
+        self.assertEqual(command[:2], ['systemd-run', '--user'])
+        self.assertIn('--reconcile', command)
+        self.assertIn('--wait', command)
+        environment = cast(dict[str, str], start.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
 
     def test_normal_gate_failure_does_not_retry(self) -> None:
         outcome, folders, _ = self.run_spot_route(0, status=1)
@@ -6707,6 +6727,7 @@ print('200', end='')
         with (PlacementFixture() as fixture, ExitStack() as attempt_lock, redirect_stderr(StringIO()),
               mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(self.settings)}),
               mock.patch.object(store, 'host_name', return_value=fixture.server.host),
+              mock.patch.object(fixture.server, '_dispatch_settlement_probe', return_value=None),
               mock.patch.object(cloud_gate, 'run', side_effect=partial(cloud_gate.run, service=service)),
               mock.patch.object(process_stop, 'read_user_unit', side_effect=active_unit) as read_unit,
               mock.patch.object(process_stop, 'subprocess', SimpleNamespace(

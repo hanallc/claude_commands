@@ -9,9 +9,9 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from typing import override
+from typing import cast, override
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from scripts.lib import file_lock, process_stop
 
@@ -220,7 +220,17 @@ class ReleaseSliceTests(unittest.TestCase):
     def test_an_empty_slice_in_the_system_tree_stops_its_unit(self) -> None:
         self.release().assert_called_once_with(
             ["systemctl", "--user", "--no-block", "stop", "--", "builds-detached-fixture.slice"],
-            capture_output=True, text=True, check=False)
+            capture_output=True, text=True, check=False, env=ANY)
+
+    def test_slice_release_supplies_the_user_runtime_directory(self) -> None:
+        with patch.dict(os.environ):
+            _ = os.environ.pop("XDG_RUNTIME_DIR", None)
+            stopped = self.release()
+        environment = cast(dict[str, str], stopped.call_args.kwargs.get("env", {}))
+        self.assertEqual(environment.get("XDG_RUNTIME_DIR"), f"/run/user/{os.getuid()}")
+        stopped.assert_called_once_with(
+            ["systemctl", "--user", "--no-block", "stop", "--", "builds-detached-fixture.slice"],
+            capture_output=True, text=True, check=False, env=ANY)
 
     def test_a_slice_with_a_process_keeps_its_unit(self) -> None:
         _ = self.events.write_text("populated 1\n")

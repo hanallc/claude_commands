@@ -1,7 +1,7 @@
 """Remove the target while retaining its spending evidence and encrypted credentials."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from io import StringIO
@@ -15,7 +15,7 @@ from typing import cast, final
 from scripts.aws_target import admin_secrets, box, ledger, remote
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, control_lock
 from scripts.aws_target.config import deployment_record
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.mac_test import mac_test
 
@@ -90,17 +90,18 @@ class TargetRemoval:
                 raise ValueError(reason)
             _ = self.pause(min(conf.read(self.settings).number('box_check_delay_s'), remaining))
 
-    def _local(self, arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return self.execute(arguments, capture_output=True, text=True,
-                            timeout=conf.read(self.settings).whole('deployment_timeout_s'), check=False)
+    def _user_systemctl(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return self.execute(['systemctl', '--user', *arguments], capture_output=True, text=True,
+                            timeout=conf.read(self.settings).whole('deployment_timeout_s'), check=False,
+                            env=process_stop.user_systemd_environment())
 
     def routing(self) -> bool:
         changed = box.close_routing(self.settings)
         paths = box.builder_state_paths()
-        enabled = self._local(['systemctl', '--user', 'is-enabled', 'aws-target.service'])
-        active = self._local(['systemctl', '--user', 'is-active', 'aws-target.service'])
+        enabled = self._user_systemctl('is-enabled', 'aws-target.service')
+        active = self._user_systemctl('is-active', 'aws-target.service')
         if enabled.stdout.strip() not in ('disabled', 'not-found') or active.stdout.strip() not in ('inactive', 'unknown'):
-            result = self._local(['systemctl', '--user', 'disable', '--now', 'aws-target.service'])
+            result = self._user_systemctl('disable', '--now', 'aws-target.service')
             if result.returncode:
                 raise ValueError('could not disable aws-target.service; routing remains disabled')
             changed = True

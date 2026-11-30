@@ -788,7 +788,7 @@ class Sample(unittest.TestCase):
                     units.append(unit)
                     environment: dict[str, str] = {}
 
-                    def stop_terminal(arguments: Sequence[str]) -> int:
+                    def stop_terminal(arguments: Sequence[str], **_options: object) -> int:
                         environment.update(started_paired_service(arguments, invocation))
                         if confirmed:
                             signal.raise_signal(signal.SIGINT)
@@ -1237,7 +1237,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                     'TRIAL_SERVICE_STATE': ('LoadState=loaded\nActiveState=active\nControlGroup=/trial\nJob='
                                             if hold == 'service' else 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob='),
             }):
-                def refuse(command: Sequence[str]) -> int:
+                def refuse(command: Sequence[str], **_options: object) -> int:
                     folder = Path(command[command.index('--paired-worker') + 1])
                     self.assertTrue((folder / gate_source.SOURCE_ARCHIVE).is_file())
                     os.environ['TRIAL_UNIT'] = 'cloud-paired-trial-' + folder.name
@@ -1494,6 +1494,20 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         self.assertEqual(cloud_gate.read(folder / 'outcome.json'), {'status': 'complete'})
         self.assertEqual(slot.status, 0)
 
+    def test_paired_service_supplies_the_user_runtime_directory(self) -> None:
+        folder = self.root / ('a' * 32)
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
+                                                        trial.paired_unit(folder), paired=True, stop_timeout=10)
+        gone = subprocess.CompletedProcess([], 1, 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n', '')
+        with (mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: ''}),
+              mock.patch.object(subprocess, 'call', return_value=7) as start,
+              mock.patch.object(subprocess, 'run', return_value=gone)):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            self.assertEqual(trial.paired_service(command, folder, 10), 7)
+        environment = cast(dict[str, str], start.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        start.assert_called_once_with([*command[:2], mock.ANY, mock.ANY, *command[2:]], env=mock.ANY)
+
     def test_terminal_exception_stops_the_owning_service(self) -> None:
         folder = self.root / ('a' * 32)
         unit = trial.paired_unit(folder)
@@ -1505,7 +1519,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         stopped = subprocess.CompletedProcess([], 0, '', '')
         gone = subprocess.CompletedProcess([], 1, 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n', '')
 
-        def fail(arguments: Sequence[str]) -> int:
+        def fail(arguments: Sequence[str], **_options: object) -> int:
             _ = started_paired_service(arguments, invocation)
             raise OSError('fixture')
 
@@ -1541,7 +1555,7 @@ active = subprocess.CompletedProcess([], 0, f'LoadState=loaded\\nActiveState=act
 stopped = subprocess.CompletedProcess([], 0, '', '')
 gone = subprocess.CompletedProcess([], 1, 'LoadState=not-found\\nActiveState=inactive\\nControlGroup=\\nJob=0\\n', '')
 environment = {'INVOCATION_ID': invocation}
-def interrupt(arguments):
+def interrupt(arguments, **options):
     prefix = f'--setenv={process_stop.GATE_CONTROLLER_ENV}='
     environment[process_stop.GATE_CONTROLLER_ENV], = (arg.removeprefix(prefix) for arg in arguments if arg.startswith(prefix))
     with mock.patch.dict(os.environ, environment):
