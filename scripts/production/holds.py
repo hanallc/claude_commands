@@ -122,6 +122,8 @@ def _verified_date(source: Path, quote: str) -> date:
 
     verified = behavior_request.verified_dates(source, {quote}).get(quote)
     if verified is None:
+        if behavior_request.unrecorded_quotes(source, {quote}):
+            raise ValueError(f"{source}: {behavior_request.UNRECORDED_QUOTE}")
         raise ValueError(f"{source}: the source does not verify Nate's quote")
     return verified
 

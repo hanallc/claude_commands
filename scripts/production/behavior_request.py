@@ -145,7 +145,8 @@ def _prompt_words(content: object, moment: datetime) -> Iterator[NateWords]:
     yield NateWords(words, moment)
 
 
-def transcript_words(path: Path) -> Iterator[NateWords]:
+def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
+    """Yield each prompt Nate typed with whether it counts: a typed turn counts only with a prompt record line."""
     source = transcripts.transcript_source(path).resolve()
     if not transcripts.in_account_projects(source):
         return
@@ -159,12 +160,34 @@ def transcript_words(path: Path) -> Iterator[NateWords]:
                 row = cast(object, json.loads(line))
             except (ValueError, UnicodeError):
                 continue
-            # A typed prompt counts only when the hook recorded it; one row alone can be written by any agent.
+            # One transcript row alone can be written by any agent; the hook line shows that nate typed it.
             for words in typed_turn(row):
                 record = record or prompt_ledger.Index.current()
-                if record.has(session_id, words.text, words.time):
-                    yield words
-            yield from queued_turn(row)
+                yield words, record.has(session_id, words.text, words.time)
+            yield from ((words, True) for words in queued_turn(row))
+
+
+def transcript_words(path: Path) -> Iterator[NateWords]:
+    yield from (words for words, counts in _transcript_turns(path) if counts)
+
+
+UNRECORDED_QUOTE = ("The session record has Nate's quote, but the prompt record has no line for it. "
+              "The quote is older than the prompt record. Ask Nate to type the words again.")
+
+
+def unrecorded_quotes(path: Path, quotes: set[str]) -> set[str]:
+    """Return the quotes in a typed turn that has no prompt record line; call it after verified_dates refuses."""
+    if transcripts.uncompressed_path(path).suffix != ".jsonl":
+        return set()
+    normalized = {quote: " ".join(quote.split()) for quote in quotes}
+    found: set[str] = set()
+    try:
+        for words, counts in _transcript_turns(path):
+            if not counts:
+                found.update(complete_quotes(words.text, normalized))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):
+        return set()
+    return found
 
 
 def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:

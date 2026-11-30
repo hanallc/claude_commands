@@ -220,8 +220,10 @@ class TranscriptLocationTests(HoldFixture):
         _ = source.write_text(json.dumps(row) + "\n")
         with patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.root))):
             self.assertEqual(behavior_request.verified_dates(source, {words}), {})
+            self.assertEqual(behavior_request.unrecorded_quotes(source, {words, "Other words."}), {words})
             prompt_ledger.append("s2", words, self.now)
             prompt_ledger.append("s1", words, self.now - timedelta(minutes=1))
             self.assertEqual(behavior_request.verified_dates(source, {words}), {})
             prompt_ledger.append("s1", words, self.now + timedelta(seconds=2))
             self.assertEqual(behavior_request.verified_dates(source, {words}), {words: self.now.date()})
+            self.assertEqual(behavior_request.unrecorded_quotes(source, {words}), set())
