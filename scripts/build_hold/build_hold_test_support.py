@@ -25,12 +25,13 @@ from scripts.build_hold import build_hold
 from scripts.buildlog import record, store
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.lib import test_hang_guard
+from scripts.lib.conf import ConfigurationStamp
 from scripts.build_hold.override_guard import require_checkout
 
 require_checkout(Path(__file__))
 
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import fake_memory_readings
+from scripts.lint.memory_test_support import config_environment, fake_memory_readings
 from scripts.production.cli_fixture import process_boundary_for_case
 
 _finish_writers: ContextVar[Callable[[], None] | None] = ContextVar("finish_hold_writers", default=None)
@@ -109,6 +110,8 @@ class IsolatedBuildHoldTest(unittest.TestCase):
 
     seed: ClassVar[Path]
     case: ClassVar[Path]
+    config_seed: ClassVar[Path]
+    config_stamps: ClassVar[dict[str, ConfigurationStamp]]
 
     @classmethod
     @override
@@ -118,6 +121,10 @@ class IsolatedBuildHoldTest(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         cls.seed = Path(temporary.name) / "seed"
         cls.case = Path(temporary.name) / "case"
+        cls.config_seed = Path(temporary.name) / "config-seed"
+        _ = config_environment(cls.case)
+        _ = shutil.copytree(cls.case, cls.config_seed)
+        cls.config_stamps = {path.name: ConfigurationStamp.from_stat(path.lstat()) for path in cls.case.iterdir()}
         (cls.seed / "proc").mkdir(parents=True)
         (cls.seed / "child-lifetime").mkdir()
         _ = (cls.seed / "child-lifetime/sitecustomize.py").write_text(CHILD_LIFETIME)
@@ -130,8 +137,8 @@ class IsolatedBuildHoldTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.scratch = self.case
-        _ = shutil.copytree(self.seed, self.scratch)
-        self.addCleanup(shutil.rmtree, self.scratch)
+        self.addCleanup(self.restore_case)
+        _ = shutil.copytree(self.seed, self.scratch, dirs_exist_ok=True)
         self.socket_dir = Path(self.enterContext(short_socket_directory()))
         proc = self.scratch / "proc"
         _ = self.enterContext(mock.patch.object(build_hold, "PROC_ROOT", proc))
@@ -172,6 +179,23 @@ class IsolatedBuildHoldTest(unittest.TestCase):
         self.addCleanup(_finish_writers.reset, token)
         self.addCleanup(self.reap_recorders)
         self.addCleanup(self.wait_for_detached_writers)
+
+    def restore_case(self) -> None:
+        """Remove case state and restore edited or missing configuration files."""
+        restore = set(self.config_stamps)
+        with os.scandir(self.scratch) as entries:
+            for entry in entries:
+                stamp = self.config_stamps.get(entry.name)
+                if stamp is not None and stamp == ConfigurationStamp.from_stat(entry.stat(follow_symlinks=False)):
+                    restore.remove(entry.name)
+                elif entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.unlink(entry.path)
+        for name in restore:
+            path = self.scratch / name
+            _ = shutil.copy2(self.config_seed / name, path)
+            self.config_stamps[name] = ConfigurationStamp.from_stat(path.lstat())
 
     def install_recorder_threads(self) -> None:
         pending: ContextVar[tuple[Path, threading.Event]] = ContextVar("hold_record_append")

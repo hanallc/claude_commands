@@ -11,6 +11,7 @@ from typing import cast, override
 import unittest
 from unittest.mock import patch
 
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.production import behavior_check
 
@@ -44,7 +45,7 @@ class ValidationRerunTests(ScriptRepositoryTestCase):
         calls = self.root / "gh-calls"
         lookup_error = self.root / "lookup-error"
         listings = self.root / "poll-runs.json"
-        _ = self.stub("gh", f'''import json, sys
+        write_stdlib_tool(self.bin / "gh", f'''import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 with Path({str(calls)!r}).open("a") as log:
@@ -59,7 +60,7 @@ if Path({str(lookup_error)!r}).exists():
     raise SystemExit(8)
 print(Path({str(listings)!r}).read_text())
 ''')
-        _ = self.stub("sleep", 'raise SystemExit("No eligible run in the first poll")\n')
+        write_stdlib_tool(self.bin / "sleep", 'raise SystemExit("No eligible run in the first poll")\n')
         created_at = "2026-10-30T00:01:00Z"
         at_bound = (123, "queued", "")
         queued = (124, "queued", "")
@@ -100,7 +101,7 @@ print(Path({str(listings)!r}).read_text())
                 self.assertEqual(calls.read_text().splitlines(), gh_calls)
 
     def install_gh(self) -> None:
-        _ = self.stub("gh", '''import os, subprocess, sys
+        write_stdlib_tool(self.bin / "gh", '''import os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 home = Path(os.environ["HOME"])
@@ -192,7 +193,8 @@ else:
                 self.assertFalse((self.home / "pr-merge-called").exists())
 
     def install_autofix(self) -> None:
-        lint = self.stub("lint", '''import os, sys
+        lint = self.bin / "lint"
+        write_stdlib_tool(lint, '''import os, sys
 from pathlib import Path
 if sys.argv[1] == "fmt":
     Path("seed.txt").write_text("formatted\\n")
@@ -204,7 +206,7 @@ if sys.argv[1] == "fmt":
         target = self.home / ".claude/scripts/lint/lint"
         target.parent.mkdir(parents=True)
         _ = shutil.copy2(lint, target)
-        _ = self.stub("taplo", "pass\n")
+        write_stdlib_tool(self.bin / "taplo", "pass\n")
         self.environment["VALIDATE_QUICK"] = "1"
 
     @unittest.skipUnless(sys.platform == "linux", "requires a Linux process start")
