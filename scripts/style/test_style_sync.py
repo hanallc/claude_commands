@@ -18,13 +18,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
 
 from typing import ClassVar, TypedDict, cast, final, override
 from unittest import mock
 
+from scripts.lib.process_group import fixture_process_cleanup, signal_descendant
 from scripts.style import style_sync
 from scripts.style import lint_dir, style_plan
 from scripts.style.style_child_test_support import unqueued_style_children
@@ -111,7 +112,10 @@ style_sync.gate_owner = lambda repo: "sample-style"
 
 
 def process_state(pid: int) -> str:
-    """Read the state letter of the process, or "" when it is gone. A ps start for each read cost about 1.4 ms of CPU."""
+    """Read the state letter of the fixture process."""
+    if sys.platform != "linux":
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        return result.stdout.strip()[:1] if result.returncode == 0 else ""
     try:
         return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
     except (FileNotFoundError, ProcessLookupError):
@@ -146,11 +150,6 @@ def group_running(group: int) -> bool:
     except ProcessLookupError:
         return False
     return True
-
-
-def kill_group(group: int) -> None:
-    with suppress(ProcessLookupError):
-        send_process_group(group, signal.SIGKILL)
 
 
 def ended_pid() -> int:
@@ -1269,7 +1268,7 @@ subprocess.Popen = launch_keeper_fixture
             pids = self.root / "background-verifier-child"
             self.wait_for_lint_marker(caller, pids)
             child, group = (int(pid) for pid in pids.read_text().split())
-            self.addCleanup(kill_group, group)
+            self.enterContext(fixture_process_cleanup((child, group)))
             # Start the bound after the verifier starts. The checkout can take longer.
             stdout, stderr = caller.communicate(timeout=15)
         self.assertEqual(caller.returncode, 1, stderr)
@@ -1277,6 +1276,20 @@ subprocess.Popen = launch_keeper_fixture
         self.assertIn("verifier error before exit\n", stdout)
         self.assertFalse(running(child))
         self.assertFalse(group_running(group))
+        self.assert_lint_slot_and_folder_released()
+
+    def assert_lint_cancels_git(self, caller: subprocess.Popen[str], git_pid: int, slot: Path, step: str) -> None:
+        self.assertTrue(running(git_pid))
+        self.assertEqual(build_folders.build_folder_state(slot), "held")
+        self.assertTrue(any(path.is_dir() for path in self.lint_temp.iterdir()))
+        group = os.getpgid(git_pid)
+        caller.terminate()
+        try:
+            _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"The lint caller did not stop during {step}. Check Git PID {git_pid} and group {group}.")
+        self.assertTrue(wait_until(lambda: not running(git_pid) and not group_running(group), TEST_HANG_GUARD_SECS),
+                        f"Git PID {git_pid} or group {group} still runs after the lint caller stopped during {step}")
         self.assert_lint_slot_and_folder_released()
 
     def test_stopping_lint_during_copy_checkout_or_final_status_stops_git_and_releases_resources(self) -> None:
@@ -1293,21 +1306,8 @@ subprocess.Popen = launch_keeper_fixture
                 with self.git_stub(block), self.lint_driver(self.clean_verify()) as caller:
                     self.wait_for_lint_marker(caller, marker)
                     git_pid = int(marker.read_text())
-                    try:
-                        self.assertTrue(running(git_pid))
-                        self.assertEqual(build_folders.build_folder_state(slot), "held")
-                        self.assertTrue(any(path.is_dir() for path in self.lint_temp.iterdir()))
-                        group = os.getpgid(git_pid)
-                        caller.terminate()
-                        _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
-                        self.assertTrue(wait_until(lambda: not running(git_pid) and not group_running(group),
-                                                   TEST_HANG_GUARD_SECS),
-                                        f"The Git group still runs after the lint caller stopped during {step}")
-                        self.assert_lint_slot_and_folder_released()
-                    finally:
-                        if running(git_pid):
-                            with suppress(ProcessLookupError):
-                                os.kill(git_pid, signal.SIGKILL)
+                    with fixture_process_cleanup((git_pid,)):
+                        self.assert_lint_cancels_git(caller, git_pid, slot, step)
 
     def test_stop_signals_remove_the_lint_dir_release_the_slot_and_end_verifier_processes(self) -> None:
         original_worktrees = self.git("worktree", "list", "--porcelain")
@@ -1322,7 +1322,7 @@ subprocess.Popen = launch_keeper_fixture
                 with self.lint_driver(verify) as process:
                     self.wait_for_lint_marker(process, pids)
                     child, grandchild = (int(pid) for pid in pids.read_text().split())
-                    self.addCleanup(kill_group, os.getpgid(child))
+                    self.enterContext(fixture_process_cleanup((child, grandchild)))
                     self.assertEqual(build_folders.build_folder_state(self.standing_target().parent), "held")
                     process.send_signal(signum)
                     self.assertEqual(process.wait(timeout=STOP_BOUND_SECS), -signum)
@@ -1347,7 +1347,7 @@ send = process_group.send_process_group
 def record_verifier_signal(group, signum):
     verifier_pid = Path({str(verifier_pid)!r})
     with suppress(FileNotFoundError, ProcessLookupError):
-        if group == os.getpgid(int(verifier_pid.read_text())):
+        if group == os.getpgid(int(verifier_pid.read_text().split()[0])):
             with Path({str(signals)!r}).open("a") as trace:
                 print(int(signum), time.monotonic(), file=trace)
     send(group, signum)
@@ -1355,14 +1355,18 @@ def record_verifier_signal(group, signum):
 process_group.send_process_group = record_verifier_signal
 raise SystemExit(lint_keeper.main(sys.argv[1:]))
 '''
-        verify = self.clean_verify(f'echo "$$" > {verifier_pid}.part && mv {verifier_pid}.part {verifier_pid}\n'
-                                  + "sleep 300 &\nwait\n")
+        verify = self.clean_verify("sleep 300 &\n"
+                                  + f'echo "$$ $!" > {verifier_pid}.part && mv {verifier_pid}.part {verifier_pid}\n'
+                                  + "wait\n")
         with self.lint_driver(verify, keeper_setup=keeper_setup) as process:
             self.wait_for_lint_marker(process, verifier_pid)
-            verifier = int(verifier_pid.read_text())
+            verifier, child = (int(pid) for pid in verifier_pid.read_text().split())
             group = os.getpgid(verifier)
-            self.addCleanup(kill_group, group)
-            os.kill(verifier, signal.SIGSTOP)
+            self.enterContext(fixture_process_cleanup((verifier, child)))
+            if sys.platform == "linux":
+                signal_descendant(verifier, signal.SIGSTOP)
+            else:
+                os.kill(verifier, signal.SIGSTOP)
             # A traced process shows its stop as "t".
             self.assertTrue(wait_until(lambda: process_state(verifier) in ("T", "t"), TEST_HANG_GUARD_SECS))
             process.terminate()
@@ -1378,7 +1382,9 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         original_worktrees = self.git("worktree", "list", "--porcelain")
         started = self.root / "verify-started"
         launched = self.root / "verify-group"
-        verify = self.clean_verify(f"sleep 300 &\ntouch {started}\nwait\n")
+        verify = self.clean_verify("sleep 300 &\n"
+                                  + f'echo "$!" > {started}.part && mv {started}.part {started}\n'
+                                  + "wait\n")
         keeper_setup = f'''
 import os
 import select
@@ -1406,8 +1412,8 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         with self.lint_driver(verify, keeper_setup=keeper_setup) as process:
             self.wait_for_lint_marker(process, launched)
             group = int(launched.read_text())
-            self.addCleanup(kill_group, group)
             self.wait_for_lint_marker(process, started)
+            self.enterContext(fixture_process_cleanup((group, int(started.read_text()))))
             self.assertTrue(group_running(group))
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
