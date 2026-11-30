@@ -2587,8 +2587,10 @@ Each other open item of an active producer has the **Make top priority** button.
 An item of a retired or unknown producer has no priority button or flag.
 `list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
 **Make top priority** posts `top` and replaces the producer's top item.
-The save reply updates the band at once.
-The next refresh updates the flag and the signed form.
+Studio updates the band, both row flags, and the button labels as soon as the user presses the button.
+The save reply confirms the change and renders one band from the saved item and its producer.
+Studio restores the previous display when the save fails and shows the save error.
+Clear needs a signed form from the save reply or the next snapshot.
 If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
@@ -2608,15 +2610,15 @@ When Remove reports Closed in the reply or readback, Studio removes the item's b
 Studio also updates the row and blocks form submissions when the panel reopened during Remove.
 Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
-After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
-Clear keeps the form disabled until Studio applies a snapshot.
+A Clear request keeps its form disabled until Studio applies a snapshot.
 Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
-A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
+The snapshot includes the band rules for every Producer tab. Pressing a tab shows its band without a request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.
 The New item button and the List store use `page.list.owner`.
 Saved New item requests with either page name use the same List filing path.
