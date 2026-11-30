@@ -69,7 +69,7 @@ class ProductionReaderTests(StaffTestCase):
     def test_reader_uses_the_staff_name_and_document_from_the_supplied_record(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         doc = self.root / "tool-based-ui-production.md"
-        _ = doc.write_text("# Different title\n- **Merge branch:** main\n- **Log:** production.log\n")
+        _ = doc.write_text("# Different title\n- **Merge branch:** main\n")
         row = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), doc))
         record = staff.snapshot()
         with mock.patch.object(staff, "snapshot", side_effect=AssertionError("second staff read")):

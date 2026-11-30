@@ -56,13 +56,15 @@ def ensure_staff_showrunner(child: ProductionDocument, caller: str = "", *, runt
     if isinstance(found, MemberFound):
         if runtime_id and found.row.current_session != staff.native_id(runtime_id):
             raise staff.StaffRefused(f"{child.name}: native session conflicts with retained staff identity")
-        if found.row.doc == location:
+        if found.row.doc == location and isinstance(found.row.showrunner_log, staff.ShowrunnerLog):
             return pane_launch.staff_admitted(found.row)
-        return pane_launch.staff_admitted(staff.ensure("showrunner", name=found.row.name, parent=found.row.parent, doc=location))
+        return pane_launch.staff_admitted(staff.ensure("showrunner", name=found.row.name, parent=found.row.parent,
+            doc=location, showrunner_log=child.log_binding))
     if caller:
         _ = showrunners.owner_for(caller, record)
     # Admission records the document. Parent attachment records the edge and notices later.
-    return pane_launch.staff_admitted(staff.ensure("showrunner", name=child.name, doc=location, runtime_id=runtime_id))
+    return pane_launch.staff_admitted(staff.ensure("showrunner", name=child.name, doc=location,
+        showrunner_log=child.log_binding, runtime_id=runtime_id))
 
 
 def showrunner_members(record: staff.StaffSnapshot) -> dict[str, staff.StaffRow]:
