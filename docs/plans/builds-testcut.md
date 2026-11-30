@@ -275,7 +275,7 @@ Nothing changed. Two private LRU caches for `folder_name` and `build_keys` in `s
 
 **Ruled out:** LRU caches for `folder_name` and `build_keys` in `scripts/buildlog/index.py` (+2.27 CPU s over 8 modules).
 
-### Phase 7 — Round 6: the next open files by AWS cost  · status: todo
+### Phase 7 — Round 6: the next open files by AWS cost  · status: done
 
 #### Work Order
 
