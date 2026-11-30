@@ -6854,6 +6854,8 @@ window.fetch=async(url,options)=>{
     'Show counts add up when a Later item becomes eligible after the All count.');
    search('Later count fixture');
    check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|0','The next render counts the Waiting item.');
+   search('Latr cuont fixture');
+   check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|0','List 817: the filter allows a typing error.');
   }finally{
    delete allCount.textContent;
    Date.now=nativeNow;
@@ -7288,10 +7290,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             done = investigation.load(owner.id, old.id)
             self.assertEqual(done.state, investigation.InvestigationState.READ)
             self.assertEqual(done.log[-1].words, "moved to List item 1")
-            self.assertEqual(done.question, words)
+            self.assertEqual(done.question, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             self.assertIsInstance(moved.report, the_list.ListReport)
             assert isinstance(moved.report, the_list.ListReport)
-            self.assertEqual(moved.report.words, words)
+            self.assertEqual(moved.report.words, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             after = review_page.build_snapshot(self.root)
             self.assertFalse(any(entry["key"] == key for entry in after.entries))
             origin = review_items.submission_origin(after.records[key])
@@ -10115,8 +10117,9 @@ window.fetch=async(url,options={})=>{
             row = review_actions.submission_report_row(created.saved)
             assert isinstance(row, the_list.ListItem)
             assert isinstance(row.report, the_list.ListReport)
+            mockup = "" if kind == new_item_dialog.SubmissionKind.INVESTIGATION else f"\n\n{new_item_dialog.MOCKUP_FIRST}"
             self.assertEqual((row.report.kind.value.lower(), row.report.evidence_key, row.report.words),
-                             (kind, created.key, request.words))
+                             (kind, created.key, request.words + mockup))
             assert not isinstance(row.owner, the_list.UnassignedOwner)
             receipt.update(list_number=row.number, list_owner=review_items.name(row.owner, created.members),
                            list_producer=review_items.name(row.producer, created.members))

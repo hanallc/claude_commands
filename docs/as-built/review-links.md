@@ -1050,7 +1050,13 @@ A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 Select **None** to send the item to the producer without an assignee.
 The route ends with **bob assigns it** when bob is the producer.
-For a Bug, the route says **bob tracks this bug and assigns it.**
+**Where it goes** shows only the route, with no sentence below it.
+A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
+With **Mockup first**, the hint says **You get a picture on the Images page before any build.**
+The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
+`/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
+The text box always shows at least three lines.
+The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 Changing the producer keeps **None** selected.
@@ -1079,7 +1085,7 @@ The Open view shows only Open records.
 Legacy For you Show values select Open.
 The records keep their actions and their totals in /next, footer counts and the status line.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
-The text filter matches the ID and title.
+The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
 An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
@@ -1842,6 +1848,11 @@ The server applies the address query filters before the first paint. Python and 
 Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
 For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
+The filter uses fuzzy search (List 817), with one rule in `fuzzy_search.py` for Python and both page scripts.
+The words match when one text contains them exactly. Otherwise each typed word must be near one word of the row.
+Words break only at ASCII spaces and marks, so Python and the browser split the same words.
+A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
+An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total uses the Needs me chip count.
 A zero-count chip stays visible and dimmed.
@@ -1912,7 +1923,7 @@ The optional `following_runs` field names the run numbers kept by a scoped rule 
 The `exceptions` field stores changes and skips by run number.
 Active deliveries and confirmations use the `run_deliveries` field.
 The page and the dispatcher use `ScheduledSeries.next_run()` to select the pending run from saved progress.
-Herdr upkeep calls `the_list.fire_scheduled`.
+Herdr upkeep starts the `the-list-scheduled` user unit, which calls `the_list.fire_scheduled`.
 The dispatcher reads `scheduled_check` to decide when to load the full record.
 
 For a browser filing, `new_item_draft_id` holds the Scheduled draft ID and its filing claim.
@@ -2492,8 +2503,8 @@ An older response cannot replace a newer response.
 Phone layouts show each row as a card.
 The List uses the published Review snapshot for rows with all their linked records.
 The List requests the counts strip separately after it renders the rows.
-The same request reads every Review record from disk once for each published snapshot.
-Later requests reuse that read until the snapshot or the staff rows change, also when a linked key has no record.
+The same request reads every Review record from disk if the snapshot lacks a linked record.
+Later requests reuse that read until a Review source, the staff rows or the user zone change, also when a linked key has no record.
 List action responses also read from disk if the snapshot lacks a linked record.
 The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.

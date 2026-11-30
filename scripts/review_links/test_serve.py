@@ -3107,7 +3107,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((item.reviews, item.latest_status), ((key,), words))
         else:
             assert isinstance(item.report, the_list.ListReport)
-            self.assertEqual((item.report.evidence_key, item.report.words), (key, words))
+            mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
+                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+            self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 
     def test_restart_recovers_a_list_notice_after_the_row_exists(self) -> None:
@@ -4829,7 +4831,8 @@ addEventListener('DOMContentLoaded', async () => {
                         "render_seconds": 2.4, "notices": ["Could not load brain."],
                         "script_errors": [asdict(error) for error in state.script_errors],
                         "page_data": {"title": "Review", "rows": [["Item", "State"], ["Console", "Open"]]},
-                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None, "words": request.words,
+                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None,
+                        "words": f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}",
                     })
                     before = path.stat()
                     retry = {**fields, "page_state": asdict(replace(state, render_seconds=3.5))}
@@ -6005,7 +6008,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(edited.words, message)
             self.assertEqual(investigation.records(request.recipient_id), [first])
             report, = folder.glob("*.json")
-            self.assertEqual(json.loads(report.read_text())["words"], request.words)
+            self.assertEqual(json.loads(report.read_text())["words"], f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             resent = replace(edited, request_id="r6-" + uuid4().hex)
             confirmed = self.new_item_http(self.new_item_body(resent), finished=True)
             self.assertEqual(confirmed.status, 200)
@@ -14089,11 +14092,14 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member('producer', name='morty').id
         item = the_list.add(keeper, 'Read the linked review', owner=the_list.UnassignedOwner.NATE,
                             source='nate', changes={})
-        # Only a row that holds a wanted handoff key is read, so the failed row must hold one.
-        _ = the_list.file_change_verdict_report(item.id, 'page-owner/C1', 'Check the moves.', title=item.title)
+        # The read loads only the List rows that the handoff index names for a Review key (List 391).
+        index: the_list.HandoffIndex = {'version': 1, 'rows': {item.id: {
+            'keeper': keeper, 'id': item.id, 'exchange_keys': ['page-owner/C1'], 'report_keys': []}}}
         cache = list_page.LinkedReviewCache()
-        with patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')):
+        with (patch.object(the_list, '_current_handoff_index', return_value=index),
+              patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')) as load):
             self.assertIn('page-owner/C1', cache.read(case.root, members))
+            load.assert_called()
         self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
         self.assertIn('page-owner/C1', cache.read(case.root, members))
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
