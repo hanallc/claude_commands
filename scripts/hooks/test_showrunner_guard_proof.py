@@ -29,6 +29,7 @@ from scripts.hooks.test_showrunner_guard import (
     json_object,
 )
 from scripts.lib import build_folders
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import (
     add_showrunner, production_admission, production_doc, production_lifecycle, promote_showrunner,
     showrunners, staff, unit_lookup,
@@ -98,6 +99,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         self.account.mkdir()
         staff_config = self.main / "config/staff.conf"
         _ = staff_config.write_bytes((ROOT / "config/staff.conf").read_bytes())
+        _ = write_config_fixture(self.main / "config/user_zone.conf")
         self.environment.update({
             "CLAUDE_CONFIG_DIR": str(self.account),
             "SHOWRUNNER_STATE_DIR": str(self.state),
