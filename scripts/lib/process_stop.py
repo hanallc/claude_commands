@@ -205,12 +205,35 @@ def _gate_controller_records(slice_name: str) -> list[Path]:
     return []
 
 
-def unconfirmed_gate_controllers(run_slice: RunSliceIdentity) -> tuple[str, ...]:
-    """Read the units that ended without a cleanup receipt."""
-    with suppress(FileNotFoundError):
-        return tuple(sorted({GateController.read(path.with_suffix(".controller")).unit
-                             for path in _gate_controllers(run_slice["unit"]).glob("*.unconfirmed")}))
-    return ()
+@dataclass(frozen=True)
+class UnreadableGateControllerRecord:
+    path: Path
+    reason: str
+
+
+@dataclass(frozen=True)
+class UnconfirmedGateControllers:
+    """Units without cleanup receipts and unreadable records for other marked units."""
+
+    units: tuple[str, ...]
+    unreadable_records: tuple[UnreadableGateControllerRecord, ...]
+
+
+def unconfirmed_gate_controllers(run_slice: RunSliceIdentity) -> UnconfirmedGateControllers:
+    """Read the cleanup markers for a run slice."""
+    try:
+        records = sorted(path.with_suffix(".controller") for path in _gate_controllers(run_slice["unit"]).iterdir()
+                         if path.suffix == ".unconfirmed")
+    except FileNotFoundError:
+        return UnconfirmedGateControllers((), ())
+    units: set[str] = set()
+    unreadable_records: list[UnreadableGateControllerRecord] = []
+    for record in records:
+        try:
+            units.add(GateController.read(record).unit)
+        except (OSError, ValueError, RecursionError) as error:
+            unreadable_records.append(UnreadableGateControllerRecord(record, str(error)))
+    return UnconfirmedGateControllers(tuple(sorted(units)), tuple(unreadable_records))
 
 
 def _saved_invocation(path: Path) -> str:

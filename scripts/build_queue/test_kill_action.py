@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import IO, cast, override
+from typing import IO, Literal, cast, override
 import unittest
 from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
@@ -690,7 +690,19 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
                     self.check_detached_stop_result(unconfirmed=unconfirmed)
 
-    def check_detached_stop_result(self, *, unconfirmed: bool) -> None:
+    def test_kill_keeps_cleanup_unconfirmed_when_a_controller_record_is_unreadable(self) -> None:
+        cases: tuple[tuple[bool, Literal["missing", "nested"]], ...] = (
+            (True, "missing"), (False, "missing"), (True, "nested"),
+        )
+        for known_unit, record_state in cases:
+            with self.subTest(known_unit=known_unit, record_state=record_state):
+                self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
+                    self.check_detached_stop_result(unconfirmed=known_unit, record_state=record_state)
+
+    def check_detached_stop_result(
+        self, *, unconfirmed: bool, record_state: Literal["none", "missing", "nested"] = "none",
+    ) -> None:
         target, _, member_scope = self.scoped_target()
         events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 1\n")
@@ -710,23 +722,35 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
 
             _ = events.write_text("populated 0\n")
             unit = "cloud-gate-" + "a" * 32
-            if unconfirmed:
+            if unconfirmed or record_state != "none":
                 folder = self.root / "claude-gate-controllers" / target.route.run_slice["unit"]
                 folder.mkdir(parents=True)
-                record = folder / "fixture.controller"
-                _ = record.write_text(json.dumps({"unit": unit, "timeout": 10, "folder": str(self.root)}))
-                _ = record.with_suffix(".unconfirmed").write_text(f"{unit}: fixture cleanup unconfirmed\n")
+                if unconfirmed:
+                    record = folder / "fixture.controller"
+                    _ = record.write_text(json.dumps({"unit": unit, "timeout": 10, "folder": str(self.root)}))
+                    _ = record.with_suffix(".unconfirmed").write_text(f"{unit}: fixture cleanup unconfirmed\n")
+                if record_state != "none":
+                    incomplete = folder / f"{record_state}.controller"
+                    _ = incomplete.with_suffix(".unconfirmed").write_text("fixture cleanup unconfirmed\n")
+                    if record_state == "nested":
+                        depth = 10_000
+                        _ = incomplete.write_text("[" * depth + "0" + "]" * depth)
             self.finish_run(target)
             errors = StringIO()
             with redirect_stderr(errors):
                 result = self.resume()
 
         stop.assert_called_once()
-        if unconfirmed:
+        if unconfirmed or record_state != "none":
             self.assertEqual((result["stop"], result["delivery"]),
                              (kill_action.StopState.UNCONFIRMED, kill_action.DeliveryState.PENDING))
             self.assertNotIn("reason", result)
-            self.assertIn(unit, errors.getvalue())
+            if unconfirmed:
+                self.assertIn(unit, errors.getvalue())
+            if record_state != "none":
+                self.assertIn(f"{record_state}.controller", errors.getvalue())
+            if record_state == "nested":
+                self.assertIn("maximum recursion depth exceeded", errors.getvalue())
             send.assert_not_called()
         else:
             self.assertEqual((result["stop"], result["delivery"]),
