@@ -1008,7 +1008,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
 
     def test_remote_removal_bounds_claim_readers_and_receipt_checks(self) -> None:
         _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
-        config = Path(os.environ["COPIES_CONFIG"])
+        config = conf.path("copies")
         _ = write_config_fixture(config, "git_timeout_seconds=8\n")
         allowance = copies.load_config().git_timeout_seconds
         with self.subTest(wait="mixed receiver versions"):

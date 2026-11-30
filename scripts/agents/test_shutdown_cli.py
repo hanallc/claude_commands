@@ -542,10 +542,9 @@ def write_pinned_fixture_setting(path: Path, overrides: str = "") -> int:
             raise AssertionError(f"Unexpected fixture settings for {path}")
         return 0
     lines = content.splitlines()
-    for assignment in overrides.splitlines():
-        key, _, _ = assignment.partition("=")
+    for key, setting in conf.settings(overrides).items():
         index = next(index for index, line in enumerate(lines) if line.startswith(key + "="))
-        lines[index] = assignment
+        lines[index] = f"{key}={setting.value}"
     path.parent.mkdir(parents=True, exist_ok=True)
     return path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -2139,11 +2138,8 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                   mock.patch.object(subprocess, "run", side_effect=request)):
                 return remove(row, origin)
 
-        environment: dict[str, str] = {}
         if short_timeout:
-            config = self.root / "short-staff.conf"
-            write_text_atomic(config, SHUTDOWN_FIXTURE_SETTINGS["staff"].replace("remote_seconds=20", "remote_seconds=10"))
-            environment["STAFF_CONFIG"] = str(config)
+            _ = self.staff.staff_config(lock_seconds=30, remote_seconds=10)
         tree = Path()
         copy_tip = ""
         if scenario.startswith("caller "):
@@ -2152,8 +2148,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             with registered_workspace(self.unit_staff_id, seed.checkout, "HEAD", name="lost-reply", branch="editor") as workspace:
                 tree = workspace
                 copy_tip = git(tree, "rev-parse", "HEAD")
-        with (mock.patch.dict(os.environ, environment),
-              mock.patch.object(staff, "remove_retired_unit", side_effect=remove_through_authority)):
+        with mock.patch.object(staff, "remove_retired_unit", side_effect=remove_through_authority):
             code, output = self.retire()
         if not scenario.startswith("caller "):
             return code, output
