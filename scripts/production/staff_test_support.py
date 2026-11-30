@@ -95,6 +95,7 @@ FixtureMachine = Literal["natedev", "mac"]
 UNFILLED_WORKTREE = staff.WorktreeUnfilled()
 UNFILLED_DOC = staff.DocUnfilled()
 CLAUDE_BACKEND = staff.ClaudeBackend()
+DEFAULT_SHOWRUNNER_LOG = Path("production.log")
 
 
 @contextmanager
@@ -282,6 +283,16 @@ def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     return replace(row, name=name)
 
 
+def _migrated_log(doc: staff.LiveDoc | staff.WrappedDoc) -> staff.ShowrunnerLog:
+    """Copy a legacy Log line as staff.py migrate-showrunner-logs does; otherwise use the fixture default."""
+    from scripts.production import session_staff
+
+    default = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
+    if not doc.path.is_file():
+        return default
+    return session_staff.showrunner_log_binding(doc.path, staff.SHOWRUNNER_LOG_UNFILLED, default=default)
+
+
 def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.StaffRow:
     """Write a producer mark in the old fixture format."""
     path = staff.record_path()
@@ -302,6 +313,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
                    parent: staff.StaffId | staff.ReportsTo | staff.StaffRoot | None = None,
                    worktree: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled = UNFILLED_WORKTREE,
                    doc: staff.LiveDoc | staff.WrappedDoc | staff.DocUnfilled = UNFILLED_DOC,
+                   showrunner_log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
                    runtime_id: str = "",
                    backend: staff.ClaudeBackend | staff.CodexBackend = CLAUDE_BACKEND) -> staff.StaffRow:
     """Publish the identity returned by the private fixture backend, never live evidence."""
@@ -312,6 +324,10 @@ def fixture_member(kind: staff.Kind, *, name: str,
                 if row.name == name and row.parent == relationship]
     identity = runtime_id or (existing[0].current_session if len(existing) == 1 else
                               fixture_runtime_id(f"{kind}:{parent_id or ''}:{name}"))
+    if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
+            and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
+            and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
+        showrunner_log = _migrated_log(doc)
     if kind == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
@@ -327,7 +343,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
                                worktree=worktree, doc=doc, runtime_id=identity)
             return fixture_unit_saved_name(row, name)
     return staff.ensure(kind, name=name, parent=relationship,
-                        worktree=worktree, doc=doc, runtime_id=identity)
+                        worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
 
 
 def fixture_worker(name: str, parent: staff.StaffId, *, runtime_id: str = "",
@@ -502,12 +518,17 @@ def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
         return staff.move(child.id, destination) if child.parent != destination else child
 
 
-def recorded_showrunner(name: str, doc: Path, parent: str = "") -> staff.StaffRow:
+def recorded_showrunner(name: str, doc: Path, parent: str = "", *,
+                        log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
     """Record the document that identifies one private production owner."""
     rows = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == name]
     row = rows[0] if rows and not parent else showrunner_relationship(name, parent)
     location = staff.LiveDoc(remote.local_machine(), doc)
-    return row if row.doc == location else staff.set_doc(row.id, location)
+    if row.doc != location:
+        row = staff.set_doc(row.id, location)
+    if isinstance(row.showrunner_log, staff.ShowrunnerLog):
+        return row
+    return staff.ensure("showrunner", name=row.name, parent=row.parent, showrunner_log=staff.ShowrunnerLog(log))
 
 
 def fixture_unit_location(owner: staff.StaffRow, unit: str, location: Path) -> staff.StaffRow:
@@ -1124,9 +1145,9 @@ class StaffTestCase(unittest.TestCase):
         identity = row.id
         write_text_atomic(timer, f"TARGET=session:{identity}\nCHECK=zsh /fixture/production_check.sh {row.id}\n")
 
-    def record_production(self, production_name: str, doc: Path) -> staff.StaffRow:
+    def record_production(self, production_name: str, doc: Path, *, log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
         """Register the timer and record its private owner document."""
-        row = recorded_showrunner(production_name, doc)
+        row = recorded_showrunner(production_name, doc, log=log)
         self.register_production(production_name, doc, name=row.name)
         return row
 
@@ -1211,8 +1232,7 @@ class StaffTestCase(unittest.TestCase):
     def separated_unit_folders(self) -> RowProductionFixture:
         """Add a log path to the document in the showrunner checkout."""
         fixture = self.row_production()
-        text = fixture.doc.read_text().replace("# Production\n", "# Production\n"
-                            + "- **Log:** `production.log`\n")
+        text = fixture.doc.read_text().replace("# Production\n", "# Production\n")
         _ = fixture.doc.write_text(text)
         return fixture
 
@@ -1310,9 +1330,9 @@ class StaffTestCase(unittest.TestCase):
         commands: list[list[str]] = []
         for line in self.ssh_log.read_text().splitlines():
             arguments = cast(list[str], json.loads(line))
-            self.assertEqual(arguments[:2], ["-o", "BatchMode=yes"])
-            self.assertEqual(arguments[2], "natedev")
-            command = shlex.split(arguments[3]) if len(arguments) == 4 else arguments[3:]
+            self.assertEqual(arguments[:4], fake_ssh.STAFF_SSH_OPTIONS)
+            self.assertEqual(arguments[4], "natedev")
+            command = shlex.split(arguments[5]) if len(arguments) == 6 else arguments[5:]
             self.assertEqual(command[:2], ["~/.claude/scripts/lib/py", "~/.claude/scripts/production/staff.py"])
             self.assertIn("--json", command[2:])
             commands.append(command[2:])

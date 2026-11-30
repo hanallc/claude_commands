@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, land_main, merged_branch, origin_branches, scratch, session_folder,
+    git_exclude, git_files, merged_branch, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -74,6 +74,7 @@ from scripts.worktree.worktree_records import (
 )
 
 if TYPE_CHECKING:
+    from scripts.lib import land_main, scratch
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -552,6 +553,12 @@ def only_target_merges(record: WorktreeRecord) -> bool:
     repo = Path(record.repo)
     target = f"refs/remotes/origin/{record.merge_branch}"
     branch = f"refs/heads/{record.branch}"
+    # An absent record can name a merge branch that origin no longer has.
+    known = git(repo, "show-ref", "--verify", "--quiet", target, check=False)
+    if known.returncode not in (0, 1):
+        raise Refused(1, known.stderr.strip())
+    if known.returncode == 1:
+        return False
     commits = git(repo, "rev-list", f"{target}..{branch}").stdout.splitlines()
     if not commits:
         return False
@@ -696,6 +703,8 @@ def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
 
 
 def origin_cleanup_tip(repo: Path, branch: str | land_main.RemoteDefaultBranch) -> land_main.AdvertisedBranchTip:
+    from scripts.lib import land_main
+
     try:
         return land_main.remote_branch_tip(repo, "origin", branch)
     except land_main.RemoteBranchMissing as error:
@@ -735,6 +744,8 @@ def check_local_cleanup(path: Path) -> tuple[CheckedLocalTip, WorktreeRecord] | 
         if record.stage is MakeStage.MAKING:
             return Kept(path, "worktree creation is incomplete")
     if record is None or not record.merge_branch:
+        from scripts.lib import land_main
+
         target = origin_cleanup_tip(repo, land_main.RemoteDefaultBranch.HEAD)
         base = git(repo, "merge-base", f"refs/heads/{branch}", target.commit).stdout.strip()
         record = new_record(path, branch, repo, base, "", target.branch)
@@ -982,7 +993,12 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
 
 
 def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
-    """Scan current records and handle the selected worktrees."""
+    """Scan current records and handle the selected worktrees.
+
+    A present worktree needs this run's merge branch. An absent one with a merge branch ends on any run of
+    its repository, because its merge branch can stop running checkpoints; cleanup still proves its tips are
+    on main. A record with an empty merge branch needs a run with an empty merge branch.
+    """
     from scripts.production.staff import StaffRefused
 
     folder = state_folder()
@@ -1007,11 +1023,14 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
             revision = worktree_record_revision(path)
             record = read_record(path)
             tree_path = Path(record.path)
-            if Path(record.repo).resolve() != main_repo or record.merge_branch != merge_branch:
+            # An empty merge branch means no production merge ends this tree.
+            if Path(record.repo).resolve() != main_repo or not record.merge_branch and merge_branch:
                 continue
             if registered is None:
                 registered = worktree_branches(main_repo)
             if os.path.lexists(tree_path) or tree_path in registered:
+                if record.merge_branch != merge_branch:
+                    continue
                 if present is not False:
                     results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
             elif present is not True:
@@ -3590,6 +3609,8 @@ def _check_planned_clone_members(journal: MoveJournal) -> None:
 
 def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitStack,
                           marks: scratch.BusyMarkScope, leased: set[Path], fds: list[int], *, create: bool) -> None:
+    from scripts.lib import scratch
+
     covered = _paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
     copy = copy_record.numbered_copy_checkout(source) if covered else copy_record.OutsideNumberedCopy()
     lease_path = copy.resolve() if isinstance(copy, Path) else source
@@ -3613,6 +3634,8 @@ def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitSt
 
 
 def _probe_migration_locks(source: Path, folders: MigrationFolders) -> str:
+    from scripts.lib import scratch
+
     try:
         with ExitStack() as locks:
             _take_migration_locks(source, folders, locks, scratch.BusyMarkScope(), set(), [], create=False)
@@ -3681,6 +3704,8 @@ def _hold_worktree_relocation(
     ignore_stopped_pane_shells: bool = False,
     record_process_scan: Callable[[tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable], None] = lambda _: None,
 ) -> Generator[Callable[[], None]]:
+    from scripts.lib import scratch
+
     _check_planned_clone_members(journal)
     try:
         current = {member: locations.current(member) for member in dict.fromkeys((path, *journal.clone_members))}

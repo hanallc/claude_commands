@@ -1,6 +1,7 @@
 """Test the session folder: its name, a live clash, the index link and its restore."""
 
 import json
+import math
 import os
 import tempfile
 import subprocess
@@ -15,6 +16,7 @@ from uuid import UUID
 
 from scripts.lib import file_lock, session_folder
 from scripts.lib.session_folder import Member
+from scripts.message import session_records
 from scripts.production import staff
 
 
@@ -22,6 +24,7 @@ class SessionFolderTests(unittest.TestCase):
     root: Path = Path()
     former: Path = Path()
     member: Member | None = None
+    liveness: dict[str, session_records.LiveSessionProcess | session_records.SessionLivenessUnknown] = {}
 
     @override
     def setUp(self) -> None:
@@ -34,6 +37,8 @@ class SessionFolderTests(unittest.TestCase):
             _ = os.environ.pop(name, None)
         self.member = None
         _ = cast(object, self.enterContext(patch.object(session_folder, "member_of", side_effect=self.member_of)))
+        self.liveness = {}
+        _ = cast(object, self.enterContext(patch.object(session_records, "session_liveness", side_effect=self.session_liveness)))
 
     def member_of(self, session_id: str) -> Member | None:
         del session_id
@@ -52,6 +57,7 @@ class SessionFolderTests(unittest.TestCase):
                                ("child", "checkout-2"), ("no root", ""), ("write fails", ""),
                                ("root locked", ""), ("parallel start", "checkout-2")):
             with self.subTest(case=case):
+                self.liveness = {}
                 root = self.root / case
                 cwd = self.root / "checkout"
                 environment = {session_folder.ROOT_ENV: str(root), "KEEP": "yes"}
@@ -72,6 +78,7 @@ class SessionFolderTests(unittest.TestCase):
                     if case == "legacy member":
                         existing = root / "verify"
                         record = session_folder.FolderRecord(owner="m1", session_id="prior")
+                        self.liveness = {"prior": session_records.LiveSessionProcess(1)}
                     else:
                         existing = root / expected
                         record = session_folder.FolderRecord(owner="next", session_id="next")
@@ -166,6 +173,33 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
                 self.assertEqual(session_folder.folder_for(self.root, "conversation"), self.root / "checkout-2")
                 self.assertEqual(session_folder.read_record(cwd), {"owner": "conversation", "session_id": "conversation"})
 
+    def session_liveness(self, session_id: str, registry: session_records.RegistryRead | None = None, *,
+                         deadline: float = math.inf
+                         ) -> session_records.LiveSessionProcess | session_records.SessionNotLive | session_records.SessionLivenessUnknown:
+        del registry, deadline
+        return self.liveness.get(session_id, session_records.SessionNotLive())
+
+    def test_a_launch_never_takes_the_folder_of_a_running_background_session(self) -> None:
+        unknown = session_records.SessionLivenessUnknown("session registry unreadable")
+        for case, state, options, expected in (
+                ("resume running", session_records.LiveSessionProcess(1), ["--resume", "worker"], "verify-2"),
+                ("new running", session_records.LiveSessionProcess(1), ["--session-id", "next"], "verify-2"),
+                ("resume unknown", unknown, ["--resume", "worker"], "verify-2"),
+                ("resume stopped", None, ["--resume", "worker"], "verify")):
+            root = self.root / case
+            root.mkdir(parents=True)
+            with self.subTest(case=case), patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}):
+                worker = session_folder.claude_launch(["--session-id", "worker"])
+                with session_folder.prepare_launch(worker, {}, root, member=Member("m1", "verify")) as started:
+                    self.assertEqual(Path(started["TMPDIR"]), root / "verify")
+                # `claude --bg` runs the worker under the Claude daemon, which never holds the folder lock.
+                self.liveness = {} if state is None else {"worker": state}
+                launch = session_folder.claude_launch(options)
+                with session_folder.prepare_launch(launch, {}, root, member=Member("m1", "verify")) as folder:
+                    self.assertEqual(Path(folder["TMPDIR"]), root / expected)
+                if state is not None:
+                    self.assertEqual(session_folder.read_record(root / "verify"), {"owner": "m1", "session_id": "worker"})
+
     def test_claude_launch_adds_an_id_only_for_a_new_conversation(self) -> None:
         for options in (["--", "--resume"], ["--resume", "source", "--fork-session"]):
             with self.subTest(options=options):
@@ -244,6 +278,7 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         updated = self.root / "updated"
         legacy = {"owner": "m1", "session_id": "prior"}
         current = session_folder.staff_folder_record("m2", "current")
+        self.liveness = {"prior": session_records.LiveSessionProcess(1)}
         for folder in (reserved, updated):
             folder.mkdir()
             _ = (folder / session_folder.LEGACY_RECORD).write_text(json.dumps(legacy), encoding="utf-8")
@@ -274,6 +309,34 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         self.assertEqual(session_folder.session_folder("independent", "/checkout"), self.root / "checkout")
         reserved.rmdir()
         self.assertEqual(session_folder.read_record(reserved), owner)
+
+    def test_cutover_reserves_the_indexed_name_of_a_running_session_without_a_folder(self) -> None:
+        self.root.mkdir()
+        session_folder.link(self.root, "running", self.root / "verify")
+        session_folder.link(self.root, "ended", self.root / "checkout")
+        self.liveness = {"running": session_records.LiveSessionProcess(1)}
+
+        self.assertEqual(session_folder.launch_folder(Member("m2", "verify"), "next"), self.root / "verify-2")
+        self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "running", "session_id": "running"})
+        self.assertEqual(session_folder.session_folder("other", "/checkout"), self.root / "checkout")
+        self.assertTrue((self.root / session_folder.HOLDS / session_folder.LEGACY_RECORDS_MOVED).is_file())
+
+    def test_a_record_without_a_lock_file_ends_with_its_folder_and_its_session(self) -> None:
+        self.root.mkdir()
+        session_folder.write_record(self.root / "checkout", {"owner": "moved", "session_id": "moved"})
+        session_folder.write_record(self.root / "verify", session_folder.staff_folder_record("m1", "prior"))
+        self.liveness = {"moved": session_records.LiveSessionProcess(1)}
+        self.assertEqual(session_folder.session_folder("next", "/checkout"), self.root / "checkout-2")
+
+        self.liveness = {}
+        self.assertEqual(session_folder.session_folder("later", "/checkout"), self.root / "checkout")
+        self.member = Member("m1", "verify")
+        self.assertEqual(session_folder.session_folder("current"), self.root / "verify")
+        self.member = None
+        kept = self.root / "kept"
+        kept.mkdir()
+        session_folder.write_record(kept, {"owner": "copied", "session_id": "copied"})
+        self.assertEqual(session_folder.session_folder("other", "/kept"), self.root / "kept-2")
 
     def test_cutover_syncs_the_replacement_before_removing_the_legacy_record(self) -> None:
         reserved = self.root / "verify"

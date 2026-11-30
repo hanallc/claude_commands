@@ -170,7 +170,7 @@ def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
     item = the_list.load(keeper, path.stem)
     for event in item.log:
         feedback = event.what
-        if (event.source == the_list.PAGE_SOURCE and isinstance(feedback, the_list.PageFeedback)
+        if (the_list.is_page_source(event.source) and isinstance(feedback, the_list.PageFeedback)
                 and feedback.action == "tell" and feedback.state == "sent"):
             yield NateWords(feedback.words, event.time)
     for question in item.questions:

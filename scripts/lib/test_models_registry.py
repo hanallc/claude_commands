@@ -484,10 +484,10 @@ class RegistryRowReplayTests(unittest.TestCase):
         for case, change, keys, tail, added_space in (
             ("before another section", edit, "morty=claude:fable:high\ndwight=claude:fable:high\n",
              "\n# Directors\n[production.claude]\n", ""),
-            ("without keys", edit, "", "# No producers\n\n[production.claude]\n", "\n"),
+            ("without keys", edit, "# Producers\n", "\n[production.claude]\n", ""),
             ("at the end", edit, "dwight=claude:fable:high\n", "\n# End of registry\n", ""),
-            ("empty production section before its comment", director, "",
-             "# Set-model stores the Codex defaults for director and showrunner here.\n", "\n"),
+            ("empty production section below its comment", director,
+             "# Set-model stores the Codex defaults for director and showrunner here.\n", "", ""),
             ("empty producers before another section", edit, "", "[assignments]\nproduction=claude\n", "\n"),
         ):
             with self.subTest(case=case):

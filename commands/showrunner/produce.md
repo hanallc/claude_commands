@@ -45,7 +45,7 @@ Use the direct sync route in `~/.claude/docs/style_production.md` for main merge
 State:
 
 - `SHOWRUNNER_NAME`, `PRODUCTION_DOC` — read `name` and `doc.path` from your showrunner staff row.
-- `MERGE_BRANCH`, `LOG` — read these from the production document.
+- `MERGE_BRANCH`, `LOG` — use `production_doc.read_production` with your staff row.
   After a rename, read these values again.
 - `STAFF_ID` — the fixed showrunner id from staff.
   Read the row through `session_staff.RowResolver` or `staff.snapshot()`.

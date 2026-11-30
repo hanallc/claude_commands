@@ -49,7 +49,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
-from typing import IO, BinaryIO, Literal, TextIO, TypedDict, cast, override
+from typing import IO, BinaryIO, ClassVar, Literal, TextIO, TypedDict, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -64,7 +64,7 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -132,6 +132,28 @@ VERSION_BROWSER_PROBE = version_probe(br"""
  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
  const frame=()=>document.querySelector('iframe[data-version-card]');
  const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
+ const workspace=document.querySelector('.workspace');
+ // The item shows whole under its row, above the next row, and the Studio page moves down below the notice.
+ const fitted=()=>{
+  const card=frame(),window=card?.contentDocument.querySelector('[data-version-list-dialog][open]');
+  return window && Math.abs(card.clientHeight-window.getBoundingClientRect().bottom)<=1;
+ };
+ const placedUnder=async index=>{
+  await until(fitted,'The item did not take its whole height.');
+  const card=frame(),window=card.contentDocument.querySelector('[data-version-list-dialog][open]');
+  const row=links()[index].closest('li'),next=links()[index+1]?.closest('li');
+  const box=card.getBoundingClientRect();
+  check(notice.contains(card) && box.top>=row.getBoundingClientRect().bottom-1,'The item opens under its row.');
+  check(!next || next.getBoundingClientRect().top>=box.bottom-1,'The next row moves below the item.');
+  check(window.scrollHeight<=window.clientHeight+1 && notice.scrollHeight<=notice.clientHeight+1,
+        'The item and the notice have no scroll bar of their own.');
+  const area=document.querySelector('.frame-area').getBoundingClientRect();
+  check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
+        'The Studio page moves down below the notice with its full height.');
+  const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
+  const last=box.top+buttons.at(-1).getBoundingClientRect().bottom;
+  check(last<=workspace.getBoundingClientRect().bottom,'The page scroll shows the item down to its buttons.');
+ };
   await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
   const page=list().contentDocument;
   const proof=new URLSearchParams(location.search).has('shot');
@@ -155,6 +177,7 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
         'The Close button is above the List row.');
   check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
+  await placedUnder(0);
   const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
   await until(relatedReview,'The List item did not show its Review link.');
   relatedReview().click();
@@ -176,11 +199,13 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
         'One overlay shows the selected item.');
   check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
+  await placedUnder(1);
   const dialog=listCard.contentDocument.querySelector('dialog[open]');
   const realm=listCard.contentWindow;
   dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   await until(()=>!frame(),'Escape did not close the overlay.');
   check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
+  check(workspace.scrollTop===0 && workspace.scrollHeight<=workspace.clientHeight,'Escape gives back the page in place.');
   links()[2].click();
   await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
   frame().contentDocument.querySelector('dialog[open] [data-close]').click();
@@ -419,6 +444,15 @@ class ReviewLinksServerTests(unittest.TestCase):
     outside: Path = Path()
     port: int = 0
     _server: serve.ReviewLinksServer | None = None
+    configuration_seed: ClassVar[Path | None] = None
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="review-server-config-"))) / "config"
+        seed.mkdir()
+        _ = write_server_config(seed)
+        _ = cls.enterClassContext(patch.object(cls, "configuration_seed", seed))
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -453,9 +487,19 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
         configuration = temporary / "config"
-        configuration.mkdir()
+        seed = self.configuration_seed
+        if seed is None:
+            configuration.mkdir()
+            _ = write_server_config(configuration)
+        else:
+            _ = shutil.copytree(seed, configuration, copy_function=shutil.copyfile)
+            for name, old_root, new_root in (("review_links.conf", seed / "studio-avatars", configuration / "studio-avatars"),
+                                             ("staff.conf", seed.parent / "vault", temporary / "vault")):
+                path = configuration / name
+                text = path.read_text(encoding="utf-8").replace(str(old_root), str(new_root))
+                _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **write_server_config(configuration),
+            "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
             "NEXT_STATE_DIR": str(temporary / "next"),
@@ -1682,8 +1726,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -1835,8 +1878,7 @@ addEventListener('DOMContentLoaded', async () => {
                 raise OSError("Directory sync failed.")
             sync_folder(folder)
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
@@ -1881,8 +1923,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         failure = OSError("Directory sync failed.")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
@@ -1955,8 +1996,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_labels_are_visible_beside_the_scrolling_sidebar(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(16))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False}, browser.session)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -2003,8 +2043,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_keyboard_focus_replaces_the_pointer_label(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(4))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=pages),
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
@@ -2065,8 +2104,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
@@ -2112,8 +2150,7 @@ addEventListener('DOMContentLoaded', async () => {
         def undo_clock() -> int:
             return time.time_ns() + elapsed
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
               patch.object(atomic_file, "sync_folder", side_effect=sync)):
@@ -2153,8 +2190,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_opens_settings_and_saves_with_undo_in_dark_mode(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=20\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -2361,8 +2397,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
         words = "Can the queue show the next check?"
 
@@ -2663,7 +2698,7 @@ addEventListener('DOMContentLoaded', async () => {
             headers={**headers, send_hold.REQUEST_HEADER: hold_id})
         self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
 
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(self.server.store_folder / send_hold.HOLD_FOLDER,
                                     send_hold.replay_to(self.server.bound_address, self.port),
                                     record_replay=self.server.review_attempts.record_hold_replay)
@@ -6759,8 +6794,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
@@ -7876,20 +7910,24 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(version_notice.read(root), cleared)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_scrollbars_use_the_dark_theme(self) -> None:
+    def test_browser_version_notice_item_scrolls_with_the_page_and_its_clear_closes_it(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   await until(()=>studio?.contentDocument.querySelector('[data-list]'),'Studio did not load.');
-  const studioRoot=studio.contentDocument.documentElement;
-  const studioStyle=studio.contentWindow.getComputedStyle(studioRoot);
+  const studioStyle=studio.contentWindow.getComputedStyle(studio.contentDocument.documentElement);
   const dialog=page.querySelector('[data-version-list-dialog][open]');
-  const dialogStyle=page.defaultView.getComputedStyle(dialog);
+  const workspace=document.querySelector('.workspace'),workspaceStyle=getComputedStyle(workspace);
   const colors='rgb(154, 152, 143) rgb(18, 18, 17)';
   check(studioStyle.scrollbarGutter==='stable','Studio keeps its scrollbar gutter.');
-  check(dialogStyle.overflowY==='auto' && dialog.scrollHeight>dialog.clientHeight,'The overlay can scroll.');
-  check(studioStyle.scrollbarColor===colors && dialogStyle.scrollbarColor===colors,
-        'Studio and the overlay use dark scrollbar colors. Found '+
-        studioStyle.scrollbarColor+' and '+dialogStyle.scrollbarColor+'.');
+  check(page.defaultView.getComputedStyle(dialog).overflowY==='visible','The item has no scroll bar of its own.');
+  check(workspaceStyle.overflowY==='auto' && workspace.scrollHeight>workspace.clientHeight,
+        'The page scrolls while the item is open.');
+  check(studioStyle.scrollbarColor===colors && workspaceStyle.scrollbarColor===colors,
+        'Studio and the page use dark scrollbar colors. Found '+
+        studioStyle.scrollbarColor+' and '+workspaceStyle.scrollbarColor+'.');
+  banner(504).closest('li').querySelector('button').click();
+  await until(()=>!banner(504) && !frame(),'The Clear of the open item did not close it.');
+  check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
 """))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
@@ -8026,7 +8064,7 @@ addEventListener('DOMContentLoaded', async () => {
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_tell_keeps_the_card_visible_during_undo(self) -> None:
+    def test_browser_version_notice_tell_hides_the_item_during_undo(self) -> None:
         with capture_sender("send_to_staff") as send:
             _ = self.check_version_notice_browser(version_probe(br"""
   const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
@@ -8060,24 +8098,18 @@ addEventListener('DOMContentLoaded', async () => {
   const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
-  const list=item().closest('[data-list]');
   tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
-  const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
-  check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
-  await until(()=>!list.isConnected && dialog()?.textContent.includes('Tell from the notice.'),
-   'The notice did not refresh after Tell.');
-  check(!empty() && item().getClientRects().length,'The notice must show its saved item.');
-  dialog().querySelector('[data-close]').click();
-  await until(()=>!card(),'Close did not dismiss the saved item.');
-  check(studio().contentDocument===page && visibleRows().length===51,'Close keeps the filtered Studio.');
+  check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
+  await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
+  check(studio().contentDocument===page && visibleRows().length===51,'The saved Tell keeps the filtered Studio.');
 """), undo_seconds=2, extra_items=49)
         tells = [cast(str, call.args[2]) for call in send.call_args_list]
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
         self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_closes_one_second_after_tell(self) -> None:
+    def test_browser_version_notice_tell_closes_the_item_and_clears_its_row(self) -> None:
         self.check_browser_close_during_tell(from_notice=True, seconds=1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
@@ -8089,12 +8121,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.check_browser_close_during_tell(from_notice=False, seconds=1, escape=True, undo=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_preserves_tell_undo(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True, undo=True)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_saves_tell_once(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True)
+    def test_browser_version_notice_undo_brings_back_the_item_and_row(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, undo=True)
 
     def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
                                        escape: bool = False, undo: bool = False) -> None:
@@ -8127,25 +8155,26 @@ addEventListener('DOMContentLoaded', async () => {
   await until(undo,'Tell did not show Undo.');
   if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
-  const noticeClosed=()=>!source.isConnected || source.hidden;
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
+  const noticeRow=()=>noticeLink()?.closest('li');
+  const notice=document.querySelector('.version-notice');
   if(fromNotice){
-   const control=page.querySelector('[data-version-list-dialog] [data-close]');
-   check(control.getClientRects().length && !control.disabled,'The close control must be available.');
-   if(escape) pressEscape(control);
-   else control.click();
-   check(noticeClosed(),'The first Close or Escape must hide the notice item during Undo.');
-   check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+   check(source.hidden && noticeRow()?.hidden,'The notice item and its row leave when the Undo toast appears.');
+   check(notice.hidden===!notice.querySelector('li:not([hidden])'),'The notice leaves with its last row.');
   }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
-  await until(()=>!undo() && (fromNotice ? !source.isConnected : !form.hasAttribute('data-sending')),
-   'The held action did not finish.');
-  if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
+  await until(()=>!undo() && (fromNotice ? (undoSend ? !source.hidden : !source.isConnected)
+   : !form.hasAttribute('data-sending')),'The held action did not finish.');
+  if(fromNotice && !undoSend){
+   await until(()=>!noticeLink(),'The saved Tell did not clear its notice row.');
+   check(!frame(),'The saved Tell closes the notice item.');
+  }
+  if(fromNotice && undoSend)
+   check(frame()===source && !notice.hidden && !noticeRow().hidden,'Undo brings back the notice item and its row.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>ready(frame()),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');
@@ -10237,7 +10266,7 @@ addEventListener('DOMContentLoaded', async () => {
             with self.assertRaises(RemoteDisconnected):
                 _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertTrue(hold_file.is_file())
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(hold_folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
         with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
@@ -10361,7 +10390,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(bug.question.endswith(words))
         self.assertIsInstance(result, send_hold.HeldResponse)
         self.assertFalse(self.server.send_holds.send_now(hold_id))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
@@ -10420,7 +10449,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(held['hold'], hold_id)
         self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                          (202, {'outcome': 'pending'}))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
         guard = send_hold.released_file(send_hold.failed(send_hold.MAY_HAVE_LEFT))
         atomic_file.write_text_atomic(folder / f'{hold_id}.json', json.dumps(guard))
@@ -11863,11 +11892,11 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
         page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', page)
+        self.assertNotIn(b'<button name="action" value="remove">Close</button>', page)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
-        self.assertIn(b"You cannot remove a question.", response)
+        self.assertIn(b"You cannot close a question from the Studio.", response)
         self.assertEqual(the_list.load(keeper.id, item.id), item)
 
     def test_question_ask_and_tell_use_their_own_signed_recipients_on_retry(self) -> None:
@@ -13871,7 +13900,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         visible, chips = self.list_filter_markup("?q=parked")
         self.assertEqual(visible, ["1"])
-        self.assertEqual(chips["show", "needs-me"], ("false", "1"))
+        self.assertEqual(chips["show", "answers"], ("false", "1"))
+        self.assertEqual(chips["show", "needs-me"], ("false", "0"))
         self.assertEqual(chips["show", "parked"], ("false", "0"))
 
     def test_list_drops_a_missing_linked_item_before_counting(self) -> None:
@@ -13942,6 +13972,33 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertNotIn(list_page.REVIEW_UNAVAILABLE, panel)
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
+
+    def test_list_fills_a_linked_change_beside_a_missing_key_from_one_read(self) -> None:
+        case = self.review_fixture(changes=1)
+        change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
+        owner = fixture_member("producer", name="morty").id
+        linked = the_list.add(owner, "Show the linked change", owner=the_list.UnassignedOwner.NATE,
+                              source="nate", changes={})
+        _ = the_list.link(owner, linked.id, (change.key,), source="nate")
+        lost = the_list.add(owner, "Keep a key that has no row", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = the_list.link(owner, lost.id, ("retired/C9",), source="nate")
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        _ = cache.get()
+        limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    started = time.monotonic()
+                    updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                    self.assertLess(time.monotonic() - started, limit)
+                    self.assertEqual(updates.status, 200)
+                    self.assertIn(f">{change.id}</a>".encode(), updates.body)
+                    self.assertIn(b"retired/C9", updates.body)
+        # The missing key does not force a second full read while the snapshot stays the same.
+        read.assert_called_once()
 
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
@@ -14163,7 +14220,7 @@ addEventListener('DOMContentLoaded', async () => {
                     else:
                         self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
                         expected = ("nate's words for item 1" if action == "tell" else
-                                "nate removed item 1." if action == "remove" else
+                                "nate closed item 1." if action == "remove" else
                                 "nate parked item 1 until 2026-12-03.")
                         self.assertIn(expected, cast(str, delivery.call_args.args[2]))
             self.assertEqual(the_list.load(morty.id, item.id).state, the_list.ItemState.CLOSED)

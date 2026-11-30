@@ -241,17 +241,18 @@ NEW_INTERPRETER_PROC_DIR = tmp_sweep.PROC_DIR
 
 def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, str],
                      timeout: float) -> subprocess.CompletedProcess[str]:
-    """Run `python3 worktrees.py ...` in a forked child instead of a new interpreter.
+    """Run worktrees.main in a child with the script's startup settings."""
+    no_bytecode = arguments[:1] == ["-B"]
+    argv = arguments[1:] if no_bytecode else arguments
 
-    The child gets the process folder of a new interpreter and the changes of the script's own start.
-    """
     def prepare() -> None:
         tmp_sweep.PROC_DIR = NEW_INTERPRETER_PROC_DIR
-        if "--dry-run" in arguments:
+        if no_bytecode or "--dry-run" in argv:
             sys.dont_write_bytecode = True
+        if "--dry-run" in argv:
             _ = os.environ.pop("CONF_READ_LOG", None)
 
-    return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
+    return forked_main(worktrees.main, argv, environment, folder, timeout=timeout, prepare=prepare)
 
 
 class SessionTempMoveTests(unittest.TestCase):
@@ -478,7 +479,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.state = self.root / "worktrees-state"
         template = type(self).template
         if template is not None:
-            _ = shutil.copytree(template, self.root, symlinks=True)
+            # Copy the helper files, Git metadata, and links in one command.
+            _ = subprocess.run(["cp", "-a", "--", str(template), str(self.root)], check=True)
             self.base = type(self).template_base
         else:
             self.root.mkdir()
@@ -608,6 +610,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         fields = cast(dict[str, object], json.loads(staff_file.read_text()))
         runner = cast(list[dict[str, object]], fields["rows"])[0]
         cast(dict[str, object], runner["doc"])["path"] = str(doc)
+        runner["showrunner_log"] = "docs/fixture-log.md"
         _ = staff_file.write_text(json.dumps(fields))
         _ = self.commit(self.merge_tree, "landed.txt", "landed\n")
         self.publish(self.merge_tree, "integration")
@@ -4545,7 +4548,11 @@ raise SystemExit(2)
                     _ = source_rc.write_bytes(b"export FIXTURE=modified\n" if name == "different" else original)
                 _ = log.write_text("")
                 command = [sys.executable, "-B", str(WORKTREES), "make", "origin", "demo", name]
-                result = self.command(self.repository, command)
+                # Check the script start in the equal case. The other cases check the direnv behavior.
+                if name == "equal":
+                    result = self.command(self.repository, command)
+                else:
+                    result = forked_worktrees(command[1:], self.repository, self.environment, timeout=20)
                 if name in {"source-symlink", "checkout-symlink"}:
                     _ = self.git(source, "restore", source_rc.name)
                 tree = self.trees / "origin/demo" / name
@@ -5145,7 +5152,27 @@ raise SystemExit(2)
             self.assertTrue(mark.is_file())
             self.assertTrue(tree.is_dir())
 
-    def test_end_landed_keeps_a_record_and_branch_for_another_merge_branch(self) -> None:
+    def test_end_landed_keeps_a_present_record_and_branch_for_another_merge_branch(self) -> None:
+        tree, branch, path, saved, tip = self.landed_on_main_for_another_merge_branch()
+
+        self.assertEqual(self.finish_landed(), [])
+
+        self.assertEqual(worktree_records.read_record(path), saved)
+        for repository in (self.repository, self.origin):
+            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        self.assertTrue(tree.is_dir())
+
+    def test_end_landed_ends_an_absent_record_of_another_merge_branch_on_main(self) -> None:
+        # A unit's merge branch can stop running checkpoints; another production's run still ends it.
+        tree, branch, path, _saved, _tip = self.landed_on_main_for_another_merge_branch()
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+        self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
+
+        self.assert_ended(tree, branch)
+        self.assertFalse(path.exists())
+
+    def landed_on_main_for_another_merge_branch(self) -> tuple[Path, str, Path, worktree_records.WorktreeRecord, str]:
         tree, branch = self.trees / "other-production", "other-production"
         self.make(tree, branch)
         path = self.record_path(tree)
@@ -5155,13 +5182,8 @@ raise SystemExit(2)
         tip = self.commit(tree, "code.txt", "checkpoint\n")
         self.publish(tree, branch)
         self.land(branch)
-        _ = self.git(self.repository, "worktree", "remove", str(tree))
-
-        self.assertEqual(self.finish_landed(), [])
-
-        self.assertEqual(worktree_records.read_record(path), saved)
-        for repository in (self.repository, self.origin):
-            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        return tree, branch, path, saved, tip
 
     def landed_cargo_worktree(self) -> tuple[Path, Path]:
         tree, branch = self.trees / "legacy-output", "legacy-output"

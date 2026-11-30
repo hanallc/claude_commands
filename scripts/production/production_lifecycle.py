@@ -49,7 +49,7 @@ from scripts.production.merge_checkpoint import (
 )
 from scripts.production import production_doc, promotion as publication
 from scripts.production.production_names import (
-    CARGO_LINER_PRODUCTION, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, MOVE_RECORD,
+    CARGO_LINER_PRODUCTION, LIVE_DOCUMENT_SUFFIX, MOVE_RECORD,
     MOVE_VERSION, NOTES_DIRECTORY,
 )
 from scripts.production.update_registration import (
@@ -327,7 +327,7 @@ def move_plan(production: Production, lines: list[str]) -> MovePlan:
         raise Refusal(f"{integration}: expected a separate worktree of {main} on {branch}")
     relative_doc = production.doc.relative_to(source.toplevel)
     relative_live = relative_doc.with_name(relative_doc.stem + LIVE_DOCUMENT_SUFFIX)
-    relative_log = Path(production_field(lines, "Log"))
+    relative_log = production.log_binding.path
     live_doc, log = main / relative_live, main / relative_log
     for path in (live_doc, log):
         if path != path.resolve() or not path.is_relative_to(main) or path == main:
@@ -365,9 +365,7 @@ def require_move_window(approval: MoveApproval) -> datetime:
 def migrated_document(production: Production, lines: list[str], plan: MovePlan) -> bytes:
     result: list[str] = []
     merge_tests = False
-    for line in production_doc.without_retired_checkout_fields(lines):
-        if line.startswith("- **Log:**"):
-            result.append(f"- **{MERGE_CHECKOUT_FIELD}:** `{plan.integration}`")
+    for line in production_doc.with_merge_checkout(lines, plan.integration):
         if line.startswith(("- **", "## ")):
             merge_tests = line.startswith("- **Merge tests:**")
         if merge_tests:
@@ -1089,12 +1087,10 @@ def wrap_production(name: str) -> Production:
                           "--diff-filter=R", "--find-renames", "-z").split("\0")
         for before, after in zip(renames[1::3], renames[2::3]):
             if checkout / before == source:
-                document = production_doc.read_new_production(checkout / after, owner.name)
+                document = production_doc.read_new_production(checkout / after, owner.name, log=owner.showrunner_log)
                 production = document.for_owner(owner)
                 if archived_doc(replace(production, doc=source)) == production.doc:
                     return production
-    if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
-        return production_doc.read_new_production(owner.doc.path, owner.name).for_owner(owner)
     return read_production(owner)
 
 

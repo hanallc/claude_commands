@@ -60,6 +60,7 @@ from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
 from scripts.lib import conf, names, process_start, models_registry
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, unit_lookup
 from scripts.message import send_result
 from scripts.message.unit_labels import StaffRowAnomaly
@@ -150,6 +151,7 @@ REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 
 def write_send_config(path: Path, values: str) -> int:
     """Write the settings that the send fixture uses."""
+    write_session_retries_fixture(path.parent)
     for name in ("postmaster", "codex_daemon", "send_repeat_guard", "rca", "machines", "production", "notify",
                  "user_zone"):
         _ = write_config_fixture(path.parent / f"{name}.conf")
@@ -2739,6 +2741,32 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         batch = self.batch_text(delivered)
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
+
+    def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
+        at = self.producer_batch()
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, kind="showrunner")
+        key = review_hold.BatchRecipientKey(str(row.id))
+        result = self.send_producer("Report with no input.")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        review_hold.record_user_prompt(key, at.timestamp())
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
+            self.assertEqual(self.send_producer("Report while nate types.").outcome, "kept")
+        self.release_producer_batch(at + timedelta(seconds=60))
+        self.assertEqual(len(self.relayed), 2)
+        self.assertIn("Report while nate types.", self.batch_text(self.relayed[1]))
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
+            result = self.send_producer("Report after the input window.")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(self.relayed[2].text, "Report after the input window.")
+        review_hold.record_user_prompt(key, at.timestamp() + 120)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=130)):
+            self.assertEqual(self.send_producer("Report kept before the urgent one.").outcome, "kept")
+            result = self.send_producer("Urgent report.", "--urgent")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        urgent = self.batch_text(self.relayed[3])
+        self.assertIn("Urgent report.", urgent)
+        self.assertIn("Report kept before the urgent one.", urgent)
 
     def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
@@ -8712,6 +8740,17 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
             return []
         return [cast(dict[str, object], json.loads(line)) for line in self.ssh_log.read_text().splitlines()]
 
+    def ssh_hosts(self) -> set[str]:
+        """Each call's host: the first argument after its -o options."""
+        hosts: set[str] = set()
+        for call in self.ssh_calls():
+            arguments = cast(list[str], call["args"])
+            index = 0
+            while arguments[index] == "-o":
+                index += 2
+            hosts.add(arguments[index])
+        return hosts
+
     def forwarded(self) -> list[list[str]]:
         calls = [cast(list[str], call["args"]) for call in self.ssh_calls()]
         return [shlex.split(call[-1]) for call in calls if "send.py" in call[-1]]
@@ -8885,7 +8924,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual((status, errors), (0, ""), output)
         forwarded = self.forwarded()[-1]
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "session:registry-peer")
-        self.assertTrue(all(cast(list[str], call["args"])[2] == "mac" for call in self.ssh_calls()))
+        self.assertEqual(self.ssh_hosts(), {"mac"})
         self.assertEqual(self.relayed + self.daemon_calls, [])
         status, output, errors = self.run_main("mac", "--machine", "mac", text="Explicit machine")
         self.assertEqual((status, errors), (0, ""), output)
@@ -8908,8 +8947,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
-                                    for call in self.ssh_calls()))
+                self.assertEqual(self.ssh_hosts(), {printed["machine"]})
         self.assertEqual(len(self.forwarded()), 3)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])
@@ -9926,6 +9964,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.fixture.world.commands.clear()
                 self.fixture.world.locations["w1:p1"]["agent_status"] = status
                 result = send.deliver_worker_text(self.row, staff.snapshot(), message, sender="detached-runs", timeout=60)
+                self.assertIsInstance(result, send.PaneTextDelivered)
                 assert isinstance(result, send.PaneTextDelivered)
                 self.assertEqual(result.outcome, "sent", result.detail)
                 prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
@@ -10076,6 +10115,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 prompts = [command for command in world.commands if command[:2] == ("agent", "prompt")]
                 if submitted:
                     self.assertIsInstance(result, send.WorkerMessageUnconfirmed)
+                    assert isinstance(result, send.WorkerMessageUnconfirmed)
                     self.assertEqual(result.outcome, "failed", result.detail)
                     self.assertEqual(result.detail,
                                      f"worker message delivery unconfirmed: {reason}. "
@@ -10084,6 +10124,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertEqual(prompts, [("agent", "prompt", "w1:p1", script_prompt(message),
                                                 "--wait", "--until", "working", "--until", "blocked", "--timeout", "60000")])
                 else:
+                    assert isinstance(result, send.Result)
                     self.assertEqual(result.outcome, "queued", result.detail)
                     self.assertIn(f"Worker impl: {reason}", retained)
                     self.assertIn(message, retained)
@@ -10313,6 +10354,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with mock.patch.object(send.WorkerResultReceipt, "received", side_effect=OSError("fixture read failure")):
             result = send.deliver_worker_text(self.row, staff.snapshot(), marker,
                 sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
         assert isinstance(result, send.WorkerResultUnconfirmed)
         self.assertEqual((result.outcome, result.detail),
                          ("retry", "worker transcript is unavailable: fixture read failure"))

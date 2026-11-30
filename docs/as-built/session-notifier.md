@@ -160,7 +160,7 @@ Health uses `run result` lines because older run logs omit successes.
 - **any other nonzero**: skip, logged as `skip check exit <rc>`.
 - Not finished within `TIMEOUT`: killed, logged as `skip check timeout`.
 
-`production_check.sh <staff id>` reads the document through the showrunner's staff row. It reads `Status: PRODUCTION — <word>` and exits 0 for `running`, 2 for `wrapped`, or 1 otherwise. A missing document or status line also exits 1. For a running production, the check first runs `log_backup.py <staff id>` with the same argument. That command keeps dated copies of the production's LOG; see LOG backups in `docs/as-built/showrunner-automation.md`. A failed copy prints to stderr and does not change the check's exit code.
+`production_check.sh <staff id>` reads the document through the showrunner's staff row. It reads `Status: PRODUCTION — <word>` and exits 0 for `running`, 2 for `wrapped`, or 1 otherwise. A missing document or status line also exits 1. For a running production, the check first runs `log_backup.py <staff id>` with the same argument. That command gets the log path from the showrunner's staff row. It keeps dated copies of the log. See LOG backups in `docs/as-built/showrunner-automation.md`. A failed copy prints to stderr and does not change the check's exit code.
 
 `direct_run.active_run(session_id)` reads the director's open run from staff.
 It returns no run when the row has no pointer or the run has no recent writes.

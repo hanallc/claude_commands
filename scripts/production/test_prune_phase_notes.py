@@ -60,7 +60,7 @@ class PrunePhaseNotesTests(unittest.TestCase):
         _ = doc.write_text("\n".join((
             f"# Production — {name}", "", "## Production Context", "",
             "- **Merge branch:** `production`",
-            "- **Log:** `production.log`", "",
+            "",
         )), encoding="utf-8")
         self.timer(name, doc)
         unit = unit_membership(name, "alpha")

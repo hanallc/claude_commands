@@ -1,6 +1,7 @@
 """Exercise both showrunner guard fronts with private staff and checkout fixtures."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.copies import shell_syntax
 from scripts.hooks import showrunner_guard
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -41,31 +43,32 @@ AGENT_REASON = (
     "Skills that need built-in `Agent` use the review worker route."
 )
 
-STUB = r'''#!__PYTHON__
+STUB = r'''#!__PYTHON__ -IS
 import hashlib
 import json
 import os
 import re
 import signal
 import sys
-from pathlib import Path
 
 home = os.environ["CODEX_HOME"]
 state_files = json.loads(os.environ.get("STUB_ACCOUNT_STATES", "{}"))
-state_file = Path(state_files.get(home, os.environ["STUB_STATE"]))
-hooks_file = Path(home) / "hooks.json"
+state_file = state_files.get(home, os.environ["STUB_STATE"])
+hooks_file = os.path.join(home, "hooks.json")
 
 def load_state():
-    if state_file.exists():
-        return json.loads(state_file.read_text())
+    if os.path.exists(state_file):
+        with open(state_file) as source:
+            return json.load(source)
     return {"trust": {}, "calls": []}
 
 def save_state(state):
-    state_file.write_text(json.dumps(state))
+    with open(state_file, "w") as target:
+        target.write(json.dumps(state))
 
 def read_config(state, params):
     config = {"hooks": {"state": {key: {"trusted_hash": value} for key, value in state["trust"].items()}}}
-    user_config = str(hooks_file.with_name("config.toml"))
+    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")
     layer = {"name": {"type": "user", "file": user_config}, "version": "fixture",
              "config": config, "disabledReason": None}
     return {"config": config, "origins": {}, "layers": [layer] if params.get("includeLayers") else None}
@@ -86,9 +89,10 @@ def write_trust(state, edits):
             raise RuntimeError("unexpected trust edit")
 
 def hooks_list(state):
-    if not hooks_file.exists():
+    if not os.path.exists(hooks_file):
         return {"data": [{"hooks": []}]}
-    config = json.loads(hooks_file.read_text())
+    with open(hooks_file) as source:
+        config = json.load(source)
     for kind in ("warnings", "errors"):
         message = os.environ.get("STUB_LIST_" + kind.upper())
         if message:
@@ -115,7 +119,7 @@ def hooks_list(state):
                     "handlerType": handler.get("type"),
                     "command": handler.get("command"),
                     "timeoutSec": handler.get("timeout"),
-                    "sourcePath": str(hooks_file),
+                    "sourcePath": hooks_file,
                     "currentHash": current_hash, "trustStatus": status,
                     "enabled": os.environ.get("STUB_DISABLED") != "1" and
                                os.environ.get("STUB_DISABLED_COMMAND") != handler.get("command"),
@@ -173,7 +177,6 @@ DRIVER = """
 import json, runpy, signal, sys, time
 from pathlib import Path
 from scripts.hooks import showrunner_guard as guard
-from scripts.production import production_doc
 
 front, fixtures, fault = sys.argv[1:]
 paths = json.loads(fixtures)
@@ -206,6 +209,7 @@ def policy(enrolled, operations):
 
 if front in ("dispatch", "dispatch with refusal", "dispatch post"):
     from scripts.hooks import hook_dispatch
+    from scripts.production import production_doc
     production_doc.LegacyProduction = guard.NotEnrolled
     production_doc.EnrolledPaths = guard.EnrolledPaths
     production_doc.resolve_production_paths = resolve
@@ -246,6 +250,7 @@ if fault == "branch deadline":
     signal.setitimer(signal.ITIMER_REAL, guard.policy_timeout())
 raise SystemExit(main(**dependencies))
 """
+FRONT_DRIVER = compile(DRIVER, "<showrunner guard fixture>", "exec")
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -275,8 +280,13 @@ class GuardFixture(unittest.TestCase):
     project: Path = Path()
     transcript: Path = Path()
 
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.started_fronts: set[str] = set()
+
     @override
     def setUp(self) -> None:
+        self.started_fronts.clear()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
         self.main = self.home / ".claude"
@@ -317,8 +327,9 @@ class GuardFixture(unittest.TestCase):
     def member(self, name: str, main: Path, *, enrolled: bool = True, kind: staff.Kind = "showrunner") -> staff.StaffRow:
         doc = main / f"{name}-production-live.md"
         _ = doc.write_text(f"# {name}\n")
+        log = staff.ShowrunnerLog(Path(f"{name}-LOG.md")) if kind == "showrunner" else staff.SHOWRUNNER_LOG_UNFILLED
         row = fixture_member(kind, name=name, runtime_id=fixture_runtime_id(name),
-                             doc=staff.LiveDoc(remote.local_machine(), doc))
+                             doc=staff.LiveDoc(remote.local_machine(), doc), showrunner_log=log)
         if enrolled:
             self.fixtures[str(doc)] = [str(path) for path in (
                 main, doc, main / f"{name}-LOG.md", main / ".showrunner-notes" / row.id,
@@ -333,7 +344,18 @@ class GuardFixture(unittest.TestCase):
             "transcript_path": str(self.transcript), "hook_event_name": "PreToolUse",
             "tool_name": tool, "tool_input": tool_input,
         }
-        return self.run_fixture(["-c", DRIVER, front, json.dumps(self.fixtures), fault], payload)
+        arguments = [front, json.dumps(self.fixtures), fault]
+        if fault or front.startswith("dispatch") or front not in self.started_fronts:
+            self.started_fronts.add(front)
+            return self.run_fixture(["-c", DRIVER, *arguments], payload)
+
+        payload_text = json.dumps(payload)
+
+        def run_case() -> None:
+            sys.stdin = io.StringIO(payload_text)
+            exec(FRONT_DRIVER, {"__name__": "__main__"})
+
+        return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=TEST_HANG_GUARD_SECS)
 
     def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, *args], input=json.dumps(payload), text=True,

@@ -42,6 +42,7 @@ from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.fork_test_support import STARTUP_WARNING_FILTERS, ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import (
@@ -1033,6 +1034,7 @@ placement_once
         self.assertTrue(any(isinstance(request, wire.CancelPlacement) for request in self.requests))
 
     def test_waiting_steps_take_numbered_copies_after_admission(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         caller_count = 7
