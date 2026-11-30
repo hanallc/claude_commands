@@ -18,7 +18,8 @@ An open follow-up puts the item under Producer answering.
 The producer starts work in Working.
 After testing, the producer sets Repaired and records one line on how to check the result.
 Needs me shows those instructions with **Works** and **Not fixed**.
-**Works** sets Delivered.
+**Works** sets Delivered and writes the fixed Done status.
+How is the repair instruction. When is the time the item became Repaired. Proof is the time nate pressed Works.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
 
 Review files a Change when the user sends feedback or returns the change to a team.
