@@ -24,6 +24,7 @@ from scripts.production.checkpoint_gate import CiRecord as CiRecord, InvalidCiRe
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
 from scripts.production.merge_checkpoint import git, live_file_refusal, merged_checkpoints, merge_lock
+from scripts.worktree import purge
 
 
 # These job names come from cargo-liner's CI workflow. The change filters
@@ -389,6 +390,9 @@ def ci_start(production: Production, state_dir: Path, no_ci: bool, cancel_prior:
         if len(publication) != 2 or publication[1] not in ("pushed", "contained"):
             raise PointFailure("ci start", "push did not provide a published commit; rerun ci start")
         published_commit, publication_state = publication
+        if promotion.is_main_branch(production.merge_branch):
+            _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                production.checkout, purge.PublishedCheckpoint("main", published_commit)))
         if published_commit != tip and required(git(production.checkout, "diff", "--name-only", tip, published_commit,
                                                    "--", ".github/workflows/"), "ci start"):
             trigger = require_ci_trigger(production, published_commit, remote)

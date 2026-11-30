@@ -200,6 +200,55 @@ def require_identity(parent: int, name: str, expected: Identity) -> None:
         raise ChangedEntry(f"entry changed before removal: {name}")
 
 
+def remove_checked_entry(parent: int, path: Path, expected: os.stat_result, *,
+                         compare_stamp: bool = True,
+                         staged: Callable[[Path, Path], None] | None = None) -> None:
+    """Capture the current name and remove it only if its identity matches."""
+    from scripts.lib import session_move
+
+    name = path.name
+    hidden = f".removal-{secrets.token_hex(16)}"
+    os.mkdir(hidden, mode=0o700, dir_fd=parent)
+    try:
+        private = os.open(hidden, DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            if mount_id(private) != mount_id(parent):
+                raise Refused(RefusalReason.MOUNT, str(path))
+            os.rename(name, name, src_dir_fd=parent, dst_dir_fd=private)
+            try:
+                found = os.stat(name, dir_fd=private, follow_symlinks=False)
+                # The rename changes ctime.
+                if (identity(found) != identity(expected)
+                        or compare_stamp and _stamp(found)[:-1] != _stamp(expected)[:-1]):
+                    raise ChangedEntry(f"entry changed before removal: {path}")
+                if staged is not None:
+                    os.fsync(private)
+                    os.fsync(parent)
+                    staged(path, path.parent / hidden / name)
+                if stat.S_ISDIR(found.st_mode):
+                    os.rmdir(name, dir_fd=private)
+                else:
+                    os.unlink(name, dir_fd=private)
+                if staged is not None:
+                    os.fsync(private)
+            except BaseException:
+                try:
+                    session_move.rename_exclusive(private, name, parent, name)
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError) as error:
+                    raise ChangedEntry(f"{path}: kept at {path.parent / hidden / name}: {error}") from error
+                raise
+        finally:
+            os.close(private)
+    finally:
+        try:
+            os.rmdir(hidden, dir_fd=parent)
+        except OSError:
+            # A failed restore leaves the captured entry in the private directory.
+            pass
+
+
 def is_real_directory(path: Path) -> bool:
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
@@ -374,9 +423,16 @@ class ApprovedCleanupEntry(Protocol):
 
 
 @dataclass(frozen=True)
+class RemovalProgress:
+    staged: Callable[[Path, Path], None]
+    removed: Callable[[Path], None]
+
+
+@dataclass(frozen=True)
 class ApprovedCleanup:
     entries: Mapping[Path, ApprovedCleanupEntry]
     kind: CleanupRemoval
+    progress: RemovalProgress | None = None
 
 
 class _CopyEntry(Protocol):
@@ -535,6 +591,9 @@ def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *addi
         _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
     if before_delete is not None:
         before_delete()
+    checked.recheck()
+    for target in additional:
+        target.checked.recheck()
     _delete_cleanup_entries(checked, approval, additional)
 
 
@@ -569,6 +628,8 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
     checked.recheck()
     cleanup = isinstance(approval, (ApprovedCleanup, ProvedCopyCleanup))
     copied = isinstance(approval, ProvedCopyCleanup)
+    progress = approval.progress if isinstance(approval, ApprovedCleanup) else None
+    staged = progress.staged if progress is not None else None
     saved_git = (isinstance(approval, ApprovedCleanup) and approval.kind is CleanupRemoval.SAVED_CHECKOUT)
     if isinstance(approval, ProvedCopyCleanup) and approval.source != checked.path:
         raise ChangedEntry("the copy proof names a different source")
@@ -633,8 +694,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                         raise ChangedEntry(f"folder changed before removal: {path}")
                     return
                 check_position()
-                require_identity(parent, name, key)
-                os.rmdir(name, dir_fd=parent)
+                remove_checked_entry(parent, path, before, compare_stamp=False, staged=staged)
             finally:
                 os.close(folder)
         else:
@@ -655,14 +715,16 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                     raise ChangedEntry(f"entry changed before removal: {path}")
             else:
                 require_identity(parent, name, key)
-            os.unlink(name, dir_fd=parent)
+            remove_checked_entry(parent, path, before, compare_stamp=cleanup, staged=staged)
             if cleanup and before.st_nlink > 1:
                 unlinked[key] = unlinked.get(key, 0) + 1
         if account is not None:
             account(str(path), before)
+        if progress is not None:
+            progress.removed(path)
 
     if not copied and isinstance(checked, CheckedEntry) and checked.form.empty:
-        os.rmdir(checked.name, dir_fd=checked.parent)
+        remove_checked_entry(checked.parent, checked.path, checked.info, compare_stamp=False)
         if account is not None:
             account(str(checked.path), checked.info)
     else:

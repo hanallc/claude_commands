@@ -180,6 +180,41 @@ def write_record(record: WorktreeRecord) -> None:
     write_text_atomic(path, json.dumps(_record_fields(record), indent=2) + "\n")
 
 
+def _output_identity_file(checkout: Path) -> Path:
+    return state_folder().parent / "outputs" / record_file(checkout).name
+
+
+def record_output_identity(checkout: Path, output: Path, assigned: FolderIdentity) -> None:
+    """Save the identity from the allocation or move that assigned the output."""
+    if not _target_matches(checkout / "target", output) or not assigned.matches(output):
+        raise ValueError(f"{output}: the assigned output changed")
+    evidence = _output_identity_file(checkout)
+    evidence.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fields = {"checkout": asdict(FolderIdentity.read(checkout)), "output": str(output), **asdict(assigned)}
+    write_text_atomic(evidence, json.dumps(fields) + "\n", new_file_mode=0o600)
+
+
+def assigned_output_identity(checkout: Path, output: Path) -> FolderIdentity | None:
+    """Read the saved allocation evidence for this pair."""
+    evidence = _output_identity_file(checkout)
+    try:
+        if evidence.resolve() != evidence:
+            raise ValueError(f"{evidence}: expected an output record without links")
+        fields = cast(object, json.loads(evidence.read_text()))
+    except FileNotFoundError:
+        return None
+    if not isinstance(fields, dict):
+        return None
+    match cast(dict[str, object], fields):
+        case {"checkout": owner, "output": str(path), "device": int(device), "inode": int(inode)}:
+            if (path == str(output) and type(device) is int and type(inode) is int
+                    and (not os.path.lexists(checkout) or owner == asdict(FolderIdentity.read(checkout)))):
+                return FolderIdentity(device, inode)
+        case _:
+            pass
+    return None
+
+
 def _record_fields(record: WorktreeRecord) -> dict[str, object]:
     fields = cast(dict[str, object], asdict(record))
     _ = fields.pop("layout")
@@ -291,16 +326,22 @@ def _target_matches(target: Path, output: Path) -> bool:
 
 
 def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = True,
-                       output_parent: int | None = None) -> None:
+                       output_parent: int | None = None, record_assignment: bool = False) -> None:
     """Create the output and repair the checkout's target link."""
     target = checkout / "target"
     if save_existing and not target.is_symlink() and target.exists():
-        _link_with_previous_target(checkout, output, target)
+        _link_with_previous_target(checkout, output, target, record_assignment=record_assignment)
         return
     if output_parent is None:
-        ensure_output_folder(output)
+        assigned = _ensure_output_folder(output)
     else:
-        _mkdir_output(output, output_parent)
+        assigned = _mkdir_output(output, output_parent)
+    _set_target_link(checkout, target, output)
+    if record_assignment and assigned is not None:
+        record_output_identity(checkout, output, assigned)
+
+
+def _set_target_link(checkout: Path, target: Path, output: Path) -> None:
     if _target_matches(target, output):
         return
     git_exclude.ensure_excluded(checkout, "/target")
@@ -360,7 +401,7 @@ def _saved_targets(checkout: Path) -> tuple[Path, ...]:
     return ()
 
 
-def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> None:
+def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, record_assignment: bool = False) -> None:
     """Use or retain the previous target while holding the output lock."""
     target = checkout / "target"
     git_exclude.ensure_excluded(checkout, "/target")
@@ -379,8 +420,9 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> 
         build_folder_lock.mark_lock(descriptor)
         if not build_folders.allocation_parent_current(output, parent):
             raise ValueError(f"{output}: the build folder parent changed. Rerun when idle")
-        _mkdir_output(output, parent)
-        if stat.S_ISDIR(previous.lstat().st_mode):
+        assigned = _mkdir_output(output, parent)
+        previous_info = previous.lstat()
+        if stat.S_ISDIR(previous_info.st_mode):
             # A stop between the rename and the link leaves the checkout with no target.
             with cancellation.defer_cleanup_signals():
                 try:
@@ -396,12 +438,17 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> 
                             raise TargetReappeared(error, output) from error
                         os.rename(output.name, previous, src_dir_fd=parent)
                         raise
+                    if record_assignment:
+                        record_output_identity(checkout, output,
+                                               FolderIdentity(previous_info.st_dev, previous_info.st_ino))
                     return
         if previous == target:
             _save_target_and_link(target, output)
         else:
             report_retained_folder(previous, _EARLIER_CARGO_TARGET)
             target.symlink_to(output, target_is_directory=True)
+        if record_assignment and assigned is not None:
+            record_output_identity(checkout, output, assigned)
 
 
 def _save_target_and_link(target: Path, output: Path) -> None:
@@ -426,27 +473,36 @@ def _save_target_and_link(target: Path, output: Path) -> None:
     report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
 
 
-def _mkdir_output(output: Path, parent: int) -> None:
+def _mkdir_output(output: Path, parent: int) -> FolderIdentity | None:
     try:
         os.mkdir(output.name, dir_fd=parent)
     except FileExistsError:
         mode = os.stat(output.name, dir_fd=parent, follow_symlinks=False).st_mode
         if not stat.S_ISDIR(mode):
             raise ValueError(f"{output}: expected a real output folder") from None
+        return None
+    info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{output}: the new output folder changed")
+    return FolderIdentity(info.st_dev, info.st_ino)
 
 
 def ensure_output_folder(output: Path) -> None:
     """Create the output under the current parent without following links."""
+    _ = _ensure_output_folder(output)
+
+
+def _ensure_output_folder(output: Path) -> FolderIdentity | None:
     for _attempt in range(2):
         with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
             try:
-                _mkdir_output(output, parent)
+                assigned = _mkdir_output(output, parent)
             except FileNotFoundError:
                 if build_folder_lock.parent_current(output, parent):
                     raise
                 continue
             if build_folder_lock.parent_current(output, parent):
-                return
+                return assigned
     raise FileNotFoundError(f"{output}: the build folder parent changed")
 
 
@@ -907,7 +963,7 @@ def create_checkout(path: Path, source: Path,
                         raise ValueError(f"{path}: adoption requires a worktree output assignment")
                     output = checked_output(layout)
                     base = checkout_base(path, "HEAD")
-                    ensure_target_link(path, output)
+                    ensure_target_link(path, output, record_assignment=True)
                     record = new_record(path, branch.name, repo, base, owner, merge_branch)
                     write_record(replace(record, layout=layout))
                 return path
@@ -919,7 +975,7 @@ def create_checkout(path: Path, source: Path,
             updated = replace(record, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
             if isinstance(layout, RecordedWorktreeOutput) and record.layout != layout:
                 output = checked_output(layout)
-                ensure_target_link(path, output)
+                ensure_target_link(path, output, record_assignment=True)
             if updated != record:
                 write_record(updated)
             return path
@@ -984,7 +1040,7 @@ def _finish_checkout(path: Path, source: Path,
                 build_folders.LinkedEditableRepository(path, source, branch, allow_empty=os.path.lexists(path)))
         layout = record.layout
         if isinstance(layout, RecordedWorktreeOutput):
-            ensure_target_link(path, layout.output)
+            ensure_target_link(path, layout.output, record_assignment=True)
         write_record(replace(record, stage=MakeStage.DONE))
     except (OSError, ValueError, Refused):
         if os.path.lexists(path):
@@ -1313,7 +1369,12 @@ class UnitFolderRename:
         if ((record is not None and isinstance(record.layout, RecordedWorktreeOutput))
                 or (target.is_symlink() and target.readlink() == self.old_build / new.name)):
             layout: RecordedWorktreeOutput | UnassignedOutput = output_record(self.repo, self.new_unit, new.name)
-            ensure_target_link(new, checked_output(layout))
+            output = checked_output(layout)
+            ensure_target_link(new, output, record_assignment=True)
+            if record is not None and isinstance(record.layout, RecordedWorktreeOutput):
+                assigned = assigned_output_identity(old, record.layout.output)
+                if assigned is not None and assigned.matches(output):
+                    record_output_identity(new, output, assigned)
         else:
             layout = UnassignedOutput()
         worktree_links.link_transcripts(old, new)
@@ -1839,9 +1900,9 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard) -> Move
         layout = output_record(move.repo, move.unit, move.short_name)
         output = checked_output(layout)
         if has_backup_target and not os.path.lexists(target):
-            _link_with_previous_target(move.new, output, backup_target)
+            _link_with_previous_target(move.new, output, backup_target, record_assignment=True)
         else:
-            ensure_target_link(move.new, output)
+            ensure_target_link(move.new, output, record_assignment=True)
     else:
         if has_backup_target:
             report_retained_folder(backup_target, _EARLIER_CARGO_TARGET)
@@ -2901,7 +2962,7 @@ def _migration_process_use(path: Path, uses: tmp_sweep.ProcessUsesKnown | tmp_sw
     return ""
 
 
-def _paths_overlap(first: Path, second: Path) -> bool:
+def paths_overlap(first: Path, second: Path) -> bool:
     return first.is_relative_to(second) or second.is_relative_to(first)
 
 
@@ -3122,7 +3183,7 @@ def next_flat(*, as_json: bool) -> None:
 
 
 def _migration_leases(folders: MigrationFolders, paths: tuple[Path, ...]) -> tuple[build_folders.HeldFolderLease, ...]:
-    if not any(_paths_overlap(path, folders.build_root) for path in paths):
+    if not any(paths_overlap(path, folders.build_root) for path in paths):
         return ()
     return tuple(lease for lease in build_folders.held_folder_leases()
                  if not lease.path.resolve().is_relative_to(folders.scratch))
@@ -3130,7 +3191,7 @@ def _migration_leases(folders: MigrationFolders, paths: tuple[Path, ...]) -> tup
 
 def _migration_lease_use(path: Path, leases: tuple[build_folders.HeldFolderLease, ...]) -> str:
     for lease in leases:
-        if _paths_overlap(path, lease.path.resolve()):
+        if paths_overlap(path, lease.path.resolve()):
             if isinstance(lease, build_folders.KnownFolderLease):
                 return f"kept: {lease.path.with_name(lease.path.name + '.lock')} held"
             return f"copy lease unverified at {lease.path}"
@@ -3164,7 +3225,7 @@ def _check_planned_clone_members(journal: MoveJournal) -> None:
 
 def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitStack,
                           marks: scratch.BusyMarkScope, leased: set[Path], fds: list[int], *, create: bool) -> None:
-    covered = _paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
+    covered = paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
     copy = copy_record.numbered_copy_checkout(source) if covered else copy_record.OutsideNumberedCopy()
     lease_path = copy.resolve() if isinstance(copy, Path) else source
     if lease_path not in leased:
@@ -3579,7 +3640,7 @@ def _moved_output(checkout: Path, publication: MigrationPublication) -> Path | s
 def _link_output(checkout: Path, output: Path, *, save_existing: bool) -> str:
     """Move the target to the output and link it, or give the reason to keep the checkout."""
     try:
-        ensure_target_link(checkout, output, save_existing=save_existing)
+        ensure_target_link(checkout, output, save_existing=save_existing, record_assignment=True)
     except TargetReappeared as error:
         return f"rerun: a new {checkout / 'target'} appeared after the move; the earlier target is in {error.kept}"
     except (OSError, ValueError) as error:
