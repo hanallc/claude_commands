@@ -30,6 +30,7 @@ from scripts.production import census, display_cells, land_queue, land_runs, liv
 from scripts.accounts import session_state
 from scripts.lib import conf, unit_runs
 from scripts.lib.git_test_support import commit_repository, write_fixture_git_config
+from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.production import session_staff, unit_config
@@ -189,6 +190,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = (self.root / "table-conf/statusline.conf").write_text("# whole: 1..\ncounts.retry_seconds=7\n")
         environment = {"HOME": str(self.root), "NOTIFIER_STATE_DIR": str(notifier),
                        "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
+                       "USER_ZONE": "",
                        "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links")}
         read_text = Path.read_text
 
@@ -201,6 +203,7 @@ class UnitPhasesTests(unittest.TestCase):
               patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(()))):
             cache = counts_row.write_unit(member.id)
             self.assertEqual(cache.read_text().splitlines()[:2], ["Review: 1 efficiency", ""])
+            self.assertIn(str(self.root / "table-conf/user_zone.conf"), cache.read_text().splitlines()[2:])
             with patch.object(Path, "read_text", read), patch.object(time, "time", return_value=1000):
                 cache = counts_row.write_unit(member.id)
             line, due, *sources = cache.read_text().splitlines()
@@ -416,7 +419,7 @@ class UnitPhasesTests(unittest.TestCase):
 
     def test_old_recorder_state_refuses_each_entry_point_before_writing(self) -> None:
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
         owner = fixture_member("showrunner", name="shape-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="shape", parent=owner.id,
                                 worktree=staff.PresentWorktree("natedev", self.root))
@@ -498,19 +501,24 @@ class UnitPhasesTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, "", "")
 
         def capacity_stop() -> subprocess.CompletedProcess[str]:
+            from scripts.whoami import quota_state
+
             output, errors = io.StringIO(), io.StringIO()
             opened = worker_panes.OpenWorker(worker, "pane-1", "terminal-1", herdr.AgentStatus.WORKING)
             closed = worker_panes.ClosedWorker(worker)
             arguments = ["stop"]
-            with (patch.object(session_staff, "pane_parents", return_value=[member]),
+            with (patch.object(quota_state, "no_worker_mode", return_value=True),
+                  patch.object(session_staff, "pane_parents", return_value=[member]),
                   patch.object(worker_panes, "observe_parents", return_value={member.id: [opened]}),
                   patch.object(worker_panes, "observe", side_effect=[[opened], [closed]]) as observed,
+                  patch.object(worker_panes, "observe_worker", return_value=closed),
+                  patch.object(worker_panes, "close", return_value=worker_panes.Closed()),
                   patch.object(worker_panes, "parent_run_index", return_value={member.current_session: [str(run)]}),
-                  patch.object(worker_panes, "worker_lock", return_value=contextlib.nullcontext()),
                   patch.object(herdr, "Herdr"), patch.object(herdr, "shared_session", return_value="fixture"),
                   patch.object(restart, "stop_row", return_value=True) as stop_row,
                   patch.object(detached_runs, "live_runs_for_staff", return_value=[]),
                   patch.object(worker_panes, "forget_restart"),
+                  patch.object(message_send, "send", return_value=message_send.Result("sent", "fixture")),
                   patch.object(worker_capacity, "_send", return_value=True) as send,
                   patch.object(showrunners, "load_settings_from", return_value={"faults_to": "fixture-faults"}),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
@@ -746,6 +754,25 @@ class UnitPhasesTests(unittest.TestCase):
                     self.assertIn(("Now", "Readable board (board)", expected),
                                   detail_rows(rendered, "roles"))
                     self.assertNotIn("— working", rendered)
+
+    def test_board_shows_active_run_as_built_worker_work(self) -> None:
+        member = self.member("document")
+        worker = census_worker("writer", member.id)
+        events: list[dict[str, object]] = [
+            self.phase_event("phase_finished", "1", status="completed"),
+            {"event_type": "pass_started", "phase_id": "as-built", "phase_title": "Run as-built",
+             "phase_instance_id": "", "pass_instance_id": "writer", "pass_kind": "impl", "worker_id": worker.staff_id},
+        ]
+        plan = typed_record(self.root / "plan.md", "done")
+        _ = self.write_run(member, "document", [("1", "Delivery 1")], events)
+
+        rendered = self.blocks([member], {member.name: plan}, workers=[worker])
+
+        self.assertIn("**document** — working", rendered)
+        self.assertIn(("Now", "Run as-built", "Implementation worker runs it"), detail_rows(rendered, member.name))
+        events.append({"event_type": "pass_finished", "phase_id": "as-built", "pass_instance_id": "writer"})
+        _ = self.write_run(member, "document", [("1", "Delivery 1")], events)
+        self.assertNotIn("Run as-built", self.blocks([member], {member.name: plan}, workers=[worker]))
 
     def test_task_is_the_newest_open_activity_before_the_open_pass(self) -> None:
         member = self.member("activity")
@@ -1431,9 +1458,8 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertFalse(waits_on.on_main(repository, checkpoint))
         self.assertTrue(waits_on.on_main(repository, base))
         self.assertFalse(waits_on.on_main(self.root, base))
-        doc = self.root / "cargo-production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n"
-                           + f"- **Showrunner checkout:** {repository}\n- **Log:** LOG\n")
+        doc = repository / "cargo-production.md"
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** LOG\n")
         owner = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc("natedev", doc))
         members: list[staff.StaffRow] = []
         for name in ("handler", "port"):
@@ -1473,9 +1499,8 @@ class UnitPhasesTests(unittest.TestCase):
         foreign_new = commit_repository(foreign, "AWS new spend tool", allow_empty=True)
         _ = subprocess.run(["git", "-C", str(foreign), "update-ref", "refs/remotes/origin/main", "HEAD"],
                            check=True, capture_output=True)
-        foreign_doc = self.root / "aws-production.md"
-        _ = foreign_doc.write_text(f"# Production\n- **Merge branch:** main\n"
-                                   + f"- **Showrunner checkout:** {foreign}\n- **Log:** LOG\n")
+        foreign_doc = foreign / "aws-production.md"
+        _ = foreign_doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** LOG\n")
         foreign_owner = fixture_member("showrunner", name="aws-owner", doc=staff.LiveDoc("natedev", foreign_doc))
         targets = [fixture_member("unit", name=name, parent=owner.id,
                                   worktree=staff.PresentWorktree(machine, self.root / f"{name}-worktree"))
@@ -2702,7 +2727,7 @@ class UnitPhasesTests(unittest.TestCase):
         first = fixture_member("unit", name="first", parent=owner.id)
         second = fixture_member("unit", name="second", parent=owner.id)
         doc = self.root / "status-production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
         owner = staff.set_doc(owner.id, staff.LiveDoc("natedev", doc))
         first_session = unit("first", live("first")).session
         assert first_session is not None
@@ -2828,16 +2853,18 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "anomaly: could not send unit anomalies: repeat setting unavailable\n")
 
     def assert_anomaly_delivery(self, *, send_code: int, send_output: str = "") -> None:
+        _ = self.git("init", "-q", "-b", "main")
         from scripts.production import session_staff
 
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
         owner = fixture_member("showrunner", name="anomaly-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="member", parent=owner.id)
         config = self.root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "production.conf",
-                                 "UNIT_ANOMALIES_TO=fixture-director\nunits_anomaly_repeat_minutes=60\n")
+                                 "unit_anomalies_to=fixture-director\nunits_anomaly_repeat_minutes=60\n")
+        _ = write_config_fixture(config / "user_zone.conf")
         def observed(*, record: staff.StaffSnapshot, running: object = None) -> tuple[session_staff.LabeledSession, ...]:
             self.assertEqual(record.by_id(member.id), member)
             self.assertIsNone(running)
@@ -2894,8 +2921,9 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(staff.by_id(member.id), member)
 
     def test_table_without_anomalies_sends_no_message(self) -> None:
+        _ = self.git("init", "-q", "-b", "main")
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
         owner = fixture_member("showrunner", name="quiet-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
@@ -2914,8 +2942,9 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(staff.by_id(member.id), member)
 
     def test_census_failure_preserves_director_presence_and_reports_workers_unknown(self) -> None:
+        _ = self.git("init", "-q", "-b", "main")
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
         owner = fixture_member("showrunner", name="failed-owner", doc=staff.LiveDoc("natedev", doc))
         _ = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
@@ -2943,8 +2972,8 @@ class UnitPhasesTests(unittest.TestCase):
         sender.assert_called_once()
 
     def production_document(self, doc: Path) -> None:
-        _ = doc.write_text(doc.read_text() + f"\n- **Merge branch:** main\n"
-                           + f"- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = self.git("init", "-q", "-b", "main")
+        _ = doc.write_text(doc.read_text() + "\n- **Merge branch:** main\n- **Log:** log.md\n")
         _ = fixture_member("showrunner", name="show", doc=staff.LiveDoc(remote.local_machine(), doc))
 
     def test_main_keeps_plan_history_functions_intact_while_it_reads_and_renders(self) -> None:
@@ -3076,7 +3105,7 @@ class UnitPhasesTests(unittest.TestCase):
     def test_style_kind_routes_to_the_ticket_table(self) -> None:
         doc = self.root / "style-production.md"
         _ = doc.write_text(f"# Production\n- **Kind:** style\n- **Merge branch:** style/main\n"
-                           + f"- **Branch point:** main\n- **Showrunner checkout:** `{self.root}`\n")
+                           + "- **Branch point:** main\n")
         write_style_units(doc)
         self.production_document(doc)
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True,
@@ -3117,8 +3146,7 @@ class UnitPhasesTests(unittest.TestCase):
         from scripts.style import style_config
 
         doc = self.root / "product-production.md"
-        _ = doc.write_text(f"# Production\n- **Kind:** product\n- **Merge branch:** main\n"
-                           + f"- **Showrunner checkout:** {self.root}\n")
+        _ = doc.write_text("# Production\n- **Kind:** product\n- **Merge branch:** main\n")
         write_style_units(doc, (style_config.StyleUnitAssignment(
             "cargo-liner-style", ("names", "values", "types", "modules")),))
         self.production_document(doc)
@@ -3181,7 +3209,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = self.enterContext(patch.dict(os.environ, {"STYLE_LEDGER_STATE_DIR": str(self.root / "state")}))  # pyright: ignore[reportAny]
         doc = self.root / "style-production.md"
         _ = doc.write_text(f"# Production\n- **Kind:** style\n- **Merge branch:** style/main\n"
-                           + f"- **Branch point:** main\n- **Showrunner checkout:** `{self.root}`\n")
+                           + "- **Branch point:** main\n")
         write_style_units(doc)
         self.production_document(doc)
         owner = fixture_member("showrunner", name="show", doc=staff.LiveDoc(remote.local_machine(), doc))

@@ -9,7 +9,6 @@ import io
 import os
 from pathlib import Path
 import runpy
-import select
 import signal
 import subprocess
 import sys
@@ -21,73 +20,34 @@ from scripts.aws_target import cloud_gate, gate_box, ledger
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, progress_profile
-from scripts.build_queue import test_placement as placement_fixture
+from scripts.build_queue import placement_test_support as placement_fixture
 from scripts.build_queue.admission_test_support import Exchange, FakeClock, ScriptedTransport, reply_bytes
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_targets import mac_linux, target_config
 from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_for_file, wait_until
-from scripts.lib import conf, process_group, scratch
-from scripts.lib.build_slots import SlotQueuePosition
+from scripts.lib import build_folders, conf, process_group, scratch
+from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, gate_job_for_command
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state, mac_gate
-from scripts.production import mac_gate_process, gate, targeted_test
+from scripts.production import gate, mac_gate_process
 from scripts.copies import copies
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import MacGateCancellation, ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ModuleCoverage, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.gate_test_support import gate_suites
 
 
-MAC_MODULE = "scripts.production.test_gate_suites_mac"
+MAC_MODULE = "scripts.production.mac_route_test_support"
 HOOKS = "scripts/hooks/test_first.py"
 LIB_FIRST = "scripts/lib/test_first.py"
 LIB_SECOND = "scripts/lib/test_second.py"
 MESSAGE = "scripts/message/test_first.py"
 LIVE_PLACEMENT_STATUS = admission_client.placement_status
-
-
-def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
-          selected: TreeSelection, cancellation: MacGateCancellation) -> gate.GateRun | str:
-    """Run a fake Mac route in the real child."""
-    state = Path(os.environ["GATE_TEST_STATE"])
-    plan = cloud_gate.read(state / "mac-plan.json")
-    cloud_gate.save(state / "mac-call.json", {
-        "arguments": {"repo": str(repo), "mode": mode.value, "full": full, "limit": module_time_limit_s,
-                      "paths": list(selected.paths), "tree": selected.tree},
-        "pid": os.getpid(), "sid": os.getsid(0),
-    })
-    match plan["action"]:
-        case "return":
-            pass
-        case "await-result":
-            wait_for_file(state / "read-mac-result")
-            readable, _, _ = select.select([cancellation.caller_fd], [], [], 0)
-            assert not readable
-        case "check-recovery":
-            wait_for_file(state / "linux-registered")
-            assert isinstance(gate.ACTIVE_GATE_RECOVERY.get(), gate.NoGateRecovery)
-            _ = gate.checked_git(repo, "rev-parse", "HEAD")
-        case "cancel" | "hold":
-            assert os.read(cancellation.caller_fd, 1) == b""
-            (state / "cancelled").touch()
-            if plan["action"] == "hold":
-                _ = threading.Event().wait(TEST_HANG_GUARD_SECS)
-        case "crash":
-            os._exit(17)
-        case "empty":
-            os._exit(0)
-        case "invalid":
-            # The route command passes the result writer as its third argument.
-            _ = os.write(int(sys.argv[3]), b"invalid JSON")
-            os._exit(0)
-        case _:
-            raise ValueError("unknown Mac fixture action")
-    return gate_box.decode_run(plan["gate"]) if "gate" in plan else ledger.text(plan, "miss")
 
 
 TERM_PROBE = """
@@ -155,6 +115,11 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.cloud_route = mock.Mock(return_value="fixture cloud unavailable")
         self.placement_status = mock.Mock(side_effect=AssertionError("Unexpected placement status query."))
         self.output = io.StringIO()
+
+    @override
+    def install_tool_runtime(self) -> None:
+        # The Mac route tests use tools from tools/bin and run modules from the checkout.
+        self.bin.parent.mkdir()
 
     @override
     def setUp(self) -> None:
@@ -352,7 +317,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         request, reply = self.natedev_grant(queue, targets)
         path = self.state / "gate-assignment.json"
         admission_wire.write_assignment(path, reply)
-        admitted = first_step.FirstStepAdmission(SlotQueuePosition(reply.assignment.episode, reply.assignment.since),
+        admitted = first_step.FirstStepAdmission(CopyQueuePosition(reply.assignment.episode, reply.assignment.since),
             first_step.OwnedGatePlacement(reply, request), path)
         admitted.handoff(self.checkout)
         self.assertEqual(self.queue_state(reply), placement.CurrentAssignment())
@@ -371,13 +336,15 @@ class MacGateSuitesTests(GateSuitesFixture):
         """Hand off a natedev gate, then run gate.main with this mode flag and arguments as the gate process does."""
         argv = [mode_flag, "--repo", str(self.checkout), *arguments]
         run_real = mock.Mock(wraps=gate.run_suites)
-        with placement_fixture.PlacementFixture() as queue, mock.patch.dict(os.environ):
+        with (placement_fixture.PlacementFixture() as queue, mock.patch.dict(os.environ),
+              build_folders.use_build_root(self.root / "build")):
             def run_local(repo: Path, *arguments: object, **options: object) -> gate.GateRun:
                 self.assertEqual(self.queue_state(reply), placement.CurrentAssignment())
                 grant = cast(gate.LocalGateAssignment, options["local_grant"])
                 self.assertEqual((grant.grant, grant.owner), (reply.grant, reply.assignment.owner))
                 self.assertEqual(grant.sidecar, queue.root / "placement.cgroup")
-                run = cast(gate.GateRun, run_real(repo, *arguments, **options))
+                with mock.patch.dict(os.environ, {"TMPDIR": self.environment["TMPDIR"]}):
+                    run = cast(gate.GateRun, run_real(repo, *arguments, **options))
                 self.assertEqual(self.queue_state(reply), placement.CurrentAssignment())
                 return run
 
@@ -390,7 +357,6 @@ class MacGateSuitesTests(GateSuitesFixture):
                       mock.patch.object(gate, "gate_job_from_process",
                                         return_value=gate_job_for_command(["gate.py", *argv])),
                       mock.patch.object(mac_linux, "route") as guest,
-                      mock.patch.object(gate, "_gate_job_parent", return_value=self.fixture_root.parent),
                       mock.patch.object(gate, "gate_reservation") as second_reservation,
                       mock.patch.object(gate, "run_suites", side_effect=run_local) as local,
                       redirect_stderr(io.StringIO()) as errors):
@@ -507,7 +473,7 @@ class MacGateSuitesTests(GateSuitesFixture):
     def test_a_merge_gate_leaves_an_unused_reservation_to_its_caller(self) -> None:
         argv = ["--repo", str(self.checkout), "--merge-branch", "integration", "--unit-branch", "unit-phase",
                 "--checkpoint", "checkpoint", "--previous-checkpoint", "previous", "--unit", "fixture",
-                "--phase", "phase-2"]
+                "--phase", "phase-2", "--production", "quiet"]
         waits: list[placement.AssignmentState] = []
         with placement_fixture.PlacementFixture() as queue, mock.patch.dict(os.environ):
             def wait_until_free() -> None:
@@ -518,6 +484,7 @@ class MacGateSuitesTests(GateSuitesFixture):
                 reply, admitted = self.hand_off_a_natedev_gate(queue, ("natedev", "mac-linux"))
                 owner = build_hold.ProcessIdentity(reply.assignment.owner.pid, reply.assignment.owner.start_time)
                 with (mock.patch.object(build_hold, "caller_processes", return_value=frozenset({owner})),
+                      mock.patch.dict(os.environ, {"STAFF_FILE": self.environment["STAFF_FILE"]}),
                       mock.patch.object(gate, "gate_job_from_process",
                                         return_value=gate_job_for_command(["gate.py", *argv])),
                       mock.patch.object(gate.BuildHoldWait, "wait_until_free", side_effect=wait_until_free),
@@ -625,7 +592,7 @@ class MacGateSuitesTests(GateSuitesFixture):
                                      assignment=assignment)
         output = self.output.getvalue()
         self.assertEqual(output.count("affected: "), 1, output)
-        self.assertIn("affected: 1 of 2 modules (base ", output)
+        self.assertRegex(output, r"affected: 1 of 2 modules \(base [^\n]+\(cache \d+ hits, \d+ misses;")
         self.cloud_route.assert_not_called()
         local.assert_not_called()
 
@@ -905,7 +872,7 @@ class MacGateSuitesTests(GateSuitesFixture):
             guest_assignment = replace(local_grant.assignment, attempt="guest-attempt",
                                        destination=request.constraints.candidates[0].destination)
             admission_wire.write_assignment(path, admission_wire.Assignment(guest_assignment))
-            admitted = first_step.FirstStepAdmission(SlotQueuePosition(guest_assignment.episode, guest_assignment.since),
+            admitted = first_step.FirstStepAdmission(CopyQueuePosition(guest_assignment.episode, guest_assignment.since),
                 first_step.OwnedGatePlacement(admission_wire.Assignment(guest_assignment), request), path)
 
             def guest_or_queue_status(episode: str, attempt: str) -> admission_wire.PlacementStatusReply:
@@ -965,7 +932,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         request = self.gate_request(guest_assignment)
         path = self.write_gate_assignment(guest_assignment)
         self.set_placement_status(guest_assignment, placement.CurrentAssignment())
-        admitted = first_step.FirstStepAdmission(SlotQueuePosition("episode", 1.0),
+        admitted = first_step.FirstStepAdmission(CopyQueuePosition("episode", 1.0),
             first_step.OwnedGatePlacement(admission_wire.Assignment(guest_assignment), request), path)
 
         def settle(_refusal: admission_wire.ClaimFailure) -> admission_wire.DispatchStatus:
@@ -1039,7 +1006,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
               mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(mac_linux, "route") as guest):
-            status = targeted_test.main(["--repo", str(self.checkout)])
+            status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
         self.assert_modules_started(LIB_FIRST)
         guest.assert_not_called()
@@ -1081,7 +1048,7 @@ class MacGateSuitesTests(GateSuitesFixture):
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
               mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(gate, "run_suites") as local):
-            status = targeted_test.main(["--repo", str(self.checkout)])
+            status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
         self.assert_targeted_cloud_selection(LIB_FIRST, LIB_SECOND, gate_job=StepJob("test-affected"))
         local.assert_not_called()
@@ -1383,7 +1350,7 @@ class MacGateSuitesTests(GateSuitesFixture):
             run = gate.run_gate_suites(self.checkout, ("scripts",), mode=SuiteMode.TARGETED,
                                        target=self.aws_assignment())
         self.assertTrue(run.passed, self.output.getvalue())
-        self.assertIn("affected: 2 of 3 modules", self.output.getvalue())
+        self.assertRegex(self.output.getvalue(), r"affected: 2 of 3 modules[^\n]+\(cache \d+ hits, \d+ misses;")
         self.assert_targeted_cloud_selection(HOOKS, MESSAGE)
         self.assertEqual(self.module_events(), [])
         self.assertEqual(run.jobs[:2], jobs)

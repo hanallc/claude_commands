@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
-from typing import cast
+from typing import cast, override
 import unittest
 from unittest import mock
 from scripts.build_queue.admission_test_support import caller_admission
@@ -18,13 +18,24 @@ from scripts.mac_test.offload_test_support import HANA_COMMAND_PATTERN, Selector
 from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
 
 
+SETTLE_RECEIVED_FENCE = r'''
+        settle=${remote##*$'\nexec 8<&-\n'}
+        tail=$'\nexit "$dispatch_status"\n) 2>&1'
+        if [[ $settle == "$remote" || $settle != *"$tail" ]]; then
+            printf 'The fixture run has no fence settlement command.\n' >&2
+            exit 99
+        fi
+        /bin/bash -c "${settle%"$tail"}"
+'''
+
+
 class RunnerFenceCommandTests(unittest.TestCase):
     def test_mac_runner_command_pins_the_fence_descriptor(self) -> None:
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         # Pin all command bytes, including the export that appends fd 8 to COPIES_MIRROR_LEASE_FDS.
         for scope, expected in (
-            ("run", "a7c69949c03746503691afd99d8833096047070cdbfc3d06d849c3727e15f4d2"),
-            ("claims/alpha.json", "bc44cbea9f76c188499e7dc534f7e98bd3b9b5d1bba0d5fb934d52f4280ca4c8"),
+            ("run", "8948cd12f086cf77b0d302e9e2cde73392c5c201b774f34fa1970c070d0d8c12"),
+            ("claims/alpha.json", "bcdd69303f84a2b2a9662ee18b2b1be94f2ee444199b2fa920fe61566a4a064c"),
         ):
             with self.subTest(scope=scope):
                 command = offload.fenced_start_command(identity, "mac", "printf 'mac_exit=42\\n'", scope_key=scope)
@@ -32,6 +43,16 @@ class RunnerFenceCommandTests(unittest.TestCase):
 
 
 class OffloadCommandTests(SeededCleanupFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        stub = self.bin_directory / "command-stub"
+        source = stub.read_text()
+        # Execute the received fence command with the fake verdict.
+        start = source.index("        # The startup hook gives the settle start")
+        end = source.index("\nSETTLE_FENCE\n", start) + len("\nSETTLE_FENCE\n")
+        _ = stub.write_text(source[:start] + SETTLE_RECEIVED_FENCE + source[end:])
+
     def test_fence_holder_diagnostic_preserves_the_test_verdict(self) -> None:
         stream = offload.ProcessController.stream_mac_run
 
@@ -46,7 +67,8 @@ class OffloadCommandTests(SeededCleanupFixture):
             key = offload.pending_start_key(identity)
             self.assertIn("dispatch_start_settled=", command.split("exec 8<&-\n", 1)[1])
             self.assertNotIn("fence_holders", command)
-            lines = f"mac_exit=42\nmac_cleanup=skipped\ndispatch_start_pending={key}\n"
+            lines = (f"dispatch_mac_verdict={key} mac_exit=42\nmac_exit=42\n"
+                     f"mac_cleanup=skipped\ndispatch_start_pending={key}\n")
             return stream(controller, ["/bin/sh", "-c", 'printf "%s" "$1"', "fence", lines], cleanup_limit)
 
         with mock.patch.object(offload.ProcessController, "stream_mac_run", remote_run), \

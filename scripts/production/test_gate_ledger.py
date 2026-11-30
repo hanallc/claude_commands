@@ -19,7 +19,7 @@ from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
 from scripts.production import gate, land_runs
-from scripts.lib import build_folders
+from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
@@ -61,9 +61,9 @@ print("0 errors, 0 warnings, 0 notes")
 
 LEDGER_SETTINGS = {
     "buildlog": """# whole: 1..
-INDEX_SPILL_PAGES=65536
+index_spill_pages=65536
 # range: 0..
-INDEX_TOUCH_MINUTES=60
+index_touch_minutes=60
 """,
     "codex_daemon": "# range: 0.001..\ntimeout_seconds=5\n",
     "gate": GATE_TEST_SETTINGS + """# one of: on, off
@@ -102,18 +102,18 @@ remote_transport_seconds=30
 waits_review_seconds=30
 """,
     "staff": """# range: 0.001..
-OPERATION_LOCK_SECONDS=30
+operation_lock_seconds=30
 # range: 0.001..
-REMOTE_SECONDS=20
-PRODUCER_WORKSPACE=producers
-PRODUCER_FOLDER_ROOT=~/rust/hanadocs
+remote_seconds=20
+producer_workspace=producers
+producer_folder_root=~/rust/hanadocs
 """,
     "test_times": """# whole: 1..
-GATE_FAILURE_LOG_KIB=64
+gate_failure_log_kib=64
 # range: 0..
-SLOW_TEST_S=0.5
+slow_test_s=0.5
 # whole: 1..
-TOP_RUNS=5
+slowest.claude_commands.runs=5
 """,
     "build_steps": """names.gate=gate
 names.integrate=integrate
@@ -140,7 +140,7 @@ changes.default=no branch
 }
 
 
-def pin_ledger_settings(directory: Path, root: Path, gate: Path) -> None:
+def pin_ledger_settings(directory: Path, root: Path) -> None:
     """Give the gate and admission caller fixed settings in their private folders."""
     directory.mkdir(parents=True, exist_ok=True)
     for stem, contents in LEDGER_SETTINGS.items():
@@ -172,9 +172,8 @@ request_slow_seconds=0.25
     _ = (directory / "build_folders.conf").write_text(
         f"""roots.system=/tmp
 roots.temporary=${{TMPDIR}}/builds
-roots.gate={gate}
 roots.build={root / 'build'}
-roots.build.{host_name()}={root / 'build'}
+roots.build.{conf.local_host_key_name()}={root / 'build'}
 roots.workspace={root / 'workspaces'}
 roots.session={root / 'session'}
 roots.copies={root / 'copies'}
@@ -265,12 +264,24 @@ class MergeGateLedgerTests(MergeGateFixture):
     @override
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
         environment = super().fixture_configuration(directory)
-        pin_ledger_settings(directory, directory, Path("/tmp").resolve())
-        return {**environment, "STAFF_CONFIG": str(directory / "staff.conf")}
+        pin_ledger_settings(directory, directory)
+        return environment
+
+    @classmethod
+    @override
+    def fixture_runs_parent(cls, configuration: Path) -> Path:
+        parent = configuration / "gate-test-runs"
+        parent.mkdir(mode=0o700)
+        return parent
 
     @override
     def install_fixture_runner(self) -> None:
         self.write(self.checkout / "scripts/test_times/module_run.py", LEDGER_RUNNER)
+
+    @override
+    def install_tool_runtime(self) -> None:
+        # The gate fixture installs the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
 
     @override
     def bind_fixture(self, root: Path) -> None:
@@ -281,8 +292,8 @@ class MergeGateLedgerTests(MergeGateFixture):
     def restore_fixture(self, folders: tuple[str, ...]) -> None:
         super().restore_fixture(folders)
         # Keep the host override keys from the shared config templates out of the test.
-        pin_ledger_settings(self.root, self.root, self.root.parent)
-        pin_ledger_settings(self.root / "config", self.root, self.root.parent)
+        pin_ledger_settings(self.root, self.root)
+        pin_ledger_settings(self.root / "config", self.root)
 
     @override
     def build_fixture(self, root: Path) -> None:

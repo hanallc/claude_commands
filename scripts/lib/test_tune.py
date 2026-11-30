@@ -1,13 +1,12 @@
 """An approved value change is validated, committed alone, pushed and pulled or queued."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
 import fcntl
 import shlex
-import socket
 import subprocess
 import sys
 import time
@@ -44,11 +43,15 @@ class TuneTests(PublicationTestCase):
             program.chmod(0o755)
 
     def run_tune(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), *arguments], cwd=self.repository.checkout,
-            env=self.repository.env, capture_output=True, text=True, check=False,
-            timeout=TEST_HANG_GUARD_SECS,
-        )
+        """Run the tune command in this process with the command line's environment and folder.
+
+        The locked-main test starts the script itself, so the command line start keeps its test.
+        """
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.repository.env, clear=True), chdir(self.repository.checkout), \
+                redirect_stdout(output), redirect_stderr(errors):
+            status = tune.main(list(arguments))
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())
 
     def snapshot(self) -> tuple[str, str, str, bytes, int, bytes]:
         repo = self.repository
@@ -80,9 +83,14 @@ class TuneTests(PublicationTestCase):
                 'The Hana image is now stale. Build and register a current Hana image.'), expected)
 
     def test_invalid_file_key_value_or_empty_approval_refuses_without_changing_anything(self) -> None:
+        repo = self.repository
+        _ = repo.config.write_text(repo.config.read_text() + "\n# Label\nlabel=main\n")
+        _ = repo.git(repo.checkout, "commit", "-qam", "Add the label fixture")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
         cases = (
             ("missing", "amount", "3", "valid reason", "approved"),
             ("example", "missing", "3", "valid reason", "approved"),
+            ("example", "AMOUNT", "3", "valid reason", "approved"),
             ("example", "amount", "0", "valid reason", "approved"),
             ("example", "amount", "11", "valid reason", "approved"),
             ("example", "amount", "bad", "valid reason", "approved"),
@@ -94,12 +102,15 @@ class TuneTests(PublicationTestCase):
             ("example", "amount", "3", "   ", "approved"),
             ("example", "amount", "3", "valid reason", ""),
             ("example", "amount", "3", "valid reason", "   "),
+            ("example", "label", "main\u2028[extra]", "valid reason", "approved"),
         )
         for file, key, value, why, approval in cases:
             with self.subTest(file=file, key=key, value=value, why=why, approval=approval):
                 before = self.snapshot()
                 result = self.run_tune(file, key, value, "--why", why, "--user-words", approval)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                if key == "AMOUNT":
+                    self.assertEqual(result.stderr, "tune: configuration key 'AMOUNT' must be lower case\n")
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse(self.repository.ssh_log.exists())
                 self.assertFalse((self.repository.root / "state").exists())
@@ -223,7 +234,7 @@ class TuneTests(PublicationTestCase):
         _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
         key, value = "model.gpt-6.2-sol", "#304050"
         override = f"{key}.mac=#506070\n"
-        with mock.patch.dict(os.environ, {**repo.env, "MODELS_CONFIG_FILE": str(models)}, clear=True):
+        with mock.patch.dict(os.environ, {**repo.env, "CONF_DIR": str(models.parent)}, clear=True):
             saved = live_settings.stage_save(live_settings.WaitingChange(
                 "statusline", key, value, "tune(statusline): save model color"))
             assert isinstance(saved, live_settings.StagedSave)
@@ -249,8 +260,7 @@ class TuneTests(PublicationTestCase):
         _ = models.write_text("[codex.agents]\ngpt-6.2-sol=high\ngpt-6.2-sol.preview=high\n")
         colors = config / "statusline.conf"
         keys = ("model.gpt-6.2-sol", "model.gpt-6.2-sol.preview")
-        with mock.patch.dict(os.environ, {**repo.env, "CONF_DIR": str(config),
-                                         "MODELS_CONFIG_FILE": str(models)}, clear=True):
+        with mock.patch.dict(os.environ, {**repo.env, "CONF_DIR": str(config)}, clear=True):
             for order in (keys, keys[::-1]):
                 with self.subTest(order=order):
                     _ = colors.write_text("")
@@ -292,7 +302,7 @@ class TuneTests(PublicationTestCase):
         pending_key, pending_value = "model.gpt-6.2-astra", "#506070"
         mac_catalog = mac / "config/models.conf"
         _ = mac_catalog.write_text("[codex.agents]\ngpt-6.2-sol=high\ngpt-6.2-astra=high\n")
-        mac_env = {**repo.env, "CONF_DIR": str(mac_catalog.parent), "MODELS_CONFIG_FILE": str(mac_catalog),
+        mac_env = {**repo.env, "CONF_DIR": str(mac_catalog.parent),
                    "XDG_STATE_HOME": str(mac / "state")}
         with mock.patch.dict(os.environ, mac_env, clear=True):
             self.assertEqual(live_settings.main(["statusline", key, value]), 0)
@@ -607,7 +617,7 @@ class TuneTests(PublicationTestCase):
 
     def test_ambiguous_base_key_refuses_without_a_write_and_names_both_lines(self) -> None:
         repo = self.repository
-        host = socket.gethostname().split(".", 1)[0]
+        host = conf.local_host_key_name()
         original = (
             "# whole: 1..10\namount=2\n# whole: 1..10\n"
             + f"amount.{host}=5 # host capacity\namount.{host}=8 # ignored duplicate\n"

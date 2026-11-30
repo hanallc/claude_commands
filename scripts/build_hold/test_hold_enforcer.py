@@ -27,7 +27,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
 from scripts.build_queue import admission_protocol, admission_service, admission_records, placement
 from scripts.buildlog import store
-from scripts.agents import detached_runs
+from scripts.agents import detached_run_record, detached_runs
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import claim_state
@@ -174,7 +174,7 @@ class HoldEnforcerTests(unittest.TestCase):
 
         table = build_hold.read_audit_processes(self.proc, build_hold.DRAIN_BUILD_AUDIT)
         self.assertIs(table[700].pid_namespace, build_hold.PidNamespaceRelation.DIFFERENT)
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         decision, = hold_enforcer.decide_builds(table, holders, self.uid, 999, frozenset())
         self.assertIsInstance(decision, hold_enforcer.AllowedBuild)
 
@@ -363,7 +363,7 @@ class HoldEnforcerTests(unittest.TestCase):
         return hold_enforcer.read_processes(self.proc, self.uid, self.root / "cgroup")
 
     def write_detached_run(self, path: Path, *, command_started: bool, command: list[str] | None = None) -> None:
-        record: detached_runs.RunRecord = {
+        record: detached_run_record.RunRecord = {
             "run_id": path.stem, "status": "running", "session_dir": str(self.root),
             "worker": "gate-owner", "staff_id": "", "label": "fixture gate",
             "command": command if command is not None else ["bash", "verify.sh", "check"],
@@ -375,7 +375,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = path.write_text(json.dumps(record))
 
     def decisions(self, enforcer_pid: int = 999) -> tuple[hold_enforcer.BuildDecision, ...]:
-        return hold_enforcer.decide_builds(self.table(), build_hold.natedev_holds(self.holders).in_force,
+        return hold_enforcer.decide_builds(self.table(), build_hold.home_holds(self.holders).in_force,
                                           self.uid, enforcer_pid, self.claimed)
 
     def rows(self) -> list[dict[str, object]]:
@@ -414,8 +414,8 @@ class HoldEnforcerTests(unittest.TestCase):
         member = fixture_member("producer", name="holder")
         _ = (self.holders / "holder").rename(self.holders / member.id)
         _ = self.process(10, "bash", argv=("bash", "verify.sh", "check"))
-        _ = self.process(11, "python3", parent=10, argv=("python3", "targeted_test.py"))
-        _ = self.process(20, "python3", argv=("python3", "merge_gate.py"))
+        _ = self.process(11, "python3", parent=10, argv=("python3", "gate.py", "--affected"))
+        _ = self.process(20, "python3", argv=("python3", "gate.py"))
         _ = self.process(21, "cargo", parent=20, argv=("cargo", "test"))
         _ = self.process(30, "Runner.Worker")
         _ = self.process(40, "custom-build")
@@ -437,7 +437,7 @@ class HoldEnforcerTests(unittest.TestCase):
             if self.now == 60:
                 _ = self.process(50, "bash", start=12_000, argv=("bash", "verify.sh", "test"))
                 lineage = build_targets.read_caller_lineage(self.proc, 50, "12000")
-                self.assertIsInstance(build_targets.hold_waited_on(build_hold.natedev_holds(self.holders),
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
                     NoOwningSession(), self.holders, lineage), build_hold.Holder)
                 _ = self.process(70, "cargo", argv=("cargo", "build"), session="new-agent")
                 decisions = {item.process.identity.pid: item for item in self.decisions()}
@@ -459,7 +459,7 @@ class HoldEnforcerTests(unittest.TestCase):
             for pid, expected in ((10, build_hold.Holder), (11, build_hold.Holder),
                                   *((pid, build_targets.NoBlockingHold) for pid in (20, 21, 30, 60, 61, 80, 81))):
                 lineage = build_targets.read_caller_lineage(self.proc, pid, "11000")
-                self.assertIsInstance(build_targets.hold_waited_on(build_hold.natedev_holds(self.holders),
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
                     NoOwningSession(), self.holders, lineage), expected)
             status()
             return original_wait(holder, proc_root, sleep=advance, clock=lambda: self.now)
@@ -521,7 +521,7 @@ class HoldEnforcerTests(unittest.TestCase):
             _ = self.process(56, "bash", argv=("bash", "verify.sh", "check"))
             for pid, expected in ((55, build_targets.NoBlockingHold), (56, build_hold.Holder)):
                 lineage = build_targets.read_caller_lineage(self.proc, pid, "11000")
-                self.assertIsInstance(build_targets.hold_waited_on(build_hold.natedev_holds(self.holders),
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
                     NoOwningSession(), self.holders, lineage), expected)
 
         # The fake gate starts at tick 11000; fix the boot clock after it so a fresh host keeps it.
@@ -581,7 +581,7 @@ class HoldEnforcerTests(unittest.TestCase):
         decisions = {item.process.identity.pid: item for item in self.decisions()}
         self.assertIsInstance(decisions[build], expected)
         lineage = build_targets.read_caller_lineage(self.proc, gate, start)
-        self.assertIsInstance(build_targets.hold_waited_on(build_hold.natedev_holds(self.holders),
+        self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
             NoOwningSession(), self.holders, lineage),
             build_targets.NoBlockingHold if expected is hold_enforcer.KeptBuild else build_hold.Holder)
 
@@ -733,7 +733,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                 "--keep", "11", "--proc-root", str(self.proc)]), 0)
         stop.assert_not_called()
-        decisions = hold_enforcer.decide_builds(self.table(), build_hold.natedev_holds(self.holders).in_force,
+        decisions = hold_enforcer.decide_builds(self.table(), build_hold.home_holds(self.holders).in_force,
             self.uid, 999, self.claimed, drain=True)
         self.assertTrue(all(isinstance(item, hold_enforcer.KeptBuild) for item in decisions))
 
@@ -742,12 +742,12 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(11, "cargo", parent=10, argv=("cargo", "test"))
         _ = self.process(12, "rustc", parent=11)
         table = self.table()
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         decisions = hold_enforcer.decide_builds(table, holders, self.uid, 999, self.claimed, drain=True)
         gate = next(item for item in decisions if item.process.identity.pid == 10)
         assert isinstance(gate, hold_enforcer.WouldStopBuild)
         self.write_holder((table[11].identity,))
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         signals: list[tuple[int, int]] = []
         stopper = hold_enforcer.StopBuildsAndTests(self.proc,
             signal_process=lambda pid, signum: signals.append((pid, signum)), clock=lambda: 5)
@@ -781,7 +781,7 @@ class HoldEnforcerTests(unittest.TestCase):
             ("waiting for natedev", ("mac", "natedev"), state.WAITING_HOLD, False),
             ("on natedev", ("mac", "natedev"), state.ON_NATEDEV, False),
         )
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         for name, targets, step_state, kept in cases:
             with self.subTest(name):
                 _ = self.process(10, "bash", session="gate",
@@ -854,11 +854,11 @@ class HoldEnforcerTests(unittest.TestCase):
                 build_hold.ProcessIdentity(50, "11999")))
             for pid, start in ((40, "12000"), (41, "12000"), (42, "12000"), (45, "12001")):
                 lineage = build_targets.read_caller_lineage(proc_root, pid, start)
-                self.assertIsInstance(build_targets.hold_waited_on(build_hold.natedev_holds(self.holders),
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
                     NoOwningSession(), self.holders, lineage), build_targets.NoBlockingHold)
             for pid, start in ((55, "12000"), (60, "12001"), (70, "12001"), (80, "12001")):
                 lineage = build_targets.read_caller_lineage(proc_root, pid, start)
-                self.assertIsInstance(build_targets.hold_waited_on(build_hold.natedev_holds(self.holders),
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
                     NoOwningSession(), self.holders, lineage), build_hold.Holder)
             return 0
 
@@ -907,8 +907,8 @@ class HoldEnforcerTests(unittest.TestCase):
                 self.assertIn("usage:", errors.getvalue())
 
     def test_drain_classifies_gate_entry_points_and_work_evidence(self) -> None:
-        entries = (("bash", "verify.sh", "check"), ("python3", "merge_gate.py", "--tests-only"),
-                   ("python3", "targeted_test.py"))
+        entries = (("bash", "verify.sh", "check"), ("python3", "gate.py", "--tests-only"),
+                   ("python3", "gate.py", "--affected"))
         for argv in entries:
             with self.subTest(entry=argv):
                 _ = self.process(10, argv[0], argv=argv, session="gate-owner")
@@ -949,7 +949,7 @@ class HoldEnforcerTests(unittest.TestCase):
         record = self.root / "detached-run.json"
         _ = self.process(100, "python3", start=10_000,
                          argv=("python3", "detached_runs.py", "supervise", str(record)))
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         record_build = hold_enforcer.record_build
         for outcome in ("shared holders", "shared releases", "shared run record",
                         "record failure", "identity change", "no command group", "unconfirmed", "stopped"):
@@ -1036,7 +1036,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 row, = self.rows()[row_count:]
                 self.assertEqual(row["stop_status"], "stopped" if confirmed else "not_stopped")
                 request_id = cast(str, row["stop_request_id"])
-                self.assertEqual(detached_runs.confirms_hold_stop(record, record.stem, request_id), confirmed)
+                self.assertEqual(detached_run_record.confirms_hold_stop(record, record.stem, request_id), confirmed)
                 saved = cast(dict[str, object], json.loads(record.read_text()))
                 if outcome in ("unconfirmed", "stopped"):
                     self.assertEqual(signals, [(10, signal.SIGTERM)])
@@ -1083,7 +1083,7 @@ class HoldEnforcerTests(unittest.TestCase):
     def test_hold_stop_records_the_exit_for_a_detached_run_slice(self) -> None:
         runs = self.root / detached_runs.DETACHED_RUNS_DIR
         runs.mkdir()
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         gate = ["bash", "verify.sh", "check"]
         scoped_command = ["systemd-run", "--user", "--scope", "--", *gate]
         _ = self.process(10, "bash", parent=100, argv=tuple(gate), session="gate-owner")
@@ -1112,7 +1112,7 @@ class HoldEnforcerTests(unittest.TestCase):
                     row, = [row for row in self.rows() if row["action"] == "stopped"][stopped_before:]
                     self.assertEqual(row["stop_status"], "requested")
                     request_id = cast(str, row["stop_request_id"])
-                    self.assertFalse(detached_runs.confirms_hold_stop(record, record.stem, request_id))
+                    self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
                     _ = events.write_text("populated 0\n")
 
                 def run(command: list[str], _environment: dict[str, str], _log: Path) -> int:
@@ -1138,17 +1138,17 @@ class HoldEnforcerTests(unittest.TestCase):
                       mock.patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
                     self.assertEqual(detached_runs.main(["supervise", str(record)]), 0)
 
-                saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+                saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", exit_code))
                 self.assertEqual(saved.get("stop_reason"), "stopped for timed test; run again after the release")
                 self.assertIs(saved.get("stop_pass_requested"), True)
                 request, = saved.get("hold_stop_requests", [])
-                self.assertTrue(detached_runs.confirms_hold_stop(record, record.stem, request))
+                self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request))
                 result = detached_runs.result_text(saved, detached_runs.command_result(saved))
                 self.assertIn(f"Result: STOPPED (exit {exit_code})", result)
 
     def test_release_recovers_a_slice_stop_after_the_enforcer_exits(self) -> None:
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         runs = self.root / detached_runs.DETACHED_RUNS_DIR
         runs.mkdir()
         record = runs / "recover-slice-stop.json"
@@ -1163,7 +1163,7 @@ class HoldEnforcerTests(unittest.TestCase):
             "unit": scope.name, "path": "/" + str(scope.relative_to(cgroups)),
             "device": stat.st_dev, "inode": stat.st_ino,
         }
-        saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+        saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
         saved["command_slice"] = identity
         write_text_atomic(record, json.dumps(saved))
         _ = self.process(100, "python3", start=10_000,
@@ -1196,7 +1196,7 @@ class HoldEnforcerTests(unittest.TestCase):
             request_id = cast(str, row["stop_request_id"])
             confirmation = build_hold.stop_confirmation_path(request_id)
             self.assertFalse(confirmation.exists())
-            self.assertFalse(detached_runs.confirms_hold_stop(record, record.stem, request_id))
+            self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
             self.assertEqual(detached_runs.reap_orphans(str(self.root)), [record.stem])
             term.assert_called_once()
             self.assertTrue(process_stop.slice_has_ended(identity))
@@ -1204,7 +1204,7 @@ class HoldEnforcerTests(unittest.TestCase):
             with mock.patch.object(build_hold, "send_release_to", return_value=build_hold.ReleaseDelivered()) as send:
                 self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "released, builds may resume.")
                 self.assertEqual(build_hold.release_cycle(self.holders, holder.key), "hold is already released.")
-        self.assertTrue(detached_runs.confirms_hold_stop(record, record.stem, request_id))
+        self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
         send.assert_called_once()
         self.assertEqual(cast(str, send.call_args.args[1]), "codex:recover-worker")
         notice = cast(str, send.call_args.args[2])
@@ -1233,7 +1233,7 @@ class HoldEnforcerTests(unittest.TestCase):
             "unit": scope.name, "path": "/" + str(scope.relative_to(cgroups)),
             "device": stat.st_dev, "inode": stat.st_ino,
         }
-        saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+        saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
         saved["command_slice"] = identity
         write_text_atomic(record, json.dumps(saved))
         _ = self.process(100, "python3", start=10_000,
@@ -1241,7 +1241,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(10, "bash", parent=100, argv=("bash", "verify.sh", "check"), session="gate-owner")
         table = self.table()
         waiting = hold_enforcer.WaitingRun(table[10], OwningSession("gate-owner"))
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         read_end = process_stop.slice_has_ended
         original = record.read_bytes()
 
@@ -1295,7 +1295,7 @@ class HoldEnforcerTests(unittest.TestCase):
                     _ = stop()
             self.assertEqual(record.read_bytes(), original)
             (self.holders / "holder").unlink(missing_ok=True)
-            self.assertEqual(build_hold.natedev_holds(self.holders).in_force, ())
+            self.assertEqual(build_hold.home_holds(self.holders).in_force, ())
             _ = events.write_text("populated 1\n")
             self.assertEqual(detached_runs.reap_orphans(str(self.root)), [])
             term.assert_not_called()
@@ -1308,7 +1308,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(pid, "bash", argv=("bash", "verify.sh", "check"))
         table = self.table()
         run = hold_enforcer.WaitingRun(table[pid], OwningSession("gate-owner"))
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         send_term = mock.Mock()
         read_identity = build_hold.process_start_time
 
@@ -1346,7 +1346,7 @@ class HoldEnforcerTests(unittest.TestCase):
 
     def test_release_names_each_stopped_detached_run_and_routes_it_once(self) -> None:
         _ = self.enterContext(mock.patch.object(process_stop, "supported", return_value=False))
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         director = fixture_member("showrunner", name="director")
         live = fixture_member("worker", name="live", parent=director.id)
@@ -1362,7 +1362,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 command = ("python3", "-m", "unittest", "test_example")
                 self.write_detached_run(path, command_started=True, command=list(command))
                 process_start = 11_000 + index
-                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
                 record.update(worker=worker.name, staff_id=str(worker.id), label=label, command_started=str(process_start))
                 _ = path.write_text(json.dumps(record))
                 _ = self.process(100, "python3", start=10_000,
@@ -1432,7 +1432,7 @@ class HoldEnforcerTests(unittest.TestCase):
 
     def test_release_does_not_name_a_run_if_enforcer_exits_before_signaling(self) -> None:
         _ = self.enterContext(mock.patch.object(process_stop, "supported", return_value=False))
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         record = self.root / "interrupted.json"
         self.write_detached_run(record, command_started=True)
         _ = self.process(100, "python3", start=10_000,
@@ -1485,7 +1485,7 @@ class HoldEnforcerTests(unittest.TestCase):
     ) -> None:
         if path == "drain":
             _ = self.enterContext(mock.patch.object(process_stop, "supported", return_value=False))
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         runs = self.root / "runs"
         runs.mkdir()
         record = runs / "recover-stop.json"
@@ -1494,7 +1494,7 @@ class HoldEnforcerTests(unittest.TestCase):
         detached = path != "direct"
         if detached:
             self.write_detached_run(record, command_started=True, command=list(command))
-            saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+            saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
             saved["label"] = " ".join(command)
             _ = record.write_text(json.dumps(saved))
             _ = self.process(100, "python3", start=10_000,
@@ -1535,10 +1535,10 @@ class HoldEnforcerTests(unittest.TestCase):
         confirmation = build_hold.stop_confirmation_path(request_id)
         if fault == "after runner confirmation":
             self.assertFalse(confirmation.exists())
-            self.assertTrue(detached_runs.confirms_hold_stop(record, record.stem, request_id))
-            self.assertFalse(detached_runs.confirms_hold_stop(record, record.stem, "other-request"))
+            self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request_id))
+            self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, "other-request"))
             if prune:
-                saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
+                saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1)
                 write_text_atomic(record, json.dumps(saved))
                 self.write_detached_run(runs / "newer.json", command_started=False)
@@ -1589,7 +1589,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertNotIn(secret, notice)
 
     def test_release_names_a_direct_run_with_only_a_staff_owner(self) -> None:
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         director = fixture_member("showrunner", name="director")
         worker = fixture_member("worker", name="worker", parent=director.id)
@@ -1613,7 +1613,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertIn("Restart the stopped run bash verify.sh test for worker.", cast(str, send.call_args.args[2]))
 
     def test_release_omits_arguments_from_a_direct_run_notice(self) -> None:
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         director = fixture_member("showrunner", name="director")
         worker = fixture_member("worker", name="worker", parent=director.id)
@@ -1639,7 +1639,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertNotIn(secret, notice)
 
     def test_release_names_two_runs_without_detached_supervisors(self) -> None:
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         director = fixture_member("showrunner", name="director")
         worker = fixture_member("worker", name="worker", parent=director.id)
@@ -1679,7 +1679,7 @@ class HoldEnforcerTests(unittest.TestCase):
         run, = classified
         assert isinstance(run, hold_enforcer.WaitingRun)
         _ = self.process(10, "editor", start=12_000)
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         signals: list[tuple[int, int]] = []
         result = hold_enforcer.stop_waiting_run(
             run, holder, table, self.proc,
@@ -1700,7 +1700,7 @@ class HoldEnforcerTests(unittest.TestCase):
         assert not isinstance(classified, build_hold.ClaimsUnreadable)
         run, = classified
         assert isinstance(run, hold_enforcer.WaitingRun)
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         read_supervisor_args = hold_enforcer.supervisor_args
         for argument, current, prefix, changes in ((str(record), False, ("python3",), False),
                                                    (str(record), True, ("python3",), False),
@@ -1750,7 +1750,7 @@ class HoldEnforcerTests(unittest.TestCase):
                     self.assertNotIn("stop_reason", saved)
 
     def test_only_confirmed_hold_stops_are_consumed(self) -> None:
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         consumed = self.root / "consumed-stops"
         for pid, (status, expected) in enumerate((("requested", False), ("not_stopped", False),
                                                  ("stopped", True), ("legacy", True)), 10):
@@ -1795,7 +1795,7 @@ class HoldEnforcerTests(unittest.TestCase):
                         self.proc, signal_process=lambda pid, _signum: sent.append(pid))
                     for decision in decisions.values():
                         if isinstance(decision, hold_enforcer.WouldStopBuild):
-                            stopper.stop(decision, self.table(), build_hold.natedev_holds(self.holders).in_force,
+                            stopper.stop(decision, self.table(), build_hold.home_holds(self.holders).in_force,
                                          999, self.claimed)
                     self.assertEqual(sent, [])
 
@@ -1809,14 +1809,14 @@ class HoldEnforcerTests(unittest.TestCase):
             for pid in (10, 11):
                 self.write_step(f"call-{pid}", state, 90)
             table = self.table()
-            decisions = hold_enforcer.decide_builds(table, build_hold.natedev_holds(self.holders).in_force,
+            decisions = hold_enforcer.decide_builds(table, build_hold.home_holds(self.holders).in_force,
                                                     self.uid, 999, self.claimed)
             self.assertEqual({item.process.identity.pid for item in decisions}, {10, 11})
             sent: list[int] = []
             stopper = hold_enforcer.StopBuildsAndTests(self.proc, signal_process=lambda pid, _signum: sent.append(pid))
             for decision in decisions:
                 if isinstance(decision, hold_enforcer.WouldStopBuild):
-                    stopper.stop(decision, table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+                    stopper.stop(decision, table, build_hold.home_holds(self.holders).in_force, 999, self.claimed)
             self.assertEqual(sent, [10, 11] if state == step_record.StepState.ON_NATEDEV else [])
         self.assertEqual({(row["pid"], row["call_id"], row["action"]) for row in self.rows()},
                          {(10, "call-10", "stopped"), (11, "call-11", "stopped")})
@@ -1839,7 +1839,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 if isinstance(decision, hold_enforcer.WouldStopBuild):
                     stopper = hold_enforcer.StopBuildsAndTests(
                         self.proc, signal_process=lambda pid, _signum: sent.append(pid))
-                    stopper.stop(decision, table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+                    stopper.stop(decision, table, build_hold.home_holds(self.holders).in_force, 999, self.claimed)
                 self.assertEqual(sent, [10])
 
     def test_reroute_keeps_kill_for_old_compiler_and_protects_new_mac_children(self) -> None:
@@ -1856,12 +1856,12 @@ class HoldEnforcerTests(unittest.TestCase):
         sent: list[tuple[int, int]] = []
         stopper = hold_enforcer.StopBuildsAndTests(
             self.proc, signal_process=lambda pid, signum: sent.append((pid, signum)), clock=lambda: self.now)
-        stopper.stop(decision, table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.stop(decision, table, build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.write_step("verify-call", step_record.StepState.WAITING_MAC, 90)
         _ = self.process(12, "worker", parent=90, start=11_002, session="other",
                          environment={"BUILDLOG_CALL_ID": "verify-call"})
         self.now = 3
-        stopper.kill_survivors(self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.kill_survivors(self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent, [(10, signal.SIGTERM), (10, signal.SIGKILL)])
         self.assertEqual(stopper.terminating, {})
         decisions = {item.process.identity.pid: item for item in self.decisions()}
@@ -1904,16 +1904,16 @@ class HoldEnforcerTests(unittest.TestCase):
                 (self.proc / str(pid) / "stat").unlink()
 
         stopper = hold_enforcer.StopBuildsAndTests(self.proc, signal_process=send, clock=lambda: self.now)
-        stopper.stop(decision, self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.stop(decision, self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent, [(30, signal.SIGTERM), (20, signal.SIGTERM), (10, signal.SIGTERM)])
         row, = self.rows()
         self.assertEqual((row["pid"], row["proc_start"], row["session"], row["command"], row["hold_key"], row["cwd"]),
                          (30, "11000", "other", "cargo check --workspace", "holder", str(self.root)))
         self.now = 1.99
-        stopper.kill_survivors(self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.kill_survivors(self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(len(sent), 3)
         self.now = 2
-        stopper.kill_survivors(self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.kill_survivors(self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent[-1], (30, signal.SIGKILL))
         self.assertEqual(len(sent), 4)
 
@@ -1942,7 +1942,7 @@ class HoldEnforcerTests(unittest.TestCase):
                         signals.append((pid, signum))
 
                     stopper = hold_enforcer.StopBuildsAndTests(self.proc, signal_process=signal_worker, register=registration)
-                    stopper.stop(decision, self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+                    stopper.stop(decision, self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
                 self.assertEqual(signals, [(30, signal.SIGTERM), (20, signal.SIGTERM), (10, signal.SIGTERM)])
                 if label == "lone Codex":
                     self.assertEqual(self.rows()[-1]["session"], "t1")
@@ -1952,7 +1952,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(20, "python3", parent=10, argv=("python3", "-m", "unittest", "scripts.direct.test_mac_idle"))
         cargo = self.process(21, "cargo", parent=20, start=11_001, argv=("/nix/store/rust/bin/cargo", "check", "--workspace"))
         (cargo / "cwd").unlink()
-        (cargo / "cwd").symlink_to("/dev/shm/mac-idle-suite-123/tmp456")
+        (cargo / "cwd").symlink_to("/build/claude/verify/1/target/test-runs/g-abcdefgh/m0001/tmp456")
         _ = self.process(30, "claude", start=100, session="claude-session")
         _ = self.process(31, "python3", parent=30, argv=("python3", "-m", "unittest", "scripts.agents.codex_test_support"))
         _ = self.process(40, "python3", argv=("python3", "-m", "unittest", "scripts.production.test_gate"),
@@ -1961,11 +1961,11 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(set(decisions), {20, 21, 31, 40})
         self.assertTrue(all(isinstance(item, hold_enforcer.WouldStopBuild) for item in decisions.values()))
         self.assertEqual(decisions[21].owner, OwningSession("codex-worker"))
-        self.assertEqual(decisions[21].process.cwd, "/dev/shm/mac-idle-suite-123/tmp456")
+        self.assertEqual(decisions[21].process.cwd, "/build/claude/verify/1/target/test-runs/g-abcdefgh/m0001/tmp456")
         self.assertEqual(decisions[40].owner, OwningSession("detached-session"))
 
     def test_waiting_merge_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
-        _ = self.process(30, "python3", argv=("python3", "merge_gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
+        _ = self.process(30, "python3", argv=("python3", "gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
         _ = self.process(20, "python3", parent=30, start=11_001, argv=("python3", "-m", "unittest", "suite"))
         _ = self.process(10, "rustc", parent=20, start=11_002)
         _ = self.process(21, "basedpyright", parent=30, start=11_001, argv=("basedpyright", "src"))
@@ -1977,7 +1977,7 @@ class HoldEnforcerTests(unittest.TestCase):
         decisions = self.decisions()
         for item in decisions:
             if isinstance(item, hold_enforcer.WouldStopBuild):
-                stopper.stop(item, self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+                stopper.stop(item, self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent, [20, 10, 21, 41])
         self.assertIsInstance(next(item for item in decisions if item.process.identity.pid == 30), hold_enforcer.AllowedBuild)
         self.assertIsInstance(next(item for item in decisions if item.process.identity.pid == 40), hold_enforcer.AllowedBuild)
@@ -1990,20 +1990,19 @@ class HoldEnforcerTests(unittest.TestCase):
                 _ = self.process(30, "python3", argv=("python3", f"/tree/{name}"), session="other")
                 self.assertEqual(self.decisions(), ())
         for argv in (
-            ("/tree/merge_gate.py", "--tests-only"),
             ("/tree/gate.py", "--tests-only"),
             ("python3", "-u", "/tree/gate.py", "--affected"),
             ("python3", "-m", "scripts.production.gate", "--tests-only"),
-            ("python3", "-u", "/tree/merge_gate.py", "--promote-only"),
-            ("python3", "-m", "scripts.production.merge_gate", "--tests-only"),
+            ("python3", "-u", "/tree/gate.py", "--promote-only"),
+            ("python3", "-m", "scripts.production.gate", "--affected"),
         ):
             with self.subTest(argv=argv):
                 _ = self.process(30, "python3", argv=argv, session="other")
                 decision, = self.decisions()
                 self.assertIsInstance(decision, hold_enforcer.AllowedBuild)
         for argv in (
-            ("python3", "-m", "unittest", "merge_gate.py"),
-            ("python3", "/tree/test_driver.py", "merge_gate.py"),
+            ("python3", "-m", "unittest", "gate.py"),
+            ("python3", "/tree/test_driver.py", "gate.py"),
         ):
             with self.subTest(argv=argv):
                 _ = self.process(30, "python3", argv=argv, session="other")
@@ -2092,7 +2091,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(30, "python3", session="other", argv=("python3", "-m", "unittest", "suite"))
         _ = self.process(31, "cargo", session="other", argv=("cargo", "nextest", "run"))
         table = self.table()
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         decisions = hold_enforcer.decide_builds(table, holders, self.uid, 999, self.claimed)
         self.assertEqual({item.process.identity.pid for item in decisions}, {30, 31})
         sent: list[tuple[int, int]] = []
@@ -2191,7 +2190,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(30, "cargo", argv=("cargo", "build"))
         table = self.table()
         table[30] = replace(table[30], uid=self.uid + 1)
-        decisions = hold_enforcer.decide_builds(table, build_hold.natedev_holds(self.holders).in_force, self.uid, 20, self.claimed)
+        decisions = hold_enforcer.decide_builds(table, build_hold.home_holds(self.holders).in_force, self.uid, 20, self.claimed)
         decision, = decisions
         self.assertIsInstance(decision, hold_enforcer.AllowedBuild)
         self.assertEqual(decision.process.identity.pid, 10)
@@ -2205,14 +2204,14 @@ class HoldEnforcerTests(unittest.TestCase):
         stopper = hold_enforcer.StopBuildsAndTests(self.proc, signal_process=lambda pid, signum: sent.append((pid, signum)),
                                                  clock=lambda: self.now)
         _ = self.process(10, "cargo", start=12_000, argv=("cargo", "build"))
-        stopper.stop(decision, table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.stop(decision, table, build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual((sent, self.rows()), ([], []))
         decision, = self.decisions()
         assert isinstance(decision, hold_enforcer.WouldStopBuild)
-        stopper.stop(decision, self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.stop(decision, self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         _ = self.process(10, "cargo", start=13_000, argv=("cargo", "build"))
         self.now = 2
-        stopper.kill_survivors(self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.kill_survivors(self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent, [(10, signal.SIGTERM)])
 
     def test_keep_added_during_term_grace_prevents_kill_of_root_and_children(self) -> None:
@@ -2223,10 +2222,10 @@ class HoldEnforcerTests(unittest.TestCase):
         sent: list[tuple[int, int]] = []
         stopper = hold_enforcer.StopBuildsAndTests(self.proc, signal_process=lambda pid, signum: sent.append((pid, signum)),
                                                  clock=lambda: self.now)
-        stopper.stop(decision, self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.stop(decision, self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.write_holder((decision.process.identity,))
         self.now = 2
-        stopper.kill_survivors(self.table(), build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.kill_survivors(self.table(), build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent, [(10, signal.SIGTERM), (20, signal.SIGTERM)])
 
         self.write_holder()
@@ -2235,10 +2234,10 @@ class HoldEnforcerTests(unittest.TestCase):
         sent.clear()
         stopper = hold_enforcer.StopBuildsAndTests(
             self.proc, signal_process=lambda pid, signum: sent.append((pid, signum)), clock=lambda: self.now)
-        stopper.stop(decision, table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.stop(decision, table, build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.claimed = frozenset({table[20].identity})
         self.now = 5
-        stopper.kill_survivors(table, build_hold.natedev_holds(self.holders).in_force, 999, self.claimed)
+        stopper.kill_survivors(table, build_hold.home_holds(self.holders).in_force, 999, self.claimed)
         self.assertEqual(sent, [(10, signal.SIGTERM), (20, signal.SIGTERM), (30, signal.SIGTERM)])
         self.assertEqual(stopper.terminating, {})
 
@@ -2613,7 +2612,7 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(10, "cargo", argv=("cargo", "build"), session="other")
         decision, = self.decisions()
         build = build_hold.AuditedBuild(decision.process, decision.owner, "other_session", ())
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         actions: tuple[Literal["audit", "stopped"], ...] = ("audit", "stopped", "audit", "stopped")
         for action in actions:
             hold_enforcer.record_build(build, holder, self.proc, action)

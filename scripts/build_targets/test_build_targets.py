@@ -104,6 +104,52 @@ class FolderInvocationTests(NotificationGuardedTestCase):
             with self.assertRaises(ChildProcessError):
                 _ = real_waitpid(children[0], os.WNOHANG)
 
+    def test_linux_ssh_recovery_refuses_before_reading_probe_settings(self) -> None:
+        args = build_targets.CliArguments()
+        args.target = "linux"
+        args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
+        target = target_config.SshTarget("linux", "linux", Path("unused.conf"))
+        with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+              mock.patch.object(build_targets, "ssh_target_config") as read_config,
+              mock.patch.object(offload, "probe_mac") as probe,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(build_targets.command_recover_probe(args), 1)
+        self.assertEqual(errors.getvalue(), "target does not permit this command\n")
+        read_config.assert_not_called()
+        probe.assert_not_called()
+
+    def test_linux_ssh_retry_probe_refuses_and_keeps_backoff(self) -> None:
+        target = target_config.SshTarget("linux", "linux", Path("unused.conf"))
+        with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+              mock.patch.object(eligibility, "read_backoff", return_value=eligibility.ActiveBackoff()),
+              mock.patch.object(offload, "probe_reachability") as probe,
+              mock.patch.object(offload, "record_reachable") as record,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(build_targets.command_probe_backoff(target.name, probe=True), 1)
+        self.assertEqual(errors.getvalue(), "target does not permit this command\n")
+        probe.assert_not_called()
+        record.assert_not_called()
+
+    def test_saved_linux_ssh_reservation_refuses_a_live_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = target_config.SshTarget("linux", "linux", root / "linux.conf")
+            destination = root / "reservation"
+            _ = destination.write_text(f"{target.name}\t{target.settings}\n")
+            args = build_targets.CliArguments()
+            args.target, args.kind, args.repo_root = target.name, "test", str(root)
+            args.reservation_file, args.pid = str(destination), os.getpid()
+            identity = claim_state.ClaimIdentity("saved", "episode", "attempt")
+            with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+                  mock.patch.object(build_targets, "wait_claim_identity", return_value=identity) as read,
+                  mock.patch.object(build_targets, "publish_wait_reservation") as publish,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(build_targets.command_reserve(args), 1)
+            self.assertEqual(errors.getvalue(), "target does not permit this command\n")
+            self.assertFalse(destination.exists())
+            read.assert_not_called()
+            publish.assert_not_called()
+
     def test_verify_commands_open_each_config_once(self) -> None:
         code = """import io, json, os, runpy, sys
 from contextlib import redirect_stdout
@@ -145,7 +191,7 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 root = Path(directory)
                 configuration = root / "config"
                 environment = {key: value for key, value in os.environ.items()
-                               if key not in ("PYTHONPATH", "BUILD_TARGETS_CONFIG", "MAC_TEST_CONFIG")}
+                               if key not in ("PYTHONPATH", "MAC_TEST_CONFIG")}
                 environment.update({**config_environment(configuration), "HOME": directory,
                                     "BUILDLOG_DIR": str(root / "buildlog"),
                                     "BUILD_HOLD_DIR": str(root / "holds"),
@@ -158,7 +204,8 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 _ = (configuration / "build_targets.conf").write_text(
                     f"targets=natedev,{target}\nkind.natedev=local\nplatform.natedev=linux\n"
                     + f"kind.{target}=ssh\nplatform.{target}={'linux' if target == 'aws' else 'macos'}\n"
-                    + f"settings.{target}={'aws_target' if target == 'aws' else 'mac_test'}.conf\n")
+                    + f"settings.{target}={'aws_target' if target == 'aws' else 'mac_test'}.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 claims = root / "mac-state" / "claims"
                 if present:
                     claims.mkdir(parents=True)
@@ -235,7 +282,8 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 _ = (root / "build_targets.conf").write_text(
                     f"targets={'natedev,mac' if ssh_target else 'natedev'}\n"
                     + "kind.natedev=local\nplatform.natedev=linux\n"
-                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 code = (
                     "import sys; from scripts.build_targets import build_targets; "
                     + "sys.argv=['build_targets.py', *sys.argv[1:]]; "
@@ -927,11 +975,12 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
     def test_floor_sweep_failure_keeps_the_disk_route_and_names_the_cause(self) -> None:
         for result, cause in ((offload.CommandOutput(7, "", "disk busy"), "status 7: disk busy"),
                               (offload.COMMAND_TIMED_OUT, "timed out")):
-            with self.subTest(cause=cause):
-                output, errors = self.floor_answer(200, result)
-                self.assertEqual(output.splitlines()[0], "any_target")
-                self.assertIn("mac\texcluded\tdisk", output)
-                self.assertIn(cause, errors)
+            for free_gib, route in ((59, "mac\texcluded\tdisk"), (200, "mac\teligible\t-")):
+                with self.subTest(cause=cause, free_gib=free_gib):
+                    output, errors = self.floor_answer(free_gib, result)
+                    self.assertEqual(output.splitlines()[0], "any_target")
+                    self.assertIn(route, output)
+                    self.assertIn(cause, errors)
 
     def test_kind_table_keeps_target_order_settings_and_each_mac_decision(self) -> None:
         other_settings = self.settings.with_name("other.conf")
@@ -1544,7 +1593,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                  mock.patch.object(build_hold, "process_start_time", REAL_PROCESS_START_TIME), \
                  mock.patch.object(os, "getpid", return_value=pid):
                 with mock.patch.object(build_hold, "caller_processes", wraps=build_hold.caller_processes) as lineage:
-                    holds = build_hold.natedev_holds(self.holders)
+                    holds = build_hold.home_holds(self.holders)
                     self.assertEqual(build_targets.caller_waits_on_hold(holds, self.holders), not admitted)
                     lineage.assert_called_once_with(proc, pid)
                 if admitted:
@@ -1678,7 +1727,8 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                                          f"# range: 0.01..300\nhold_sender_timeout_seconds={timeout}\n")
                 if label == "unreadable-timeout":
                     _ = (configuration / "build_targets.conf").write_text(
-                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 sender = [sys.executable, "-c", (program or f"import sys; sys.stderr.write({send_error!r})")
                           + f"; raise SystemExit({send_status})"]
                 sender_arguments = mock.Mock(return_value=sender)

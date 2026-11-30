@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import remote
 
 import io
@@ -22,11 +23,13 @@ from typing import ClassVar, TypedDict, cast, override
 from scripts.production import update_registration
 registration = update_registration
 from scripts.production import showrunners as showrunners
-from scripts.production import staff, unit_names
+from scripts.production import production_admission, staff, unit_names
 from scripts.production.production_doc import read_production as read_production
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import config_environment
 from scripts.production.staff_test_support import (
     fixture_member, isolated_staff_file, recorded_showrunner, showrunner_launch, showrunner_relationship,
 )
@@ -94,6 +97,7 @@ class RegistrationFixture(unittest.TestCase):
     fixture_snapshot: ClassVar[Path]
     command_snapshot: ClassVar[Path]
     needs_command_copy: ClassVar[bool] = False
+    seed_admission: ClassVar[bool] = True
 
     @classmethod
     @override
@@ -105,6 +109,8 @@ class RegistrationFixture(unittest.TestCase):
         cls.command_snapshot = cls.fixture_root.with_name("command")
         builder = cls()
         try:
+            cls.fixture_root.mkdir()
+            _ = builder.enterContext(mock.patch.object(os, "fsync", return_value=None))
             builder.bind_fixture(cls.fixture_root)
             builder.build_fixture()
             if cls.needs_command_copy:
@@ -116,6 +122,9 @@ class RegistrationFixture(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
+        self.enterContext(accepting_console_text())
         self.addCleanup(shutil.rmtree, self.fixture_root)
         _ = shutil.copytree(self.fixture_snapshot, self.fixture_root)
         self.bind_fixture(self.fixture_root)
@@ -127,12 +136,13 @@ class RegistrationFixture(unittest.TestCase):
         self.home = self.root / "home"
         self.checkout = self.root / "checkout"
         self.state = self.root / "state"
-        self.config = self.root / "showrunners.json"
+        self.config = self.root / "registration-config/showrunners.conf"
         self.doc = self.checkout / "docs/plans/registration-notes.md"
         bin_dir = self.root / "bin"
-        self.env = {**os.environ, "HOME": str(self.home), "USER_ZONE": "America/Los_Angeles", "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+        self.env = {**fixture_git_environment(root.parent), "HOME": str(self.home), "USER_ZONE": "America/Los_Angeles",
+                    "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
                     "REGISTRATION_TEST_STATE": str(self.state), "SHOWRUNNER_STATE_DIR": str(self.state / "showrunner"),
-                    "NOTIFIER_STATE_DIR": str(self.state / "notifier"), "SHOWRUNNERS_CONFIG": str(self.config),
+                    "NOTIFIER_STATE_DIR": str(self.state / "notifier"), "CONF_DIR": str(self.config.parent),
                     "USAGE_STATE_DIR": str(self.state / "usage"),
                     "MAC_TEST_STATE_DIR": str(self.state / "mac-test"), "NEXT_STATE_DIR": str(self.state / "next"),
                     "CLAUDE_CODE_SESSION_ID": "current-session-id", "NOTIFIER_SESSIONS_DIR": str(self.state / "sessions"),
@@ -140,7 +150,8 @@ class RegistrationFixture(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.state / "staff/staff.json", self.env))
 
     def build_fixture(self) -> None:
-        self.root.mkdir()
+        _ = config_environment(self.config.parent)
+        self.config.unlink()
         self.home.mkdir()
         self.checkout.mkdir()
         self.state.mkdir()
@@ -170,7 +181,7 @@ class RegistrationFixture(unittest.TestCase):
         (self.root / "issues").mkdir()
         _ = self.doc.write_text("\n".join((
             "# Production — example", "", "## Production Context", "",
-            "- **Merge branch:** `production`", f"- **Showrunner checkout:** `{self.checkout}`",
+            "- **Merge branch:** `production`",
             "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles", "- **Updates:** every 15 minutes",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
@@ -181,6 +192,12 @@ class RegistrationFixture(unittest.TestCase):
                            worktree=staff.PresentWorktree(remote.local_machine(), alpha))
         _ = self.git("add", ".")
         _ = self.git("commit", "-m", "initial")
+        if self.seed_admission:
+            self.capture_fixture_admission()
+
+    def capture_fixture_admission(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _ = production_admission.capture_rollout_inventory([self.owner_id])
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         process = subprocess.run(["git", *args], cwd=cwd or self.checkout, env=self.env if self.env else None,

@@ -18,15 +18,16 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
 
 from typing import ClassVar, TypedDict, cast, final, override
 from unittest import mock
 
+from scripts.lib.process_group import fixture_process_cleanup, signal_descendant
 from scripts.style import style_sync
-from scripts.style import style_plan
+from scripts.style import lint_dir, style_plan
 from scripts.style.style_child_test_support import unqueued_style_children
 from scripts.style.add_style import NoStyleProduction, standing_style_production
 from scripts.copies import copies
@@ -50,6 +51,7 @@ from scripts.direct import test_verify_lint_scope as verify_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 from scripts.style.style_reader_test_support import oracle_reader
 
@@ -92,10 +94,15 @@ CLEAN_LINT = ''.join(f"style-lint: {tool} start\nstyle-lint: {tool} passed\n"
                      for tool in ("mend", "rustfmt", "clippy"))
 
 TEST_CHILD_STOP_SECONDS = 0.5
+# A stop signal ends the lint and its verifier processes well before the 300 s sleep of the fixture verifier.
+STOP_BOUND_SECS = 30
 
 # Runs the lint in its own process, so a signal takes the real path through style_sync.
-LINT_DRIVER = f'''import sys
+# A caller started with SIGINT ignored passes that on; the driver starts with Python's own SIGINT handler.
+LINT_DRIVER = f'''import signal
+import sys
 from pathlib import Path
+signal.signal(signal.SIGINT, signal.default_int_handler)
 from scripts.style import style_sync
 style_sync.VERIFY = Path(sys.argv[1])
 style_sync.LINT_TEMP_PARENT = Path(sys.argv[2])
@@ -105,8 +112,14 @@ style_sync.gate_owner = lambda repo: "sample-style"
 
 
 def process_state(pid: int) -> str:
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
-    return state.stdout.strip() if state.returncode == 0 else ""
+    """Read the state letter of the fixture process."""
+    if sys.platform != "linux":
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        return result.stdout.strip()[:1] if result.returncode == 0 else ""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return ""
 
 
 def running(pid: int) -> bool:
@@ -137,11 +150,6 @@ def group_running(group: int) -> bool:
     except ProcessLookupError:
         return False
     return True
-
-
-def kill_group(group: int) -> None:
-    with suppress(ProcessLookupError):
-        send_process_group(group, signal.SIGKILL)
 
 
 def ended_pid() -> int:
@@ -218,6 +226,8 @@ class StyleSyncTests(unittest.TestCase):
             "SCRATCH_COPIES_ROOT": str(self.root / "copies"),
             # A child's fresh gate copy goes in the test folder, so a killed child leaves nothing outside it.
             "TMPDIR": str(self.root),
+            # The startup hook gives the lint_keeper and lint_driver starts the dataclass code cache, as scripts/lib/py does.
+            "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", "")),
         })))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(style_staff_fixture(self.root, self.repo))
@@ -283,10 +293,9 @@ class StyleSyncTests(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout.strip()
 
     def production(self, branch: str = "main") -> None:
-        _ = self.git("worktree", "add", "-q", "--detach", str(self.style))
+        _ = self.git("worktree", "add", "-qb", "style/main", str(self.style))
         self.doc.parent.mkdir(parents=True)
-        _ = self.doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** {branch}\n" +
-                                f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.style}\n")
+        _ = self.doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** {branch}\n")
         write_style_units(self.doc)
         owner = next(row for row in staff.snapshot().find(kind="showrunner") if row.name == "sample-style")
         assert isinstance(owner.doc, staff.LiveDoc)
@@ -294,9 +303,9 @@ class StyleSyncTests(unittest.TestCase):
         _ = recorded_showrunner(owner.name, self.doc)
 
     def direct_production(self) -> None:
-        self.doc = self.repo / ".git/style-production.md"
+        self.doc = self.repo / ".fixture-style-production.md"
         _ = self.doc.write_text(
-            f"# Production\n- **Kind:** product\n- **Merge branch:** main\n- **Showrunner checkout:** {self.repo}\n")
+            "# Production\n- **Kind:** product\n- **Merge branch:** main\n")
         assignments = (StyleUnitAssignment("names", ("names", "values")),
                        StyleUnitAssignment("types", ("types", "modules")))
         write_style_units(self.doc, assignments)
@@ -318,7 +327,6 @@ class StyleSyncTests(unittest.TestCase):
         _ = (self.root / "nate_style/rust/read-modules.md").write_text(
             "---\ntier: C\nfamily: modules\ninput_scope: file\n---\n# Modules\nReview module names.\n"
         )
-        _ = self.git("branch", "style/main")
         if not on_style_branch:
             _ = (self.repo / "src/lib.rs").write_text("fn changed() {}\n")
             _ = self.git("commit", "-qam", "Unit checkpoint")
@@ -444,7 +452,7 @@ class StyleSyncTests(unittest.TestCase):
                 ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", ".", [source], [rule])
                 ledger.ticket_assign(ticket, "unit-names")
                 _ = ledger.ticket_base(ticket)
-                head = style_sync.git(worktree, "rev-parse", "HEAD")
+                head = lint_dir.git(worktree, "rev-parse", "HEAD")
                 blob = ledger.pinned_rule_texts(ticket)[0].blob
                 ledger.record(rule, source, head, blob, "clean", ticket=ticket, worker="test")
 
@@ -462,7 +470,7 @@ class StyleSyncTests(unittest.TestCase):
                     with style_ledger.open_ledger(worktree) as ledger:
                         self.assertIsInstance(ledger.pending_publication("refs/heads/unit-names"), style_ledger.PendingPublication)
                         self.assertEqual(ledger.ticket_get("3001")["state"], "checkpointed")
-                    self.assertEqual(style_sync.git(worktree, "status", "--porcelain"), "")
+                    self.assertEqual(lint_dir.git(worktree, "status", "--porcelain"), "")
                 _ = (self.repo / "src/lib.rs").write_text(f"fn changed_{int(interrupted)}() {{}}\n")
                 if interrupted:
                     _ = (self.repo / "src/later.rs").write_text("fn later() {}\n")
@@ -477,14 +485,14 @@ class StyleSyncTests(unittest.TestCase):
                     self.assertEqual(ledger.synced_commit(), tip)
                     self.assertEqual(connection.execute("SELECT style_branch FROM sync").fetchone(), ("refs/heads/main",))
                 if interrupted:
-                    self.assertEqual(style_sync.git(worktree, "merge-base", "HEAD", tip), tip)
+                    self.assertEqual(lint_dir.git(worktree, "merge-base", "HEAD", tip), tip)
                     _ = self.git("merge", "--no-edit", "unit-names")
                     with style_ledger.open_ledger(worktree) as ledger:
                         self.assertIsInstance(ledger.pending_publication("refs/heads/unit-names"), style_ledger.NoPendingPublication)
                         _ = ledger.ticket_merge("3001")
                     assign("3002", "src/later.rs")
                     checkpoint = style_plan.publish_checkpoint(worktree, "3002", run, "2", "Later checkpoint\n")
-                    self.assertEqual(style_sync.git(worktree, "rev-parse", "HEAD"), checkpoint)
+                    self.assertEqual(lint_dir.git(worktree, "rev-parse", "HEAD"), checkpoint)
                     with style_ledger.open_ledger(worktree) as ledger:
                         self.assertEqual(ledger.ticket_get("3002")["checkpoint"], checkpoint)
 
@@ -493,7 +501,7 @@ class StyleSyncTests(unittest.TestCase):
         _ = (self.repo / "src/lib.rs").write_text("fn changed() {}\n")
         _ = self.git("commit", "-qam", "Change main")
         tip = self.git("rev-parse", "HEAD")
-        _ = style_sync.git(self.root / "direct-names", "merge", "--no-ff", "-qm", "Sync main", "main")
+        _ = lint_dir.git(self.root / "direct-names", "merge", "--no-ff", "-qm", "Sync main", "main")
         with style_ledger.open_ledger(self.repo) as ledger:
             ledger.set_tip(tip, "main")
             ledger.tip_done(tip)
@@ -534,7 +542,7 @@ class StyleSyncTests(unittest.TestCase):
             _ = pending.write_text(tip + "\n")
             original_proof = ledger.check_ticket_pipeline
             def prove(ticket: str) -> None:
-                self.assertEqual(style_sync.git(worktree, "merge-base", "HEAD", tip), tip)
+                self.assertEqual(lint_dir.git(worktree, "merge-base", "HEAD", tip), tip)
                 with style_ledger.publication_path(worktree, "publication.lock").open("a") as lock:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -685,9 +693,9 @@ class StyleSyncTests(unittest.TestCase):
         self.assertEqual([arguments[1] for arguments in self.recorded_wakes()], ["session:fake-names", "session:fake-types", "session:fake-names"])
 
     def test_merge_without_waiters_or_a_standing_production_sends_nothing(self) -> None:
+        self.production()
         self.checkpoint_for_wake()
         self.waiting_units()
-        self.production()
         self.wake_sender()
         self.assertEqual(self.merge_for_wake(), (0, "", ""))
         self.doc.unlink()
@@ -778,8 +786,7 @@ class StyleSyncTests(unittest.TestCase):
                 if retired:
                     doc = self.repo / "retired-production.md"
                     _ = doc.write_text(
-                        f"# Production\n- **Kind:** product\n- **Merge branch:** main\n"
-                        + f"- **Showrunner checkout:** {self.repo}\n")
+                        "# Production\n- **Kind:** product\n- **Merge branch:** main\n")
                     write_style_units(doc, (StyleUnitAssignment(
                         "sample (retired 2026-11-09)", ("names", "values", "types", "modules"), 0),))
                     _ = recorded_showrunner("sample-parent", doc)
@@ -942,12 +949,12 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
     def test_clean_check_mode_records_all_tools_passing_and_returns_zero(self) -> None:
         verify = self.root / "verify.sh"
         snapshot = self.standing_target().parent
-        metadata = self.lint_temp / f"{style_sync.lint_prefix()}*"
+        metadata = self.lint_temp / f"{lint_dir.lint_prefix()}*"
         _ = verify.write_text(f"#!/bin/bash\ncp {metadata}/owner.json {self.root / 'owner-seen'}\n"
                               + f'test "$PWD" = "{snapshot}" || exit 3\n'
                               + f'test "$CARGO_BUILD_BUILD_DIR" = "{snapshot / "target"}" || exit 4\n'
                               + f'test "$CARGO_TARGET_DIR" = "{snapshot / "target"}" || exit 5\n'
-                              + f"cp {metadata}/{style_sync.VERIFIER_FILE} {self.root / 'verifier-seen'}\n"
+                              + f"cp {metadata}/{lint_dir.VERIFIER_FILE} {self.root / 'verifier-seen'}\n"
                               + f'ps -o pgid= -p "$$" > {self.root / "verify-group"}\ncat <<\'OUTPUT\'\n'
                               + CLEAN_LINT + "OUTPUT\n")
         with mock.patch.object(style_sync, "VERIFY", verify), redirect_stdout(io.StringIO()):
@@ -1001,13 +1008,13 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             yield
 
     def stale_dir(self, name: str, owner: int | None, *, registered: bool, verifier_group: int = 0) -> Path:
-        directory = self.lint_temp / f"{style_sync.lint_prefix()}{name}"
+        directory = self.lint_temp / f"{lint_dir.lint_prefix()}{name}"
         directory.mkdir()
         if owner is not None:
             common_dir = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-            style_sync.OwnerRecord(owner, common_dir).write(directory)
+            lint_dir.OwnerRecord(owner, common_dir).write(directory)
         if verifier_group:
-            _ = (directory / style_sync.VERIFIER_FILE).write_text(str(verifier_group))
+            _ = (directory / lint_dir.VERIFIER_FILE).write_text(str(verifier_group))
         if registered:
             _ = self.git("worktree", "add", "--detach", str(directory / "checkout"), self.tip)
         return directory
@@ -1025,7 +1032,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
             self.assertTrue(child.is_dir())
-            self.assertTrue((directory / style_sync.OWNER_FILE).is_file())
+            self.assertTrue((directory / lint_dir.OWNER_FILE).is_file())
             self.assertNotIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
         self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
 
@@ -1046,7 +1053,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertIn("Cargo refuses recovery", output.getvalue())
         self.assertTrue(task_mark.is_file())
         self.assertTrue(cargo_mark.is_file())
-        self.assertTrue((directory / style_sync.OWNER_FILE).is_file())
+        self.assertTrue((directory / lint_dir.OWNER_FILE).is_file())
         self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
         self.assertFalse(directory.exists())
 
@@ -1056,8 +1063,8 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         (snapshot / ".git").unlink()
         proof = snapshot / "incomplete-checkout"
         _ = proof.write_text("keep")
-        owner = style_sync.OwnerRecord.read(directory)
-        git = style_sync.git
+        owner = lint_dir.OwnerRecord.read(directory)
+        git = lint_dir.git
         lock_states: list[str] = []
 
         def refuse_remove(repo: Path, *arguments: str) -> str:
@@ -1072,7 +1079,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertIn("Git cleanup failed", report.getvalue())
         self.assertEqual(proof.read_text(), "keep")
         self.assertEqual(lock_states, ["held"])
-        self.assertEqual(style_sync.OwnerRecord.read(directory), owner)
+        self.assertEqual(lint_dir.OwnerRecord.read(directory), owner)
         self.assertIn(f"worktree {snapshot}", self.git("worktree", "list", "--porcelain"))
         self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
         self.assertFalse(directory.exists())
@@ -1258,7 +1265,7 @@ subprocess.Popen = launch_keeper_fixture
             pids = self.root / "background-verifier-child"
             self.wait_for_lint_marker(caller, pids)
             child, group = (int(pid) for pid in pids.read_text().split())
-            self.addCleanup(kill_group, group)
+            self.enterContext(fixture_process_cleanup((child, group)))
             # Start the bound after the verifier starts. The checkout can take longer.
             stdout, stderr = caller.communicate(timeout=15)
         self.assertEqual(caller.returncode, 1, stderr)
@@ -1268,7 +1275,21 @@ subprocess.Popen = launch_keeper_fixture
         self.assertFalse(group_running(group))
         self.assert_lint_slot_and_folder_released()
 
-    def test_stopping_lint_during_slot_checkout_or_final_status_stops_git_and_releases_resources(self) -> None:
+    def assert_lint_cancels_git(self, caller: subprocess.Popen[str], git_pid: int, slot: Path, step: str) -> None:
+        self.assertTrue(running(git_pid))
+        self.assertEqual(build_folders.build_folder_state(slot), "held")
+        self.assertTrue(any(path.is_dir() for path in self.lint_temp.iterdir()))
+        group = os.getpgid(git_pid)
+        caller.terminate()
+        try:
+            _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"The lint caller did not stop during {step}. Check Git PID {git_pid} and group {group}.")
+        self.assertTrue(wait_until(lambda: not running(git_pid) and not group_running(group), TEST_HANG_GUARD_SECS),
+                        f"Git PID {git_pid} or group {group} still runs after the lint caller stopped during {step}")
+        self.assert_lint_slot_and_folder_released()
+
+    def test_stopping_lint_during_copy_checkout_or_final_status_stops_git_and_releases_resources(self) -> None:
         slot = self.standing_target().parent
         for step, command in (("checkout", "checkout --force --detach"), ("status", "status --porcelain --")):
             with self.subTest(step=step):
@@ -1282,21 +1303,8 @@ subprocess.Popen = launch_keeper_fixture
                 with self.git_stub(block), self.lint_driver(self.clean_verify()) as caller:
                     self.wait_for_lint_marker(caller, marker)
                     git_pid = int(marker.read_text())
-                    try:
-                        self.assertTrue(running(git_pid))
-                        self.assertEqual(build_folders.build_folder_state(slot), "held")
-                        self.assertTrue(any(path.is_dir() for path in self.lint_temp.iterdir()))
-                        group = os.getpgid(git_pid)
-                        caller.terminate()
-                        _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
-                        self.assertTrue(wait_until(lambda: not running(git_pid) and not group_running(group),
-                                                   TEST_HANG_GUARD_SECS),
-                                        f"The Git group still runs after the lint caller stopped during {step}")
-                        self.assert_lint_slot_and_folder_released()
-                    finally:
-                        if running(git_pid):
-                            with suppress(ProcessLookupError):
-                                os.kill(git_pid, signal.SIGKILL)
+                    with fixture_process_cleanup((git_pid,)):
+                        self.assert_lint_cancels_git(caller, git_pid, slot, step)
 
     def test_stop_signals_remove_the_lint_dir_release_the_slot_and_end_verifier_processes(self) -> None:
         original_worktrees = self.git("worktree", "list", "--porcelain")
@@ -1311,12 +1319,12 @@ subprocess.Popen = launch_keeper_fixture
                 with self.lint_driver(verify) as process:
                     self.wait_for_lint_marker(process, pids)
                     child, grandchild = (int(pid) for pid in pids.read_text().split())
-                    self.addCleanup(kill_group, os.getpgid(child))
+                    self.enterContext(fixture_process_cleanup((child, grandchild)))
                     self.assertEqual(build_folders.build_folder_state(self.standing_target().parent), "held")
                     process.send_signal(signum)
-                    _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(process.wait(timeout=STOP_BOUND_SECS), -signum)
                 self.assert_stopped_lint_releases_resources(original_worktrees)
-                self.assertTrue(wait_until(lambda: not running(child) and not running(grandchild), TEST_HANG_GUARD_SECS))
+                self.assertTrue(wait_until(lambda: not running(child) and not running(grandchild), STOP_BOUND_SECS))
 
     def test_a_stopped_verifier_is_killed_after_the_term_grace_period(self) -> None:
         original_worktrees = self.git("worktree", "list", "--porcelain")
@@ -1336,7 +1344,7 @@ send = process_group.send_process_group
 def record_verifier_signal(group, signum):
     verifier_pid = Path({str(verifier_pid)!r})
     with suppress(FileNotFoundError, ProcessLookupError):
-        if group == os.getpgid(int(verifier_pid.read_text())):
+        if group == os.getpgid(int(verifier_pid.read_text().split()[0])):
             with Path({str(signals)!r}).open("a") as trace:
                 print(int(signum), time.monotonic(), file=trace)
     send(group, signum)
@@ -1344,15 +1352,20 @@ def record_verifier_signal(group, signum):
 process_group.send_process_group = record_verifier_signal
 raise SystemExit(lint_keeper.main(sys.argv[1:]))
 '''
-        verify = self.clean_verify(f'echo "$$" > {verifier_pid}.part && mv {verifier_pid}.part {verifier_pid}\n'
-                                  + "sleep 300 &\nwait\n")
+        verify = self.clean_verify("sleep 300 &\n"
+                                  + f'echo "$$ $!" > {verifier_pid}.part && mv {verifier_pid}.part {verifier_pid}\n'
+                                  + "wait\n")
         with self.lint_driver(verify, keeper_setup=keeper_setup) as process:
             self.wait_for_lint_marker(process, verifier_pid)
-            verifier = int(verifier_pid.read_text())
+            verifier, child = (int(pid) for pid in verifier_pid.read_text().split())
             group = os.getpgid(verifier)
-            self.addCleanup(kill_group, group)
-            os.kill(verifier, signal.SIGSTOP)
-            self.assertTrue(wait_until(lambda: process_state(verifier).startswith("T"), TEST_HANG_GUARD_SECS))
+            self.enterContext(fixture_process_cleanup((verifier, child)))
+            if sys.platform == "linux":
+                signal_descendant(verifier, signal.SIGSTOP)
+            else:
+                os.kill(verifier, signal.SIGSTOP)
+            # A traced process shows its stop as "t".
+            self.assertTrue(wait_until(lambda: process_state(verifier) in ("T", "t"), TEST_HANG_GUARD_SECS))
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
         self.assert_stopped_lint_releases_resources(original_worktrees)
@@ -1366,7 +1379,9 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         original_worktrees = self.git("worktree", "list", "--porcelain")
         started = self.root / "verify-started"
         launched = self.root / "verify-group"
-        verify = self.clean_verify(f"sleep 300 &\ntouch {started}\nwait\n")
+        verify = self.clean_verify("sleep 300 &\n"
+                                  + f'echo "$!" > {started}.part && mv {started}.part {started}\n'
+                                  + "wait\n")
         keeper_setup = f'''
 import os
 import select
@@ -1394,8 +1409,8 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         with self.lint_driver(verify, keeper_setup=keeper_setup) as process:
             self.wait_for_lint_marker(process, launched)
             group = int(launched.read_text())
-            self.addCleanup(kill_group, group)
             self.wait_for_lint_marker(process, started)
+            self.enterContext(fixture_process_cleanup((group, int(started.read_text()))))
             self.assertTrue(group_running(group))
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -1426,7 +1441,7 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         with self.lint_driver(self.clean_verify(), keeper_setup=keeper_setup) as process:
             self.wait_for_lint_marker(process, allocated)
             [directory] = [path for path in self.lint_temp.iterdir() if path.is_dir()]
-            self.assertFalse((directory / style_sync.OWNER_FILE).exists())
+            self.assertFalse((directory / lint_dir.OWNER_FILE).exists())
             self.assertFalse((directory / "checkout").is_symlink())
             self.assertEqual(build_folders.build_folder_state(directory), "held")
             process.terminate()
@@ -1456,9 +1471,9 @@ style_sync.verify_lint = pause_before_verify
             self.assertIsInstance(lease["start_time"], str)
             self.assertTrue(running(cast(int, lease["pid"])))
             self.assertEqual(build_folders.build_folder_state(directory), "held")
-            self.assertEqual(style_sync.OwnerRecord.read(directory).owner, process.pid)
+            self.assertEqual(lint_dir.OwnerRecord.read(directory).owner, process.pid)
             self.assertTrue((directory / "checkout").resolve().is_relative_to(self.root.resolve()))
-            self.assertFalse((directory / style_sync.VERIFIER_FILE).exists())
+            self.assertFalse((directory / lint_dir.VERIFIER_FILE).exists())
             process.terminate()
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
         self.assert_stopped_lint_releases_resources(original_worktrees)
@@ -1517,7 +1532,7 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
                                           verifier_group=self.running_group())
         unowned = self.stale_dir("unowned", None, registered=True)
         unreadable = self.stale_dir("unreadable", None, registered=False)
-        _ = (unreadable / style_sync.OWNER_FILE).write_text("not a record\n")
+        _ = (unreadable / lint_dir.OWNER_FILE).write_text("not a record\n")
         kept_worktrees = self.git("worktree", "list", "--porcelain")
         registered = self.stale_dir("registered", dead, registered=True, verifier_group=ended_pid())
         checkout_gone = self.stale_dir("checkout-gone", dead, registered=False)
@@ -1581,7 +1596,7 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
                     if held:
                         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     entries = set(self.lint_temp.iterdir())
-                    files = {entry: entry.read_bytes() for entry in (lock, lease, directory / style_sync.OWNER_FILE)}
+                    files = {entry: entry.read_bytes() for entry in (lock, lease, directory / lint_dir.OWNER_FILE)}
                     original_worktrees = self.git("worktree", "list", "--porcelain")
                     with redirect_stdout(io.StringIO()):
                         style_sync.sweep_stale_lint_dirs()
@@ -1614,8 +1629,8 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
     def test_a_git_launch_failure_in_the_sweep_keeps_the_record_and_the_lint_run_continues(self) -> None:
         stale = self.stale_dir("git-missing", None, registered=False)
         stale_repo = self.root / "stale-repo/.git"
-        style_sync.OwnerRecord(ended_pid(), stale_repo).write(stale)
-        real_git = style_sync.git
+        lint_dir.OwnerRecord(ended_pid(), stale_repo).write(stale)
+        real_git = lint_dir.git
 
         def git_missing_for_stale_repo(repo: Path, *arguments: str) -> str:
             if repo == stale_repo:
@@ -1627,7 +1642,7 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         self.assertEqual(code, 0, output)
         self.assertIn(f"style_sync: kept {stale} for the next lint run; worktree registration: "
                       + "[Errno 2] No such file or directory: 'git'", output.splitlines())
-        self.assertEqual(style_sync.OwnerRecord.read(stale).repo, stale_repo)
+        self.assertEqual(lint_dir.OwnerRecord.read(stale).repo, stale_repo)
 
     def test_lint_folder_cleanup_needs_no_git_registration_read(self) -> None:
         original_worktrees = self.git("worktree", "list", "--porcelain")
@@ -1656,12 +1671,12 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         directory.mkdir()
         started = self.root / "verify-started"
         verify = self.clean_verify(f"touch {started}\n")
-        ended = subprocess.run(style_sync.verifier_command(directory, ended_pid(), verify=verify),
+        ended = subprocess.run(lint_dir.verifier_command(directory, ended_pid(), verify=verify),
                                capture_output=True, check=False)
         self.assertNotEqual(ended.returncode, 0)
-        self.assertTrue((directory / style_sync.VERIFIER_FILE).exists())
+        self.assertTrue((directory / lint_dir.VERIFIER_FILE).exists())
         self.assertFalse(started.exists())
-        running_owner = subprocess.run(style_sync.verifier_command(directory, os.getpid(), verify=verify),
+        running_owner = subprocess.run(lint_dir.verifier_command(directory, os.getpid(), verify=verify),
                                        capture_output=True, check=False)
         self.assertEqual(running_owner.returncode, 0)
         self.assertTrue(started.exists())
@@ -1676,15 +1691,15 @@ raise SystemExit(lint_keeper.main(sys.argv[1:]))
         planted_target = self.root / "outside-lint-dir"
         planted_target.mkdir()
         common_dir = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-        style_sync.OwnerRecord(dead, common_dir).write(planted_target)
+        lint_dir.OwnerRecord(dead, common_dir).write(planted_target)
         _ = (planted_target / "kept").write_text("kept\n")
-        planted = self.lint_temp / f"{style_sync.lint_prefix()}planted"
+        planted = self.lint_temp / f"{lint_dir.lint_prefix()}planted"
         planted.symlink_to(planted_target)
         with redirect_stdout(io.StringIO()):
             style_sync.sweep_stale_lint_dirs()
         self.assertEqual((outside / "kept").read_text(), "kept\n")
         self.assertEqual((planted_target / "kept").read_text(), "kept\n")
-        self.assertTrue((planted_target / style_sync.OWNER_FILE).exists())
+        self.assertTrue((planted_target / lint_dir.OWNER_FILE).exists())
         self.assertEqual(list(self.lint_temp.iterdir()), [planted])
 
     def handoff_checkpoint(self) -> str:

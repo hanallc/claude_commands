@@ -275,12 +275,12 @@ The ledger enforces these batch rules:
   naming the hunk that invalidated it.
 
 Advisories, checked in this order and reported in `advisory` beside a `dispatch`
-verdict: a finding reopened `MAX_REOPENS` times after being accepted; a finding
-that failed to close after `MAX_FIX_ATTEMPTS` repair attempts; `STALLED_ROUNDS`
+verdict: a finding reopened `max_reopens` times after being accepted; a finding
+that failed to close after `max_fix_attempts` repair attempts; `stalled_rounds`
 consecutive rounds with no decrease in the gating-open count;
-`MAX_CONSECUTIVE_SAME_KIND_PASSES` passes of one kind in a row; more than
-`MAX_REVIEW_CANCELLATIONS` review cancellations; a spent repair budget; the
-`RUNAWAY_ROUNDS` backstop.
+`max_consecutive_same_kind_passes` passes of one kind in a row; more than
+`max_review_cancellations` review cancellations; a spent repair budget; the
+`runaway_rounds` backstop.
 
 These advisories describe repair cost and progress.
 They do not stop the phase.
@@ -288,11 +288,11 @@ The director reports the advisory and continues through the repair rules.
 An unchanged open count can describe new findings or repeated failed repairs, so the count alone cannot decide when to stop.
 
 The repair budget is the first round's gating count times
-`REPAIR_ROUNDS_PER_FINDING`, never below `MIN_REPAIR_BUDGET`. All of these
+`repair_rounds_per_finding`, never below `min_repair_budget`. All of these
 limits are set in `~/.claude/config/direct.conf` and read by `findings.py` at startup.
 An absent or unusable required value exits 2.
 The budget and convergence limits control advisories.
-`ROUTING_FROM_ROUND=4` and `ASTRA_AFTER_FAILED_FIXES=2` enforce repair evidence.
+`routing_from_round=4` and `astra_after_failed_fixes=2` enforce repair evidence.
 From round four, each kept finding needs its category and evidence.
 A due Astra record applies to the finding's current fix-attempt count.
 Every dispatch records affected accepted checks or an explicit reason for none.
@@ -633,10 +633,9 @@ phase table and vault note show: the open phase ends at its latest stated
 promise and later phases are predicted from it. Under a gate with no clear
 time it reads `after G<k>`.
 
-`eta_band_seconds` names both outcomes. `EtaBand` carries the projected
-`remaining`, `earliest`, and `latest` seconds in that order;
-`EtaProjectionUnavailable` says the displayed percentage and elapsed time do
-not support a projection.
+`eta_band_seconds` returns an `EtaBand` or an `EtaProjectionUnavailable`.
+`EtaBand` gives the `remaining`, `earliest`, and `latest` seconds in that order.
+`EtaProjectionUnavailable` marks a projection without usable inputs or a usable rate factor.
 
 `ETA low` and `ETA high` close the row with the two arrivals that same
 percentage still allows, each followed by its own distance from the ETA as
@@ -645,12 +644,12 @@ hand. Both come from re-running the ETA's own projection over a percentage moved
 a plausible distance each way, which makes the band asymmetric on purpose: at
 20% a few points of optimism cost far more hours than the same few points of
 pessimism save, and a symmetric band would hide exactly that. The distance is
-the phase estimate's own measured error when a calibration cleared its sample
-floor, and ten percentage points otherwise. Neither end may stray past double or
-half the reported rate whatever the measured error says — a spread wider than
-the percentage itself would otherwise push the pessimistic end to 1% and quote
-an arrival ninety-nine times the elapsed clock. Both cells are blank wherever
-the ETA is. The project row's low and high shift the chain's finish by the
+the measured error when calibration has enough samples.
+The distance is ten percentage points when calibration has too few samples.
+`direct.conf` sets the cap in `plan_history.max_rate_factor`.
+The shipped factor of 2.0 limits each end to double or half the reported progress.
+Both cells are blank when the projection is unavailable.
+The project row's low and high shift the chain's finish by the
 open phase's own band: its projection's band, else the range of its stated
 promise, else the Phase row's band beside it, so a promise stated with no range
 still gets a low and a high (user, 2026-10-26). A finished plan's low and high

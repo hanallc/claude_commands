@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import os
+from socket import AF_UNIX, SOCK_STREAM, socket
 from pathlib import Path
 import subprocess
 import sys
@@ -18,20 +19,23 @@ from scripts.build_targets import target_config
 from scripts.buildlog import store, treekey
 from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
-from scripts.lib.build_slots import SlotQueuePosition
+from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
-from scripts.build_queue.admission_wire import KnownPlacementStatus, read_assignment
+from scripts.build_queue.admission_wire import (
+    DEFAULT_ADMISSION_SOCKET, KnownPlacementStatus, ParentGateTargets, read_assignment,
+)
 from scripts.build_queue.placement import MAC_LINUX_START_UNCONFIRMED
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS,
     OtherCommand, VerifyCommand, command_job, command_program, gate_job_from_process, parse_command_program,
     read_step_names, verify_command,
 )
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
 
 
 class FirstStepRefused(RuntimeError):
-    """The command did not receive permission to take a slot."""
+    """The command did not receive permission to take a copy."""
 
     def __init__(self, reason: str, exit_code: int = 2) -> None:
         super().__init__(reason)
@@ -81,7 +85,7 @@ def close_gate_preserving_status(cleanup: Callable[[], None]) -> None:
 class FirstStepAdmission:
     """Keep the preparation grant until the command can start."""
 
-    queue_position: SlotQueuePosition
+    queue_position: CopyQueuePosition
     grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement | HandedOff
     assignment_file: Path
     preserve_exit_status: bool = field(default=False, init=False)
@@ -139,10 +143,10 @@ class FirstStepAdmission:
         if isinstance(grant, wire.Admitted):
             _ = queue_place.release_place(grant.reservation, 1, grant.cleanup_timing)
         elif isinstance(grant, wire.LocalPlacementGranted):
-            _ = client.finish_step(self.assignment_file, 1, 'slot preparation failed')
+            _ = client.finish_step(self.assignment_file, 1, 'copy preparation failed')
         elif isinstance(grant, (wire.Assignment, OwnedGatePlacement)):
             assignment = grant.grant.assignment if isinstance(grant, OwnedGatePlacement) else grant.assignment
-            reason = 'the gate caller ended' if isinstance(grant, OwnedGatePlacement) else 'slot preparation failed'
+            reason = 'the gate caller ended' if isinstance(grant, OwnedGatePlacement) else 'copy preparation failed'
             try:
                 _ = client.cancel_placement(wire.CancelPlacement(uuid4().hex, assignment.episode,
                     assignment.owner, reason))
@@ -153,7 +157,7 @@ class FirstStepAdmission:
 
 
 def _verify_request(command: VerifyCommand, source: Path, folder: Path, owner: wire.Owner,
-                    position: SlotQueuePosition) -> wire.PlacementRequest:
+                    position: CopyQueuePosition) -> wire.PlacementRequest:
     request_file = folder / 'request.json'
     environment = {**os.environ, 'UNIT_DETACHED_RUN': '1',
         'BUILDLOG_FIRST_STEP_REQUEST': str(request_file), 'BUILDLOG_FIRST_STEP_PID': str(owner.pid),
@@ -185,11 +189,11 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
 
 
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
-                     position: SlotQueuePosition, run: wire.RunIdentity) -> queue_place.RefreshedRequest:
+                     position: CopyQueuePosition, run: wire.RunIdentity,
+                     targets: placement.GateTargets | None = None) -> queue_place.RefreshedRequest:
     program = parse_command_program(command)
-    script, script_arguments = ('', ()) if isinstance(program, OtherCommand) else program
-    affected = script == 'targeted_test.py' or '--affected' in script_arguments
-    name = 'test-affected' if affected else 'gate'
+    script_arguments = () if isinstance(program, OtherCommand) else program[1]
+    name = 'test-affected' if '--affected' in script_arguments else 'gate'
     resolved_job = command_job(command)
     job = resolved_job if isinstance(resolved_job, StepJob) else GATE_JOB_NOT_RECORDED
     what = read_step_names().shown(job.step) if isinstance(job, StepJob) else ""
@@ -213,13 +217,14 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             break
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
-        return replace(request, identity=replace(request.identity, job=job, what=what))
+        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets))
     return queue_place.RefreshedRequest(refresh)
 
 
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
-                   position: SlotQueuePosition, run: wire.RunIdentity) -> wire.Admitted:
-    program = _program_request(command, source, owner, position, run)
+                   position: CopyQueuePosition, run: wire.RunIdentity,
+                   targets: placement.GateTargets | None = None) -> wire.Admitted:
+    program = _program_request(command, source, owner, position, run, targets)
     unit = ''
     def refresh() -> wire.AdmitRequest:
         nonlocal unit
@@ -337,6 +342,11 @@ def canonical_gate_command(command: Sequence[str], source: Path) -> bool:
     return path == canonical and path.resolve() == canonical
 
 
+def direct_gate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
+    """Keep the targets that a gate without the prepared handoff can take: natedev and Mac Linux."""
+    return tuple(name for name in targets if name in ("natedev", "mac-linux"))
+
+
 def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: bool) -> str:
     """Return the error for named modules in an incompatible gate mode."""
     if has_modules and not (tests_only or affected):
@@ -344,18 +354,20 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> tuple[str, ...]:
+def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> placement.GateTargets:
     """Read the caller's gate targets or the source repository's default."""
     if command_program(command) not in GATE_SCRIPTS:
-        return ()
-    from scripts.build_targets.gate_targets import NoEnabledTarget, eligible_gate_targets, uses_parent_reservation
+        return placement.GateTargets((), ())
+    from scripts.build_targets.gate_targets import (
+        NoEnabledTarget, caller_gate_targets, eligible_gate_targets, uses_parent_reservation,
+    )
 
     arguments = tuple(command)
     if uses_parent_reservation(arguments):
-        return ()
+        return placement.GateTargets((), ())
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
-        return tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip())))
+        return caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
 
     selected = eligible_gate_targets(source, arguments)
     if isinstance(selected, NoEnabledTarget):
@@ -363,18 +375,46 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> t
     return selected
 
 
-def _gate_request(command: Sequence[str], source: Path, targets: tuple[str, ...],
-                  owner: wire.Owner, position: SlotQueuePosition, run: wire.RunIdentity,
+@contextmanager
+def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[None]:
+    """Publish the targets while the gate runs under its parent reservation."""
+    from scripts.build_targets.gate_targets import PARENT_RESERVATION
+
+    marker = os.environ.get(client.RESERVED_STEP_ENV, "").split("\t")
+    with ExitStack() as scope:
+        if len(marker) >= 3 and marker[0] == parent.reservation:
+            _, _, _, *resources = marker
+            path = ((resources[0] or DEFAULT_ADMISSION_SOCKET) if resources
+                    else str(wire.admission_socket_path()))
+            try:
+                connection = scope.enter_context(socket(AF_UNIX, SOCK_STREAM))
+                connection.settimeout(records.read_memory_config(report=False).query_timeout_seconds)
+                connection.connect(str(path))
+                targets = placement.GateTargets((), ()).restrict(("natedev",), PARENT_RESERVATION)
+                request = ParentGateTargets(parent.reservation, targets)
+                connection.sendall(wire.encode_request(request).encode())
+                with connection.makefile("rb") as stream:
+                    if not isinstance(wire.parse_reply(stream.readline()), wire.Ok):
+                        scope.close()
+            except (OSError, ValueError, conf.Unusable):
+                scope.close()
+        yield
+
+
+def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
+                  owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, scaler_candidate
+    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
     if flag is not None:
-        if "natedev" not in targets:
-            raise FirstStepRefused(f"gate.py {flag} runs only on natedev")
-        targets = ("natedev",)
-    local = replace(_program_request(command, source, owner, position, run).refresh(), sidecar=str(sidecar))
+        reason = home_only_reason(flag)
+        if "natedev" not in targets.names:
+            raise FirstStepRefused(reason)
+        targets = targets.restrict(("natedev",), reason)
+    local = replace(_program_request(command, source, owner, position, run).refresh(), sidecar=str(sidecar),
+                    trace_sampling=wire.ProcessTreeTraceSampling())
     tree_key = treekey.tree_key(str(source))
     source_key = (execution_identity.SourceKeyKnown(tree_key) if tree_key
                   else execution_identity.SourceKeyUnavailable('source key is unavailable'))
@@ -383,7 +423,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: tuple[str, ...]
     registry = conf.read("build_targets")
     configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
                                                         configuration=registry)
-    ordered_names = dict.fromkeys((*(target.name for target in configured if target.name in targets), *targets))
+    ordered_names = dict.fromkeys((*(target.name for target in configured if target.name in targets.names), *targets.names))
     builder = client.placement_constraint_builder()
     scalers = {target.name: target for target in configured if isinstance(target, target_config.ScalerTarget)}
     candidates: list[placement.PlacementCandidate] = []
@@ -399,9 +439,13 @@ def _gate_request(command: Sequence[str], source: Path, targets: tuple[str, ...]
         candidates.extend(named)
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         tuple(candidates), command_kind='final')
-    route = target_config.PinnedTarget(targets[0]) if len(targets) == 1 else target_config.ANY_ELIGIBLE_TARGET
+    has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
+    exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
+    identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions))
+    route = (target_config.PinnedTarget(targets.names[0]) if len(targets.names) == 1
+             else target_config.ANY_ELIGIBLE_TARGET)
     return wire.PlacementRequest(position.episode, placement.SubmittingOwner(store.host_name(), owner.pid, owner.start_time),
-        position.since, local.profile, constraints, identity=local.identity, run=local.run, route=route,
+        position.since, local.profile, constraints, identity=identity, run=local.run, route=route,
         local=queue_place.local_context(local))
 
 
@@ -441,34 +485,38 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
 
 @contextmanager
 def admitted_run(command: Sequence[str], source: Path, *,
-                 targets: tuple[str, ...] = (), place_unnamed_gate: bool = True) -> Generator[FirstStepAdmission]:
-    """Admit the first step before any caller takes or prepares a slot."""
+                 targets: placement.GateTargets | tuple[str, ...] | None = None,
+                 place_unnamed_gate: bool = True) -> Generator[FirstStepAdmission]:
+    """Admit the first step before any caller takes or prepares a copy."""
     gate = command_program(command) in GATE_SCRIPTS
-    if targets and not gate:
+    from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, natedev_only_flag
+
+    selection = caller_gate_targets(targets) if isinstance(targets, tuple) else targets
+    names = selection.names if selection is not None else ()
+    if names and not gate:
         raise FirstStepRefused('named gate targets require a gate command')
+    if gate and not PROC_ROOT.is_dir():
+        raise FirstStepRefused('gate.py runs only on Linux; this host has no /proc')
     inherited = os.environ.get('BUILDLOG_PLACEMENT_FILE') if gate else None
     if inherited is not None:
         try:
             file = Path(inherited)
-            grant = checked_gate_assignment(command, source, file, targets)
+            grant = checked_gate_assignment(command, source, file, names)
         except (OSError, ValueError, wire.AdmissionUnavailable) as error:
             raise FirstStepRefused(str(error)) from error
         assignment = grant.assignment
-        yield FirstStepAdmission(SlotQueuePosition(assignment.episode, assignment.since), InheritedGatePlacement(grant), file)
+        yield FirstStepAdmission(CopyQueuePosition(assignment.episode, assignment.since), InheritedGatePlacement(grant), file)
         return
-    gate_selection = targets
-    if gate and place_unnamed_gate and not gate_selection:
-        from scripts.build_targets.gate_targets import is_claude_gate_source, natedev_only_flag
-
-        gate_selection = gate_targets(command, source)
-        if not gate_selection and natedev_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
-            gate_selection = ('natedev',)
+    if gate and place_unnamed_gate and not names:
+        selection = gate_targets(command, source)
+        if not selection.names and natedev_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
+            selection = replace(selection, names=("natedev",))
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')
     owner = wire.Owner(os.getpid(), start)
     run = wire.RunIdentity(owner.pid, owner.start_time)
-    position = SlotQueuePosition(uuid4().hex, time.time())
+    position = CopyQueuePosition(uuid4().hex, time.time())
     keys = ('BUILDLOG_RUN', 'BUILDLOG_FIRST_STEP_ASSIGNMENT', 'BUILDLOG_FIRST_STEP_ROUTE',
             'BUILDLOG_FIRST_STEP_SINCE', 'BUILDLOG_PLACEMENT_FILE', 'BUILDLOG_PLACEMENT_EPISODE',
             'BUILDLOG_PLACEMENT_SIDECAR',
@@ -492,12 +540,12 @@ def admitted_run(command: Sequence[str], source: Path, *,
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
                 grant = _placement_grant(request)
-            elif gate_selection:
-                gate_request = _gate_request(command, source, gate_selection, owner, position, run,
+            elif selection is not None and selection.names:
+                gate_request = _gate_request(command, source, selection, owner, position, run,
                                              folder / 'placement.cgroup')
                 grant = OwnedGatePlacement(_placement_grant(gate_request), gate_request)
             else:
-                grant = _program_grant(command, source, owner, position, run)
+                grant = _program_grant(command, source, owner, position, run, selection if gate else None)
             admitted = FirstStepAdmission(position, grant, assignment_file)
             try:
                 if isinstance(grant, OwnedGatePlacement):

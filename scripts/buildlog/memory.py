@@ -19,7 +19,7 @@ from scripts.buildlog import index, cgroup_capture, store
 from scripts.buildlog.cgroup_capture import SliceAbsent as SliceAbsent, SlicePresent as SlicePresent, SliceCollection as SliceCollection
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
-from scripts.lib import conf
+from scripts.lib import conf, waits
 
 GIB = 2**30
 SNAPSHOT_DISTANCE_S = 120
@@ -239,30 +239,69 @@ def instrument_lines(connection: sqlite3.Connection, predicates: InstrumentPredi
     ]
 
 
-def journal_messages(args: list[str], start: datetime, end: datetime) -> list[tuple[datetime, str]] | JournalUnavailable:
-    command = ["journalctl", *args, "--since", f"@{start.timestamp():.6f}", "--until", f"@{end.timestamp():.6f}", "-o", "json", "--no-pager"]
+@dataclass(frozen=True)
+class JournalEntry:
+    at: datetime
+    message: str | None
+    boot_id: str
+    cursor: str
+    unit: str
+    transport: str
+
+
+@dataclass(frozen=True)
+class JournalReadFailure:
+    reason: str
+
+
+def journal_entries(args: list[str]) -> list[JournalEntry] | JournalReadFailure:
+    command = ["journalctl", *args, "-o", "json", "--no-pager"]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        limit = waits.read(waits.WaitSize.FAST)
+    except conf.Unusable as error:
+        return JournalReadFailure(str(error))
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=limit.seconds, check=False)
+    except subprocess.TimeoutExpired:
+        return JournalReadFailure(limit.limit_message("the memory journal"))
     except OSError:
-        return JournalUnavailable.VALUE
+        return JournalReadFailure("The journal is unavailable.")
     if result.returncode != 0:
-        return JournalUnavailable.VALUE
-    messages: list[tuple[datetime, str]] = []
+        return JournalReadFailure("The journal is unavailable.")
+    entries: list[JournalEntry] = []
     for line in result.stdout.splitlines():
         try:
             entry = cast(object, json.loads(line))
             if not isinstance(entry, dict):
                 continue
-            fields = cast(dict[str, object], entry)
-            stamp, message = fields.get("__REALTIME_TIMESTAMP"), fields.get("MESSAGE")
-            if not isinstance(stamp, str) or not isinstance(message, str):
+            fields = {name: value for name, value in cast(dict[str, object], entry).items() if isinstance(value, str)}
+            stamp = fields.get("__REALTIME_TIMESTAMP")
+            if stamp is None:
                 continue
             at = datetime.fromtimestamp(int(stamp) / 1_000_000, UTC)
-            if start <= at < end:
-                messages.append((at, message))
-        except (ValueError, OverflowError):
+            entries.append(JournalEntry(at, fields.get("MESSAGE"), fields.get("_BOOT_ID", ""),
+                                        fields.get("__CURSOR", ""), fields.get("_SYSTEMD_UNIT", ""),
+                                        fields.get("_TRANSPORT", "")))
+        except (ValueError, OverflowError, OSError):
             continue
-    return messages
+    return entries
+
+
+def journal_messages(args: list[str], start: datetime, end: datetime) -> list[tuple[datetime, str]] | JournalUnavailable:
+    entries = journal_entries([*args, "--since", f"@{start.timestamp():.6f}", "--until", f"@{end.timestamp():.6f}"])
+    if isinstance(entries, JournalReadFailure):
+        return JournalUnavailable.VALUE
+    return [(entry.at, entry.message) for entry in entries if start <= entry.at < end and entry.message is not None]
+
+
+def parse_earlyoom_kill(at: datetime, message: str) -> EarlyoomKill | None:
+    match = EARLYOOM.search(message)
+    if match is None:
+        return None
+    adj, cmdline = match.group("adj"), match.group("cmdline")
+    return EarlyoomKill(at, int(match.group("pid")), match.group("command"),
+                        int(adj) if adj is not None else OomScoreAdjUnavailable.VALUE,
+                        cmdline if cmdline is not None else CmdlineUnavailable.VALUE)
 
 
 def earlyoom_kills(start: datetime, end: datetime) -> list[EarlyoomKill] | JournalUnavailable:
@@ -272,16 +311,17 @@ def earlyoom_kills(start: datetime, end: datetime) -> list[EarlyoomKill] | Journ
     messages = journal_messages(["-u", "earlyoom"], start, end)
     if messages is JournalUnavailable.VALUE:
         return messages
-    kills: list[EarlyoomKill] = []
-    for at, message in messages:
-        match = EARLYOOM.search(message)
-        if match is None or not start <= at < end:
-            continue
-        adj, cmdline = match.group("adj"), match.group("cmdline")
-        kills.append(EarlyoomKill(at, int(match.group("pid")), match.group("command"),
-                                 int(adj) if adj is not None else OomScoreAdjUnavailable.VALUE,
-                                 cmdline if cmdline is not None else CmdlineUnavailable.VALUE))
-    return kills
+    return [kill for at, message in messages
+            if start <= at < end and (kill := parse_earlyoom_kill(at, message)) is not None]
+
+
+def kernel_oom_kills(start: datetime, end: datetime, *,
+                     current_boot_only: bool = False) -> list[tuple[datetime, str]] | JournalUnavailable:
+    args = ["-k"] if current_boot_only else ["_TRANSPORT=kernel"]
+    messages = journal_messages(args, start, end)
+    if messages is JournalUnavailable.VALUE:
+        return messages
+    return [(at, message) for at, message in messages if "oom-kill:" in message]
 
 
 def nearest_snapshot(connection: sqlite3.Connection, instant: datetime) -> SnapshotNearInstant:
@@ -379,12 +419,12 @@ def window_report(connection: sqlite3.Connection, start: datetime, end: datetime
     else:
         lines.append(f"earlyoom kills: {len(early)}")
         lines.extend(f"{local_time(kill.at)} {kill.command} pid {kill.pid}" for kill in early)
-    kernel_messages = journal_messages(["-k"], start, end)
-    if kernel_messages is JournalUnavailable.VALUE:
+    kernel = kernel_oom_kills(start, end, current_boot_only=True)
+    if kernel is JournalUnavailable.VALUE:
         lines.append("kernel OOM kills: journal unavailable")
     else:
         oom = [match.group(1) if (match := OOM_MEMCG.search(message)) else ""
-               for _, message in kernel_messages if "oom-kill:" in message]
+               for _, message in kernel]
         builds = sum(path.endswith("/builds.slice") for path in oom)
         ci = sum(path.endswith("/hana-ci.slice") for path in oom)
         lines.append(f"kernel OOM kills: {len(oom)} (builds {builds}, CI {ci}, elsewhere {len(oom) - builds - ci})")

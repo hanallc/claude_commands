@@ -101,7 +101,7 @@ def remove_typecheck_environment(folder: Path) -> None:
 
 def require_hold() -> None:
     directory = build_hold.holder_directory()
-    holds = build_hold.natedev_holds(directory)
+    holds = build_hold.home_holds(directory)
     if not holds.in_force:
         raise ValueError("a natedev drain hold must be in force before the move")
 

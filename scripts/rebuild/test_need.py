@@ -77,6 +77,14 @@ class NeedTests(unittest.TestCase):
             need.add_need("natedev", "a" * 40, "", "staff-a")
         self.assertFalse(self.folder.exists())
 
+    def test_add_refuses_a_blank_reason_for_an_existing_need(self) -> None:
+        commit = "a" * 40
+        need.add_need("natedev", commit, "Apply the settings.", "staff-a")
+        before = self.record("natedev", commit)
+        with self.assertRaisesRegex(ValueError, "Give --reason"):
+            need.add_need("natedev", commit, " \t", "staff-b")
+        self.assertEqual(self.record("natedev", commit), before)
+
     def test_add_refuses_short_and_malformed_commits(self) -> None:
         for commit in ("a" * 7, "g" * 40, "a" * 64):
             with self.subTest(commit=commit), self.assertRaisesRegex(ValueError, "full 40-character Git hash"):
@@ -150,8 +158,8 @@ class NeedTests(unittest.TestCase):
         self.assertEqual(probe.call_args_list[0].args[0][0], "sh" if machine == "natedev" else "ssh")
         return result
 
-    def log_line(self, commit: str, action: str = "switch") -> str:
-        return f"2026-11-12T12:34:56-0500 {action} system-42-link {commit} /nix/store/test-system"
+    def log_line(self, commit: str, action: str = "switch", *, at: str = "2026-11-12T12:34:56-0500") -> str:
+        return f"{at} {action} system-42-link {commit} /nix/store/test-system"
 
     def legacy_need(self, commit: str, prefix: str) -> None:
         source = self.folder / f"natedev-{commit}.json"
@@ -179,6 +187,14 @@ class NeedTests(unittest.TestCase):
         mac = self.folder / "done" / f"mac-{ancestor}.json"
         self.assertTrue(mac.exists())
 
+    def test_clear_mac_switch_in_the_activation_second(self) -> None:
+        ancestor, descendant = self.history()
+        need.add_need("mac", ancestor, "Apply the settings.", "staff-a")
+        line = self.log_line(descendant, at="2026-11-12T22:57:00-0500")
+        self.assertEqual(self.clear("mac", line, activated="2026-11-12T22:57:00.66-0500"), "")
+        self.assertEqual(need.read_needs(), [])
+        self.assertEqual([record["cleared_by"] for record in need.read_completed_needs()], [line])
+
     def test_clear_keeps_dirty_active_revision_open(self) -> None:
         ancestor, descendant = self.history()
         need.add_need("mac", ancestor, "Apply the settings.", "staff-a")
@@ -190,9 +206,16 @@ class NeedTests(unittest.TestCase):
     def test_clear_keeps_newer_unlogged_activation_of_same_store_open(self) -> None:
         ancestor, descendant = self.history()
         need.add_need("natedev", ancestor, "Apply the settings.", "staff-a")
-        for generation, at in ((43, "2026-11-12T12:34:55-0500"), (42, "2026-11-12T12:34:56.1-0500")):
-            with self.subTest(generation=generation):
-                self.assertEqual(self.clear("natedev", self.log_line(descendant), generation=generation, activated=at), "")
+        for generation, activated, logged in (
+            (43, "12:34:55", "12:34:56"),
+            (42, "12:34:57", "12:34:56"),
+            (42, "12:34:56.1", "12:34:56.0"),
+            (42, "12:34:56.1", "12:34:56.1"),
+        ):
+            with self.subTest(generation=generation, activated=activated, logged=logged):
+                line = self.log_line(descendant, at=f"2026-11-12T{logged}-0500")
+                self.assertEqual(self.clear("natedev", line, generation=generation,
+                                            activated=f"2026-11-12T{activated}-0500"), "")
                 self.assertEqual(self.record("natedev", ancestor)["nixos_commit"], ancestor)
         self.assertFalse((self.folder / "done").exists())
 

@@ -4,7 +4,7 @@
 
 Every showrunner, unit director, and standalone Claude session uses a tab in the shared herdr session, `agents`, on both machines.
 Each production has one workspace.
-Each producer uses its own tab in `PRODUCER_WORKSPACE`, normally `producers`, for either family.
+Each producer uses its own tab in `producer_workspace`, normally `producers`, for either family.
 Other standalone sessions use a workspace with their tab name.
 A unit uses its fixed parent row's production workspace.
 No launcher starts a separate herdr session.
@@ -71,9 +71,12 @@ Direct starts outside the desktop (`herdr_sessions.py start` and `resume`) refus
 **Panes and agents.**
 
 - `open_tab(name, space, title, cwd, environment) -> pane_id` opens a tab in the workspace `space`, then renames its pane to the title. Every pane also gets `HERDR_AGENT_PANE=1`. herdr 0.9.0 sets these variables in each pane: `HERDR_PANE_ID`, `HERDR_SESSION`, `HERDR_SOCKET_PATH`, `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`, `HERDR_BIN_PATH`, `HERDR_ENV=1`.
-- `start_agent(name, pane, kind, agent_arguments, opening: OpeningPrompt | NoOpeningPrompt, timeout_ms, *, agent)` exists as a module function, which names the agent `agent`, and as a `Herdr` method. Its limit is `timeout_ms`. The limit covers the start and the opening prompt; each `agent start --timeout` attempt takes at most herdr's 300000. A `PromptNotSubmitted` that the launcher never typed has `never_typed` set, and add_unit then closes that new session (`close_untyped_session`): its staff row and worktree stay, and the same command starts it again. It runs `agent start <agent name> --kind <kind> --pane <pane> --timeout <ms> -- <agent_arguments>`. herdr adds the binary itself, so an `agent_arguments` whose first element equals `kind` raises `ValueError` before any herdr call. Agent names are lowercased, other characters become `-`, `a-` is added in front when the name does not start with a letter, and the result is cut to 32 characters.
-- `agent_pane_busy` is retried every 0.1 s against one shared deadline. A retry never passes a per-try timeout at or below `_AGENT_START_TIMEOUT_MINIMUM_MS` (3000).
-- While the CLI waits, the library finds the pane shell (`pane process-info`) and walks its process tree on Linux (per-thread `children`). It follows the agent by pid plus start ticks across exec and reparenting. An agent that was seen and is gone, or herdr's `agent_start_failed` with `process exited`, raises `AgentExited`. When `/proc` cannot be read it falls back to herdr observations at most twice a second.
+- The `start_agent` function names the agent with its `agent` parameter. The `Herdr.start_agent` method takes the name directly. The `timeout_ms` limit covers folder preparation, startup, and the opening prompt. The library normalizes agent names to meet Herdr's 32-character limit.
+- For Claude, the library submits `nix_env.py exec-claude` with `pane run`. The helper takes the session folder lock inside the pane. The helper reads the pane's environment and working folder. Herdr passes the member as an argument.
+- The library reads Herdr's agent state and pane output during Claude startup. Each read has at most 0.5 seconds. The command prints a unique line when it exits. The line reports `AgentExited` even if Herdr did not see Claude start.
+- The library waits for Claude's composer in the same terminal, then names the agent. Codex uses `agent start` with an attempt timeout of at most 300000 ms. The library retries `agent_pane_busy` every 0.1 s within the shared deadline.
+- The Codex start observes the foreground state that Herdr reports. The library reports `AgentExited` if Herdr sees Codex and then reports that the shell has control. Each observation has at most 0.5 seconds.
+- If `PromptNotSubmitted` has `never_typed` set, `add_unit` closes the new session with `close_untyped_session`. The staff row and worktree let the same command start the session again.
 - `agent_not_ready` reads the visible screen and raises `AgentNotReady(screen)`. No key is sent.
 - After a ready start, `OpeningPrompt(text)` is sent once with `agent prompt`. `NoOpeningPrompt` sends nothing.
 
@@ -284,7 +287,7 @@ Exit codes are 0 for success, 1 for an absent unit, 2 for usage, and 3 for unava
 - The launcher uses the production workspace and the requested directory.
   `AgentExited` closes the new tab.
 
-Before starting the agent, add_unit saves its exact opening, conversation id, account directory and start time in `add-unit-openings/<unit>.json` in the checkout's Git directory. It clears this pending record only after prompt submission is proved. A rerun with that same marked conversation checks the live transcript and submits an absent opening to its existing pane, including a live `--resume` and a retry through `agents resume NAME --retired`. A pending record for a closed conversation is removed; a different live conversation still refuses. It starts no second session. Brief stubs and unit configuration writes use the shared atomic writer.
+Before starting the agent, add_unit saves the exact opening, conversation ID, account directory, and start time. It saves them in `add-unit-openings/<unit>.json` in the checkout's Git directory. It clears the pending record after it confirms prompt submission. A repeat with the same live conversation checks its transcript and sends a missing opening to the existing pane. This applies to a live `--resume`. A repeat clears the pending record for a closed conversation and refuses a different live conversation. Brief stubs and unit configuration writes use the shared atomic writer.
 
 `add_unit.main` selects the account and runs preflight before it writes launch state.
 A running native session refuses a plain resume and names `--attach` as the next action.
@@ -321,7 +324,7 @@ The selection includes producers from both families.
 `agents restart` resumes missing rows from that list through `restart.start_row`.
 Start reads the current conversation and folder from staff.
 It uses `herdr.row_workspace` for the destination.
-Producers use `PRODUCER_WORKSPACE`; units use their parent showrunner's workspace.
+Producers use `producer_workspace`; units use their parent showrunner's workspace.
 Other sessions use their own name or the shared session name.
 Worker rows use `worker.restore` and the shared worker launch policy.
 An idle worker remains closed until assignment.
@@ -330,13 +333,13 @@ A failed start retains the row on the restart list.
 Restart sends no work prompt.
 
 Restart starts a session in its own pane, as `docs/as-built/shutdown-and-restart.md` describes.
-It waits within `OWN_PANE_SHELL_SECONDS` for that pane to reach the shell.
+It waits within `own_pane_shell_seconds` for that pane to reach the shell.
 When the wait ends first, the start is refused with one line, and the row stays on the restart list.
 A new tab opens only for a session with no own pane; a restart never splits a pane beside a worker.
-For the pane in the saved launch record, restart also waits within `START_SECONDS` for an exiting agent.
+For the pane in the saved launch record, restart also waits within `start_seconds` for an exiting agent.
 It reuses that pane when fresh reads prove a shell with no native agent.
 The existing resume-check loop closes the old shell through the restore path when its agent exits.
-The loop uses `RESUME_CHECK_SECONDS` and `RESUME_CHECK_INTERVAL_SECONDS`.
+The loop uses `resume_check_seconds` and `resume_check_interval_seconds`.
 A caller without shared resume checks runs the same cleanup loop before `start_row` returns.
 Failed destination cleanup uses the destination session.
 Source cleanup uses the source session and its original terminal.
@@ -412,7 +415,7 @@ The block removes the temporary home when the tests end:
 - Trust counts only on an exact key: the folder, its toplevel, or its main checkout. An accepted ancestor folder never counts.
 - The trust survey prints only the key, accepted and kind fields of `.claude.json`, never any other field.
 - One prompt per launch, never sent twice. `agent start` carries no prompt; the opening prompt goes through `agent prompt` once the agent is ready. Callers choose `OpeningPrompt` or `NoOpeningPrompt` explicitly.
-- Prompt input requires an agent status of `working`, `idle`, or `done` and an empty visible composer. An absent `interactive_ready` permits input. A boolean value controls input. A non-boolean value prints one readiness anomaly and prevents input. No Remote Control turn is required. A Codex worker prompt delivery returns the launcher only after its transcript records the prompt, within `WORKER_SETTLE_SECONDS`; without that proof the launcher returns 8. A Claude delivery returns before its transcript must contain the prompt. A matching transcript prompt prevents replay. A matching final transcript reply proves completion. With a matching transcript prompt, the hook can use its own DONE reply before the final transcript record appears. A live detached run still holds completion. A failed delivery command returns an error. An unreadable transcript prevents a retry. Both `idle` and `done` permit retyping after the settle time.
+- Prompt input requires an agent status of `working`, `idle`, or `done` and an empty visible composer. An absent `interactive_ready` permits input. A boolean value controls input. A non-boolean value prints one readiness anomaly and prevents input. No Remote Control turn is required. A Codex worker prompt delivery returns the launcher only after its transcript records the prompt, within `worker_settle_seconds`; without that proof the launcher returns 8. A Claude delivery returns before its transcript must contain the prompt. A matching transcript prompt prevents replay. A matching final transcript reply proves completion. With a matching transcript prompt, the hook can use its own DONE reply before the final transcript record appears. A live detached run still holds completion. A failed delivery command returns an error. An unreadable transcript prevents a retry. Both `idle` and `done` permit retyping after the settle time.
 - Each composer read uses `pane read --source visible --format ansi` and removes faint text. SGR 2 starts faint text. SGR 22 or 0 ends faint text. The parser skips colour arguments for SGR 38, 48, and 58. A faint hint can appear in an empty composer.
 
 The turn hook closes a completed pane at once after DONE.
@@ -497,11 +500,10 @@ Every pane keeps its shell when its agent ends.
 - A failed `herdr server stop` does not mean the session still runs. Read `live_sessions()`.
 - An attach-started server's argv says `default`, so only the socket names its session. `HERDR_SESSION` is inherited and only selects a bare client's session.
 - systemd adds `.service` to a bare unit name, so the suffix is explicit, or `a` and `a.service` would share a unit.
-- herdr's `launch_pending` can stay true after the agent exits. A name-based `/proc` watch reports a false exit on a healthy start, because the Nix wrapper execs and forks. Follow the pid and its start ticks instead.
 - herdr reopens `session.json` panes when a server starts. A window still attached through `server stop` gets a new empty shell workspace in front, so anything restored afterwards sits behind it until focused. The attach client makes its `~` workspace after the server answers, so `_clear_restored_workspaces` never sees it, which is why `close_startup_workspaces` exists.
 - herdr 0.9.0 and 0.9.5 nest the scroll offset under `scroll`, and 0.9.5 omits `scroll` when unset. Fakes in the flat form passed while the real run failed.
 - Linux discovery skips a process whose cwd no longer resolves, so callers that hold a registry pid place it with `herdr_place_of`.
-- natedev's `claude` alias adds `--remote-control` and `--settings`. herdr types a bare `claude` at the pane prompt, so without the `HERDR_AGENT_PANE` guard every session would get those flags twice.
+- natedev's `claude` alias adds `--remote-control` and `--settings`. The pane helper resolves the Claude executable and passes the requested flags.
 - Account moves use `stop_resume.resume` and run the account exec command through `Herdr.run_in_pane`.
   The exec path prepares the target environment and removes conflicting account variables.
   Pane variables alone do not replace account admission.
@@ -519,8 +521,7 @@ Every pane keeps its shell when its agent ends.
 - `/tmp` is `/private/tmp`, so compare resolved paths.
 - Patching `sys.platform` after import does not change `herdr._PLATFORM`.
 - `test_support.py` sets the import path before importing `herdr`. Importing first breaks other suites.
-- `merge_gate.py` refuses on the Mac because `/dev/shm` is absent.
-  Run Mac suites from the clone root with `<clone>/scripts/lib/py -m unittest discover -s scripts/<suite> -p 'test_*.py'`.
+- Run Mac suites from the clone root with `<clone>/scripts/lib/py -m unittest discover -s scripts/<suite> -p 'test_*.py'`.
   Set no `PYTHONPATH`.
 - `list --on` runs the other machine's installed `~/.claude` code, so both machines need the promoted code before a remote list shows a change.
 

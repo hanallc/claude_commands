@@ -21,19 +21,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
-from scripts.production import staff, unit_lookup, staff_sources, unit_config, session_staff
+from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
 from scripts.agents import pane_record, remote
-from scripts.lib import build_folders, git_exclude, git_files, models_registry
+from scripts.lib import autocompact, build_folders, git_exclude, git_files, models_registry
 from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-from scripts.production import autocompact
 from scripts.message import sessions
 from scripts.production import unit_names
-from scripts.production.production_doc import Production, Refusal, read_production
+from scripts.production.production_doc import (
+    EnrolledPaths, LegacyProduction, Production, ProductionPathsError, Refusal,
+    read_production, resolve_production_paths,
+)
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
@@ -143,6 +145,8 @@ class Effort(NamedTuple):
 class DirectorAgent(NamedTuple):
     model: str
     effort: DefaultEffort | Effort
+    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FreshLaunchConfiguration())
 
 
 class OmittedCell(NamedTuple):
@@ -279,7 +283,7 @@ def require_merge_branch(production: Production) -> None:
     """Require the parent checkout on its merge branch before any change."""
     branch = git(production, "branch", "--show-current").stdout.strip()
     if branch != production.merge_branch:
-        raise Refusal(f"Showrunner checkout is not on {production.merge_branch}")
+        raise Refusal(f"The production checkout is not on {production.merge_branch}")
 
 
 def relative_plan(production: Production, raw: str) -> Path:
@@ -288,16 +292,33 @@ def relative_plan(production: Production, raw: str) -> Path:
     try:
         return resolved.relative_to(production.checkout)
     except ValueError as error:
-        raise Refusal("plan must be inside Showrunner checkout") from error
+        raise Refusal("the plan must be inside the production checkout") from error
+
+
+def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
+    try:
+        return resolve_production_paths(production.doc)
+    except ProductionPathsError as error:
+        raise Refusal(str(error)) from error
+
+
+def require_serving_merge_unit(production: Production, unit_type: staff.UnitType,
+                               paths: EnrolledPaths | LegacyProduction) -> None:
+    """Require an existing merge unit before an enrolled production adds another unit."""
+    if (unit_type != "merge" and isinstance(paths, EnrolledPaths)
+            and staff.serving_merge_unit(production.owner.id) is None):
+        raise Refusal(f"{production.name}: add a merge unit before adding other units")
 
 
 def stub_plan(production: Production, unit: str) -> Path:
-    """Name the stub plan from the production and unit."""
+    """Place the tracked brief beside the document's relative path."""
     name = unit_names.branch(production.name, unit_names.stem(unit))
+    paths = document_paths(production)
+    checkout = paths.main if isinstance(paths, EnrolledPaths) else production.checkout
     try:
-        return production.doc.parent.relative_to(production.checkout) / f"{name}.md"
+        return production.doc.parent.relative_to(checkout) / f"{name}.md"
     except ValueError as error:
-        raise Refusal("production doc must be inside Showrunner checkout") from error
+        raise Refusal(f"production doc must be inside {checkout}") from error
 
 
 def require_unit_worktree(production: Production, worktree: Path, branch: str) -> None:
@@ -356,9 +377,12 @@ def launch_request(args: argparse.Namespace, *,
                   and isinstance(member.row.worktree, staff.PresentWorktree)
                   else default_worktree(production, name))
         try:
-            saved_plan = unit_config.default_plan(folder, production.doc, name)
+            saved = unit_config.read(folder, cleanup=False)
         except unit_config.ConfigRefused as error:
             raise Refusal(str(error)) from error
+        if isinstance(saved, unit_config.ConfigMissing):
+            raise Refusal(f"plan default is missing from {folder / '.unit.toml'}")
+        saved_plan = saved.plan
         if isinstance(saved_plan, unit_config.PlanFile):
             given_plan = str(saved_plan.path)
         else:
@@ -403,7 +427,7 @@ def launch_request(args: argparse.Namespace, *,
     member = checked_unit_member(production, name, record,
         identity=session_staff.LiveSession(identity) if identity is not None else session_staff.NO_SESSION)
     worktree = default_worktree(production, name)
-    branch = f"{name}-{worktree.name}"
+    branch = worktrees.main_unit_branch(name)
     if isinstance(member, staff_sources.MemberFound) and isinstance(member.row.worktree, staff.PresentWorktree):
         recorded = unit_lookup.local_worktree(member).path
         if isinstance(session, NewSession) or recorded != worktree or os.path.lexists(recorded):
@@ -417,6 +441,12 @@ def launch_request(args: argparse.Namespace, *,
                     raise Refusal(f"{recorded}: cannot read the recorded worktree branch")
             require_unit_worktree(production, recorded, branch)
             worktree = recorded
+    else:
+        legacy_branch = worktrees.extra_unit_branch(name, worktree.name)
+        if (worktrees.pending_checkout(worktree, production.checkout, legacy_branch)
+                or (os.path.lexists(worktree)
+                    and worktree_records.registered_checkout(worktree, production.checkout, legacy_branch))):
+            branch = legacy_branch
     unit_type = requested_type or "direct"
     if isinstance(member, staff_sources.MemberFound):
         if not isinstance(member.row.unit_type, staff.UnitDetails):
@@ -537,7 +567,7 @@ def director_agent(request: UnitLaunch) -> DirectorAgent:
     family, model, effort = values
     if family != "claude":
         raise Refusal(f"unit directors launch only on claude; production.director resolves to {family} ({model})")
-    return DirectorAgent(model, Effort(effort) if effort else DefaultEffort())
+    return DirectorAgent(model, Effort(effort) if effort else DefaultEffort(), configuration)
 
 
 def _is_excluded_standing_plan(production: Production, plan: Path) -> bool:
@@ -550,7 +580,7 @@ def _is_excluded_standing_plan(production: Production, plan: Path) -> bool:
 
 
 def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
-              record: staff.StaffSnapshot | None = None) -> ReadyToLaunch:
+              record: staff.StaffSnapshot | None = None, director: DirectorAgent | None = None) -> ReadyToLaunch:
     del selected
 
     handoff: NoSessionHandoff | RunningSessionHandoff = NoSessionHandoff()
@@ -575,11 +605,13 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
     member = checked_unit_member(production, request.unit, record,
                                  identity=(session_staff.LiveSession(request.session.session_id)
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
+    paths = document_paths(production)
+    if isinstance(paths, LegacyProduction) and not production.doc.is_relative_to(production.checkout):
+        raise Refusal("the production document must be inside its Git checkout")
+    if isinstance(member, staff_sources.NoSuchMember):
+        with staff.supplied_snapshot(record):
+            require_serving_merge_unit(production, request.unit_type, paths)
     require_merge_branch(production)
-    try:
-        _ = production.doc.relative_to(production.checkout)
-    except ValueError as error:
-        raise Refusal("production doc must be inside Showrunner checkout") from error
     pending = worktrees.pending_checkout(request.worktree, production.checkout, request.branch)
     existing = row_is_present(request, member, record, pending=pending)
     plan_context: ProductionPlanRequired | ExistingConversationPlan = ProductionPlanRequired()
@@ -642,7 +674,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
         saved_words = source[1].split("\n\n", 1) if len(source) == 2 else []
         if len(saved_words) != 2 or saved_words[1] != launch.plan.words + "\n":
             raise Refusal(f"stub plan {launch.plan.stub} already exists with different content")
-    return ReadyToLaunch(launch, existing, director_agent(launch), handoff, plan_transition)
+    return ReadyToLaunch(launch, existing, director_agent(launch) if director is None else director, handoff, plan_transition)
 
 
 def attach_source(session_id: str, pid: int) -> RunningSessionHandoff:
@@ -878,8 +910,12 @@ def launch_session(
         arguments.extend(["--resume", session_id])
     else:
         session_id = ""
-    if autocompact_window:
-        arguments.extend(["--autocompact", autocompact_window])
+    configuration = (models_registry.optional_launch_snapshot()
+                     if isinstance(director.configuration, models_registry.FreshLaunchConfiguration)
+                     else director.configuration)
+    arguments.extend(models_registry.compact_window_arguments(
+        "unit", configuration=configuration, unit_window=autocompact_window))
+    environment = configuration.environment(environment)
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
     profile = request.profile
@@ -1104,8 +1140,7 @@ def record(request: UnitLaunch) -> None:
     if production.log.exists() and any(log_line in line for line in production.log.read_text(encoding="utf-8").splitlines()):
         return
     stamp = datetime.now(production.zone).strftime("%H:%M %Z")
-    with production.log.open("a", encoding="utf-8") as log:
-        _ = log.write(f"- {stamp}: {log_line}\n")
+    _ = production_log.append_lines(production.log, (f"- {stamp}: {log_line}",))
 
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
@@ -1200,17 +1235,15 @@ def registered_unit(request: RequestedUnitLaunch, record: staff.StaffSnapshot) -
     return isinstance(unit_config.read(worktree, cleanup=False), unit_config.UnitConfig)
 
 
-def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str, check: bool) -> None:
+def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str) -> None:
     """Record a registered unit's window for its next restart; a running unit is not relaunched."""
     try:
         value = autocompact.checked(value)
-        if not check:
-            autocompact.record(session_id, value)
+        autocompact.record(session_id, value)
     except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
         raise Refusal(f"auto-compact record: {error}") from error
-    verb = "would apply" if check else "applies"
     setting = "the saved setting" if value == autocompact.AUTO else f"auto-compact {value}"
-    print(f"{request.unit}: {setting} {verb} to session {session_id} at its next restart")
+    print(f"{request.unit}: {setting} applies to session {session_id} at its next restart")
 
 
 def configuration_for(request: UnitLaunch) -> unit_config.UnitConfig:
@@ -1330,7 +1363,7 @@ def checked_unit_member(production: Production, unit: str,
             raise Refusal(f"{unit}: native session conflicts with retained staff identity")
     if isinstance(found, staff_sources.MemberFound):
         if isinstance(found.row.worktree, staff.RemovedWorktree):
-            raise Refusal(f"unit {unit} is retired; resume that unit, or remove it for good to free the name")
+            raise Refusal(f"unit {unit} has a removed worktree. Use agents retire {found.row.id} to free the name.")
         if found.row.parent != staff.ReportsTo(production.owner.id):
             owner = record.by_id(found.row.parent.id) if isinstance(found.row.parent, staff.ReportsTo) else None
             if owner is None or owner.kind != "showrunner":
@@ -1345,7 +1378,7 @@ def ensure_staff_unit(production: Production, unit: str, *,
                       runtime_id: str = "",
                       record: staff.StaffSnapshot | None = None,
                       unit_type: staff.UnitType | None = None) -> staff.StaffRow:
-    """Admit a unit with its location; only agents resume --retired reactivates a removed row."""
+    """Admit a unit with its location."""
     record = staff.initial_snapshot() if record is None else record
     found = checked_unit_member(production, unit, record,
                                 identity=session_staff.LiveSession(runtime_id) if runtime_id else session_staff.NO_SESSION)
@@ -1384,9 +1417,7 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--model", default="")
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
-    _ = parser.add_argument("--join-recovery-locks", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
-    _ = parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
     staff.validate_unit_name_for_write(cast(str, args.name))
     try:
@@ -1394,8 +1425,7 @@ def _main(argv: list[str]) -> int:
 
         request = launch_request(args)
         session = request.session
-        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id),
-                                      join_recovery=cast(bool, args.join_recovery_locks))
+        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
               if isinstance(session, ResumedSession) else staff.row_operation(request.unit_id)) as locked:
             identity_record = locked if isinstance(locked, staff.StaffSnapshot) else staff.initial_snapshot()
             request = launch_request(args, record=identity_record)
@@ -1405,7 +1435,7 @@ def _main(argv: list[str]) -> int:
                     and registered_unit(request, identity_record)
                     and not pending_opening(request.production, request.unit, request.session.session_id)):
                 # Setting a registered unit's window is not new work: no new-work check or launch applies.
-                set_autocompact(request, request.session.session_id, explicit_autocompact, cast(bool, args.check))
+                set_autocompact(request, request.session.session_id, explicit_autocompact)
                 return 0
             # Readers import this module from copied trees without accounts.
             from scripts.accounts import accounts
@@ -1422,11 +1452,11 @@ def _main(argv: list[str]) -> int:
             resume_autocompact = autocompact_for_resume(request, cast(str, args.autocompact))
 
             handoff: NoSessionHandoff | StoppedSessionHandoff = NoSessionHandoff()
+            attach_director = None
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                 attach_ready = preflight(request, unit_account, record=identity_record)
+                attach_director = attach_ready.director
                 source = attach_ready.handoff
-                if cast(bool, args.check):
-                    return 0
                 assert isinstance(source, RunningSessionHandoff)
                 stop_for_attach(source)
                 require_stopped_session(source)
@@ -1435,10 +1465,9 @@ def _main(argv: list[str]) -> int:
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
-            ready = preflight(request, unit_account, record=identity_record)
+            ready = (preflight(request, unit_account, record=identity_record) if attach_director is None else
+                     preflight(request, unit_account, record=identity_record, director=attach_director))
             request = ready.launch
-            if cast(bool, args.check):
-                return 0
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
                 pending.record.unlink()

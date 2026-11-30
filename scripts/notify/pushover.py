@@ -57,6 +57,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
+from scripts.lib import conf
 from scripts.message import session_send
 from scripts.notify import review
 from scripts.notify import push_texts
@@ -64,9 +65,11 @@ from scripts.notify import push_reference
 from scripts.notify import silence
 from scripts.notify import decision_priority
 from scripts.notify.push_catalog import (NATE_ADHOC_TEXT_ID, NEEDS_GO_ASK, NEEDS_GO_TEXT,
-                                         PAID_CREDIT_ACTION_PREFIX, remaining_credit_accounts)
-from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused, ActionRequired,
-                         ActionUnstated, UserAction, first_line, parse_user_action, refused_at,
+                                         PAID_CREDIT_ACTION_PREFIX, RESTART_FAILED_TEXT_ID,
+                                         remaining_credit_accounts)
+from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused,
+                         ActionRequired, ActionUnstated, UserAction, notification_body, notification_header,
+                         notification_message, parse_user_action, read_notification, refused_at,
                          NotificationSession, NO_SESSION_LINE, split_session, session_prefix, typed_texts)
 from scripts.production import staff, the_list
 from scripts.whoami import token_expiry
@@ -87,7 +90,6 @@ TITLE_MAX = 250
 MESSAGE_MAX = 1024
 ACTION_TEXT_MAX = MESSAGE_MAX - len("Action: ") - 1
 TIMEOUT_S = 15
-SOURCE_MAX = 80
 # send.py's default_sender: the Claude session that ran send.py follows this prefix.
 SESSION_SOURCE = "send.py in "
 FREE_TEXT = "none (free text)"
@@ -121,6 +123,7 @@ class ReviewedPushRecord(review.MessageRecord):
 
 
 class PushLogRecord(TypedDict):
+    header: NotRequired[str]
     key: NotRequired[str]
     template: NotRequired[str]
     reference: NotRequired[push_reference.PushReference]
@@ -181,22 +184,33 @@ def http_post(url: str, data: bytes) -> tuple[int, bytes]:
 
 
 def parent_source() -> str:
-    """The parent command line, bounded for the audit log."""
+    """Return the bounded parent command or use the parent PID."""
+    parent_pid = os.getppid()
+    fallback = f"parent pid {parent_pid}"
+    try:
+        with conf.diagnostics(report=False) as diagnostics:
+            limit = conf.read("notify").whole("pushover.max_source_chars")
+    except conf.Unusable as error:
+        print(f"pushover: {error}", file=sys.stderr)
+        return fallback
+    for diagnostic in diagnostics:
+        print(diagnostic, file=sys.stderr)
     try:
         found = subprocess.run(
-            ["ps", "-o", "args=", "-p", str(os.getppid())],
+            ["ps", "-o", "args=", "-p", str(parent_pid)],
             capture_output=True,
             text=True,
             check=False,
         ).stdout.strip()
     except OSError:
         found = ""
-    return (found or f"parent pid {os.getppid()}")[:SOURCE_MAX]
+    return (found or fallback)[:limit]
 
 
 def sender_name(source: str) -> str:
-    """The "Sent by" name: the session for a send.py source, else the source, on one line."""
-    return " ".join(source.removeprefix(SESSION_SOURCE).split())[:SOURCE_MAX]
+    """Return the sender on one line. Use the session name for a send.py source."""
+    limit = conf.read("notify").whole("pushover.max_source_chars")
+    return " ".join(source.removeprefix(SESSION_SOURCE).split())[:limit]
 
 
 def _phone_footer(sender: str, text_id: str) -> str:
@@ -209,9 +223,12 @@ def phone_message_limit(source: str, text_id: str) -> int:
 
 
 def log(source: str, priority: str, title: str, message: str, outcome: str, *,
-        key: str = "", template: str = "", reference: push_reference.PushReference = push_reference.NO_REFERENCE) -> None:
+        key: str = "", template: str = "", reference: push_reference.PushReference = push_reference.NO_REFERENCE,
+        header: str | None = None) -> None:
     entry: PushLogRecord = {"time": datetime.now().astimezone().replace(microsecond=0).isoformat(),
              "source": source, "priority": priority, "title": title, "message": message, "outcome": outcome}
+    if header is not None:
+        entry["header"] = header
     if key or template or reference["kind"] != "none":
         entry["key"] = key
         entry["template"] = template
@@ -458,14 +475,15 @@ def parse(argv: list[str]) -> Arguments | None:
 
 def trimmed_body(action: UserAction, message: str, session: NotificationSession = NO_SESSION_LINE,
                  *, header: bool = True) -> str:
-    body_limit = max(MESSAGE_MAX - len(first_line(action, session)) - 1, 0) if header else MESSAGE_MAX
-    return message[:body_limit]
+    lines = notification_header(action, session) if header else ""
+    body_limit = max(MESSAGE_MAX - len(lines) - bool(lines), 0)
+    return notification_body(action, message)[:body_limit]
 
 
 def posted_message(action: UserAction, message: str, session: NotificationSession = NO_SESSION_LINE,
                    *, header: bool = True) -> str:
     body = trimmed_body(action, message, session, header=header)
-    return f"{first_line(action, session)}\n{body}" if header else body
+    return notification_message(action, body, session, header=header)
 
 
 def refuse(source: str, priority: str, title: str, message: str, reason: str) -> int:
@@ -505,7 +523,8 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
     if isinstance(action, ActionRequired) and len(action.text) > action_limit:
         return refuse(source, priority, title, message,
                       f"--action may hold at most {action_limit} characters")
-    if len(first_line(action, arguments["session"])) + 1 > MESSAGE_MAX:
+    lines = notification_header(action, arguments["session"])
+    if len(lines) + bool(lines) > MESSAGE_MAX:
         return refuse(source, priority, title, message, "Session and action exceed the message limit")
     action_priority = {"blocked": 2, "decision": 1, "note": 0}[arguments["need"]]
     match refused_at(action, action_priority):
@@ -612,8 +631,9 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
     if code == 0 and not registered_text and isinstance(outcome, (review.Rewritten, review.Questions)):
         print("pushover: sent as rewritten:")
         print(version.title)
-        print(first_line(version.action, version.session))
-        print(version.body)
+        message = notification_message(version.action, version.body, version.session, header=header)
+        if message:
+            print(message)
     return code
 
 
@@ -665,12 +685,13 @@ def deliver(draft: review.Draft, keys_file: Path = KEYS_FILE,
     need = "blocked" if priority == "2" else "decision" if draft.due or priority == "1" else "note"
     priority = decision_priority.priority(need, draft.due)
     message = posted_message(draft.action, draft.body, draft.session, header=header)
+    saved_header = notification_header(draft.action, draft.session) if header else ""
     if text_id in PAID_CREDIT_TEXT_IDS and PAID_CREDIT_ACCOUNT.fullmatch(paid_credit_account):
         # Save the account even if the title is too short to show it.
         detail = f"{PAID_CREDIT_DETAIL_PREFIX}{paid_credit_account}\n{detail}"
     push: silence.KeptPush = {"source": source, "priority": priority, "title": title,
                               "message": message, "detail": detail, "key": key, "text_id": text_id,
-                              "due": draft.due, "need": need, "reference": draft.reference}
+                              "due": draft.due, "need": need, "reference": draft.reference, "header": saved_header}
     if silence_policy == silence.SilencePolicy.SEND_THROUGH_SILENCE:
         push["silence_policy"] = silence_policy
     if silence.on_mac():
@@ -698,18 +719,36 @@ def deliver_here(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post
     elif priority != "2" and push.get("silence_policy", silence.SilencePolicy.KEEP_DURING_SILENCE) == silence.SilencePolicy.KEEP_DURING_SILENCE:
         kept = silence.keep_here(push, deliver=lambda push: post_kept(push, keys_file, post))
         if isinstance(kept, silence.Kept):
-            log(source, priority, title, message, f"kept: silence {kept.until}" + (f", {detail}" if detail else ""))
+            log(source, priority, title, message, f"kept: silence {kept.until}" + (f", {detail}" if detail else ""),
+                header=push.get("header"))
             print(f"pushover: kept: silence {kept.until}")
             return 0
-    return post_message(source, priority, title, message, keys_file, post, detail, push["key"], push["text_id"])
+    return post_message(source, priority, title, message, keys_file, post, detail, push["key"], push["text_id"],
+                        header=push.get("header"))
 
 
-def refresh_paid_credit_action(push: silence.KeptPush, account: str) -> str:
+def _update_kept_restart_failure(action: UserAction, body: str) -> push_texts.RenderedPush | None:
+    """Read the session and account from the saved legacy text."""
+    prefix = "In the Claude session named natedev on the natedev computer, run /agents restart "
+    if not isinstance(action, ActionRequired) or not action.text.startswith(prefix) or not action.text.endswith("."):
+        return None
+    account = action.text[len(prefix):-1]
+    prefix = "After your restart request, "
+    if not body.startswith(prefix):
+        return None
+    session, found, _ = body[len(prefix):].partition(f" on Claude account {account} did not restart on ")
+    if not found or re.match(r"(?:one|[0-9]+) sessions?\b", session, re.IGNORECASE):
+        return None
+    try:
+        return push_texts.render(RESTART_FAILED_TEXT_ID, session=session, account=account, identity="")
+    except ValueError:
+        return None
+
+
+def refresh_paid_credit_action(push: silence.KeptPush, account: str, action: UserAction) -> UserAction:
     """Use the live account list for a paid-credit push released from silence."""
-    message = push["message"]
-    prefix = "Action: " + PAID_CREDIT_ACTION_PREFIX
-    if push["text_id"] not in PAID_CREDIT_TEXT_IDS or not message.startswith(prefix):
-        return message
+    if not isinstance(action, ActionRequired) or not action.text.startswith(PAID_CREDIT_ACTION_PREFIX):
+        return action
     # Earlier kept pushes saved the rendered title and action.
     account = account or push["title"].partition(" ")[0]
     try:
@@ -719,82 +758,112 @@ def refresh_paid_credit_action(push: silence.KeptPush, account: str) -> str:
 
         accounts = remaining_credit_accounts(account, codex_credit_accounts())
     except (OSError, ValueError) as error:
-        log(push["source"], push["priority"], push["title"], message,
+        log(push["source"], push["priority"], push["title"], push["message"],
             f"anomaly: kept paid-credit action uses the saved account list: {error}",
             key=push["key"], template=push["text_id"])
-        return message
-    _, newline, body = message.partition("\n")
-    return f"{prefix}{accounts}{newline}{body}"
+        return action
+    return ActionRequired(PAID_CREDIT_ACTION_PREFIX + accounts)
 
 
 def post_kept(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
     """Drop settled requests and retired alerts before posting kept pushes."""
     reference = push.get("reference", push_reference.NO_REFERENCE)
-    reason = "retired template message.repeat_flood" if push["text_id"] == "message.repeat_flood" else ""
-    if push["text_id"] in TOKEN_ALERT_IDS and not push_texts.approval_date(push["text_id"]):
-        reason = TOKEN_APPROVAL_REQUIRED
-    if reference["kind"] == "question":
-        try:
-            opening = push_reference.read_question(Path(reference["path"]))
-        except (OSError, ValueError) as error:
-            log(push["source"], push["priority"], push["title"], push["message"],
-                f"anomaly: question record {reference['path']}: {error}",
-                key=push["key"], template=push["text_id"], reference=reference)
-        else:
-            if opening.status == "closed":
-                reason = "question closed"
-            elif opening.since != reference["since"]:
-                reason = "question reopened"
-    if push["text_id"] == NEEDS_GO_TEXT:
-        go_ask = re.match(r"List Go L([1-9][0-9]*)/(A[1-9][0-9]*)(?:, |$)", push["detail"])
-        if go_ask is None:
-            reason = "Go ask ID missing"
-        else:
-            item, ask_id = go_ask[1], go_ask[2]
+    text_id = push["text_id"]
+    reason = ""
+    title = push["title"]
+    action, body, session = read_notification(push["message"], push.get("header"))
+    if text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
+        reason = f"retired template {text_id}"
+    else:
+        if text_id == RESTART_FAILED_TEXT_ID and (
+                title == "Claude coding work remains stopped"
+                or (isinstance(action, ActionRequired) and "/agents restart " in action.text)):
+            rendered = _update_kept_restart_failure(action, body)
+            if rendered is None:
+                reason = "restart failure lacks saved resume values"
+            else:
+                title = rendered.posted_title
+                action, body, session = rendered.action, rendered.posted_body, rendered.session
+        if text_id in TOKEN_ALERT_IDS and not push_texts.approval_date(text_id):
+            reason = TOKEN_APPROVAL_REQUIRED
+        if reference["kind"] == "question":
             try:
-                asks = _answerable_go_asks(item)
-            except GoListReadFailed as error:
-                log(push["source"], push["priority"], push["title"], push["message"], str(error),
+                opening = push_reference.read_question(Path(reference["path"]))
+            except (OSError, ValueError) as error:
+                log(push["source"], push["priority"], push["title"], push["message"],
+                    f"anomaly: question record {reference['path']}: {error}",
                     key=push["key"], template=push["text_id"], reference=reference)
-                return 1
-            if not any(ask.ask_id == ask_id for ask in asks):
-                reason = f"Go ask L{item}/{ask_id} closed or unavailable"
+            else:
+                if opening.status == "closed":
+                    reason = "question closed"
+                elif opening.since != reference["since"]:
+                    reason = "question reopened"
+        if text_id == NEEDS_GO_TEXT:
+            go_ask = re.match(r"List Go L([1-9][0-9]*)/(A[1-9][0-9]*)(?:, |$)", push["detail"])
+            if go_ask is None:
+                reason = "Go ask ID missing"
+            else:
+                item, ask_id = go_ask[1], go_ask[2]
+                try:
+                    asks = _answerable_go_asks(item)
+                except GoListReadFailed as error:
+                    log(push["source"], push["priority"], push["title"], push["message"], str(error),
+                        key=push["key"], template=push["text_id"], reference=reference)
+                    return 1
+                if not any(ask.ask_id == ask_id for ask in asks):
+                    reason = f"Go ask L{item}/{ask_id} closed or unavailable"
     if reason:
         log(push["source"], push["priority"], push["title"], push["message"], "dropped: " + reason,
             key=push["key"], template=push["text_id"], reference=reference)
         return push_reference.KeptPushDropped()
     detail, account = paid_credit_details(push)
     detail = f"kept during silence, {detail}" if detail else "kept during silence"
-    message = refresh_paid_credit_action(push, account)
+    if push["text_id"] in PAID_CREDIT_TEXT_IDS:
+        action = refresh_paid_credit_action(push, account, action)
     need = push.get("need") or {"0": "note", "1": "decision", "2": "blocked"}[push["priority"]]
     priority = decision_priority.priority(need, push.get("due", ""))
-    return post_message(push["source"], priority, push["title"], message, keys_file, post, detail,
-                        push["key"], push["text_id"])
+    return post_message(push["source"], priority, title, notification_message(action, body, session),
+                        keys_file, post, detail, push["key"], push["text_id"], header=notification_header(action, session))
 
 
 def post_message(source: str, priority: str, title: str, message: str,
-                 keys_file: Path, post: Post, detail: str, key: str = "", text_id: str = "") -> int:
+                 keys_file: Path, post: Post, detail: str, key: str = "", text_id: str = "",
+                 *, header: str | None = None) -> int:
     """Every push to the phone goes out here, with its sender and template on one last line."""
     if text_id in TOKEN_ALERT_IDS and not push_texts.approval_date(text_id):
         return refuse(source, priority, title, message, TOKEN_APPROVAL_REQUIRED)
     suffix = f", {detail}" if detail else ""
-    sender = sender_name(source)
+    try:
+        with conf.diagnostics(report=False) as diagnostics:
+            sender = sender_name(source)
+    except conf.Unusable as error:
+        diagnostic = " ".join(str(error).splitlines())
+        outcome = f"{REFUSED_BEFORE_SENDING}: {diagnostic}"
+        log(source, priority, title, message, outcome + suffix)
+        print(f"pushover: {outcome}", file=sys.stderr)
+        return 2
+    for diagnostic in diagnostics:
+        print(diagnostic, file=sys.stderr)
     if not sender:
         log(source, priority, title, message, f"{REFUSED_BEFORE_SENDING}: no sender" + suffix)
         print(f"pushover: {REFUSED_BEFORE_SENDING}: no sender. Name the sender with --source NAME.", file=sys.stderr)
         return 2
-    message = message[:phone_message_limit(source, text_id)].rstrip() + _phone_footer(sender, text_id)
+    action, body, session = read_notification(message, header)
+    footer = _phone_footer(sender, text_id)
+    message = notification_message(action, body, session)[:MESSAGE_MAX - len(footer)].rstrip()
+    sent_header = notification_header(action, session)[:len(message)]
+    message = message + footer if message else footer.lstrip("\n")
     keys = read_keys(keys_file)
     if keys is None:
         outcome = f"{REFUSED_BEFORE_SENDING}: keys missing"
-        log(source, priority, title, message, outcome + suffix)
+        log(source, priority, title, message, outcome + suffix, header=sent_header)
         print(f"pushover: {outcome}. Set PUSHOVER_USER and PUSHOVER_TOKEN in {keys_file}.", file=sys.stderr)
         return 2
     data = urllib.parse.urlencode(fields(keys, title, message, priority, key)).encode()
     try:
         status, raw = post(API_URL, data)
     except (urllib.error.URLError, TimeoutError) as error:
-        log(source, priority, title, message, f"unreachable: {error}" + suffix)
+        log(source, priority, title, message, f"unreachable: {error}" + suffix, header=sent_header)
         print(f"pushover: could not reach Pushover: {error}", file=sys.stderr)
         return 1
     try:
@@ -805,11 +874,11 @@ def post_message(source: str, priority: str, title: str, message: str,
     if status == 200 and reply.get("status") == 1:
         receipt = reply.get("receipt")
         outcome = f"sent, receipt {receipt}" if receipt else "sent"
-        log(source, priority, title, message, outcome + suffix)
+        log(source, priority, title, message, outcome + suffix, header=sent_header)
         print(f"pushover: {outcome}")
         return 0
     errors = "; ".join(reply.get("errors", [])) or f"HTTP {status}"
-    log(source, priority, title, message, f"refused: {errors}" + suffix)
+    log(source, priority, title, message, f"refused: {errors}" + suffix, header=sent_header)
     print(f"pushover: refused: {errors}", file=sys.stderr)
     return 1
 
@@ -817,12 +886,14 @@ def post_message(source: str, priority: str, title: str, message: str,
 def cancel(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post, *,
            asker: AskNatedev = ask_natedev) -> int:
     """Stop every emergency push sent with this key; log the outcome like a post."""
-    source = parent_source()
+    source = ""
     if len(argv) == 3 and argv[0] == "--source" and argv[1].strip():
         source, argv = argv[1], argv[2:]
     if len(argv) != 1 or not argv[0] or argv[0].startswith("--"):
         print(CANCEL_USAGE, file=sys.stderr)
         return 2
+    if not source:
+        source = parent_source()
     key = argv[0]
     tag = push_tag(key)
     title, message = "cancel emergency push", f"key {key}, tag {tag}"

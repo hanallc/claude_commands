@@ -9,20 +9,26 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import cast, final, override
+from typing import TextIO, cast, final, override
 import unittest
 from unittest import mock
 
 from scripts.copies import copies
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS
+from scripts.lib import build_folders
+from scripts.lint import sweep
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment, write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import floor_claims
+from scripts.mac_test.offload_test_commands import write_shell
 from scripts.mac_test.mac_transport import MacPlacement, RemoteRun, RemoteState
-from scripts.production import hand_made, hand_made_mac
+from scripts.production import hand_made, hand_made_mac, staff
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production.hand_made_mac import START, MacLines, MacTransport, MirrorUse
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, Machine, MachineFailed, MachineRun, Placed,
                                                 Program)
@@ -115,7 +121,7 @@ class MacAttemptTests(AttemptCase):
         self.assertEqual((status, self.output.getvalue()), (0, b"mac ran\n"))
         self.assertEqual(self.mac.copies, [(self.repo, "mac-host")])
         command = self.mac.commands[0]
-        self.assertEqual(command[:4], ["ssh", "-o", "BatchMode=yes", "mac-host"])
+        self.assertEqual(command[:-1], ["ssh", *eligibility.mac_ssh_options(), "mac-host"])
         for text in ("fixture-episode/attempt-mac", MIRROR, hashlib.sha256(SCRIPT.encode()).hexdigest(), "check.py"):
             self.assertIn(text, command[-1])
         self.assertEqual((self.line.closed, self.line.given_back, self.line.entered), ([("mac", 0, "")], [], []))
@@ -519,6 +525,74 @@ class StartScriptTests(unittest.TestCase):
 
 @final
 class CopiedCheckoutTests(unittest.TestCase):
+    def test_the_copy_waits_for_the_floor_and_holds_its_lease_on_the_mac(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repo = root / "repo"
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        home = root / "home"
+        shim = home / ".claude/scripts/lib/py"
+        shim.parent.mkdir(parents=True)
+        mirror = home / MIRROR
+        lease = floor_claims.mirror_lock_path(mirror)
+        group = lease.with_name(lease.name + build_folders.MacFloorLeaseFile.GROUP.value)
+        receiver = root / "receiver.py"
+        _ = receiver.write_text(
+            "from pathlib import Path\n"
+            + "import fcntl, sys\n"
+            + "with Path(sys.argv[1]).open() as lock:\n"
+            + "    try:\n"
+            + "        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            + "    except BlockingIOError:\n"
+            + "        Path(sys.argv[2]).touch()\n"
+            + "    else:\n"
+            + "        raise SystemExit('receiver has no shared lease')\n")
+        started = root / "received"
+        python = shlex.quote(sys.executable)
+        write_shell(shim, f'if [ "$1" = -B ]; then exec {python} "$@"; fi\n'
+                    + "exec " + shlex.join([sys.executable, str(receiver), str(group), str(started)]) + "\n")
+        config = root / "config"
+        # The mirror sits below the configured root, so the copy takes the floor lease of its folder.
+        _ = write_config_fixture(config / "mac_test.conf",
+                                 f"floor_sweep_timeout_s=5\nmirror_root=~/{Path(MIRROR).parent}\n")
+        checkout = Path(__file__).resolve().parents[2]
+
+        def rsync(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            command = next(word.removeprefix("--rsync-path=") for word in argv if word.startswith("--rsync-path="))
+            with ExitStack() as floor:
+                self.assertTrue(floor.enter_context(sweep.mac_floor_mirror_leases({mirror})))
+                environment = {**os.environ, "HOME": str(home), "PYTHONPATH": str(checkout)}
+                with subprocess.Popen(["/bin/sh", "-c", command], cwd=home, env=environment,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    assert process.stderr is not None
+                    stderr = cast(TextIO, process.stderr)
+                    try:
+                        self.assertTrue(select.select([stderr], [], [], 8)[0])
+                        waiting = stderr.readline()
+                        if "waiting for the Mac floor sweep" not in waiting:
+                            _, errors = process.communicate(timeout=8)
+                            self.fail("Expected the receiver to wait for the Mac floor sweep.\n" + waiting + errors)
+                        self.assertFalse(started.exists())
+                        floor.close()
+                        output, errors = process.communicate(timeout=8)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                    return subprocess.CompletedProcess(argv, process.returncode, output, errors)
+
+        settings = eligibility.SshConnectionSettings("mac-host", 7.0, 30.0, UNREACHABLE_WAIT_FIXTURE_SECONDS)
+        for target, value in ((eligibility, {"repository_identity": eligibility.KnownRepository("repo"),
+                                             "read_connection_settings": settings}),
+                              (offload, {"remote_mirror": MIRROR, "holder_session": "fixture-session"}),
+                              (copies, {"source_owner": "fixture-owner", "remote_lease": nullcontext(),
+                                        "register_remote": None})):
+            for name, result in value.items():
+                _ = self.enterContext(mock.patch.object(target, name, return_value=result))
+        with (mock.patch.dict(os.environ, config_environment(config)),
+              mock.patch.object(subprocess, "run", side_effect=rsync),
+              hand_made_mac.copied_checkout(repo, "mac-host") as copied):
+            self.assertTrue(started.is_file())
+            self.assertIn("run_after_mac_floor_group", copied.use("pwd"))
+
     def test_the_copy_leaves_out_git_ignored_files_and_uses_the_offload_ssh_options(self) -> None:
         repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "repo"
         repo.mkdir()
@@ -527,6 +601,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         _ = (repo / "secret.sh").write_text("echo natedev only\n")
         settings = eligibility.SshConnectionSettings("mac-host", 7.0, 30.0, UNREACHABLE_WAIT_FIXTURE_SECONDS)
         copied: list[tuple[list[str], str]] = []
+        register_remote = copies.register_remote
 
         def rsync(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             excludes = next(word.removeprefix("--exclude-from=") for word in argv if word.startswith("--exclude-from="))
@@ -547,6 +622,53 @@ class CopiedCheckoutTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-e") + 1], shlex.join(["ssh", *offload.ssh_options(settings)]))
         self.assertIn("ConnectTimeout=7", argv[argv.index("-e") + 1])
         self.assertIn("/secret.sh\n", excludes.splitlines(keepends=True))
+
+        with self.subTest(owner="retired owner"), mock.patch.dict(os.environ, {
+            "STAFF_FILE": str(repo / "private-staff.json"),
+        }), mock.patch.object(copies, "source_owner", return_value="00000000-0000-4000-8000-000000000001"), \
+                mock.patch.object(subprocess, "run", side_effect=rsync):
+            _ = (repo / "private-staff.json").write_text('{"schema": 2, "rows": []}\n')
+            copied.clear()
+            with self.assertRaisesRegex(MachineFailed, "copy owner is absent from staff"):
+                with hand_made_mac.copied_checkout(repo, "mac-host"):
+                    pass
+            self.assertEqual(copied, [])
+
+        with self.subTest(owner="owner retires after transfer"):
+            from scripts.agents import remote
+            from scripts.copies.copies_test_support import copies_environment
+
+            root = repo.parent
+            mirror_path = root / "unpublished-mirror"
+            environment = copies_environment(root)
+            staff_file = root / "staff.json"
+            with (isolated_staff_file(staff_file, environment),
+                  mock.patch.dict(os.environ, environment)):
+                parent = fixture_member("showrunner", name="hand-made-owner-parent")
+                before = staff_file.read_bytes()
+                owner = fixture_member("unit", name="hand-made-owner", parent=parent.id,
+                                       worktree=staff.PresentWorktree("natedev", repo))
+
+                def transfer(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    result = rsync(argv, **options)
+                    mirror_path.mkdir()
+                    copies.mark_mirror(mirror_path, owner.id, "repo", "fixture-session")
+                    _ = staff_file.write_bytes(before)
+                    return result
+
+                with (mock.patch.object(remote, "local_machine", return_value="natedev"),
+                      mock.patch.object(copies, "source_owner", return_value=owner.id),
+                      mock.patch.object(offload, "remote_mirror", return_value=str(mirror_path)),
+                      mock.patch.object(copies, "register_remote", new=register_remote),
+                      mock.patch.object(copies, "remove_remote_mirror") as remove_peer,
+                      mock.patch.object(subprocess, "run", side_effect=transfer)):
+                    with self.assertRaisesRegex(MachineFailed, "copy owner is absent from staff") as refusal:
+                        with hand_made_mac.copied_checkout(repo, "mac-host"):
+                            pass
+                self.assertIn(f"mac-host:{mirror_path}", str(refusal.exception))
+                self.assertTrue(mirror_path.is_dir())
+                remove_peer.assert_not_called()
+                self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
 
 
 @final

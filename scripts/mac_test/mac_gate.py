@@ -5,16 +5,18 @@ from __future__ import annotations
 import argparse
 from collections.abc import Generator, Sequence
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 import fcntl
 import json
 import os
 import re
 from pathlib import Path
+import plistlib
 import select
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,8 +32,9 @@ from scripts.build_queue import admission_records
 from scripts.buildlog import store
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, copy_record, process_group, scratch
+from scripts.mac_test import eligibility
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
+from scripts.lib.process_start import Gone, Started, Unreadable, Zombie, process_start
 from scripts.production import gate
 from scripts.production.affected_modules import GraphError
 from scripts.production.gate_modules import GateRefused, discover_test_modules
@@ -46,8 +49,11 @@ ATTEMPT_PATTERN = rf'{ATTEMPT_PREFIX}[A-Za-z0-9_]+'
 CHECKOUT_TASK_PREFIX = 'gate:'
 RESULT_PREFIX = 'mac_gate_result='
 CLEANUP_ERROR_PREFIX = 'mac_gate_cleanup_error='
+# Preparation prints this line when the queue places the run. The time limit starts then, not in the queue wait.
+STARTED_PREFIX = 'mac_gate_started='
 QUEUE_COMMAND = (sys.executable, str(Path(__file__).with_name('mac_queue_run.py')))
 MAC_TIME_LIMIT_S = 3600
+HDIUTIL_TIMEOUT_S = 20
 
 
 class CheckoutCleanup(StrEnum):
@@ -59,6 +65,7 @@ class CheckoutCleanup(StrEnum):
 class MacGateResult:
     row: dict[str, object]
     run: gate.GateRun
+    cleanup_error: str = ''
 
 
 @dataclass(frozen=True)
@@ -140,6 +147,155 @@ def stop_inline_checkout(repo: Path) -> None:
         raise GateRefused('Test processes still use the Mac checkout')
 
 
+def release_gate_folder_lease(path: Path, retained: os.stat_result, owner_pid: int) -> None:
+    """Release the dead guest's lease while the original folder stays in place."""
+    if not path.is_absolute() or not stat.S_ISDIR(retained.st_mode) or owner_pid <= 1:
+        return
+    with suppress(OSError, ValueError), build_folders.folder_removal_lease(path, wait=False) as lease:
+        if not isinstance(lease, build_folders.HeldFolderRemovalLease) or lease.folder != path:
+            return
+        lease_name = build_folders.lease_path(path).name
+        lock_name = path.name + '.lock'
+        sidecars = lease.sidecar_identities()
+        if lock_name not in sidecars:
+            return
+        try:
+            descriptor = os.open(lease_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=lease.directory)
+        except FileNotFoundError:
+            if lease_name in sidecars:
+                return
+        else:
+            with os.fdopen(descriptor, encoding='utf-8') as record:
+                info = os.fstat(record.fileno())
+                if (info.st_dev, info.st_ino, info.st_ctime_ns) != sidecars.get(lease_name):
+                    return
+                pid = ledger.mapping(cast(object, json.load(record))).get('pid')
+                if type(pid) is not int or pid != owner_pid:
+                    return
+        if not isinstance(process_start(owner_pid), (Gone, Zombie)):
+            return
+        for name in (lease_name, lock_name):
+            if (path.parent.resolve() != path.parent
+                    or not os.path.samestat(path.parent.stat(), os.fstat(lease.directory))
+                    or not os.path.samestat(retained, os.stat(path.name, dir_fd=lease.directory, follow_symlinks=False))
+                    or lease.sidecar_identities() != sidecars):
+                return
+            if name in sidecars:
+                os.unlink(name, dir_fd=lease.directory)
+                del sidecars[name]
+
+
+def run_hdiutil(*arguments: str) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(['/usr/bin/hdiutil', *arguments], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=HDIUTIL_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired as error:
+        stdout = (error.stdout or b'').decode(errors='replace')
+        stderr = (error.stderr or b'').decode(errors='replace')
+        raise GateRefused(f'{error}\nstdout:\n{stdout}\nstderr:\n{stderr}') from error
+
+
+def hdiutil_detail(result: subprocess.CompletedProcess[bytes]) -> str:
+    stdout = result.stdout.decode(errors='replace')
+    stderr = result.stderr.decode(errors='replace')
+    return f'hdiutil exit status: {result.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}'
+
+
+def attached_gate_images(folder: Path) -> list[dict[str, object]]:
+    result = run_hdiutil('info', '-plist')
+    if result.returncode:
+        raise GateRefused(f'Cannot read attached disk images. {hdiutil_detail(result)}')
+    reply = ledger.mapping(cast(object, plistlib.loads(result.stdout)))
+    images = reply.get('images')
+    if not isinstance(images, list):
+        raise ValueError('hdiutil returned no image list')
+    attached: list[dict[str, object]] = []
+    for entry in cast(list[object], images):
+        image = ledger.mapping(entry)
+        source = image.get('image-path')
+        if isinstance(source, str) and Path(source).is_absolute():
+            backing_file = Path(source).resolve()
+            if backing_file != folder and backing_file.is_relative_to(folder):
+                attached.append(image)
+    return attached
+
+
+def gate_image_entities(image: dict[str, object]) -> list[dict[str, object]]:
+    entities = image.get('system-entities')
+    return [ledger.mapping(entry) for entry in cast(list[object], entities)] if isinstance(entities, list) else []
+
+
+def gate_image_target(folder: Path, image: dict[str, object]) -> tuple[str, Path]:
+    devices: set[str] = set()
+    mounts: list[Path] = []
+    for entity in gate_image_entities(image):
+        device = entity.get('dev-entry')
+        if isinstance(device, str) and re.fullmatch(r'/dev/disk[0-9]+', device):
+            devices.add(device)
+        if 'mount-point' in entity:
+            point = entity['mount-point']
+            if not isinstance(point, str) or not Path(point).is_absolute():
+                raise GateRefused(f'Invalid mount point for {image["image-path"]}: {point}')
+            mount = Path(point).resolve()
+            if mount == folder or not mount.is_relative_to(folder):
+                raise GateRefused(f'Mount outside the gate folder for {image["image-path"]}: {mount}')
+            if mount.is_mount():
+                mounts.append(mount)
+    if len(devices) != 1 or not mounts:
+        raise GateRefused(f'Cannot identify one disk device and a live mount for {image["image-path"]}')
+    return devices.pop(), mounts[0]
+
+
+def detach_gate_image(path: Path, folder: Path, retained: os.stat_result,
+                      image: dict[str, object]) -> list[dict[str, object]]:
+    device, _ = gate_image_target(folder, image)
+    source = image['image-path']
+    attached = attached_gate_images(folder)
+    current = next((entry for entry in attached if entry['image-path'] == source
+                    and any(entity.get('dev-entry') == device for entity in gate_image_entities(entry))), None)
+    if current is None:
+        return attached_gate_images(folder)
+    _, mount = gate_image_target(folder, current)
+    if not os.path.samestat(retained, path.lstat()) or path.resolve() != folder:
+        raise GateRefused('The gate folder changed before image detach')
+    try:
+        result = run_hdiutil('detach', device)
+    except GateRefused as error:
+        raise GateRefused(f'Cannot detach disk image {device} at {mount}.\n{error}') from error
+    detail = hdiutil_detail(result)
+    if result.returncode:
+        if result.returncode == 16 and 'resource busy' in detail.lower():
+            raise GateRefused(f'Disk image {device} is busy at {mount}. {detail}')
+        raise GateRefused(f'Cannot detach disk image {device} at {mount}. {detail}')
+    attached = attached_gate_images(folder)
+    if any(entry['image-path'] == source for entry in attached):
+        raise GateRefused(f'Disk image {device} remains attached at {mount}. {detail}')
+    return attached
+
+
+def detach_gate_images(path: Path, retained: os.stat_result) -> None:
+    """Detach the images stored in the retained gate folder."""
+    try:
+        if not stat.S_ISDIR(retained.st_mode) or not build_folders.may_remove_build_path(path):
+            raise GateRefused('Cannot detach images from a protected gate folder')
+        with build_folders.folder_removal_lease(path, wait=False, create=True, transient_lock=True) as lease:
+            if not isinstance(lease, build_folders.HeldFolderRemovalLease) or lease.folder != path:
+                raise GateRefused('Cannot hold the gate folder for image detach')
+            folder = path.resolve(strict=True)
+            if not os.path.samestat(retained, folder.lstat()):
+                raise GateRefused('The gate folder changed before image detach')
+            images = attached_gate_images(folder)
+            remaining = images
+            for image in images:
+                current = next((entry for entry in remaining if entry['image-path'] == image['image-path']), None)
+                if current is not None:
+                    remaining = detach_gate_image(path, folder, retained, current)
+            if remaining:
+                raise GateRefused('A disk image remains attached to the gate folder')
+    except (GateRefused, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise GateRefused(f'The Mac kept its gate folder {path}. {error}') from error
+
+
 def stop_guest(journal: Path, deadline: float, *, task_ended: bool = False) -> None:
     """Recover the guest's recorded resources or check the groups after task cleanup."""
     try:
@@ -176,11 +332,27 @@ def stop_guest(journal: Path, deadline: float, *, task_ended: bool = False) -> N
     folders = record['folders']
     if not isinstance(folders, list):
         raise GateRefused('The Mac gate journal has no folder list')
+    owner_pid = ledger.instant(record, 'pid')
     for name in cast(list[str], folders):
         path = Path(name)
-        with suppress(FileNotFoundError):
-            if not build_folders.remove_build_folder(path, wait=False):
-                raise GateRefused(f'The Mac kept its gate folder {path}')
+        try:
+            retained = path.lstat()
+        except FileNotFoundError:
+            retained = None
+        try:
+            if retained is not None and sys.platform == 'darwin':
+                detach_gate_images(path, retained)
+            try:
+                removed = build_folders.remove_build_folder(path, wait=False, expected=retained)
+            except FileNotFoundError:
+                continue
+            if not removed:
+                images = '. Its images are detached.' if retained is not None and sys.platform == 'darwin' else ''
+                raise GateRefused(f'The Mac kept its gate folder {path}{images}')
+        except GateRefused:
+            if retained is not None:
+                release_gate_folder_lease(path, retained, owner_pid)
+            raise
 
 
 def checkout_task(folder: Path) -> str:
@@ -310,14 +482,14 @@ def clone_checkout(folder: Path, owner: str, repository: str, session: str) -> P
 
 
 def checkout_bundle(ssh: list[str], checkout: str, repo: Path, folder: Path,
-                    request: dict[str, object]) -> list[Path]:
+                    request: dict[str, object], *, probe_timeout: float) -> list[Path]:
     """Send both requested tips if the Mac clone lacks either one."""
     revisions = (ledger.text(request, 'commit'), ledger.text(request, 'origin_main'))
     git = shlex.join(['git', '-C', checkout])
     probes = [f'if {git} cat-file -e {shlex.quote(revision + "^{commit}")} 2>/dev/null; '
               + 'then printf "present\n"; else printf "absent\n"; fi' for revision in revisions]
     rows = subprocess.check_output([*ssh, f'{git} rev-parse --verify HEAD && ' + ' && '.join(probes)],
-                                   text=True).splitlines()
+                                   text=True, timeout=probe_timeout).splitlines()
     if (len(rows) != 3 or re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', rows[0]) is None
             or any(row not in ('present', 'absent') for row in rows[1:])):
         raise GateRefused('The Mac checkout did not report its source commits')
@@ -330,19 +502,45 @@ def checkout_bundle(ssh: list[str], checkout: str, repo: Path, folder: Path,
     return [bundle]
 
 
-def checkout_cleanup_command(root: str, runner: str, checkout: str) -> str:
+def checkout_cleanup_command(root: str, stop: str, checkout: str) -> str:
     fallback = f'printf "{CheckoutCleanup.RETAINED}\\n"'
     if Path(checkout).is_absolute():
         probe = copies.path_missing_command(checkout)
         fallback = f'if {probe}; then printf "{CheckoutCleanup.REMOVED}\\n"; else {fallback}; fi'
-    return (f'if [ -f {root}/mac_gate.py ]; then {runner} stop {root}; '
+    return (f'if [ -f {root}/mac_gate.py ]; then {stop}; '
             f'else rm -rf -- {root} && {fallback}; fi')
+
+
+def interrupted_checkout_is_published(host: str, checkout: str, task: str,
+                                      lease_file: Path, cleanup_locks: ExitStack) -> bool:
+    """Check the interrupted attempt's exact record before stopping it."""
+    record = copies.remote_registry() / (copies.remote_key(host, checkout) + '.json')
+    try:
+        _ = record.lstat()
+    except FileNotFoundError:
+        return False
+
+    lease = record.with_suffix('.lease')
+    try:
+        saved_lease = lease_file.read_text().strip()
+    except FileNotFoundError:
+        # Earlier attempts can have a registry record without a lease sidecar.
+        _ = cleanup_locks.enter_context(copies.remote_mirror_lease(host, lease))
+    else:
+        # The queue holds the sidecar lease through the callback.
+        if Path(saved_lease) != lease:
+            raise GateRefused(f'{host}:{checkout}: the lease does not match the Mac gate checkout')
+    mirror = copies.read_remote_mirror(record)
+    if (mirror.host, mirror.path, mirror.task) != (host, checkout, task):
+        raise GateRefused(f'{host}:{checkout}: the registry record does not match the Mac gate checkout')
+    return True
 
 
 def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     source_attempt = attempt_name(folder)
     attempt_file = argv_file.with_suffix('.json.attempt')
     if phase == 'prepare':
+        print(f'{STARTED_PREFIX}{folder.name}', flush=True)
         remote_attempt = f'{source_attempt}_{uuid4().hex}'
         write_text_atomic(attempt_file, remote_attempt)
     else:
@@ -354,61 +552,92 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     root = '"$HOME"/' + shlex.quote(remote)
     python = '/usr/bin/env PYTHONPATH="$HOME/.claude" "$HOME/.claude/scripts/lib/py"'
     runner = f'{python} {root}/mac_gate.py'
+    stop = f'{runner} stop {root}'
     host = os.environ['MAC_QUEUE_HOST']
-    ssh = ['ssh', '-n', '-o', 'BatchMode=yes', host]
+    # Clones, removals and copies run to their end; the SSH keepalive ends them when the Mac stops answering.
+    settings = eligibility.probe_settings(conf.read('mac_test'))
+    options = eligibility.ssh_options(settings)
+    ssh = ['ssh', '-n', *options, host]
     checkout_file = argv_file.with_suffix('.json.checkout')
+    unpublished = argv_file.with_suffix('.json.unpublished')
+    lease_file = argv_file.with_suffix('.json.lease')
     if phase in ('cleanup', 'cleanup-ended'):
-        try:
-            checkout = checkout_file.read_text()
-        except FileNotFoundError:
-            checkout = ''
-        if phase == 'cleanup-ended':
-            from scripts.mac_test.mac_queue_run import MAC_GATE_SCRIPT
+        with ExitStack() as cleanup_locks:
+            try:
+                try:
+                    checkout = checkout_file.read_text()
+                except FileNotFoundError:
+                    checkout = ''
+                try:
+                    marker = unpublished.read_text().removesuffix('\n')
+                except FileNotFoundError:
+                    pass
+                else:
+                    marked_checkout = marker.removeprefix(f'{host}:')
+                    if (marked_checkout == marker or not Path(marked_checkout).is_absolute()
+                            or '\n' in marked_checkout or (checkout and checkout != marked_checkout)):
+                        raise GateRefused('The publication marker does not match the Mac gate checkout')
+                    checkout = marked_checkout
+                    if not interrupted_checkout_is_published(host, checkout, checkout_task(Path(remote)),
+                                                             lease_file, cleanup_locks):
+                        return 0
+            except (OSError, UnicodeError, copies.CopyError, GateRefused) as error:
+                detail = ' '.join(str(error).split())
+                print(f'{CLEANUP_ERROR_PREFIX}{folder.name}:{detail}', flush=True)
+                return 1
 
-            cleanup = f'{python} "$HOME/.claude"/{MAC_GATE_SCRIPT} stop {root}'
-            if Path(checkout).is_absolute():
-                cleanup += ' ' + shlex.join(['--checkout', checkout])
-        else:
-            cleanup = checkout_cleanup_command(root, runner, checkout)
-        result = subprocess.run([*ssh, cleanup], capture_output=True, text=True, check=False)
-        outcome = result.stdout.strip()
-        if result.returncode or outcome not in (CheckoutCleanup.REMOVED, CheckoutCleanup.RETAINED):
-            detail = ' '.join(result.stderr.split()) or 'The Mac did not confirm checkout cleanup'
-            print(f'{CLEANUP_ERROR_PREFIX}{folder.name}:{detail}', flush=True)
-            return 1
-        if result.stderr:
-            print(result.stderr, end='', file=sys.stderr)
-        if outcome == CheckoutCleanup.REMOVED and Path(checkout).is_absolute():
-            copies.unregister_remote(host, checkout)
-        return 0
+            if phase == 'cleanup-ended':
+                from scripts.mac_test.mac_queue_run import MAC_GATE_SCRIPT
+
+                cleanup = f'{python} "$HOME/.claude"/{MAC_GATE_SCRIPT} stop {root}'
+                if Path(checkout).is_absolute():
+                    cleanup += ' ' + shlex.join(['--checkout', checkout])
+            else:
+                cleanup = checkout_cleanup_command(root, stop, checkout)
+            result = subprocess.run([*ssh, cleanup], capture_output=True, text=True, check=False)
+            outcome = result.stdout.strip()
+            if result.returncode or outcome not in (CheckoutCleanup.REMOVED, CheckoutCleanup.RETAINED):
+                detail = ' '.join(result.stderr.split()) or 'The Mac did not confirm checkout cleanup'
+                print(f'{CLEANUP_ERROR_PREFIX}{folder.name}:{detail}', flush=True)
+                return 1
+            if result.stderr:
+                print(result.stderr, end='', file=sys.stderr)
+            if outcome == CheckoutCleanup.REMOVED and Path(checkout).is_absolute():
+                copies.unregister_remote(host, checkout)
+            return 0
 
     request = cloud_gate.read(folder / 'request.json')
     local_repo = Path((folder / 'local-repo').read_text())
     owner = copies.source_owner(local_repo)
+    copies.precheck_copy_owner(owner)
     repository = copies.repository_name(local_repo)
     session = os.environ.get('CODEX_THREAD_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or attempt_name(folder)
     files = [folder / 'request.json', folder / 'module_seconds.json']
     parent = root.rsplit('/', 1)[0]
     created = subprocess.check_output(
-        [*ssh, f'umask 077 && mkdir -p -- {parent} && mkdir -- {root} && printf "created\n"'], text=True)
+        [*ssh, f'umask 077 && mkdir -p -- {parent} && mkdir -- {root} && printf "created\n"'],
+        text=True, timeout=settings.probe_timeout_s)
     if created.strip() != 'created':
         raise GateRefused('Could not create the Mac gate state folder')
-    _ = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', str(Path(__file__).resolve()),
+    _ = subprocess.run(['scp', '-q', *options, str(Path(__file__).resolve()),
                         f'{host}:{remote}/mac_gate.py.new'], check=True)
     clone = f'mv -- {root}/mac_gate.py.new {root}/mac_gate.py && {runner} clone {root} '
     response = subprocess.check_output([*ssh, clone + shlex.join([owner, repository, session])], text=True)
     checkout = response.strip().removeprefix('mac_gate_checkout=')
     if not response.startswith('mac_gate_checkout=') or not Path(checkout).is_absolute() or '\n' in checkout:
         raise GateRefused('The Mac did not confirm the gate checkout')
+    write_text_atomic(unpublished, f'{host}:{checkout}\n')
     write_text_atomic(checkout_file, checkout)
-    _ = argv_file.with_suffix('.json.close').write_text(checkout_cleanup_command(root, runner, checkout))
+    _ = argv_file.with_suffix('.json.close').write_text(checkout_cleanup_command(root, stop, checkout))
     mirror = copies.RemoteMirror(owner, copies.SelectedRepository(repository), host, checkout, session,
                                  task=checkout_task(Path(remote)))
-    _ = argv_file.with_suffix('.json.lease').write_text(str(copies.remote_lease_path(mirror)))
-    copies.register_remote(mirror)
+    with copies.remote_lease(mirror):
+        write_text_atomic(lease_file, str(copies.remote_lease_path(mirror)))
+        copies.register_remote(mirror)
+    unpublished.unlink()
     copies.reconcile_remote_mirrors(host, is_mac_gate_checkout)
-    files.extend(checkout_bundle(ssh, checkout, local_repo, folder, request))
-    _ = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', *map(str, files), f'{host}:{remote}/'], check=True)
+    files.extend(checkout_bundle(ssh, checkout, local_repo, folder, request, probe_timeout=settings.probe_timeout_s))
+    _ = subprocess.run(['scp', '-q', *options, *map(str, files), f'{host}:{remote}/'], check=True)
     _ = argv_file.write_text(json.dumps(['/bin/zsh', '-c', f'exec {runner} stage {root} {full}']))
     return 0
 
@@ -465,6 +694,12 @@ def run_guest(folder: Path, *, full: bool) -> dict[str, object]:
         return run_guest_modules(folder, repo, full=full)
 
 
+def native_mac_gate_parent() -> gate.NativeMacGateParent:
+    # Remove this reader in the L365 follow-on.
+    root = conf.read_or_repository("build_folders").text("roots.gate.nates-macbook-pro-2023")
+    return gate.NativeMacGateParent(Path(root))
+
+
 def run_guest_modules(folder: Path, repo: Path, *, full: bool) -> dict[str, object]:
     request = cloud_gate.read(folder / 'request.json')
     commit, tree = gate.checked_git(repo, 'rev-parse', 'HEAD', 'HEAD^{tree}').splitlines()
@@ -473,7 +708,7 @@ def run_guest_modules(folder: Path, repo: Path, *, full: bool) -> dict[str, obje
     timings = gate.read_measures(folder / 'module_seconds.json')
     with redirect_stdout(sys.stderr):
         run = gate.run_suites(repo, full=full, mode=gate.SuiteMode(ledger.text(request, 'mode')),
-                              machine=gate.WholeMachine(timings),
+                              machine=gate.WholeMachine(timings), suite_location=native_mac_gate_parent(),
                               module_time_limit_s=float(cast(float, request['module_time_limit_s'])),
                               time_limit=gate_record.NoGateTimeLimit('the Mac queue call has a time limit'),
                               selected=gate.SelectedModules(tuple(cast(list[str], request['modules']))))
@@ -485,6 +720,8 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
                cancellation: gate.MacGateCancellation | UseCallerProcessLifetime,
                ) -> MacGateResult | str:
     """Wait for a Mac placement in queue order and run the assigned modules."""
+    from scripts.mac_test.mac_transport import MAC_GATE_EXIT_STATUS_FD
+
     try:
         repo = repo.resolve()
         with ExitStack() as cleanup:
@@ -513,12 +750,18 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             command[2:2] = ['--caller-fd', str(caller)]
             if cancelled.poll(0):
                 return 'The Mac gate was cancelled'
+            guest_status = cleanup.enter_context(tempfile.TemporaryFile())
+            status_fd = guest_status.fileno()
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding='utf-8', errors='replace', start_new_session=True,
-                                       pass_fds=(caller,))
+                                       start_new_session=True,
+                                       env={**os.environ, MAC_GATE_EXIT_STATUS_FD: str(status_fd)},
+                                       pass_fds=(caller, status_fd))
             with process:
                 try:
-                    output, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+                    output = read_queue_output(process, folder)
+                except subprocess.TimeoutExpired as expired:
+                    keep_queue_output((cast(bytes | None, expired.output) or b'') + stop_queue_call(process))
+                    raise
                 except BaseException:
                     with suppress(ProcessLookupError):
                         process_group.send_process_group(process.pid, signal.SIGKILL)
@@ -527,25 +770,84 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             was_cancelled = bool(cancelled.poll(0))
             status = process.returncode
             assert status is not None
-            if status or was_cancelled:
+            cleanup_error = queue_cleanup_error(lines, folder)
+            _ = guest_status.seek(0)
+            if was_cancelled or (status and not (cleanup_error and guest_status.read() == b'0\n')):
+                keep_queue_output(output)
                 return queue_failure(lines, folder, status, cancelled=was_cancelled)
             results = [line.removeprefix(RESULT_PREFIX) for line in lines if line.startswith(RESULT_PREFIX)]
             if len(results) != 1:
+                keep_queue_output(output)
+                if status:
+                    return queue_failure(lines, folder, status, cancelled=False)
                 return 'The Mac returned no unique gate result'
             row = ledger.mapping(cast(object, json.loads(results[0])))
             run = cloud_gate.decode_requested_run(row, request)
             cloud_gate.validate_run_modules(run, request)
-            return MacGateResult(row, run)
+            return MacGateResult(row, run, cleanup_error)
     except subprocess.TimeoutExpired:
-        return f'The Mac queue call exceeded {MAC_TIME_LIMIT_S:g} seconds'
+        return f'The Mac run exceeded {MAC_TIME_LIMIT_S:g} seconds after it started'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, GateRefused, GraphError, copies.CopyError, scratch.ScratchError) as error:
         return f'The Mac gate could not finish: {error}'
 
 
-def queue_failure(lines: list[str], folder: Path, status: int, *, cancelled: bool) -> str:
+def read_queue_output(process: subprocess.Popen[bytes], folder: Path) -> str:
+    """Read the queue call to its end. The time limit starts at the started line, so the queue wait is free."""
+    assert process.stdout is not None
+    output = process.stdout.fileno()
+    started = f'{STARTED_PREFIX}{folder.name}'.encode()
+    readiness = select.poll()
+    readiness.register(output, select.POLLIN)
+    received = bytearray()
+    searched = 0
+    deadline: float | None = None
+    while True:
+        if deadline is None:
+            end = received.rfind(b'\n')
+            if end >= searched:
+                if started in bytes(received[searched:end]).split(b'\n'):
+                    deadline = time.monotonic() + MAC_TIME_LIMIT_S
+                searched = end + 1
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not readiness.poll(remaining * 1000):
+                raise subprocess.TimeoutExpired(process.args, MAC_TIME_LIMIT_S, output=bytes(received))
+        chunk = os.read(output, 65536)
+        if not chunk:
+            break
+        received += chunk
+    _ = process.wait(timeout=None if deadline is None else max(deadline - time.monotonic(), 0))
+    return received.decode('utf-8', errors='replace')
+
+
+def stop_queue_call(process: subprocess.Popen[bytes]) -> bytes:
+    """Stop the queue call as a cancel does, so it runs its cleanup, removes its receipts and returns its place."""
+    with suppress(ProcessLookupError):
+        process.send_signal(signal.SIGINT)
+    try:
+        rest, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+    except BaseException:
+        with suppress(ProcessLookupError):
+            process_group.send_process_group(process.pid, signal.SIGKILL)
+        raise
+    return rest
+
+
+def keep_queue_output(output: str | bytes) -> None:
+    """Write the full output of a failed Mac run to stderr, which the caller's run log keeps."""
+    text = output.decode('utf-8', errors='replace') if isinstance(output, bytes) else output
+    print(f'Mac queue output:\n{text}', end='' if text.endswith('\n') else '\n', file=sys.stderr, flush=True)
+
+
+def queue_cleanup_error(lines: list[str], folder: Path) -> str:
     prefix = f'{CLEANUP_ERROR_PREFIX}{folder.name}:'
-    cleanup = next((line.removeprefix(prefix).strip() for line in reversed(lines) if line.startswith(prefix)), '')
+    return next((line.removeprefix(prefix).strip() for line in reversed(lines) if line.startswith(prefix)), '')
+
+
+def queue_failure(lines: list[str], folder: Path, status: int, *, cancelled: bool) -> str:
+    cleanup = queue_cleanup_error(lines, folder)
     reason = cleanup or ('The Mac gate was cancelled' if cancelled else f'The Mac queue call ended with status {status}')
+    prefix = f'{CLEANUP_ERROR_PREFIX}{folder.name}:'
     detail = next((line.strip().removeprefix(prefix).strip() for line in reversed(lines) if line.strip()), '')
     return f'{reason}: {detail}' if detail and detail != reason and not detail.startswith(RESULT_PREFIX) else reason
 
@@ -556,7 +858,11 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
     """Return the observed module results or a reason to run them on natedev."""
     outcome = run_remote(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                          selected=selected, cancellation=cancellation)
-    return outcome if isinstance(outcome, str) else outcome.run
+    if isinstance(outcome, str):
+        return outcome
+    if outcome.cleanup_error:
+        print(f'Mac gate: {outcome.cleanup_error}', file=sys.stderr, flush=True)
+    return outcome.run
 
 
 @dataclass(frozen=True)
@@ -621,6 +927,7 @@ class Arguments(argparse.Namespace):
     argv_file: Path = Path()
     repo: Path = Path()
     output: Path = Path()
+    modules: list[str] = field(default_factory=list)
     mac_result: Path = Path()
     natedev_record: Path = Path()
     owner: str = ''
@@ -631,9 +938,11 @@ class Arguments(argparse.Namespace):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
-    manual = commands.add_parser('run', help='run all modules on the Mac and save the result')
+    manual = commands.add_parser('run', help='run modules on the Mac and save the result')
     _ = manual.add_argument('repo', type=Path)
     _ = manual.add_argument('output', type=Path)
+    _ = manual.add_argument('--module', dest='modules', action='append', metavar='PATH',
+                            help='select a test module by repository-relative path (repeatable)')
     writer = commands.add_parser('write-list', help='write exclusions from a Mac result and a natedev gate log')
     _ = writer.add_argument('repo', type=Path)
     _ = writer.add_argument('mac_result', type=Path)
@@ -671,12 +980,18 @@ def main() -> int:
         elif args.action == 'write-list':
             write_modules(args.repo.resolve(), args.mac_result, args.natedev_record)
         else:
-            result = run_remote(args.repo.resolve(), mode=gate.SuiteMode.GATE, full=True,
-                                module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=gate.ALL_MODULES,
+            repo = args.repo.resolve()
+            selected = (gate.TreeSelection(tuple(args.modules), gate.checked_git(repo, 'rev-parse', 'HEAD^{tree}'))
+                        if args.modules else gate.ALL_MODULES)
+            result = run_remote(repo, mode=gate.SuiteMode.GATE, full=True,
+                                module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=selected,
                                 cancellation=USE_CALLER_PROCESS_LIFETIME)
             if isinstance(result, str):
                 raise GateRefused(result)
-            cloud_gate.save(args.output, result.row)
+            cleanup = {'cleanup_error': result.cleanup_error} if result.cleanup_error else {}
+            cloud_gate.save(args.output, result.row | cleanup)
+            if result.cleanup_error:
+                raise GateRefused(result.cleanup_error)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, GateRefused, GraphError, copies.CopyError, scratch.ScratchError) as error:
         print(f'Mac gate: {error}', file=sys.stderr)
         return 2

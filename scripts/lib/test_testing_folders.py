@@ -6,6 +6,7 @@ from collections.abc import Callable
 import json
 import os
 from pathlib import Path
+import pwd
 import selectors
 import signal
 import subprocess
@@ -15,7 +16,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, testing_folders
+from scripts.lib import build_folders, session_folder, showrunner_state, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -39,7 +40,6 @@ class Fixture(unittest.TestCase):
     def test_folder(self):
         print('TMPDIR=' + os.environ['TMPDIR'], flush=True)
         self.assertNotIn('GATE_PARENT_PID', os.environ)
-        self.assertNotIn('MERGE_GATE_PARENT_PID', os.environ)
         for name in ('CONF_READ_LOG', 'SCRATCH_ROOT', 'ASTRA_REVIEW_DIR'):
             self.assertEqual(Path(os.environ[name]).parent.parent, Path(os.environ['TMPDIR']))
 """
@@ -106,6 +106,53 @@ class TestRunFolderTests(unittest.TestCase):
         (checkout / "target").symlink_to(output, target_is_directory=True)
         self.assert_run_uses_output(shim, output)
 
+    def test_a_worktree_run_keeps_state_in_each_session_root(self) -> None:
+        checkout = self.root / "worktrees/claude/verify/work"
+        output = self.root / "build/claude/verify/work"
+        shim = self.checkout_shim(checkout)
+        output.mkdir(parents=True)
+        (checkout / "target").symlink_to(output, target_is_directory=True)
+        current = self.root / "session"
+        former = self.root / "former"
+        roots = {session_folder.ROOT_ENV: str(current), session_folder.FORMER_ROOT_ENV: str(former)}
+        for session in (current / "verify", former / "abc-123"):
+            with self.subTest(session=session):
+                scratchpad = session / "claude-1000" / "note.txt"
+                scratchpad.parent.mkdir(parents=True)
+                _ = scratchpad.write_text("session state")
+                record = session_folder.FolderRecord(owner="verify", session_id="abc-123")
+                session_folder.write_record(session, record)
+                with mock.patch.dict(self.fixture_environment, {**roots, "TMPDIR": str(session)}):
+                    self.assert_run_uses_output(shim, output)
+                self.assertFalse((session / "test-runs").exists())
+                self.assertEqual(scratchpad.read_text(), "session state")
+                self.assertEqual(session_folder.read_record(session), record)
+
+    def test_an_unassigned_checkout_refuses_session_and_shared_build_parents(self) -> None:
+        checkout = self.root / "unassigned"
+        checkout.mkdir()
+        build = self.root / "build"
+        current = self.root / "session"
+        former = self.root / "former"
+        unit_root = self.root / "unit"
+        former_unit_root = self.root / "delegate"
+        old_run = build / "test-runs" / "r-old"
+        alias = self.root / "session-alias"
+        alias.symlink_to(current / "verify", target_is_directory=True)
+        roots = {session_folder.ROOT_ENV: str(current), session_folder.FORMER_ROOT_ENV: str(former)}
+        self.enterContext(mock.patch.multiple(unit_runs, RUN_ROOT=unit_root, FORMER_RUN_ROOT=former_unit_root))
+        for inherited, marker in ((current / "verify", ""), (former / "abc-123", ""),
+                                  (unit_runs.run_temp_path(unit_root / "run-id"), ""),
+                                  (unit_runs.run_temp_path(former_unit_root / "run-id"), ""),
+                                  (build, ""), (old_run, str(old_run)), (alias, "")):
+            with self.subTest(inherited=inherited), mock.patch.dict(os.environ, {
+                **self.environment(), **roots, "TMPDIR": str(inherited), testing_folders.RUN_FOLDER_ENV: marker,
+            }):
+                with self.assertRaisesRegex(build_folders.InvalidFolderForm, "require an assigned build output"):
+                    _ = testing_folders.prepare_test_runs_parent(checkout)
+        for parent in (current, former, unit_root, former_unit_root, build):
+            self.assertFalse(parent.exists())
+
     def test_a_numbered_copy_run_uses_its_own_target(self) -> None:
         checkout = self.root / "build/claude/verify/7"
         self.assert_run_uses_output(self.checkout_shim(checkout), checkout / "target")
@@ -163,7 +210,8 @@ class Bytecode(unittest.TestCase):
             with self.subTest(number=number):
                 stopped, folder, child, pid = self.start()
                 self.assertTrue(live_child.is_dir())
-                os.kill(pid, number)
+                self.assertEqual(pid, stopped.pid)
+                stopped.send_signal(number)
                 _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(stopped.returncode, -number)
                 self.assertTrue(child.is_dir())
@@ -249,6 +297,21 @@ class Child(unittest.TestCase):
                     self.assertEqual(os.environ["SESSION_TEMP_ROOT"], str(path / "session"))
                     self.assertFalse((path / "session").exists())
                 self.assertEqual(os.environ.get("SESSION_TEMP_ROOT"), caller or None)
+
+    def test_a_run_has_an_absent_showrunner_state_root_and_restores_the_callers(self) -> None:
+        for caller in ("", str(self.root / "caller-state")):
+            with self.subTest(caller=caller), mock.patch.dict(os.environ, self.environment()):
+                _ = os.environ.pop(showrunner_state.STATE_ROOT_ENV, None)
+                if caller:
+                    os.environ[showrunner_state.STATE_ROOT_ENV] = caller
+                with testing_folders.test_run_folder() as path:
+                    self.assertEqual(showrunner_state.state_root(), path / "showrunner-state")
+                    self.assertFalse((path / "showrunner-state").exists())
+                self.assertEqual(os.environ.get(showrunner_state.STATE_ROOT_ENV), caller or None)
+
+    def test_this_test_process_cannot_see_the_live_showrunner_state_root(self) -> None:
+        live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
+        self.assertNotEqual(showrunner_state.state_root().absolute(), live)
 
     def test_the_context_resets_tempfile_and_restores_the_callers_environment(self) -> None:
         with mock.patch.dict(os.environ, self.environment()), mock.patch.object(tempfile, "tempdir", str(self.root)):

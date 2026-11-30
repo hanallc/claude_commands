@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from dataclasses import dataclass
 import subprocess
+import time
 from unittest import mock
 from typing import Callable, TypedDict, cast, override
 
@@ -17,6 +18,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, caller_
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, GIT_STUB, install_fixed_cargo
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, fake_memory_readings, write_config_fixture
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -165,10 +167,11 @@ def complete(arguments, attempt):
     same_path = any(claim.path in before and claim.record["pid"] == os.getpid() for claim in after)
 
 def capture(arguments, deadline=offload.NO_COMMAND_TIME_LIMIT):
-    if len(arguments) > 2 and arguments[2] == "release":
+    if len(arguments) > 2 and arguments[2] in ("release", "give-back"):
         parsed = mac_test.parser().parse_args(arguments[2:], namespace=mac_test.CliArguments())
-        actions.append("release")
-        return offload.CommandOutput(mac_test.command_release(parsed, mac_test.state_paths(parsed.target)), "", "")
+        actions.append(arguments[2])
+        command = mac_test.command_release if arguments[2] == "release" else mac_test.command_give_back
+        return offload.CommandOutput(command(parsed, mac_test.state_paths(parsed.target)), "", "")
     versions = {("rustc", "-V"): "rustc fixture",
                 ("cargo", "nextest", "--version"): "nextest fixture",
                 ("cargo", "mend", "--version"): "mend fixture"}
@@ -215,6 +218,10 @@ def fetch(*arguments):
     actions.append("fetch")
     return offload.Fetched(root / "fetched", 1)
 
+def verdict_lines(verdict):
+    channel = controller.native_verdict
+    return (channel.prefix + verdict + "\n" if channel is not None else "") + verdict + "\n"
+
 def stream(arguments, *limits):
     global remote_output, remote_status
     actions.append("run")
@@ -224,9 +231,10 @@ def stream(arguments, *limits):
     if mode in ("cleanup-stream-timeout", "setup-failure-cleanup-timeout") or (
             mode == "post-fetch-cleanup-timeout" and limits and isinstance(limits[0], offload.CleanupOnly)):
         (root / "mac-loss-ready").touch()
-        remote_output, remote_status = ((offload.MAC_NEXTTEST_SETUP_FAILURE + "\n", 101)
-                                        if mode == "setup-failure-cleanup-timeout" else ("mac_exit=42\n", 42))
-        program = f"import os, select; print({remote_output.rstrip()!r}, flush=True); "
+        verdict, remote_status = ((offload.MAC_NEXTTEST_SETUP_FAILURE, 101)
+                                  if mode == "setup-failure-cleanup-timeout" else ("mac_exit=42", 42))
+        remote_output = verdict_lines(verdict)
+        program = f"import os, select; print({remote_output!r}, end='', flush=True); "
         if mode == "post-fetch-cleanup-timeout":
             program += "os.close(1); os.close(2); "
         program += "select.select([], [], [])"
@@ -248,7 +256,7 @@ def stream(arguments, *limits):
         statuses = {"completed-decline": 75, "failed": 42, "post-fetch-cleanup-timeout": 42, "no-tests": 4}
         status = statuses.get(mode, 0)
         cleanup = "kept" if mode == "post-fetch-cleanup-timeout" else "0"
-        wire = f"mac_exit={status}\nmac_cleanup={cleanup}\n"
+        wire = verdict_lines(f"mac_exit={status}") + f"mac_cleanup={cleanup}\n"
         if isinstance(controller.claim_identity, claim_state.ClaimIdentity):
             command = offload.start_fence_command(controller.claim_identity, request.target,
                 settle=True, scope_key=controller.claim_scope_key)
@@ -259,21 +267,11 @@ def stream(arguments, *limits):
 
     remote_output, remote_status = wire, status
 
-    if limits:
-        def start(*_args, **options):
-            return real_popen([sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", wire], **options)
-        with mock.patch.object(subprocess, "Popen", side_effect=start):
-            return offload.ProcessController.stream_mac_run(controller, arguments, *limits)
-
-    class Remote:
-        stdout = io.StringIO(wire)
-        def wait(self):
-            return status
-        def poll(self):
-            return status
-
-    with mock.patch.object(subprocess, "Popen", return_value=Remote()):
-        return offload.ProcessController.stream_mac_run(controller, arguments)
+    def start(*_args, **options):
+        program = "import sys; sys.stdout.write(sys.argv[1]); sys.exit(int(sys.argv[2]))"
+        return real_popen([sys.executable, "-I", "-S", "-c", program, wire, str(status)], **options)
+    with mock.patch.object(subprocess, "Popen", side_effect=start):
+        return offload.ProcessController.stream_mac_run(controller, arguments, *limits)
 
 real_run = subprocess.run
 real_popen = subprocess.Popen
@@ -443,6 +441,40 @@ source() {
         with mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
             yield
 
+    def assign_mac_before_other_readings(self) -> None:
+        """Hold the mac2 and natedev readings until the step is assigned to mac.
+
+        The placement pass reads each candidate in turn, and a later allowed candidate takes the step from an
+        unread one. A mac reading and a mac2 reading that both land while the pass reads natedev let mac2 take
+        the step, so mac2 reads only after mac has the step. A late mac reading lets natedev take the step.
+        The natedev reading runs on the loop thread and cannot wait, so it reads as not read until then.
+        """
+        server = self.admission.server
+        probe = server.host_probe
+        assigned: list[str] = []
+        late: list[str] = []
+
+        def mac_assigned() -> bool:
+            if not assigned and any(saved.assignment.destination.target == "mac"
+                                    for saved in tuple(server.assignments.values())):
+                assigned.append("mac")
+            return bool(assigned)
+
+        def ordered(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target == "natedev" and not mac_assigned():
+                return placement.HostEvidenceUnavailable(key, server.clock.now(), "not read")
+            if key.destination.target == "mac2" and not late:
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while not mac_assigned():
+                    if time.monotonic() > deadline:
+                        late.append("the step was not assigned to mac before the mac2 reading")
+                        break
+                    time.sleep(0.01)
+            return probe(key)
+
+        server.host_probe = ordered
+        self.addCleanup(lambda: self.assertEqual(late, []))
+
     def configure(self, order: str) -> None:
         _ = (self.root / "build_targets.conf").write_text(
             f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
@@ -452,7 +484,7 @@ source() {
         _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
         for name in ("linux_target", "spare"):
             _ = write_config_fixture(self.root / f"{name}.conf",
-                "offload=on\nhost=fake-linux\nci_repo=\nkinds=test,check,doc\nslots=1\nslots.hana=1\n"
+                "offload=on\nhost=fake-linux\nci_repo=\nkinds=test,check,doc\n"
                 + "devshell=default\nshell_cache=fixture-shells\nshell_timeout_s=2\n"
                 + "build_budget_gib=32\ntarget_budget_gib=24\nversion_pin_file=nixos hosts/linux-build.nix\n"
                 + "parity.rustc=rustc fixture\nparity.nextest=nextest fixture\n"

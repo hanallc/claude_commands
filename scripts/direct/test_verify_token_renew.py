@@ -1,12 +1,14 @@
 """Check lease renewal, admission retry, and loaded lint input identity."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import override
 import unittest
 from unittest import mock
 
@@ -39,28 +41,33 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                               env=self.environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
 
     def test_running_step_renews_past_its_original_hold_and_stops_on_release(self) -> None:
-        _ = write_config_fixture(self.root / "direct.conf", "VERIFY_TOKEN_HOLD_SECONDS=2\nVERIFY_TOKEN_RENEW_SECONDS=1")
+        _ = write_config_fixture(
+            self.root / "direct.conf",
+            "verify_token_hold_seconds=2\nverify_token_renew_seconds=1",
+        )
         board = self.root / "board"
-        process = self.start_owned_step({**self.environment, "UNIT_RUN_DIR": str(board),
-                                    "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1",
-                                    })
+        process = self.start_owned_step(self.blocked_step_environment(board))
         lock = board / "locks" / "cargo.d"
-        try:
-            self.wait_for_running(self.root / "running", process)
-            original_expiry = int((lock / "expires").read_text())
-            # Observe renewal after the original lease expires.
-            wait_until(lambda: int((lock / "expires").read_text() or "0") > original_expiry + 2,
-                       lock, processes=(process,))
-            rival = self.board(board, "acquire", "second", "cargo", "--pid", str(os.getpid()))
-            self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
-            self.assertEqual((lock / "holder").read_text().strip(), "first")
-        finally:
-            (self.root / "release").touch()
-            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(process.returncode, 0, output + errors)
-        self.assertFalse(lock.exists())
-        # There must be no heartbeat left in the call's session after release.
-        self.assertEqual(self.live_group_processes(process.pid), [])
+        with ExitStack() as cleanup:
+            try:
+                self.wait_for_running(self.root / "step-waiting", process)
+                step_group = self.owned_step_group(board)
+                cleanup.enter_context(self.verified_step_cleanup(process.pid, step_group))
+                self.started_groups.discard(process.pid)
+                original_expiry = int((lock / "expires").read_text())
+                # Observe renewal after the original lease expires.
+                wait_until(
+                    lambda: int((lock / "expires").read_text() or "0") > original_expiry + 2, lock, processes=(process,)
+                )
+                rival = self.board(board, "acquire", "second", "cargo", "--pid", str(os.getpid()))
+                self.assertNotEqual(rival.returncode, 0, rival.stdout + rival.stderr)
+                self.assertEqual((lock / "holder").read_text().strip(), "first")
+            finally:
+                (self.root / "release").touch()
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 0, output + errors)
+            self.assertFalse(lock.exists())
+            self.assert_no_step_survivors(process.pid, step_group)
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:
         board = self.root / "board"
@@ -91,8 +98,8 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                                + shell_functions(VERIFY, "buildlog_exec") + r'''
 BOARD_HELPER=$1 BOARD_DIR=$2 BOARD_SLOT=holder STEP_RECORD_SCRIPT="$TEST_STEP_SCRIPT"
 source "${STEP_RECORD_SCRIPT%/*}/../lib/conf.sh"
-TOKEN_HOLD_S="$(conf_value direct VERIFY_TOKEN_HOLD_SECONDS)"
-TOKEN_RENEW_S="$(conf_value direct VERIFY_TOKEN_RENEW_SECONDS)"
+TOKEN_HOLD_S="$(conf_value direct verify_token_hold_seconds)"
+TOKEN_RENEW_S="$(conf_value direct verify_token_renew_seconds)"
 TOKEN_HELD=1 PY=$3 STEP_OWNER_PY=""
 HOLD_WAIT_DIR="$TEST_HOLD_DIR"
 bash "$BOARD_HELPER" acquire "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$ --hold 30
@@ -115,7 +122,7 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
     def memory_wait_process(self, *, lose_at_launch: bool = False, scoped_attempt: bool = False,
                             board_helper: Path = BOARD, noncompiling: bool = False) -> subprocess.Popen[str]:
         # Use the real board and ownership guard with controlled admission replies.
-        _ = write_config_fixture(self.root / "direct.conf", "VERIFY_TOKEN_HOLD_SECONDS=2\nVERIFY_TOKEN_RENEW_SECONDS=1")
+        _ = write_config_fixture(self.root / "direct.conf", "verify_token_hold_seconds=2\nverify_token_renew_seconds=1")
         source = VERIFY.read_text()
         owner_start = source.index("STEP_OWNER_PY='\n")
         owner_end = source.index("\nrelease_token() {", owner_start)
@@ -126,8 +133,8 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
                                + token_admission_functions() + r'''
 BOARD_HELPER=$1 BOARD_DIR=$2 BOARD_SLOT=first
 source "${STEP_RECORD_SCRIPT%/*}/../lib/conf.sh"
-TOKEN_HOLD_S="$(conf_value direct VERIFY_TOKEN_HOLD_SECONDS)"
-TOKEN_RENEW_S="$(conf_value direct VERIFY_TOKEN_RENEW_SECONDS)"
+TOKEN_HOLD_S="$(conf_value direct verify_token_hold_seconds)"
+TOKEN_RENEW_S="$(conf_value direct verify_token_renew_seconds)"
 TOKEN_USED=1 TOKEN_HELD=0 TOKEN_WAIT_FILE="$TEST_ROOT/token-waits" TOKEN_WAITED=0 PY=$3
 BUILDLOG_MEM_WAIT_S=0 BUILDLOG_MEM_WAIT_FROM=0 BUILDLOG_MEM_OUTCOME=Granted passes=0
 HOLD_WAIT_DIR="$TEST_ROOT/hold"
@@ -326,7 +333,7 @@ release_token
         wrong = self.board(board, "renew", "same", "cargo", "--pid", str(os.getppid()), "--hold", "30")
         self.assertNotEqual(wrong.returncode, 0)
         self.assertEqual((lock / "expires").read_text(), "0")
-        _ = write_config_fixture(self.root / "direct.conf", "TOKEN_GUARD_ATTEMPTS=2\nTOKEN_GUARD_DELAY_MS=1")
+        _ = write_config_fixture(self.root / "direct.conf", "token_guard_attempts=2\ntoken_guard_delay_ms=1")
         with (board / "locks/cargo.guard").open("a") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX)
             busy = self.board(board, "renew", "same", "cargo", "--pid", str(os.getpid()), "--hold", "30")
@@ -337,7 +344,36 @@ release_token
         self.assertGreater(int((lock / "expires").read_text()), 0)
         _ = self.board(board, "release", "same", "cargo", "--pid", str(os.getpid()))
 
+    def assert_no_step_survivors(self, wrapper_pid: int, step_group: int) -> None:
+        survivors = self.live_group_processes(wrapper_pid) + self.live_group_processes(step_group)
+        self.assertEqual(survivors, [], f"Live PIDs in the fixture sessions: {survivors}")
+
+    def test_survivor_check_detects_a_step_after_its_wrapper_exits(self) -> None:
+        board = self.root / "board"
+        with ExitStack() as cleanup:
+            process = self.start_owned_step(self.blocked_step_environment(board))
+            _ = cleanup.callback(process.communicate, timeout=TEST_HANG_GUARD_SECS)
+            _ = cleanup.callback((self.root / "release").touch)
+            self.wait_for_running(self.root / "step-waiting", process)
+            step_group = self.owned_step_group(board)
+            self.started_groups.add(step_group)
+            with self.verified_step_cleanup(process.pid, step_group):
+                self.end_group(process.pid)
+                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(self.live_group_processes(process.pid), [])
+                self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
+                with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
+                    self.assert_no_step_survivors(process.pid, step_group)
+
+
 class LintInputIdentityTests(VerifyLintCacheFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+
     def private_scripts(self) -> tuple[Path, Path]:
         scripts = Path(self.environment["HOME"]) / ".claude" / "scripts"
         _ = copy_helpers(Path(self.environment["HOME"]), *VERIFY_HELPERS)
@@ -347,8 +383,9 @@ class LintInputIdentityTests(VerifyLintCacheFixture):
         verify, invoke = self.private_scripts()
         _ = self.enable_cache()
         cargo = lint_support.CARGO_STUB.replace('if arguments[:1] == ["clippy"]:', '''if arguments[:1] == ["clippy"]:
-    for name in ("TEST_PRIVATE_VERIFY", "TEST_PRIVATE_INVOKE", "LINT_CONFIG_FILE"):
-        with Path(os.environ[name]).open("a") as script:
+    for path in (Path(os.environ["TEST_PRIVATE_VERIFY"]), Path(os.environ["TEST_PRIVATE_INVOKE"]),
+                 Path(os.environ["CONF_DIR"]) / "lint.conf"):
+        with path.open("a") as script:
             script.write("\\n# changed while clippy ran\\n")
 if arguments[:1] == ["clippy"]:''')
         self.write_executable(self.root / "bin" / "cargo", cargo)
@@ -424,7 +461,7 @@ BUILD_HELPER_ROOT=$HOME/.claude/scripts
 tree_key --with-tree-content
 ''')
             result = subprocess.run(["bash", "-e", str(script)], cwd=root, text=True, capture_output=True,
-                                    env={**verify_test_environment(), "HOME": str(root), "LINT_CONFIG_FILE": str(config)},
+                                    env={**verify_test_environment(), "HOME": str(root), "CONF_DIR": str(config.parent)},
                                     timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         words = result.stdout.split("\0")[:-1]

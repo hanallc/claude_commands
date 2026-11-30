@@ -10,15 +10,18 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
-from typing import TypedDict, cast
+import tempfile
+from typing import ClassVar, TypedDict, cast, override
 import unittest
 from unittest import mock
 
-from scripts.agents import detached_runs
+from scripts.agents import detached_run_record, detached_runs
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
+from scripts.lib import conf
 from scripts.lib.process_start import Started, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
@@ -35,9 +38,14 @@ class RunProbe(TypedDict):
 
 
 class VerifyRunPlaceTests(unittest.TestCase):
-    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
-        """Execute startup and detachment without the command guard."""
-        scripts = fixture.root / "scripts"
+    runtime_template: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Build the copied runtime one time; each test copies it to its own root."""
+        template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="verify-run-place-")))
+        scripts = template / "scripts"
         direct = scripts / "direct"
         direct.mkdir(parents=True)
         (direct / "file_lock.sh").symlink_to(VERIFY.with_name("file_lock.sh"))
@@ -54,7 +62,14 @@ class VerifyRunPlaceTests(unittest.TestCase):
         lint = scripts / "lint"
         lint.mkdir()
         _ = (lint / "invoke.sh").write_text("return 0\n")
-        _ = copy_helpers(fixture.root, *VERIFY_HELPERS)
+        _ = copy_helpers(template, *VERIFY_HELPERS)
+        copy_runtime(template)
+        cls.runtime_template = template
+
+    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
+        """Execute startup and detachment without the command guard."""
+        _ = shutil.copytree(self.runtime_template, fixture.root, symlinks=True, dirs_exist_ok=True)
+        direct = fixture.root / "scripts/direct"
         probe = direct / "probe.py"
         _ = probe.write_text('''import json, os, sys
 print(json.dumps({"pid": int(sys.argv[1]), "run": os.environ.get("BUILDLOG_RUN", ""), "name": sys.argv[2],
@@ -93,7 +108,6 @@ fi
 :
 '''
         _ = script.write_text(source)
-        copy_runtime(fixture.root)
         return script
 
     def start(self, script: Path, name: str, *words: str,
@@ -144,7 +158,7 @@ fi
                 started = process_start(process.pid)
                 self.assertIsInstance(started, Started)
                 assert isinstance(started, Started)
-                record: detached_runs.RunRecord = {
+                record: detached_run_record.RunRecord = {
                     "run_id": "run", "status": "running", "session_dir": str(fixture.root),
                     "worker": "fixture", "staff_id": "", "label": "verify list",
                     "command": ["bash", str(script), "test,lint"],
@@ -158,7 +172,7 @@ fi
                     self.verb_status(process, status)
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(process.returncode, statuses[-1], output + errors)
-                saved = cast(detached_runs.RunRecord, json.loads(record_path.read_text()))
+                saved = cast(detached_run_record.RunRecord, json.loads(record_path.read_text()))
                 self.assertEqual(detached_runs.command_result(saved), detached_runs.CompletedCommand(statuses[-1]))
 
     def test_later_verbs_use_fresh_placement(self) -> None:
@@ -208,7 +222,7 @@ fi
         """Write a run limit of one with the exempt unit the reader requires."""
         config = fixture.root / "build_admission.conf"
         _ = config.write_text(config.read_text()
-            + f"\nmax_runs.{fixture.server.host}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
+            + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
 
     def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity) -> wire.Owner:
         reading = fixture.proc.owner_start(probe["pid"])

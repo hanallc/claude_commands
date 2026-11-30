@@ -13,13 +13,15 @@ import signal
 import sys
 import time
 from types import SimpleNamespace
-from typing import final, override
+from typing import cast, final, override
 from contextlib import redirect_stdout
 from unittest import mock
-from scripts.production import gate
+from scripts.production import gate, showrunners
 from scripts.production.gate_modules import GateRefused
 from scripts.lib.release_waiter import IntervalReleasePolling
 from scripts.build_hold.test_hold_applies import TemporaryHoldTest
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.gate_test_support import MergeGateFixture, gate_suites, suites_for_case, wait_for_file
 
 
@@ -39,6 +41,8 @@ class MergeGateHoldTests(TemporaryHoldTest):
     @override
     def setUp(self) -> None:
         super().setUp()
+        environment = {**fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull}
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         hold_environment = {name: os.environ[name] for name in (
             "BUILD_HOLD_DIR", "BUILD_HOLD_RELEASE_DIR", "MAC_TEST_STATE_DIR",
             "NOTIFIER_SESSIONS_DIR", "CLAUDE_CODE_SESSION_ID",
@@ -56,6 +60,8 @@ class MergeGateHoldTests(TemporaryHoldTest):
         _ = (process / "stat").write_bytes(Path(f"/proc/{os.getpid()}/stat").read_bytes())
         self.environment = {**self.gate.environment, **hold_environment}
         self.enterContext(mock.patch.dict(os.environ, self.environment))
+        _ = self.enterContext(mock.patch.object(
+            showrunners, "SHOWRUNNER_STATE_DIR", Path(self.environment["SHOWRUNNER_STATE_DIR"])))
 
     def record(self, event: str) -> None:
         with (self.gate.state / "modules.jsonl").open("a") as output:
@@ -79,6 +85,9 @@ class MergeGateHoldTests(TemporaryHoldTest):
                 self.hold()
                 before_merge = self.gate.git(self.gate.checkout, "rev-parse", "HEAD")
                 before_main = self.gate.git(self.gate.main, "rev-parse", "HEAD")
+                if mode == ["--promote-only"]:
+                    tip = self.gate.git(self.gate.origin, "rev-parse", "refs/heads/integration")
+                    _ = self.gate.save_ci_receipt(tip)
 
                 def release(_seconds: float) -> None:
                     self.assertEqual(self.gate.module_events(), [])
@@ -191,6 +200,8 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.assertFalse((self.gate.checkout / "unit.txt").exists())
 
     def test_signalled_module_and_types_jobs_resume_after_hold_release(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
+                                 "rerun.max_failed_modules=0\n")
         for suite in ("hooks", "types"):
             with self.subTest(suite=suite):
                 os.environ["GATE_PASSED_DIR"] = str(self.gate.state / ("passes-" + suite))
@@ -226,8 +237,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
 
                 events = IntervalReleasePolling()
                 output = io.StringIO()
-                with mock.patch.object(gate, "RERUN_LIMIT", 0), \
-                        mock.patch.object(gate, "start_gate_job", side_effect=start_job), \
+                with mock.patch.object(gate, "start_gate_job", side_effect=start_job), \
                         mock.patch.object(gate, "local_release_waiter", return_value=events), \
                         mock.patch.object(events, "wait", side_effect=release), redirect_stdout(output):
                     run = gate.run_suites(self.gate.checkout, max_running_jobs=1,

@@ -12,7 +12,7 @@ from unittest import mock
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.direct import step_record
 from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, consume_permission, placement_request, publish_candidate,
 )
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
@@ -52,14 +52,15 @@ runpy.run_path(os.environ["TEST_REAL_TARGETS"], run_name="__main__")
     def test_disk_decline_during_eligibility_leaves_memory_wait_for_a_free_mac(self) -> None:
         self.assert_disk_decline_leaves_for_mac()
 
-    def test_mac_disk_with_linux_off_leaves_memory_wait_for_a_free_mac(self) -> None:
+    def test_mac_disk_with_second_mac_off_leaves_memory_wait_for_a_free_mac(self) -> None:
         config = self.root / "build_targets.conf"
-        _ = config.write_text(config.read_text().replace("targets=mac,natedev", "targets=mac,natedev,linux")
-                              + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n")
-        _ = write_config_fixture(self.root / "linux.conf", "offload=off\nkinds=test\n", template="mac_test")
-        self.assert_disk_decline_leaves_for_mac(disabled_linux=True)
+        _ = config.write_text(config.read_text().replace("targets=mac,natedev", "targets=mac,natedev,mac2")
+                              + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n")
+        _ = write_config_fixture(self.root / "mac2.conf", "host=fixture-mac2\noffload=off\nkinds=test\n",
+                                 template="mac_test")
+        self.assert_disk_decline_leaves_for_mac()
 
-    def assert_disk_decline_leaves_for_mac(self, *, disabled_linux: bool = False) -> None:
+    def assert_disk_decline_leaves_for_mac(self) -> None:
         _ = self.hold_memory()
         available = self.runner_state / "available-gib"
         _ = available.write_text("0\n")
@@ -78,8 +79,7 @@ printf 'free_gib=%s\\nhost=test-mac\\nrc=0\\n' "$(cat '{available}')"
             record = step_record.read(paths[0].stem)
         if not isinstance(record, step_record.StepRecord):
             self.fail(f"Expected a live step record, got {record!r}")
-        self.assertEqual(record.runs_on, step_record.AnyTarget(
-            ("mac", "natedev", "linux") if disabled_linux else ("mac", "natedev"), ("mac",)))
+        self.assertEqual(record.runs_on, step_record.AnyTarget(("mac", "natedev"), ("mac",)))
         self.assertEqual(len(list((self.root / "mac-idle/calls").glob("*.json"))), 0)
         self.assertEqual(len(self.runner_events()), 0)
         _ = available.write_text("1000\n")
@@ -126,7 +126,7 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 candidates = (mac, local)
                 if disabled_linux:
                     linux = placement.PlacementCandidate(placement.PlacementDestination(
-                        "ssh", "disabled-linux", "fixture-linux", RepositoryScope("hana", "key", 1), 1))
+                        "ssh", "disabled-linux", "fixture-linux", RepositoryScope("hana", "key"), 1))
                     candidates += (linux,)
                     key = fixture.server.host_evidence_key(request, linux.destination)
                     evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "linux-generation",
@@ -185,16 +185,17 @@ class StepRetryPermissionTests(unittest.TestCase):
     def test_retry_permission_uses_all_target_rows_in_every_order(self) -> None:
         cases = (
             (("mac", "disk"),),
-            (("linux", "disk"),),
-            (("mac", "disk"), ("linux", "off")),
-            (("mac", "off"), ("linux", "disk")),
-            (("mac", "off"), ("linux", "repo")),
+            (("mac2", "disk"),),
+            (("mac", "disk"), ("mac2", "off")),
+            (("mac", "off"), ("mac2", "disk")),
+            (("mac", "off"), ("mac2", "repo")),
         )
         contexts: tuple[tuple[str, build_targets.StepKind, str], ...] = (
             ("0", "test", "0"), ("1", "test", "0"), ("0", "build", "0"), ("0", "final", "0"),
             ("0", "lint", "1"), ("0", "test", "1"))
         for rows in cases:
-            for ordered in (rows, tuple(reversed(rows))):
+            # A single row reads the same in both orders, so it runs once.
+            for ordered in dict.fromkeys((rows, tuple(reversed(rows)))):
                 for local_only, kind, writes_tree in contexts:
                     with self.subTest(rows=ordered, local_only=local_only, kind=kind, writes_tree=writes_tree), \
                             PlacementFixture() as fixture:
@@ -206,10 +207,10 @@ class StepRetryPermissionTests(unittest.TestCase):
                             capture_output=True, timeout=TEST_HANG_GUARD_SECS)
                         configuration = "targets=" + ",".join(name for name, _ in ordered) + ",natedev\n"
                         for name in dict(ordered):
-                            configuration += f"kind.{name}=ssh\nplatform.{name}={'macos' if name == 'mac' else 'linux'}\n"
+                            configuration += f"kind.{name}=ssh\nplatform.{name}=macos\n"
                             configuration += f"settings.{name}={name}.conf\n"
                             _ = write_config_fixture(fixture.root / f"{name}.conf",
-                                "offload=on\nlinux_only.hana=\nslots=1\nkinds=test,check,lint,doc,build,example\n",
+                                "offload=on\nlinux_only.hana=\nkinds=test,check,lint,doc,build,example\n",
                                 template="mac_test")
                         configuration += "kind.natedev=local\nplatform.natedev=linux\n"
                         _ = (fixture.root / "build_targets.conf").write_text(configuration + UNREACHABLE_WAIT_FIXTURE)
@@ -241,6 +242,8 @@ class StepRetryPermissionTests(unittest.TestCase):
                         expected = (local_only == "0" and writes_tree == "0" and kind != "final"
                                     and any(reason == "disk" for _, reason in rows))
                         self.assertEqual(isinstance(reply, wire.Assignment), expected, repr(reply))
+                        if isinstance(reply, wire.Assignment):
+                            self.assertEqual(reasons[reply.assignment.destination.target], "disk")
 
 
 if __name__ == "__main__":

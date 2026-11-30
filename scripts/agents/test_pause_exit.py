@@ -7,14 +7,14 @@ import sys
 import subprocess
 import time
 from dataclasses import replace
-from functools import cached_property
+from functools import cached_property, partial
 from contextlib import redirect_stdout
 from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr, pane_launch
-from scripts.message import send as message_send, sessions
+from scripts.message import review_hold, send as message_send, sessions
 from scripts.production import live_units, staff, unit_lookup, worker
 from scripts.lib.resume_message import BusyPass, NoOwnPass
 from scripts.production.cli_fixture import invoke_cli
@@ -23,6 +23,7 @@ from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixtu
 from scripts.agents import restart_support, shutdown, stop_resume, remote
 from scripts.agents.stop_resume import stop as stop_session
 from scripts.agents.stop_results import ClaudeStartState, StopResult
+from scripts.whoami import quota_state
 
 
 def setUpModule() -> None:
@@ -312,6 +313,66 @@ class PauseExitTests(StaffTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(events, ["task", "task", "stop"])
 
+    def test_exit_during_a_worker_report_sends_the_held_batch_after_start(self) -> None:
+        report = "Worker report during the exit."
+        directory = review_hold.message_state_directory()
+
+        def finish(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
+            self.assertIn(self.child, record.find(kind="worker", parent=row.id))
+            hold = review_hold.director_pause(self.current(), directory=directory)
+            assert isinstance(hold, review_hold.DirectorPauseHold)
+            hold.keep_review((review_hold.ReviewMessage("TEST-worker", 100, report),), 100)
+
+        with mock.patch.object(shutdown, "_finish_tasks", side_effect=finish):
+            result = self.agents("exit", self.unit.name, "--finish-step", "--why", "maintenance")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exited = self.current()
+        self.assertIsInstance(exited.exited, staff.Exited)
+        self.assertEqual(exited.paused, staff.Active())
+        assert isinstance(exited.resume_pending, staff.ResumePending)
+        pending = exited.resume_pending
+        self.assertIn(report, review_hold.PauseFiles(exited.id, pending.key).path.read_text())
+        self.send.assert_not_called()
+
+        def continuation(recipient: str, summary: str, text: str, *, key: str,
+                         recipient_kind: staff.Kind | None, once_per_key: bool) -> restart_support.MessageSendOutcome:
+            self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None)
+            self.assertEqual(self.current().exited, staff.Active())
+            self.assertEqual(self.current().resume_pending, pending)
+            self.assertEqual(recipient, f"session:{exited.current_session}")
+            self.assertEqual(summary, "agents lifecycle")
+            self.assertTrue(text.startswith(review_hold.PAUSE_CONTINUATION))
+            self.assertIsNone(recipient_kind)
+            self.assertTrue(once_per_key)
+            self.assertEqual(key, pending.key)
+            hold = review_hold.director_pause(self.current(), directory=directory)
+            assert isinstance(hold, review_hold.DirectorPauseHold)
+            _ = hold.continuation_notice()
+            self.assertIn(report, hold.sealed_path.read_text())
+            return {"kind": "sent"}
+
+        self.send.side_effect = continuation
+        resumed = self.agents("resume", self.unit.name)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.current().resume_pending, staff.NoPendingResume())
+        self.send.assert_called_once()
+
+    def resume_on_peer(self, arguments: list[str], *, row: staff.StaffRow, target: tuple[str, ...]) -> tuple[int, str]:
+        expected = ["resume", "--here", "--why=resumed by name"]
+        if target:
+            expected.append(f"--to={target[1]}")
+        self.assertEqual(arguments, [*expected, "--", str(row.id)])
+        peer = stop_resume.member_machine(row)
+        live = stop_resume.ClaudeUp(row.current_session, "w1:p1", "claude2",
+                                   start_state=ClaudeStartState.ALREADY_RUNNING)
+        with (mock.patch.object(shutdown, "local_machine", return_value=peer),
+              mock.patch.object(shutdown, "other_machine", return_value=remote.local_machine()),
+              mock.patch.object(stop_resume, "running_on_account", return_value=live) as probe):
+            result = self.agents(*arguments)
+        probe.assert_called_once_with(str(row.current_session), "", kind="claude")
+        self.assertEqual(result.stderr, "")
+        return result.returncode, result.stdout
+
     def test_resume_of_a_paused_unit_removes_the_pause_and_sends_one_continuation(self) -> None:
         for original, observed in (
                 (self.unit, stop_resume.ClaudeUp(self.unit.current_session, "w1:p1", "claude2",
@@ -327,28 +388,41 @@ class PauseExitTests(StaffTestCase):
                     record = staff.snapshot()
                     _ = self.write_document({"schema": record.schema, "rows": [
                         original.to_json() if row.id == original.id else row.to_json() for row in record.rows]})
-                    _ = staff.pause(str(original.id), "maintenance")
+                    paused = staff.pause(str(original.id), "maintenance")
+                    pause = paused.paused
+                    assert isinstance(pause, staff.Paused)
                     self.start.reset_mock()
                     self.send.reset_mock()
-                    def start(session: str, *, why: str, to: str | None) -> stop_resume.ClaudeUp:
-                        self.assertEqual((session, why), (str(original.id), "resumed by name"))
-                        self.assertEqual(staff.by_id(original.id), original)
+                    def start(session: str, *, why: str, to: str | None,
+                              keep_workers: bool) -> stop_resume.ClaudeUp:
+                        del session, why, keep_workers
+                        self.assertEqual(staff.by_id(original.id), paused)
+                        self.send.assert_not_called()
                         return stop_resume.ClaudeUp(original.current_session, "w1:p1", to or "claude2")
                     self.start.side_effect = start
-                    with mock.patch.object(stop_resume, "running_on_account", return_value=observed) as running:
+                    with (mock.patch.object(shutdown, "local_machine", return_value=remote.local_machine()),
+                          mock.patch.object(shutdown, "other_machine", return_value=remote.other_machine()),
+                          mock.patch.object(shutdown, "run_remote", side_effect=partial(
+                              self.resume_on_peer, row=original, target=target)) as ssh,
+                          mock.patch.object(quota_state, "no_worker_mode", return_value=False),
+                          mock.patch.object(stop_resume, "running_on_account", return_value=observed) as running):
                         result = self.agents("resume", str(original.id), *target)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(staff.by_id(original.id), original)
                     if isinstance(observed, sessions.SessionNotLive) and original == self.unit:
                         self.start.assert_called_once_with(str(original.id), why="resumed by name",
-                                                           to=target[1] if target else None)
-                        self.send.assert_not_called()
+                                                           to=target[1] if target else None, keep_workers=False)
                     else:
                         self.start.assert_not_called()
-                        self.send.assert_called_once()
-                        self.assertIn("Continue", cast(str, self.send.call_args.args[2]))
+                    self.send.assert_called_once_with(
+                        f"session:{original.current_session}", "agents lifecycle",
+                        "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                        key=pause.resume_key(original.id), recipient_kind=None, once_per_key=True)
                     if original != self.unit:
                         running.assert_not_called()
+                        ssh.assert_called_once()
+                    else:
+                        ssh.assert_not_called()
 
     def test_resume_of_an_exited_unit_uses_the_shared_resume_and_removes_the_exit(self) -> None:
         self.save_exit()
@@ -377,7 +451,9 @@ class PauseExitTests(StaffTestCase):
                 self.assertEqual(self.current(), held)
                 if isinstance(hold, staff.Exited):
                     self.assertIn("exited", self.current().to_json())
-                self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None)
+                    self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None)
+                else:
+                    self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None, keep_workers=False)
                 self.send.assert_not_called()
 
     def test_the_old_staff_pause_and_resume_commands_are_deleted(self) -> None:

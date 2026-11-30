@@ -30,7 +30,7 @@ from scripts.message import codex_daemon  # noqa: E402
 from scripts.message import process_table  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.production import staff, session_staff
-from scripts.production.production_doc import Refusal as ProductionDocumentRefused
+from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, Refusal as ProductionDocumentRefused
 from scripts.accounts import role_map
 if TYPE_CHECKING:
     from scripts.accounts.role_map import role_map_command
@@ -1297,7 +1297,9 @@ def _unit_workers(
                     existing = claude_entries.get(row.current_session)
                     if (isinstance(state, worker_panes.OpenWorker)
                             and not isinstance(backend, staff.CodexBackend) and existing is not None):
-                        entries.append(replace(existing, role="worker", director=director, showrunner=showrunner))
+                        paths = worker_panes.enrolled_worker_owner(parent)
+                        cwd = str(paths.main) if isinstance(paths, EnrolledPaths) else existing.cwd
+                        entries.append(replace(existing, role="worker", director=director, showrunner=showrunner, cwd=cwd))
                         continue
                     closure = WorkerClosure.UNCONFIRMED
                     if isinstance(state, worker_panes.OpenWorker):
@@ -1321,14 +1323,14 @@ def _unit_workers(
                         machine=machine, kind="codex" if isinstance(backend, staff.CodexBackend) else "claude",
                         role="worker", name=row.name, status=status, reach=reach,
                         worker_closure=closure,
-                        cwd=str(session_staff.worker_directory(membership, row.id)),
+                        cwd=str(worker_panes.worker_directory(membership, row.id)),
                         showrunner=showrunner, director=director,
                         assignment=assignment,
                         thread=CodexThread(row.current_session) if isinstance(backend, staff.CodexBackend) else NoCodexThread(),
                         session=ClaudeSession(row.current_session) if isinstance(backend, staff.ClaudeBackend) else NoClaudeSession(),
                         account=_codex_home_account(backend.codex_home) if isinstance(backend, staff.CodexBackend)
                         else AccountUnread("worker account not read")))
-    except (OSError, ValueError, herdr_types.HerdrFailure, ProductionDocumentRefused) as error:
+    except (OSError, ValueError, herdr_types.HerdrFailure, ProductionDocumentRefused, ProductionPathsError) as error:
         _problem(problems, "pane workers", error)
     # Blind review rows have no native address and cannot identify either participant.
     if isinstance(participants, MessageParticipants):
@@ -1354,13 +1356,16 @@ def _durable_roles(machine: str, claude: Mapping[str, RosterEntry], warnings: li
     threads: set[str] = set()
     for path in sorted(design_roles.state_root().glob('*/design.json')):
         try:
-            design = design_roles.read_design(path.parent.name)
+            with staff.supplied_snapshot(membership):
+                design = design_roles.read_design(path.parent.name)
             for instance in design.roles:
                 if isinstance(instance.lifecycle, (design_roles.RoleNotOpened, design_roles.RoleEnded)):
                     continue
+                member = membership.by_id(instance.lifecycle.staff_id)
+                if member is None and isinstance(instance.lifecycle, design_roles.RoleWorkerPublished):
+                    continue
                 parent = design_roles.worker_parent(design, instance.role, membership)
                 showrunner, director = _held_location(parent, membership, claude)
-                member = membership.by_id(instance.lifecycle.staff_id)
                 evidence = session_staff.worker_backend(membership, member.id) if member is not None else session_staff.WorkerBackendUnavailable("worker is absent")
                 thread = (member.current_session if member is not None and isinstance(evidence, session_staff.RecordedWorker)
                           and isinstance(evidence.backend, staff.CodexBackend) else "")

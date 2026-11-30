@@ -7,11 +7,11 @@ from typing import cast
 import unittest
 
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
-from scripts.build_queue import admission_wire as status_wire, placement, execution_identity
+from scripts.build_queue import admission_wire as status_wire, placement, execution_identity, queue_snapshot
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, NotVerifyCall, StepJob, VerifyCall
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
-from scripts.build_queue.test_placement import (PlacementFixture, adopt_assignment, assignment_for,
+from scripts.build_queue.placement_test_support import (PlacementFixture, adopt_assignment, assignment_for,
     consume_permission, placement_request, publish_candidate)
 from scripts.mac_test.claim_state import WholeMacScope
 from scripts.lint import memory_admit as gate
@@ -612,6 +612,57 @@ class BothSourcesTests(unittest.TestCase):
         older = wire.parse_record(wire.encode_record(place), RunPlace)
         self.assertEqual((older.run, older.since, older.unit), (place.run, place.since, UNIT))
         self.assertEqual(wire.parse_record(wire.encode_record(place), wire.RunPlace), place)
+
+
+class KeptPlaceMoveTests(unittest.TestCase):
+    """List 835: a kept place moves like a waiting step, and the next run of its unit takes the moved place."""
+
+    def test_a_moved_kept_place_keeps_its_new_place_for_the_next_run(self) -> None:
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            _, failed = failed_run(fixture)
+            kept, = held(fixture)
+            self.assertEqual((kept.session_id, kept.folder), (failed.identity.session_id, failed.identity.folder))
+            kept_id = records.kept_id(kept)
+            fixture.clock.advance(60)
+            fixture.free(0)
+            fixture.hold_starts()
+            waiting = [fixture.request(since=fixture.clock.now() - age) for age in (20, 10)]
+            for request in waiting:
+                reply, = fixture.server.handle_request(request)
+                self.assertIsInstance(reply, wire.Wait)
+            first, second = (fixture.server.waiters[request.episode].row.get("move_id", "") for request in waiting)
+            _ = fixture.run_pass()
+            line = queue_line(fixture)
+            self.assertEqual(queue_ids(line), [kept_id, first, second])
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "move-kept", kept_id, line.revision, wire.QueueDrop(second, "after")))
+            assert isinstance(moved, wire.QueueMoved), moved
+            self.assertEqual((queue_ids(moved.line), moved.old_place, moved.new_place), ([first, second, kept_id], 1, 3))
+            _ = fixture.run_pass()
+            self.assertEqual(queue_ids(queue_line(fixture)), [first, second, kept_id])
+            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([place.position for place in reading.held_places], [3])
+            new_run = fixture.run_owner()
+            new = unit_request(fixture, new_run)
+            wait_in_line(fixture, new)
+            _ = fixture.run_pass()
+            self.assertFalse(held(fixture))
+            self.assertEqual(run_since(fixture, new_run), failed.since)
+            taker = fixture.server.waiters[new.episode].row.get("move_id", "")
+            self.assertEqual(queue_ids(queue_line(fixture)), [first, second, taker])
+
+
+def queue_line(fixture: AdmissionFixture) -> records.QueueMoveLine:
+    reply, = fixture.server.handle_request(wire.ViewRequest())
+    assert isinstance(reply, wire.ViewReply)
+    line = reply.reading.view.move_line
+    assert isinstance(line, records.QueueMoveLine)
+    return line
+
+
+def queue_ids(line: records.QueueMoveLine) -> list[str]:
+    return [member.row_id for member in line.order()]
 
 
 class JobKeyTests(unittest.TestCase):

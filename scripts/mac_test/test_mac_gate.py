@@ -1,19 +1,23 @@
 """Exercise the Mac gate route and the module list with private fixtures."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 from dataclasses import replace
 from io import StringIO
 import json
 import os
+import runpy
+import shlex
 import signal
 import shutil
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
+import time
 from typing import cast, final, override
 import unittest
 from unittest import mock
@@ -25,20 +29,24 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lint import folder_audit, tmp_sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.lib import scratch
-from scripts.lib.checkout_test_support import write_stdlib_tool
+from scripts.lib import build_folders, scratch
+from scripts.lib.checkout_test_support import fixture_shim_source, write_stdlib_tool
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.mac_test import mac_gate
-from scripts.mac_test.test_mac_queue_run import end_queue_fixture, queue_fixture, queue_with_ready_event
-from scripts.production import gate
+from scripts.mac_test import eligibility, mac_gate, mac_queue_run
+from scripts.mac_test.test_mac_queue_run import end_queue_fixture, python_stub, queue_fixture, queue_with_ready_event
+from scripts.production import gate, staff
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
 
 FAKE_QUEUE = """\
 import json, os, sys, time
+from contextlib import ExitStack
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -51,8 +59,18 @@ assert (folder / 'source.bundle').is_file() == bool(request['source_key'])
 case = os.environ['MAC_GATE_CASE']
 if case != 'cleanup-refused':
     assert '--no-wait' not in args
+if case == 'queue-wait':
+    # The queue wait is longer than the time limit; the run itself is short.
+    time.sleep(1)
+if case in ('timeout', 'queue-wait'):
+    print(f'mac_gate_started={folder.name}', flush=True)
 if case == 'timeout':
-    time.sleep(60)
+    try:
+        time.sleep(60)
+    except KeyboardInterrupt:
+        # A real queue call removes its receipts and returns its place here.
+        Path(os.environ['MAC_GATE_CLEANED']).write_text('cleaned')
+        sys.exit(130)
 if case == 'lost':
     sys.exit(0)
 if case == 'status':
@@ -74,8 +92,29 @@ if case in ('attempt', 'commit', 'tree'):
     row[case] = 'wrong'
 if case == 'modules':
     row['gate']['jobs'][0]['module'] = 'test_wrong.py'
-print('mac_gate_result=' + json.dumps(row))
-print('mac_exit=0')
+if case in ('completed-cleanup-refused', 'cleanup-refused-before-exit'):
+    sys.path.insert(0, os.environ['MAC_GATE_FIXTURE_ROOT'])
+    from scripts.mac_test import mac_transport
+
+    ssh = '''
+import sys
+if sys.argv[2] == 'cleanup-refused-before-exit':
+    print('mac_exit=0', file=sys.stderr, flush=True)
+print(sys.argv[1], flush=True)
+if sys.argv[2] == 'cleanup-refused-before-exit':
+    sys.exit(255)
+print('mac_exit=0', flush=True)
+'''
+    with ExitStack() as stack:
+        status = mac_transport.stream_remote(
+            [sys.executable, '-c', ssh, 'mac_gate_result=' + json.dumps(row), case],
+            mac_transport.RemoteRun(), stack,
+        )
+    print(f'mac_gate_cleanup_error={folder.name}:The Mac kept its gate folder')
+    sys.exit(status or 2)
+else:
+    print('mac_gate_result=' + json.dumps(row))
+    print('mac_exit=0')
 """
 
 
@@ -148,7 +187,9 @@ if phase == 'prepare':
         f'{close} >{log} 2>&1; rc=$?; printf "%s" "$rc" >{pending}; {shlex.quote(sys.executable)} -c "import os, sys; os.replace(*sys.argv[1:])" {pending} {status}; exit "$rc"')
 elif phase == 'guest':
     try:
-        mac_gate.run_guest(folder, full=True)
+        with patch.object(mac_gate, 'native_mac_gate_parent',
+                          return_value=mac_gate.gate.NativeMacGateParent(root / 'gate-root')):
+            mac_gate.run_guest(folder, full=True)
     except KeyboardInterrupt:
         record = cloud_gate.read(folder / 'run.json')
         cloud_gate.save(root / 'interrupted', record)
@@ -272,18 +313,45 @@ class MacGateTests(unittest.TestCase):
         path.parent.mkdir(exist_ok=True, parents=True)
         _ = path.write_text('# fixture\n')
 
-    def run_case(self, case: str, job: gate.GateJobResult) -> gate.GateRun | str:
+    @contextmanager
+    def queue_case(self, case: str, job: gate.GateJobResult) -> Generator[None]:
         command = self.root / 'queue.py'
         _ = command.write_text(FAKE_QUEUE)
         payload = self.root / 'gate.json'
         _ = payload.write_text(json.dumps(gate_box.encode_run(gate.GateRun((job,), 1, 0))))
-        timeout = 0.2 if case == 'timeout' else 15.0
-        with (mock.patch.dict(os.environ, {'MAC_GATE_CASE': case, 'MAC_GATE_RESULT': str(payload)}),
+        timeout = 0.2 if case in ('timeout', 'queue-wait') else 15.0
+        with (mock.patch.dict(os.environ, {'MAC_GATE_CASE': case, 'MAC_GATE_RESULT': str(payload),
+                                          'MAC_GATE_CLEANED': str(self.root / 'cleaned'),
+                                          'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])}),
               mock.patch.object(mac_gate, 'QUEUE_COMMAND', (sys.executable, str(command))),
               mock.patch.object(mac_gate, 'MAC_TIME_LIMIT_S', timeout)):
+            yield
+
+    def run_case(self, case: str, job: gate.GateJobResult) -> gate.GateRun | str:
+        with self.queue_case(case, job):
             selection = gate.TreeSelection((module_path(job),), self.tree)
             return mac_gate.route(self.repo, mode=gate.SuiteMode.GATE, full=False,
                                   module_time_limit_s=30, selected=selection)
+
+    def test_manual_run_selects_modules_from_head(self) -> None:
+        one, two = module_job('one'), module_job('two')
+        self.add_module(two)
+        _ = commit_repository(self.repo, 'second module')
+        tree = gate.checked_git(self.repo, 'rev-parse', 'HEAD^{tree}')
+        output = self.root / 'result.json'
+        result = mac_gate.MacGateResult({'tree': tree}, gate.GateRun((), 1, 0))
+        for paths in ((), (module_path(one),), (module_path(one), module_path(two))):
+            options = [word for path in paths for word in ('--module', path)]
+            words = ['mac_gate.py', 'run', str(self.repo), str(output), *options]
+            selected = gate.TreeSelection(paths, tree) if paths else gate.ALL_MODULES
+            with (self.subTest(paths=paths), mock.patch.object(sys, 'argv', words),
+                  mock.patch.object(mac_gate, 'run_remote', return_value=result) as run):
+                self.assertEqual(mac_gate.main(), 0)
+                run.assert_called_once_with(
+                    self.repo.resolve(), mode=gate.SuiteMode.GATE, full=True,
+                    module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=selected,
+                    cancellation=mac_gate.USE_CALLER_PROCESS_LIFETIME,
+                )
 
     def test_returns_pass_and_test_failure(self) -> None:
         for status in (0, 1):
@@ -302,6 +370,26 @@ class MacGateTests(unittest.TestCase):
                 assert isinstance(result, str), result
                 self.assertIn(reason, result)
 
+    def test_time_limit_starts_when_the_run_starts(self) -> None:
+        job = module_job('one')
+        result = self.run_case('queue-wait', job)
+        assert isinstance(result, gate.GateRun), result
+        self.assertEqual(result.jobs, (job,))
+
+    def test_time_limit_stops_the_queue_call_through_its_cleanup(self) -> None:
+        result = self.run_case('timeout', module_job('one'))
+        self.assertEqual(result, 'The Mac run exceeded 0.2 seconds after it started')
+        self.assertEqual((self.root / 'cleaned').read_text(), 'cleaned')
+
+    def test_failed_run_keeps_its_full_output_in_the_run_log(self) -> None:
+        for case, kept in (('refused', 'Read the Mac queue settings\nmac queue: the Mac settings are invalid\n'),
+                           ('timeout', f'mac_gate_started={mac_gate.ATTEMPT_PREFIX}')):
+            with self.subTest(case=case), redirect_stderr(StringIO()) as errors:
+                result = self.run_case(case, module_job('one'))
+                assert isinstance(result, str), result
+                self.assertIn('Mac queue output:\n', errors.getvalue())
+                self.assertIn(kept, errors.getvalue())
+
     def test_queue_refusal_reports_the_last_nonblank_line(self) -> None:
         self.assertEqual(self.run_case('refused', module_job('one')),
                          'The Mac queue call ended with status 2: mac queue: the Mac settings are invalid')
@@ -309,6 +397,30 @@ class MacGateTests(unittest.TestCase):
     def test_queue_cleanup_failure_preserves_the_last_nonblank_line(self) -> None:
         self.assertEqual(self.run_case('cleanup-refused', module_job('one')),
                          'The Mac kept its gate folder: mac queue: the Mac run may still be live')
+
+    def test_cleanup_refusal_preserves_the_completed_result(self) -> None:
+        job = replace(module_job('one', status=1), output='Ran 10 tests\nFAILED (failures=1)\n')
+        refusal = 'The Mac kept its gate folder'
+        with redirect_stderr(StringIO()) as route_errors:
+            result = self.run_case('completed-cleanup-refused', job)
+        assert isinstance(result, gate.GateRun), result
+        self.assertEqual(result.jobs, (job,))
+        self.assertFalse(result.passed)
+        self.assertIn(refusal, route_errors.getvalue())
+
+        output = self.root / 'result.json'
+        words = ['mac_gate.py', 'run', str(self.repo), str(output), '--module', module_path(job)]
+        with (self.queue_case('completed-cleanup-refused', job), mock.patch.object(sys, 'argv', words),
+              redirect_stderr(StringIO()) as cli_errors):
+            self.assertEqual(mac_gate.main(), 2)
+        row = cloud_gate.read(output)
+        self.assertEqual(row['cleanup_error'], refusal)
+        self.assertEqual(gate_box.decode_run(row['gate']).jobs, (job,))
+        self.assertIn(refusal, cli_errors.getvalue())
+
+    def test_cleanup_refusal_requires_the_guest_exit_before_accepting_a_result(self) -> None:
+        self.assertEqual(self.run_case('cleanup-refused-before-exit', module_job('one')),
+                         'The Mac kept its gate folder')
 
     def test_uploaded_entry_point_starts_with_the_installed_scripts(self) -> None:
         entry = self.root / 'uploaded/mac_gate.py'
@@ -370,6 +482,180 @@ class MacGateTests(unittest.TestCase):
                 self.assertEqual(gate.checked_git(clone, 'rev-parse', 'HEAD'), request['commit'])
                 self.assertEqual(gate.checked_git(clone, 'rev-parse', 'origin/main'), base)
                 self.assertEqual(gate.checked_git(clone, 'remote', 'get-url', 'origin'), origin)
+
+        for state in ('retired', 'live', 'live with the installed parser', 'moves during the clone',
+                      'retires during the clone', 'interrupted cleanup', 'interrupted cleanup-ended',
+                      'interrupted with a different task'):
+            with self.subTest(owner=state):
+                self.check_staff_gate_copy(state)
+
+    def check_staff_gate_copy(self, state: str) -> None:
+        from scripts.agents import remote
+
+        case = self.root / state.replace(' ', '-')
+        case.mkdir()
+        environment = copies_environment(case)
+        folder = case / 'mac-gate-staff'
+        request = cloud_gate.prepare_request(self.repo, folder, gate.SuiteMode.GATE, 30)
+        cloud_gate.save(folder / 'request.json', request)
+        _ = (folder / 'local-repo').write_text(str(self.repo))
+        _ = (folder / 'module_seconds.json').write_text('{}\n')
+        argv_file = folder / 'argv.json'
+        remote_attempt = case / 'mac-gate-receiver'
+        remote_attempt.mkdir()
+        receiver = case / 'receiver'
+        receiver.mkdir()
+        (receiver / '.claude').symlink_to(self.repo, target_is_directory=True)
+        receiver_environment = copies_environment(receiver)
+        run = subprocess.run
+        installed_parser = state == 'live with the installed parser'
+        if installed_parser:
+            parser_source = case / 'installed_copies.py'
+            root = Path(__file__).resolve().parents[2]
+            baseline = run(['git', 'show', 'fb3c7ade2e:scripts/copies/copies.py'], cwd=root,
+                           capture_output=True, text=True, check=False)
+            if baseline.returncode:
+                # The committed receiver has the same clone parser.
+                baseline = run(['git', 'show', '2450861b4d:scripts/copies/copies.py'], cwd=root,
+                               capture_output=True, text=True, check=True)
+            _ = parser_source.write_text(baseline.stdout)
+            parse_installed = cast(Callable[[list[str]], object],
+                                   runpy.run_path(str(parser_source))['parse_copy_arguments'])
+        else:
+            parse_installed = copies.parse_copy_arguments
+        moved = state == 'moves during the clone'
+        retires = state == 'retires during the clone'
+        interrupted = state.startswith('interrupted ')
+        different_task = state == 'interrupted with a different task'
+        cleanup_phase = 'cleanup-ended' if state == 'interrupted cleanup-ended' else 'cleanup'
+        cleanup_calls: list[str] = []
+        register = copies.register_remote
+        clone_calls: list[Path] = []
+        checkouts: list[Path] = []
+        with (isolated_staff_file(case / 'staff.json', environment),
+              mock.patch.dict(os.environ, {**environment, 'MAC_QUEUE_HOST': 'fixture-mac'}),
+              mock.patch.object(remote, 'local_machine', return_value='natedev')):
+            parent = fixture_member('showrunner', name='gate-owner-parent')
+            staff_file = Path(os.environ['STAFF_FILE'])
+            before = staff_file.read_bytes()
+            member = fixture_member('unit', name='gate-owner', parent=parent.id,
+                                    worktree=staff.PresentWorktree('natedev', self.repo))
+            owner = fixture_runtime_id('retired-gate-owner') if state == 'retired' else member.id
+
+            def publish(mirror: copies.RemoteMirror) -> None:
+                if mirror.host == 'fixture-mac' and different_task:
+                    mirror = replace(mirror, task='gate:mac-gate-other')
+                register(mirror)
+                if mirror.host == 'fixture-mac' and interrupted:
+                    raise KeyboardInterrupt
+
+            def output(command: list[str], *, text: bool, pass_fds: tuple[int, ...] = (),
+                       timeout: float | None = None) -> str:
+                del pass_fds
+                self.assertTrue(text)
+                if command[0] == 'ssh':
+                    shell = command[-1]
+                    if 'cat-file' in shell:
+                        return run(['/bin/sh', '-c', shell], check=True, capture_output=True, text=True,
+                                   timeout=timeout).stdout
+                    if ' clone ' in shell:
+                        clone_calls.append(remote_attempt)
+                        with (mock.patch.object(remote, 'local_machine', return_value='mac'),
+                              mock.patch.dict(os.environ, receiver_environment)):
+                            checkout = mac_gate.clone_checkout(remote_attempt, owner, 'fixture-project',
+                                                               shlex.split(shell)[-1])
+                            if state == 'live':
+                                (local_mirror,) = copies.owned_remote_mirrors(owner)
+                                self.assertEqual((local_mirror.host, local_mirror.path), ('localhost', str(checkout)))
+                        checkouts.append(checkout)
+                        if moved:
+                            _ = staff.set_worktree(member.id, staff.PresentWorktree('mac', self.repo),
+                                                   expected=member.worktree)
+                        if retires:
+                            _ = staff_file.write_bytes(before)
+                        return f'mac_gate_checkout={checkout}\n'
+                    return 'created\n'
+                self.assertEqual(command[2], 'clone')
+                arguments = command[2:]
+                _ = parse_installed(arguments)
+                result = invoke_cli(copies, lambda: copies.main(arguments), arguments, dict(os.environ), receiver)
+                if result.returncode:
+                    raise copies.CopyError(result.stderr.strip())
+                return result.stdout
+
+            def transfer(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                if command[0] == 'scp':
+                    return subprocess.CompletedProcess(command, 0)
+                if command[0] == 'ssh' and interrupted:
+                    cleanup_calls.append(command[-1])
+                    (mirror,) = copies.owned_remote_mirrors(owner)
+                    with self.assertRaises(copies.BusyRemoteMirror), copies.remote_lease(mirror):
+                        self.fail('The cleanup command has no mirror lease')
+                    return subprocess.CompletedProcess(command, 0, mac_gate.CheckoutCleanup.REMOVED + '\n', '')
+                self.assertNotEqual(command[0], 'ssh', command)
+                return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **options)
+
+            with (mock.patch.object(copies, 'source_owner', return_value=owner),
+                  mock.patch.object(copies, 'repository_name', return_value='fixture-project'),
+                  mock.patch.object(copies, 'reconcile_remote_mirrors'),
+                  mock.patch.object(copies, 'register_remote', side_effect=publish),
+                  mock.patch.object(subprocess, 'check_output', side_effect=output),
+                  mock.patch.object(subprocess, 'run', side_effect=transfer)):
+                if state == 'retired' or retires:
+                    with self.assertRaisesRegex((copies.CopyError, GateRefused),
+                                                'copy owner is absent from staff') as refusal:
+                        _ = mac_gate.lifecycle('prepare', argv_file, folder, '1')
+                    self.assertEqual(clone_calls, [remote_attempt] if retires else [])
+                    if retires:
+                        (checkout,) = checkouts
+                        self.assertIn(f'fixture-mac:{checkout}', str(refusal.exception))
+                        for phase in ('cleanup', 'cleanup-ended'):
+                            self.assertEqual(mac_gate.lifecycle(phase, argv_file, folder, '1'), 0)
+                        self.assertTrue(checkout.is_dir())
+                    else:
+                        self.assertEqual(checkouts, [])
+                        with mock.patch.dict(os.environ, receiver_environment):
+                            self.assertEqual(list(copies.owner_clone_paths(owner)), [])
+                    self.assertEqual(copies.owned_remote_mirrors(owner), [])
+                elif interrupted:
+                    with self.assertRaises(KeyboardInterrupt):
+                        _ = mac_gate.lifecycle('prepare', argv_file, folder, '1')
+                    self.assertTrue(argv_file.with_suffix('.json.unpublished').exists())
+                    (mirror,) = copies.owned_remote_mirrors(owner)
+                    with (mac_queue_run.lifecycle_mirror_lease(argv_file, mirror.host),
+                          redirect_stdout(StringIO()) as notices):
+                        status = mac_gate.lifecycle(cleanup_phase, argv_file, folder, '1')
+                    if different_task:
+                        self.assertEqual(status, 1)
+                        self.assertIn('does not match', notices.getvalue())
+                        self.assertEqual(cleanup_calls, [])
+                        record = copies.remote_record_path(mirror)
+                        self.assertTrue(record.is_file())
+                        _ = record.write_text('unreadable registry record')
+                        with redirect_stdout(StringIO()) as notices:
+                            self.assertEqual(mac_gate.lifecycle('cleanup-ended', argv_file, folder, '1'), 1)
+                        self.assertIn('repair remote mirror record', notices.getvalue())
+                        self.assertEqual(cleanup_calls, [])
+                        self.assertTrue(record.is_file())
+                    else:
+                        self.assertEqual(status, 0)
+                        self.assertEqual(len(cleanup_calls), 1)
+                        self.assertNotIn(mirror, copies.owned_remote_mirrors(owner))
+                        sidecar = argv_file.with_suffix('.json.lease')
+                        self.assertEqual(sidecar.read_text().strip(), str(copies.remote_lease_path(mirror)))
+                        if cleanup_phase == 'cleanup-ended':
+                            sidecar.unlink()
+                            with copies.remote_lease(mirror):
+                                register(mirror)
+                            self.assertEqual(mac_gate.lifecycle(cleanup_phase, argv_file, folder, '1'), 0)
+                            self.assertEqual(len(cleanup_calls), 2)
+                            self.assertEqual(copies.owned_remote_mirrors(owner), [])
+                else:
+                    self.assertEqual(mac_gate.lifecycle('prepare', argv_file, folder, '1'), 0)
+                    checkout = Path(argv_file.with_suffix('.json.checkout').read_text())
+                    self.assertEqual(gate.checked_git(checkout, 'rev-parse', 'HEAD'), request['commit'])
+                    (mirror,) = copies.owned_remote_mirrors(owner)
+                    self.assertEqual((mirror.host, mirror.path), ('fixture-mac', str(checkout)))
 
     def test_remote_commands_set_pythonpath_in_zsh(self) -> None:
         folder = self.root / 'mac-gate-fixture'
@@ -435,15 +721,18 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
         captured = subprocess.run
         clone_commands: list[str] = []
 
-        def reply(command: list[str], *, text: bool) -> str:
+        def reply(command: list[str], *, text: bool, timeout: float | None = None) -> str:
             self.assertTrue(text)
             remote = command[-1]
             if 'cat-file' in remote:
+                self.assertIsNotNone(timeout)
                 return captured(['/bin/sh', '-c', remote], capture_output=True, check=True, text=True).stdout
             if ' clone ' in remote:
+                self.assertIsNone(timeout)
                 self.assertIn('fixture-owner fixture-project', remote)
                 clone_commands.append(remote)
                 return f'mac_gate_checkout={clone}'
+            self.assertIsNotNone(timeout)
             return 'created'
 
         sends: list[list[str]] = []
@@ -465,12 +754,14 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
         with (mock.patch.dict(os.environ, {'MAC_QUEUE_HOST': 'fixture-mac', 'CODEX_THREAD_ID': folder.name}),
               mock.patch.object(copies, 'source_owner', return_value='fixture-owner'),
               mock.patch.object(copies, 'repository_name', return_value='fixture-project'),
+              mock.patch.object(copies, 'remote_lease', return_value=nullcontext()),
               mock.patch.object(copies, 'remote_lease_path', return_value=lease),
               mock.patch.object(copies, 'register_remote', registered.append),
               mock.patch.object(copies, 'reconcile_remote_mirrors', reconcile),
               mock.patch.object(subprocess, 'check_output', side_effect=reply),
-              mock.patch.object(subprocess, 'run', side_effect=send)):
+              mock.patch.object(subprocess, 'run', side_effect=send), redirect_stdout(StringIO()) as printed):
             self.assertEqual(mac_gate.lifecycle('prepare', argv_file, folder, '1'), 0)
+        self.assertEqual(printed.getvalue().splitlines()[0], f'mac_gate_started={folder.name}')
         self.assertEqual(reconciled_hosts, ['fixture-mac'])
         attempt = argv_file.with_suffix('.json.attempt').read_text()
         self.assertEqual(registered, [
@@ -493,8 +784,74 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
         error = subprocess.CalledProcessError(3, ['ssh'], output=f"{request['commit']}\npresent\npresent\n")
         with (mock.patch.object(subprocess, 'check_output', side_effect=error),
               self.assertRaises(subprocess.CalledProcessError)):
-            _ = mac_gate.checkout_bundle(['ssh', 'fixture-mac'], str(self.repo), self.repo, folder, request)
+            _ = mac_gate.checkout_bundle(['ssh', 'fixture-mac'], str(self.repo), self.repo, folder, request,
+                                         probe_timeout=1)
         self.assertFalse((folder / 'source.bundle').exists())
+
+    def test_lifecycle_distinguishes_stalls_from_slow_work(self) -> None:
+        tools = self.root / 'tools'
+        tools.mkdir()
+        transport = tools / 'ssh'
+        write_stdlib_tool(transport, """\
+import os, select, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+remote = args[-1]
+keepalive = {'BatchMode=yes', 'ConnectTimeout=7', 'ServerAliveInterval=15'} <= set(args)
+if Path(sys.argv[0]).name == 'scp':
+    stage = 'script' if remote.endswith('mac_gate.py.new') else 'files'
+    reply = ''
+elif 'mkdir --' in remote:
+    stage, reply = 'create', 'created'
+elif ' clone ' in remote:
+    stage, reply = 'clone', 'mac_gate_checkout=' + os.environ['CHECKOUT']
+elif 'cat-file' in remote:
+    stage, reply = 'probe', os.environ['CHECKOUT_HEAD'] + '\\npresent\\npresent'
+else:
+    stage, reply = 'cleanup', 'mac_gate_cleaned'
+if os.environ['SLOW_STAGE'] == stage:
+    if not keepalive:
+        raise SystemExit(90)
+    select.select([], [], [], 0.85)
+if os.environ['STALL_STAGE'] == stage:
+    if stage in {'script', 'files', 'clone', 'cleanup'} and keepalive:
+        select.select([], [], [], 0.1)
+        raise SystemExit(255)
+    select.select([], [], [], 0.85)
+print(reply)
+""")
+        shutil.copyfile(transport, tools / 'scp').chmod(0o755)
+        config = self.root / 'config'
+        _ = write_config_fixture(config / 'mac_test.conf', 'connect_timeout_s=7\nprobe_timeout_s=0.25\n')
+        _ = write_config_fixture(config / 'mac_gate.conf', 'terminate_grace_seconds=0.25\n')
+        environment = {**config_environment(config), 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+                       'MAC_QUEUE_HOST': 'fixture-mac', 'CHECKOUT': str(self.repo),
+                       'CHECKOUT_HEAD': gate.checked_git(self.repo, 'rev-parse', 'HEAD')}
+        for stage, stalled in (('create', True), ('script', True), ('clone', True), ('probe', True),
+                               ('files', True), ('cleanup', True), ('clone', False), ('cleanup', False)):
+            with self.subTest(stage=stage, stalled=stalled):
+                folder = self.root / f'mac-gate-{stage}_{int(stalled)}'
+                request = cloud_gate.prepare_request(self.repo, folder, gate.SuiteMode.GATE, 30)
+                cloud_gate.save(folder / 'request.json', request)
+                _ = (folder / 'local-repo').write_text(str(self.repo))
+                phase = 'cleanup-ended' if stage == 'cleanup' else 'prepare'
+                with (mock.patch.dict(os.environ, {**environment, 'STALL_STAGE': stage if stalled else '',
+                                                    'SLOW_STAGE': '' if stalled else stage}),
+                      mock.patch.object(copies, 'source_owner', return_value='fixture-owner'),
+                      mock.patch.object(copies, 'repository_name', return_value='fixture-project'),
+                      mock.patch.object(copies, 'register_remote'),
+                      mock.patch.object(copies, 'reconcile_remote_mirrors'),
+                      redirect_stdout(StringIO()) as output):
+                    if not stalled or stage == 'cleanup':
+                        self.assertEqual(mac_gate.lifecycle(phase, folder / 'argv.json', folder, '1'), int(stalled))
+                        if stalled:
+                            self.assertIn(mac_gate.CLEANUP_ERROR_PREFIX, output.getvalue())
+                    else:
+                        failure = (subprocess.TimeoutExpired if stage in ('create', 'probe')
+                                   else subprocess.CalledProcessError)
+                        with self.assertRaises(failure):
+                            _ = mac_gate.lifecycle(phase, folder / 'argv.json', folder, '1')
 
     def test_aws_verdict_error_precedes_module_error(self) -> None:
         request: dict[str, object] = {'attempt': 'fixture', 'commit': 'commit', 'tree': 'tree',
@@ -518,6 +875,234 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
                 mac_gate.stop_guest(journal, 0)
             self.assertTrue(child.is_dir())
             self.assertTrue((temporary / "child.lock").is_file())
+
+    def image_cleanup_fixture(self) -> tuple[Path, Path]:
+        folder = self.root.resolve() / 'gate-temporary'
+        folder.mkdir()
+        journal = self.root / 'run.json'
+        cloud_gate.save(journal, {'pid': 100, 'start': 'past', 'groups': {}, 'folders': [str(folder)]})
+        return folder, journal
+
+    def test_dead_guest_detaches_only_images_stored_in_the_gate_folder(self) -> None:
+        folder, journal = self.image_cleanup_fixture()
+        outside = folder.with_name('gate-temporary-other')
+        outside.mkdir()
+        (folder / 'link').symlink_to(outside, target_is_directory=True)
+
+        def image(source: Path, disk: str) -> dict[str, object]:
+            return {'image-path': str(source), 'system-entities': [
+                {'dev-entry': disk + 's1', 'mount-point': str(folder / disk.rsplit('/', 1)[-1])},
+                {'dev-entry': disk},
+            ]}
+
+        other = [image(outside / 'other.dmg', '/dev/disk8'), image(folder / 'link/other.dmg', '/dev/disk7')]
+        private = [image(folder / 'm0001/fixture/removal.dmg', '/dev/disk9'),
+                   image(folder / 'm0002/fixture/removal.dmg', '/dev/disk10')]
+        query = ['/usr/bin/hdiutil', 'info', '-plist']
+        first = ['/usr/bin/hdiutil', 'detach', '/dev/disk9']
+        second = ['/usr/bin/hdiutil', 'detach', '/dev/disk10']
+        both = subprocess.CompletedProcess(query, 0, plistlib.dumps({'images': [*other, *private]}), b'')
+        one = subprocess.CompletedProcess(query, 0, plistlib.dumps({'images': [*other, private[1]]}), b'')
+        with (mock.patch.object(sys, 'platform', 'darwin'),
+              mock.patch.object(Path, 'is_mount', return_value=True),
+              mock.patch.object(mac_gate, 'running_owner', return_value=False),
+              mock.patch.object(subprocess, 'run', side_effect=[
+                  both,
+                  both,
+                  subprocess.CompletedProcess(first, 0, b'', b''),
+                  one,
+                  one,
+                  subprocess.CompletedProcess(second, 0, b'', b''),
+                  subprocess.CompletedProcess(query, 0, plistlib.dumps({'images': other}), b''),
+              ]) as hdiutil,
+              mock.patch.object(build_folders, 'remove_build_folder', return_value=True) as remove):
+            mac_gate.stop_guest(journal, 0)
+        self.assertEqual([call.args[0] for call in hdiutil.call_args_list], [query, query, first, query, query, second, query])
+        remove.assert_called_once_with(folder, wait=False, expected=folder.lstat())
+
+    def test_gate_cleanup_reports_a_busy_device_after_one_detach(self) -> None:
+        folder, journal = self.image_cleanup_fixture()
+        mount = folder / 'mounted'
+        device = '/dev/disk9'
+        query = ['/usr/bin/hdiutil', 'info', '-plist']
+        detach = ['/usr/bin/hdiutil', 'detach', device]
+        attached = subprocess.CompletedProcess(query, 0, plistlib.dumps({'images': [{
+            'image-path': str(folder / 'removal.dmg'),
+            'system-entities': [{'dev-entry': device, 'mount-point': str(mount)}],
+        }]}), b'')
+        busy = subprocess.CompletedProcess(detach, 16, b'busy device', b'Resource busy\nextra hdiutil detail')
+        with (mock.patch.object(sys, 'platform', 'darwin'),
+              mock.patch.object(Path, 'is_mount', return_value=True),
+              mock.patch.object(mac_gate, 'running_owner', return_value=False),
+              mock.patch.object(time, 'monotonic', return_value=100.0),
+              mock.patch.object(time, 'sleep') as sleep,
+              mock.patch.object(subprocess, 'run', side_effect=[attached, attached, busy]) as hdiutil,
+              mock.patch.object(build_folders, 'remove_build_folder') as remove,
+              mock.patch.object(mac_gate, 'release_gate_folder_lease') as release,
+              self.assertRaisesRegex(GateRefused, 'is busy at') as failure):
+            mac_gate.stop_guest(journal, 0)
+        self.assertEqual([call.args[0] for call in hdiutil.call_args_list], [query, query, detach])
+        self.assertEqual([call.kwargs['timeout'] for call in hdiutil.call_args_list], [mac_gate.HDIUTIL_TIMEOUT_S] * 3)
+        sleep.assert_not_called()
+        detail = str(failure.exception)
+        self.assertIn(f'The Mac kept its gate folder {folder}', detail)
+        self.assertIn(f'{device} is busy at {mount}', detail)
+        self.assertIn('hdiutil exit status: 16\nstdout:\nbusy device\nstderr:\nResource busy\nextra hdiutil detail', detail)
+        remove.assert_not_called()
+        release.assert_called_once_with(folder, folder.lstat(), 100)
+        self.assertTrue(folder.is_dir())
+        self.assertTrue(journal.is_file())
+
+    def test_gate_cleanup_skips_a_device_reused_by_another_image(self) -> None:
+        folder, journal = self.image_cleanup_fixture()
+        device = '/dev/disk9'
+        query = ['/usr/bin/hdiutil', 'info', '-plist']
+
+        def attached(source: Path, mount: Path) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(query, 0, plistlib.dumps({'images': [{
+                'image-path': str(source),
+                'system-entities': [{'dev-entry': device, 'mount-point': str(mount)}],
+            }]}), b'')
+
+        private = attached(folder / 'removal.dmg', folder / 'mounted')
+        reused = attached(folder.with_suffix('.dmg'), folder.with_name('other-mount'))
+        with (mock.patch.object(sys, 'platform', 'darwin'),
+              mock.patch.object(Path, 'is_mount', return_value=True),
+              mock.patch.object(mac_gate, 'running_owner', return_value=False),
+              mock.patch.object(time, 'sleep') as sleep,
+              mock.patch.object(subprocess, 'run', side_effect=[
+                  private, reused, reused,
+              ]) as hdiutil,
+              mock.patch.object(build_folders, 'remove_build_folder', return_value=True) as remove):
+            mac_gate.stop_guest(journal, 0)
+        self.assertEqual([call.args[0] for call in hdiutil.call_args_list], [query, query, query])
+        sleep.assert_not_called()
+        remove.assert_called_once_with(folder, wait=False, expected=folder.lstat())
+
+    def test_gate_cleanup_keeps_the_folder_when_detach_times_out(self) -> None:
+        folder, journal = self.image_cleanup_fixture()
+        mount = folder / 'mounted'
+        device = '/dev/disk9'
+        query = ['/usr/bin/hdiutil', 'info', '-plist']
+        detach = ['/usr/bin/hdiutil', 'detach', device]
+        attached = plistlib.dumps({'images': [{
+            'image-path': str(folder / 'removal.dmg'),
+            'system-entities': [{'dev-entry': device, 'mount-point': str(mount)}],
+        }]})
+        with (mock.patch.object(sys, 'platform', 'darwin'),
+              mock.patch.object(Path, 'is_mount', return_value=True),
+              mock.patch.object(mac_gate, 'running_owner', return_value=False),
+              mock.patch.object(subprocess, 'run', side_effect=[
+                  subprocess.CompletedProcess(query, 0, attached, b''),
+                  subprocess.CompletedProcess(query, 0, attached, b''),
+                  subprocess.TimeoutExpired(detach, mac_gate.HDIUTIL_TIMEOUT_S,
+                                            output=b'partial output', stderr=b'partial error'),
+              ]) as hdiutil,
+              mock.patch.object(build_folders, 'remove_build_folder') as remove,
+              self.assertRaises(GateRefused) as failure):
+            mac_gate.stop_guest(journal, 0)
+        self.assertEqual([call.args[0] for call in hdiutil.call_args_list], [query, query, detach])
+        self.assertIn(f'Cannot detach disk image {device} at {mount}', str(failure.exception))
+        self.assertIn('stdout:\npartial output\nstderr:\npartial error', str(failure.exception))
+        remove.assert_not_called()
+        self.assertTrue(folder.is_dir())
+
+    def test_gate_cleanup_distinguishes_removal_refusal_after_images_are_detached(self) -> None:
+        folder, journal = self.image_cleanup_fixture()
+        mount = folder / 'mounted'
+        device = '/dev/disk9'
+        query = ['/usr/bin/hdiutil', 'info', '-plist']
+        detach = ['/usr/bin/hdiutil', 'detach', device]
+        attached = plistlib.dumps({'images': [{
+            'image-path': str(folder / 'removal.dmg'),
+            'system-entities': [{'dev-entry': device, 'mount-point': str(mount)}],
+        }]})
+        with (mock.patch.object(sys, 'platform', 'darwin'),
+              mock.patch.object(Path, 'is_mount', return_value=True),
+              mock.patch.object(mac_gate, 'running_owner', return_value=False),
+              mock.patch.object(subprocess, 'run', side_effect=[
+                  subprocess.CompletedProcess(query, 0, attached, b''),
+                  subprocess.CompletedProcess(query, 0, attached, b''),
+                  subprocess.CompletedProcess(detach, 0, b'', b''),
+                  subprocess.CompletedProcess(query, 0, plistlib.dumps({'images': []}), b''),
+              ]) as hdiutil,
+              mock.patch.object(build_folders, 'remove_build_folder', return_value=False) as remove,
+              self.assertRaises(GateRefused) as failure):
+            mac_gate.stop_guest(journal, 0)
+        self.assertEqual([call.args[0] for call in hdiutil.call_args_list], [query, query, detach, query])
+        self.assertEqual(str(failure.exception), f'The Mac kept its gate folder {folder}. Its images are detached.')
+        remove.assert_called_once_with(folder, wait=False, expected=folder.lstat())
+        self.assertTrue(folder.is_dir())
+        self.assertTrue(journal.is_file())
+
+    def test_gate_detach_requires_a_live_mount_inside_the_folder(self) -> None:
+        folder, _ = self.image_cleanup_fixture()
+        outside = folder.with_name('gate-temporary-other')
+        outside.mkdir()
+        link = folder / 'link'
+        link.symlink_to(outside, target_is_directory=True)
+        stale = folder / 'stale-mount'
+        stale.mkdir()
+        query = ['/usr/bin/hdiutil', 'info', '-plist']
+        for mount in (Path('/dev/disk9'), outside, link, stale):
+            reply = plistlib.dumps({'images': [{
+                'image-path': str(folder / 'removal.dmg'),
+                'system-entities': [
+                    {'dev-entry': '/dev/disk9'},
+                    {'mount-point': str(mount)},
+                ],
+            }]})
+            reason = 'Cannot identify one disk device and a live mount' if mount == stale else 'Mount outside the gate folder'
+            with (self.subTest(mount=mount),
+                  mock.patch.object(Path, 'is_mount', autospec=True, return_value=False) as is_mount,
+                  mock.patch.object(subprocess, 'run',
+                                    return_value=subprocess.CompletedProcess(query, 0, reply, b'')) as hdiutil,
+                  self.assertRaisesRegex(GateRefused, reason)):
+                mac_gate.detach_gate_images(folder, folder.lstat())
+            self.assertEqual([call.args[0] for call in hdiutil.call_args_list], [query])
+            self.assertEqual(is_mount.call_args_list, [mock.call(stale)] if mount == stale else [])
+
+    def test_dead_guest_cleanup_releases_only_the_free_gate_folder_lease(self) -> None:
+        guest = self.sleeping_process()
+        guest.kill()
+        _ = guest.wait(timeout=TEST_HANG_GUARD_SECS)
+        temporary = self.root.resolve() / 'gate-temporary'
+        child = temporary / 'child'
+        child.mkdir(parents=True)
+        journal = self.root / 'run.json'
+        cloud_gate.save(journal, {'pid': guest.pid, 'start': 'past', 'groups': {}, 'folders': [str(temporary)]})
+        lease = build_folders.lease_path(temporary)
+        cloud_gate.save(lease, {'pid': guest.pid})
+        lock = temporary.with_suffix('.lock')
+        child_lock = child.with_suffix('.lock')
+        with child_lock.open('wb') as child_holder:
+            fcntl.flock(child_holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with lock.open('wb') as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(GateRefused, 'kept its gate folder'):
+                    mac_gate.stop_guest(journal, 0)
+                self.assertTrue(lock.is_file())
+                self.assertEqual(cloud_gate.read(lease)['pid'], guest.pid)
+            with self.assertRaisesRegex(GateRefused, 'kept its gate folder'):
+                mac_gate.stop_guest(journal, 0)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(child_lock.is_file())
+        self.assertTrue(journal.is_file())
+        self.assertFalse(lock.exists())
+        self.assertFalse(lease.exists())
+
+    def test_retained_gate_folder_keeps_unverified_leases(self) -> None:
+        path = self.root.resolve() / 'gate-temporary'
+        path.mkdir()
+        lock = path.with_suffix('.lock')
+        lock.touch()
+        lease = build_folders.lease_path(path)
+        for pid in (os.getpid(), os.getpid() + 1, 'unknown'):
+            with self.subTest(pid=pid):
+                cloud_gate.save(lease, {'pid': pid})
+                mac_gate.release_gate_folder_lease(path, path.lstat(), os.getpid())
+                self.assertEqual(cloud_gate.read(lease), {'pid': pid})
+                self.assertTrue(lock.exists())
 
     def test_dead_guest_cleanup_requires_group_identity(self) -> None:
         root = self.root / mac_gate.REMOTE_ROOT / 'mac-gate-fixture'
@@ -659,6 +1244,36 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
         self.assertTrue(kept.is_dir())
         self.assertEqual(cloud_gate.read(folder / 'task-ended.json'), {str(kept): 'fixture hold'})
 
+        with self.subTest(receiver='fresh registry'):
+            fresh = self.root / 'fresh'
+            fresh.mkdir()
+            environment = copies_environment(fresh)
+            attempt = fresh / mac_gate.REMOTE_ROOT / 'mac-gate-fresh'
+            attempt.mkdir(parents=True)
+            checkout = fresh / 'checkout'
+            checkout.mkdir()
+            cloud_gate.save(attempt / 'checkout.json', {'path': str(checkout)})
+
+            def end_checkout(task: str) -> list[Path]:
+                self.assertEqual(task, mac_gate.checkout_task(attempt))
+                checkout.rmdir()
+                return [checkout]
+
+            with (mock.patch.dict(os.environ, environment),
+                  mock.patch.object(scratch, 'end', side_effect=end_checkout) as end):
+                registry = copies.remote_registry()
+                self.assertFalse(registry.exists())
+                self.assertEqual(mac_gate.stop_checkout(attempt, checkout), mac_gate.CheckoutCleanup.REMOVED)
+                self.assertFalse(attempt.exists())
+                self.assertFalse(checkout.exists())
+                self.assertEqual(mac_gate.stop_checkout(attempt, checkout), mac_gate.CheckoutCleanup.REMOVED)
+                end.assert_called_once()
+                self.assertFalse(registry.exists())
+                registry.mkdir()
+                (registry / 'records.lock').symlink_to(registry / 'missing' / 'lock')
+                with self.assertRaises(FileNotFoundError):
+                    copies.unregister_remote('localhost', str(checkout))
+
     def test_lifecycle_unregisters_only_after_remote_removal(self) -> None:
         folder = self.root / 'mac-gate-fixture'
         argv = self.root / 'argv.json'
@@ -677,6 +1292,39 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
             self.assertEqual(mac_gate.lifecycle('cleanup', argv, folder, '1'), 0)
             unregister.assert_called_once_with('fixture-mac', checkout)
 
+    def test_lifecycle_stops_the_copied_gate_without_detach_settings(self) -> None:
+        home = self.root / 'Mac home'
+        folder = home / mac_gate.REMOTE_ROOT / 'mac-gate-fixture'
+        folder.mkdir(parents=True)
+        entry = folder / 'mac_gate.py'
+        _ = entry.touch()
+        shim = home / '.claude/scripts/lib/py'
+        shim.parent.mkdir(parents=True)
+        write_stdlib_tool(shim, """\
+import json, os, sys
+from pathlib import Path
+assert not (Path(os.environ["CONF_DIR"]) / "mac_gate.conf").exists()
+assert "MAC_GATE_DETACH_SECONDS" not in os.environ
+assert "MAC_GATE_DETACH_INTERVAL_SECONDS" not in os.environ
+print(json.dumps(sys.argv[1:]))
+""")
+        argv = self.root / 'argv.json'
+        run = subprocess.run
+
+        def ssh(command: list[str], *, capture_output: bool, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[:-1], ['ssh', '-n', *eligibility.mac_ssh_options(), 'fixture-mac'])
+            self.assertTrue(capture_output and text and not check)
+            environment = {**os.environ, 'HOME': str(home), 'CONF_DIR': str(home / 'config')}
+            expanded = run(['/bin/sh', '-c', command[-1]], env=environment, capture_output=True, text=True,
+                           timeout=TEST_HANG_GUARD_SECS, check=True)
+            self.assertEqual(json.loads(expanded.stdout), [str(entry), 'stop', str(folder)])
+            return subprocess.CompletedProcess(command, 0, mac_gate.CheckoutCleanup.REMOVED + '\n', '')
+
+        with (mock.patch.dict(os.environ, {'MAC_QUEUE_HOST': 'fixture-mac'}),
+              mock.patch.object(subprocess, 'run', side_effect=ssh) as cleanup):
+            self.assertEqual(mac_gate.lifecycle('cleanup', argv, self.root / folder.name, '0'), 0)
+        cleanup.assert_called_once()
+
     def test_ended_lifecycle_stops_the_old_attempt_with_the_installed_gate(self) -> None:
         home = self.root / 'Mac home'
         folder = home / mac_gate.REMOTE_ROOT / 'mac-gate-old'
@@ -691,21 +1339,31 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
         installed = home / '.claude/scripts/mac_test/mac_gate.py'
         installed.parent.mkdir()
         _ = installed.touch()
-        write_stdlib_tool(shim, 'import json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+        mac_environment = copies_environment(home)
+        _ = (Path(mac_environment['CONF_DIR']) / 'mac_gate.conf').write_text(
+            '# range: 0.1..\nterminate_grace_seconds=0.1\n'
+        )
+        write_stdlib_tool(shim, """\
+import json, os, sys
+assert "MAC_GATE_DETACH_SECONDS" not in os.environ
+assert "MAC_GATE_DETACH_INTERVAL_SECONDS" not in os.environ
+print(json.dumps(sys.argv[1:]))
+""")
         run = subprocess.run
 
         def ssh(command: list[str], *, capture_output: bool, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(command[:-1], ['ssh', '-n', '-o', 'BatchMode=yes', 'fixture-mac'])
+            self.assertEqual(command[:-1], ['ssh', '-n', *eligibility.mac_ssh_options(), 'fixture-mac'])
             self.assertTrue(capture_output and text and not check)
             expanded = run(['/bin/sh', '-c', command[-1]], capture_output=True, text=True,
                            timeout=TEST_HANG_GUARD_SECS, check=True)
             words = cast(list[str], json.loads(expanded.stdout))
             self.assertEqual(words, [str(installed), 'stop', str(folder), '--checkout', str(checkout)])
-            with mock.patch.object(sys, 'argv', words), redirect_stdout(StringIO()) as output:
+            with (mock.patch.dict(os.environ, mac_environment),
+                  mock.patch.object(sys, 'argv', words), redirect_stdout(StringIO()) as output):
                 status = mac_gate.main()
             return subprocess.CompletedProcess(command, status, output.getvalue(), '')
 
-        with (mock.patch.dict(os.environ, {**copies_environment(home), 'MAC_QUEUE_HOST': 'fixture-mac'}),
+        with (mock.patch.dict(os.environ, {**mac_environment, 'MAC_QUEUE_HOST': 'fixture-mac'}),
               mock.patch.object(subprocess, 'run', side_effect=ssh),
               mock.patch.object(scratch, 'end', return_value=[]) as end,
               mock.patch.object(copies, 'unregister_remote') as unregister):
@@ -846,14 +1504,18 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
     def cancel_route(self, root: Path, *, explicit: bool, cleanup_refused: bool = False,
                      prepare_bundle: bool = False, force_signal_to_sender: bool = False,
                      wait_for_ready: bool = False) -> None:
-        environment = {**queue_fixture(root, LOCAL_MAC_SSH),
+        # The startup hook gives the route and callback starts the dataclass code cache.
+        environment = startup_environment({**queue_fixture(root, python_stub(LOCAL_MAC_SSH)),
                        **fixture_zsh_environment(),
                        **copies_environment(root),
                        'PATH': os.pathsep.join((str(root), os.defpath)),
-                       'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])}
+                       'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])})
+        python_shim = root / '.claude/scripts/lib/py'
+        python_shim.parent.mkdir(parents=True)
+        _ = python_shim.write_text(fixture_shim_source())
+        python_shim.chmod(0o755)
         gate_root = root / 'gate-root'
         gate_root.mkdir()
-        _ = write_config_fixture(root / 'config/build_folders.conf', f'roots.gate={gate_root}\n')
         callback = root / 'callback'
         _ = callback.write_text(f'#!{sys.executable}\n' + LOCAL_MAC)
         callback.chmod(0o755)
@@ -910,7 +1572,9 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
                     self.assertEqual(int(close_status.read_text()), 0, (root / 'close.log').read_text())
                     self.assertTrue((root / 'close_started').exists())
                     self.assertFalse(isinstance(process_start(child_pid), Started))
-                    record = cloud_gate.read(root / 'interrupted')
+                    interrupted = root / 'interrupted'
+                    wait_until(interrupted.exists, root)
+                    record = cloud_gate.read(interrupted)
                     self.assertEqual(record['groups'], {})
                     self.assertEqual(record['folders'], [])
                 finally:

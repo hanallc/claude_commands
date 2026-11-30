@@ -17,12 +17,14 @@ description: Read agent message rules and delivery.
   Staff names take precedence over registry names without regard to case.
   Without a staff match, a unique registry name selects a live freestanding Claude session.
   For Claude recipients, `send.py` tries the running postmaster session first and relays otherwise.
-- When `review_hold=on`, a local Claude session receives a held messages file when the review ends, with a short notice that names it. Do not send kept messages again.
-- A hold ends when the review ends, or after `review_hold_idle_minutes` (`config/send.conf`) with no user prompt.
-  Each user prompt restarts that time.
-  The next user prompt after an idle end starts the hold again while the review has open items.
-- Use `send.py --urgent` for urgent messages. It delivers during an open review.
-  Use it when Nate must act before a merge, a loss of data, or a stall.
+- `send.py` keeps normal messages to producers for one delivery.
+  The delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
+  The delay starts at the first kept message or nate's last typed input in the producer's tab, whichever is later.
+  A peer prompt leaves the release time unchanged.
+- Use `send.py --urgent` or start the text with `URGENT:` when nate must act before a merge, data loss, or stall.
+  An active producer receives the urgent text and the kept group in one delivery.
+  A paused producer receives messages with the pause continuation.
+- Read the file section named in a group delivery notice. Do not resend a message after `KEPT`.
 - **The first line stands alone.** It is the recipient's preview and the inbox log entry. If it would open mid-thought or with a bare name, open with `Message from <your name>: <gist>`.
 - **Carry the context.** The recipient shares no memory with you: name the repo, worktree, branch, paths, commit or test. No tokens or secrets.
 - **Address by ListAgents name.** The first line names your session. Never send to your own session. If a name lookup fails, refresh the list once. If two rows share a name, use a unique roster address such as `session:<id>`.
@@ -38,7 +40,12 @@ description: Read agent message rules and delivery.
   A unique name also works.
   Addresses find their machine without `--machine`.
   A `uds:<path>` always selects this machine's socket.
-- For many at once, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/broadcast.py --from "<your session name>" --all "<message>"`. Groups are `--showrunners`, `--units` (unit directors), `--agents` (workers and freestanding Claude/Codex sessions), `--workers`, `--top-level` (Claude sessions except workers and unit directors under a showrunner), and `--all` (every role). Put `--of <unit, director name, or session: address>` before `--workers` for one unit. Each recipient gets the last selecting flag's text once. The sender is excluded by `CODEX_THREAD_ID`, else `CLAUDE_CODE_SESSION_ID`.
+- For groups, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/broadcast.py --from "<your session name>" --all "<message>"`.
+  Group flags are `--producers`, `--showrunners`, `--units` (unit directors), `--agents` (workers and freestanding Claude/Codex sessions), `--workers`, `--top-level`, and `--all` (every role).
+  `--top-level` selects Claude sessions and excludes workers and unit directors under a showrunner.
+  Put `--of <unit, director name, or session: address>` before `--workers` for one unit.
+  Each recipient gets the last selecting flag's text once.
+  Broadcast excludes the sender by `CODEX_THREAD_ID`, or by `CLAUDE_CODE_SESSION_ID` if unset.
 
 Pane delivery uses the worker's current native conversation, including during a turn.
 Blocked, stopped, closed, or uncertain workers route the message to their director with the reason.
@@ -58,7 +65,7 @@ Filing a question alone never sends a push.
 ### Outcomes and recovery
 
 - `SENT: <how>` (exit 0) means delivered; `SKIPPED: <why>` (exit 0) means acknowledged or inside the repeat window. `QUEUED: <why>` (exit 1) keeps a Claude message for later delivery; it has not arrived.
-- `KEPT: <target> is in a review; held in <file>, delivered at its end` (exit 0) confirms storage.
+- `KEPT: <why>` (exit 0) confirms storage for a producer batch or a pause continuation.
 - `SENT: to the user, rewritten:` (exit 0) shows exactly what the user received on the following lines.
 - `HELD: not sent, failed review: <rules>` (exit 4): revise and resend. No other phone path is allowed; this push never goes out on expiry. Emergency blocked pushes and registered script pushes are sent despite review failure, named in `SENT` and the review log.
 - `REPLACED: <why>` (exit 0): a newer version replaced this push, and that version carries the message; nothing was sent. Use no other phone path.
