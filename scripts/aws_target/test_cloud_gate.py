@@ -29,7 +29,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
 from types import SimpleNamespace
-from typing import BinaryIO, cast, override
+from typing import BinaryIO, TextIO, cast, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -4313,21 +4313,43 @@ class GateDispatchJournalTests(unittest.TestCase):
             self.assertEqual(dispatch.journal.read().state, 'prelaunch')
 
     def test_recovery_releases_a_booking_saved_before_worker_identity(self) -> None:
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            dispatch = self.dispatch_fixture(root)
-            book = ledger.CostLedger(dispatch.binding.directory)
-            folder = root / 'worker'
-            dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
-            with book.transaction() as state:
-                state.gate_reservations.append(ledger.GateReservation(folder.name, 1, 600, Decimal(1), Decimal(1)))
+        for lock_held in (False, True):
+            with self.subTest(lock_held=lock_held), TemporaryDirectory() as directory:
+                root = Path(directory)
+                dispatch = self.dispatch_fixture(root)
+                book = ledger.CostLedger(dispatch.binding.directory)
+                folder = root / 'worker'
+                dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
+                with book.transaction() as state:
+                    state.gate_reservations.append(ledger.GateReservation(folder.name, 1, 600, Decimal(1), Decimal(1)))
+                _ = write_config_fixture(root / 'build_admission.conf',
+                                         'program_stop_seconds=0.05\nprogram_sample_seconds=0.01\n')
 
-            self.assertIsInstance(dispatch.journal.settle(dispatch.binding.claim, dispatch.holder),
-                                  placement.DispatchPathPending)
-            self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
-            cloud_gate.save(folder / 'request.json', {'attempt': folder.name})
-            self.assertEqual(dispatch.journal.settle(dispatch.binding.claim, dispatch.holder), 'no launch')
-            self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
+                with mock.patch.dict(os.environ, {'CONF_DIR': str(root)}):
+                    claim = dispatch.binding.claim
+                    self.assertIsInstance(dispatch.journal.settle(claim, dispatch.holder),
+                                          placement.DispatchPathPending)
+                    self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+                    cloud_gate.save(folder / 'request.json', {'attempt': folder.name})
+                    if lock_held:
+                        flock = fcntl.flock
+
+                        def require_nonblocking(descriptor: int | TextIO, operation: int) -> None:
+                            self.assertTrue(operation == fcntl.LOCK_UN or operation & fcntl.LOCK_NB,
+                                            'Settlement must use nonblocking lock calls')
+                            flock(descriptor, operation)
+
+                        with (book.directory / 'cost-ledger.lock').open('a') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            with mock.patch.object(fcntl, 'flock', side_effect=require_nonblocking):
+                                pending = dispatch.journal.settle(claim, dispatch.holder)
+                            self.assertIsInstance(pending, placement.DispatchPathPending)
+                            assert isinstance(pending, placement.DispatchPathPending)
+                            self.assertIn('cost ledger lock remains busy', pending.reason)
+                            self.assertEqual(dispatch.journal.read().state, 'prelaunch')
+                            self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+                    self.assertEqual(dispatch.journal.settle(claim, dispatch.holder), 'no launch')
+                    self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
 
     def test_worker_uses_the_ledger_named_by_the_queue(self) -> None:
         with TemporaryDirectory() as directory:

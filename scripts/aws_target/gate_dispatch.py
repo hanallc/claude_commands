@@ -10,9 +10,11 @@ import time
 from typing import Literal, cast
 
 from scripts.aws_target.ledger import (
-    CostLedger, GateAbsent, GateLaunchPending, GateTerminated, LedgerUnavailable, gate_is_open, mapping,
+    CostLedger, GateAbsent, GateLaunchPending, GateTerminated, LedgerLockBusy, LedgerLockDeadline, LedgerUnavailable,
+    gate_is_open, mapping,
 )
 from scripts.build_queue import placement, snapshot_codec
+from scripts.lib import conf
 from scripts.lib.atomic_file import create_text_atomic, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.process_stop import GateController
@@ -142,6 +144,7 @@ class GateDispatchJournal:
                     book = CostLedger(record.binding.directory)
                     reservations = ({row.attempt: row for row in book.read_snapshot().gate_reservations}
                                     if book.path.exists() else {})
+                    lock_wait = None
                     for folder in record.folders:
                         reservation = reservations.get(folder.name)
                         try:
@@ -154,7 +157,14 @@ class GateDispatchJournal:
                             request = mapping(cast(object, json.loads((folder / 'request.json').read_text())))
                             if request.get('attempt') != folder.name:
                                 raise LedgerUnavailable('The AWS service folder names a different attempt')
-                            book.resolve_gate(folder.name, GateAbsent(int(time.time())))
+                            if lock_wait is None:
+                                config = conf.read_or_repository('build_admission')
+                                lock_wait = LedgerLockDeadline(time.monotonic() + config.number('program_stop_seconds'),
+                                                               config.number('program_sample_seconds'))
+                            try:
+                                book.resolve_gate(folder.name, GateAbsent(int(time.time())), lock_wait=lock_wait)
+                            except LedgerLockBusy as error:
+                                return placement.DispatchPathPending(f'AWS launch {folder.name} remains open. {error}')
                         if reservation is not None and isinstance(reservation.state, GateTerminated):
                             state = "launch ended"
                         if 'instance' in launch:
