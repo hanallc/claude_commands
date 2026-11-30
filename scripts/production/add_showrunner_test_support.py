@@ -30,6 +30,7 @@ from scripts.production import add_showrunner, production_doc
 from scripts.production import showrunners, showrunner_tree, staff
 from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.herdr import herdr, pane_launch
+from scripts.hooks.codex_hooks import SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.message import sessions
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production.fake_unit_host import private_process_registry, confirm_tab_close, native_claude, process as write_process
@@ -87,22 +88,24 @@ def write_guard_proof(root: Path, state: Path, repository: Path) -> None:
     events = ("PreToolUse", "PostToolUse")
     claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
               for event in events]
-    codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "command": f"codex-{event}-{tool}"}
-             for event in events for tool in ("Bash", "apply_patch")]
+    codex = [{"event": hook.event, "matcher": hook.matcher, "command": hook.command}
+             for hook in (SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST)]
 
-    def registrations(entries: list[dict[str, str]], match_field: str) -> str:
+    def registrations(entries: list[dict[str, str]]) -> str:
         return json.dumps({"hooks": {event: [
-            {"matcher": entry[match_field], "hooks": [{"type": "command", "command": entry["command"]}]}
+            {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
             for entry in entries if entry["event"] == event] for event in events}})
 
     revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "refs/heads/main"],
                               check=True, capture_output=True, text=True).stdout.strip()
-    _ = settings.write_text(registrations(claude, "matcher"), encoding="utf-8")
-    _ = (codex_home / "hooks.json").write_text(registrations(codex, "tool"), encoding="utf-8")
+    _ = settings.write_text(registrations(claude), encoding="utf-8")
+    _ = (codex_home / "hooks.json").write_text(registrations(codex), encoding="utf-8")
     state.mkdir(parents=True, exist_ok=True)
     _ = (state / GUARD_READY_FILE).write_text(json.dumps({
         "version": 1, "revision": revision, "recorded_at": "2026-11-20T00:00:00Z",
-        "claude": claude, "codex": codex,
+        "claude": claude,
+        "codex": [{**entry, "codex_home": str(codex_home), "tool": tool}
+                  for entry in codex for tool in ("Bash", "apply_patch")],
     }), encoding="utf-8")
 
 

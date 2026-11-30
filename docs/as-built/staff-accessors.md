@@ -118,9 +118,11 @@ Its [admission boundary](long-lived-workers.md#staff-identity-and-admission) pub
 The comparison includes the machine and path when present.
 A row lock protects one member during a worker change.
 The process that takes the lock records its PID and command in the lock file.
+It records its start time when the process read succeeds.
 The process clears its record before it releases the lock.
 A joined child leaves that record intact.
 The busy-row error includes the PID and command when it can read the record.
+`reviewer_startup` serializes reviewer starts for one caller and limits the wait for the caller's row.
 `staff.child_environment` removes inherited row-lock proofs and the staff ID before an agent starts.
 It also removes the [operation configuration](agent-registry.md#agent-environment-boundary).
 Staff lock and remote waits read `operation_lock_seconds` and `remote_seconds` from `config/staff.conf` at use.
@@ -164,13 +166,14 @@ The shared pane launch builder uses `set_home`.
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
+| `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |
 | `scripts/accounts/pane_moves.py` | read | local_snapshot, WorkerName.parse |
 | `scripts/accounts/refusal_watch.py` | read | initial_snapshot |
 | `scripts/accounts/session_state.py` | read | StaffRow, Exited, Paused |
 | `scripts/accounts/unit_watchdog.py` | read | active, initial_snapshot, snapshot |
 | `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
-| `scripts/agents/detached_runs.py` | read | local_snapshot |
+| `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/astra/astra_review.py` | read | runtime_id |
@@ -192,7 +195,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
 | `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
 | `scripts/build_queue/snapshot_codec.py` | read | StaffSnapshot, StaffId, by_id; resolves a stored caller staff id to its current name from the snapshot a reader supplies |
-| `scripts/direct/assign.py` | read | runtime_id |
+| `scripts/direct/assign.py` | read | runtime_id, reviewer_startup |
 | `scripts/direct/assign_claude.py` | read | local_snapshot |
 | `scripts/direct/assign_claude_test_support.py` | read | staff.json path |
 | `scripts/direct/assign_launcher_test_support.py` | write | by_id, local_snapshot, rename, set_worktree |
@@ -215,6 +218,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/worker_state.py` | read | StaffRow |
 | `scripts/direct/workers.py` | read | initial_snapshot, local_snapshot |
 | `scripts/disks/cleanup_old_folders.py` | read | snapshot, StaffSnapshot, StaffRefused, PresentWorktree |
+| `scripts/for_you/action.py` | read | snapshot, resolve_member_reference; resolve the requester and its aliases |
 | `scripts/hana_shot/hana_shot.py` | read | local_snapshot, runtime_id |
 | `scripts/herdr/herdr.py` | read | active, initial_snapshot, native_id, runtime_id |
 | `scripts/herdr/herdr_sessions.py` | read | initial_snapshot |
@@ -232,6 +236,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/session-start-pane-record.py` | read | runtime_id |
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
+| `scripts/hooks/showrunner_guard.py` | read | by_current_session, find, LiveDoc |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |
 | `scripts/hooks/user-prompt-submit-conversation-pause.py` | read | StaffSnapshot (type); conversation_pause.session_staff reads the row |
@@ -255,6 +260,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
+| `scripts/message/review_hold.py` | read | local_by_current_session; StaffSnapshot.by_current_session; review_key names a review by the row id |
 | `scripts/message/morty_identity.py` | read | snapshot; holder returns the current_session of the producer row named morty |
 | `scripts/message/postmaster.py` | read | snapshot, StaffSnapshot, by_id |
 | `scripts/message/rca.py` | read | active, snapshot |
@@ -265,7 +271,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/nightly_review/nightly_review.py` | read | active, snapshot |
-| `scripts/nix_env/heal.py` | read | initial_snapshot |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
 | `scripts/production/add_unit.py` | write | cli_result, ensure, initial_snapshot, native_id, operation, row_operation, set_worktree |
@@ -330,7 +335,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/stall_watch.py` | read | snapshot |
 | `scripts/production/store_owner.py` | read | snapshot |
 | `scripts/production/style_units.py` | read | snapshot |
-| `scripts/production/the_list.py` | write | snapshot, by_current_session and by_id find the caller and check the owner of a list item; `make_top_priority` writes set_producer_top_item |
+| `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |
 | `scripts/production/transfer_unit.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/unit_command.py` | read | snapshot |
@@ -349,6 +354,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire |
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker, native_id, runtime_id, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
+| `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |
@@ -411,7 +417,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/usage/usage_report.py` | read | snapshot |
 | `scripts/usage/waste_watch.py` | read | snapshot |
 | `scripts/whoami/five_hour.py` | read | snapshot |
-| `scripts/whoami/quota_alert.py` | read | snapshot; send.staff_named |
+| `scripts/whoami/quota_alert.py` | read | snapshot, local_snapshot, CodexBackend; send.staff_named |
 | `scripts/worktree/finished_worktrees.py` | read | StaffSnapshot, PresentWorktree, StaffRefused; the snapshot comes from worktrees.staff_record |
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |

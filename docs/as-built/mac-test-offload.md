@@ -78,7 +78,10 @@ The Mac gives the inner SSH client a private log and deletes it when the shell e
 When SSH exits 255 and the log contains only the connect error, the shell reports the error with a reserved status.
 The route checks the reserved status, the Mac marker, and empty standard output before it retries.
 The gate stream also retries status 0 with the exact connect diagnostic and no reply data.
-The probe, arm, and gate stream allow three attempts within the unreachable wait, with one second between attempts.
+The `ssh.connect_attempts` key in `config/mac_linux.conf` sets the attempt limit.
+It ships with a value of 3.
+The probe, arm, and gate stream apply the limit within the unreachable wait.
+They wait one second between attempts.
 The arm covers the gate stream's connect window and allows time for the arm reply and guest lock setup.
 The gate stream sends the remaining connect time to the Mac after the outer SSH hop starts the Mac shell.
 The Mac applies that time to the inner SSH hop. The sender declines the inner hop when less than one second remains.
@@ -86,7 +89,9 @@ The local stream enforces the deadline until the guest accepts the command.
 The guest acceptance line starts the transfer timeout and the bundle upload.
 If the deadline expires before acceptance, the queue uses the retry rule for an unconfirmed start.
 Cleanup continues until it gets end proof or the proof deadline expires.
-It waits one second between the first three connect attempts, then uses the normal proof interval before a new group.
+Cleanup applies the same attempt limit to each group.
+It waits one second between attempts in a group.
+It uses the normal proof interval before the next group.
 An interrupt preserves the proof deadline and the count of attempts in the current group.
 The hand-made command stream combines output and diagnostics and uses one stream attempt.
 
@@ -621,8 +626,14 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It returns `LeftoversEnded`, `LeftoversRemain`, or `LeftoverCheckFailed`.
   A failed check or a remaining process keeps the remote claim.
 
-- `ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
+- `eligibility.ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
   It sets `ServerAliveCountMax` from `unreachable_wait_seconds` divided by 15, rounded up.
+  `offload.ssh_options` is the same function. `eligibility.mac_ssh_options()` reads the Mac settings for it.
+  The SSH and scp calls to the Mac in `mac_gate.py`, `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
+  A long call (a clone, a removal, a copy) has no time limit; the keepalive ends it when the Mac stops answering.
+  A short call (a probe, a folder create, a commit check, a stop) also has the probe time limit.
+- Each offload `rsync` call gets `--timeout=<stall_timeout_seconds>` from `config/build_targets.conf` (120 s).
+  A copy that moves no data for that time fails. A slow copy that still moves data goes on.
   The native route uses one outage budget, `unreachable_wait_seconds` (600 s in `config/build_targets.conf`), from the first missed answer.
   Time spent on unanswered keepalives counts toward that budget.
   Reconnect checks use the same deadline and read the verdict for the original attempt.

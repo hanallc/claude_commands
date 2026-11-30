@@ -510,7 +510,7 @@ def resolve_model(args: Arguments, role: str, env: dict[str, str]) -> tuple[str,
         refuse(str(error))
     result = call(["bash", "-c", '''source "$1" &&
 { IFS= read -r -d "" table; _models_table_load "$table"; } || exit 2
-export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE
+export MODELS_LAUNCH_CONFIGURATION
 agents_resolve "$2" || exit 2
 if [[ -n "$3" || -n "$4" ]]; then
  pair="${3:-$AGENT_WORD}"
@@ -1031,7 +1031,11 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
         if isinstance(hold, worker_panes.Kept):
             print(hold.blocker, file=sys.stderr)
             return staff_worker.ExitCode.BUSY
-        current = launch(target, policy, lock=hold, phase="astra-review")
+        try:
+            with staff.reviewer_startup(parent):
+                current = launch(target, policy, lock=hold, phase="astra-review")
+        except (conf.Unusable, staff.StaffRefused, worker_lifecycle.OperationDeadlineExpired) as error:
+            current = worker_panes.AdmissionRefused(" ".join(str(error).splitlines()))
         staff_worker.arm_launch_cleanup(cleanup, before, current)
         if not isinstance(current, worker_panes.OpenWorker):
             return staff_worker.startup_result(target.name, current)

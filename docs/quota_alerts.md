@@ -50,6 +50,34 @@ The expiry template requires current approval before sending.
 
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
 
+When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
+A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
+The move keeps the configured order, hold, and target checks.
+The stop runs on natedev only.
+It stops verified Claude processes on the exhausted account unless an active group move covers them.
+It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
+It checks only whether these variables are present.
+If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
+If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
+The stop checks the login and credit policy again before it sends signals.
+It uses `CLAUDE_CONFIG_DIR` or the process's default Claude directory and pins the matching process lifetime.
+The pass records the process lifetimes before it sends SIGKILL and logs each signal.
+The shared exit check retains unresolved lifetimes for a later pass.
+Claude stops do not start Codex worker cleanup.
+
+## Claude login reminders
+
+The notes timer checks stored Claude login end dates on natedev and the Mac.
+`login_sitting_interval_days` sets the interval between sittings.
+Each sitting selects the account with the earliest unreported end.
+The push names that account and its unreported ends.
+An accepted push marks those dates as reported.
+Renewal replaces the old end with a later end in date order.
+The timer records when it first sees the later end.
+Only the safety reminder can name several accounts.
+It covers unreported login ends within three days.
+Both reminders respect notification silence. Silence retains each batch under its own key.
+
 ## Token notices
 
 The quota check sends one `quota.token_expiry` reminder per token in each configured window.
@@ -85,6 +113,8 @@ Workers entries have no hold in minutes.
 A move to Claude holds until the source account's weekly reset, even if Codex has room earlier.
 Entries run once in log order and leave the log after a recorded move.
 A refused move keeps its entry.
+The workers queue uses the Codex target report from the current pass.
+It treats a weekly reset at or before the check time as an unavailable reading.
 
 Above 0% and at or below 2%, Codex can send one phone reminder per episode.
 The first pending workers entry suppresses this reminder, even when it targets the current account.
@@ -163,7 +193,14 @@ The request includes the retained terminal.
 Failures, waits, wait completion, no room, and renewed room have separate entries.
 Readers skip malformed lines, including during duplicate confirmation checks.
 Requests omit an unknown `reset`; waits carry a known reset.
-Refusal state stays in `refusals.json`.
+Refusal state stays in `refusals.json`, with one all-model record and one record for each model family for each account.
+The watcher records “Fable limit” as `weekly_fable`, even when the provider reports a generic weekly rate type.
+A Fable account pick or automatic group destination requires room in both weekly windows.
+The existing Claude usage response supplies the Fable window in `limits.weekly_scoped`.
+The usage store saves it beside the all-model weekly and five-hour readings.
+The picker skips the account when that window is unavailable or expired.
+The watcher claims a fresh read for an automatic Fable move if either weekly window has reset.
+Later groups can use that reading if it is fresh and the required windows are current at their decision time.
 A usage store failure writes a log line without preventing alerts.
 Advice reads the saved store.
 
@@ -193,13 +230,40 @@ The title of `quota.codex_workers_moved` names the exhausted account and the acc
 If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
-Without room, or after a failed move, that pass routes Codex assignments to Claude.
+Without room, or after a failed move, the pass routes Codex assignments to Claude.
+The pass checks every Codex account at weekly zero with credits off.
+The quota pass takes the workers move run lock without waiting.
+It skips the stop if the move holds the lock.
+It holds the lock until the stop completes.
+After it takes the state lock, the pass checks the current time, account, credits setting, and saved weekly reading.
+On Linux, the quota pass compares the device and inode of the account home with those of `CODEX_HOME` in the process root.
+If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
+The process must run Codex or descend from a Codex process on that account.
+The quota pass scans the process table once.
+It pins each match by pidfd and verifies its account home, lifetime, and Codex tree.
+It skips Claude processes and processes from other users.
+It checks all pinned matches before it sends SIGKILL to each verified process.
+It reports the number of unverified processes and the first PID for each account.
+It reports each signal and each signal or exit check failure.
+One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
+Each eligible quota pass retries the stop.
+Before the first signal, it saves the account's staff workers, their open passes, and the selected process lifetimes.
+It retains each available worker lock from capture through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Each worker's cleanup can start once its recorded processes have exited.
+The cleanup verifies each worker's account, session, and open pass under the worker lock.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
+The cleanup records its own completion. The quota pass retries cleanup until it completes.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.
 The notice `quota.codex_workers_stay` is one line: `<account> is empty; we're in self-actualize mode; worker work moves to <units>`.
 `<units>` is the Claude account of the units group in the role map.
 When the role map cannot be read or has no units account, the line says `the units account`.
-With credits off and a workers entry queued, the line is `<account> is empty; workers wait for their queued move`.
+With credits off and a workers entry queued, the stop also applies at weekly zero.
+A queued entry can leave a worker running and spending credits before the move.
+The entry stays queued and the line is `<account> is empty; workers wait for their queued move`.
 A failed switch to Claude can send `quota.codex_refused`.
 The picker must find no Codex account that can take work before the sender attempts this push.
 The existing Claude hold and retry rules still apply.
@@ -225,7 +289,8 @@ No-worker mode starts only when the workers account is exhausted and `accounts.p
 Unknown capacity cannot confirm exhaustion.
 At weekly zero with credits off, a failed move counts as no room, so it can start the mode.
 On the refusal path, a failed move alone does not start the mode.
-Starting the mode sends the no-capacity notice and stops the Codex workers once.
+Starting the mode sends the no-capacity notice.
+The weekly-zero path starts its account stop before the notice. Other paths start the worker stop with the notice.
 Capacity recovery ends the mode without a timer or delay.
 An off-to-on change is recorded in the episode, so a later on-to-off change acts again.
 

@@ -13,6 +13,7 @@ import json
 import re
 import os
 import selectors
+import signal
 import socket
 import subprocess
 import tempfile
@@ -27,7 +28,6 @@ from typing import Callable, ClassVar, Literal, Self, TextIO, cast
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads, urgency
-from scripts.lib import user_zone as user_zone_config
 from scripts.lib.process_group import stop_process_group
 from scripts.lib.user_zone import user_zone
 import unittest
@@ -40,7 +40,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
 from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
@@ -49,10 +49,12 @@ from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
-from scripts.review_links import question_path, question_record, review_link
-from scripts.review_links import list_page, staff_names, test_change_page
+from scripts.review_links import page_version, question_path, question_record, review_link
+from scripts.review_links import list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
-from scripts.review_links.browser_test_support import FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
+from scripts.review_links.browser_test_support import (
+    FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
+)
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
 from scripts.statusline import counts_row, rebuild_row
@@ -87,11 +89,29 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
 
 
 
-BODY_READY_SCRIPT = r"""async function waitForReview(ready){
+# A normal frame comes in well under this time, so a wait still sees the page draw.
+# When Firefox draws no frames, the timer ends the wait, so each probe deadline still fires.
+NEXT_FRAME_FALLBACK_MS = 1000
+
+NEXT_FRAME_SCRIPT = r"""function nextFrame(count=1){
+ return new Promise(resolve=>{
+  let frame;
+  const finish=()=>{clearTimeout(timer);cancelAnimationFrame(frame);resolve();};
+  const timer=setTimeout(finish,FALLBACK_MS);
+  const advance=()=>{
+   if(--count>0) frame=requestAnimationFrame(advance);
+   else finish();
+  };
+  frame=requestAnimationFrame(advance);
+ });
+}
+""".replace('FALLBACK_MS', str(NEXT_FRAME_FALLBACK_MS))
+
+BODY_READY_SCRIPT = NEXT_FRAME_SCRIPT + r"""async function waitForReview(ready){
  const end=performance.now()+8000;
  while(!ready()){
   if(performance.now()>end) return false;
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
  }
  return true;
 }
@@ -102,6 +122,16 @@ async function readyReviewCard(row){
  return recordDetails(row).querySelector('[data-review-form]');
 }
 """
+
+CONTROL_SAVE_TIMEOUT = r"""
+const saveTimeout=new AbortController(),originalTimeout=AbortSignal.timeout;
+AbortSignal.timeout=milliseconds=>{
+ AbortSignal.timeout=originalTimeout;
+ check(milliseconds===5000,'The save uses the 5 s timeout.');
+ return saveTimeout.signal;
+};
+"""
+EXPIRE_SAVE = "saveTimeout.abort(new DOMException('The save timed out.','TimeoutError'));"
 
 FIXTURE_REFRESH_SCRIPT = r"""
 let fixtureRefresh;
@@ -137,7 +167,6 @@ function refreshAfterSave(pageRefresh){
  else void pageRefresh.refresh(true);
 }
 """
-
 
 WAIT_FOR_BROWSER_STATE = r"""const until=(predicate,label,extraRoot,timeoutMs=HANG_GUARD_MS)=>new Promise((resolve,reject)=>{
  const cleanup=()=>{
@@ -183,10 +212,9 @@ window.fetch=async(url,options={})=>{
 SNAPSHOT_PROBE = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const until=async (predicate,label)=>{
   const end=performance.now()+8000;
-  while(!predicate()){if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');await frame();}
+  while(!predicate()){if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');await nextFrame(2);}
  };
  const row=number=>document.querySelector('[data-list-item][data-key="change-'+number+'"]');
  const summary=number=>row(number)?.querySelector('.list-row');
@@ -615,7 +643,7 @@ window.fetch=(url,options)=>{
  const motion=copy(id)?.getAnimations()[0];
  if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:action==='question',state,type:action==='read'?'response':'question',later:0})});
- motion.finish();await frame();
+ motion.finish();await nextFrame(2);
  check(postCount===1 && !rows().some(item=>item.dataset.type==='response'),
   'The Response leaves the view after one submit.');
  check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
@@ -871,7 +899,7 @@ window.fetch=(url,options)=>{
   const end=performance.now()+8000;
   while((content.dataset.version!==empty.version || !findDraft()?.closest('section')?.textContent.includes(reason))
    && performance.now()<end)
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   const draft=findDraft();
   if(form.isConnected || content.dataset.version!==empty.version || !draft?.getClientRects().length ||
    !draft.readOnly || draft.value!==words ||
@@ -981,7 +1009,6 @@ window.fetch=(url,options)=>{
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const requests=[],filings=[];
  window.fetch=(url,options)=>{
   if(url===reviewSaveFailurePath)
@@ -1004,7 +1031,7 @@ window.fetch=(url,options)=>{
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
-  await paint();
+  await nextFrame(2);
   const cardKey=CARD_KEY;
   const card=cardKey ? row(cardKey) : content.querySelector('[data-list-item][data-type="response"]');
   const key=card.dataset.key,form=await open(card);
@@ -1238,18 +1265,18 @@ window.fetch=(url,options)=>{
   reviewSaveReports.add(other,{body:new URLSearchParams({row:key,failure_attempt:other})});
   const replacement=pending.get(attempt);
   original.reply(Response.json({}, {status:403}));
-  await paint();
+  await nextFrame(2);
   check(pending.get(attempt)===replacement,'The older 403 leaves the replacement report queued.');
   checks.find(check=>check.body===body).reply(Response.json({}, {status:400}));
   checks.find(check=>check.body.get('failure_attempt')===other).reply(Response.json({outcome:'pending'},{status:202}));
-  await paint();
+  await nextFrame(2);
   check(!pending.has(attempt) && pending.has(other),'Remove the terminal report and keep the pending report.');
   for(const [id,callback] of [...timers]){timers.delete(id);callback();}
-  await paint();
+  await nextFrame(2);
   checks.at(-1).reply(Response.json({outcome:'undone'}));
-  await paint();
+  await nextFrame(2);
   window.dispatchEvent(new Event('online'));
-  await paint();
+  await nextFrame(2);
   check(checks.filter(check=>check.body.get('failure_attempt')===attempt).length===2,
    'Timer expiry and reconnect do not retry either terminal report.');
   check(checks.filter(check=>check.body.get('failure_attempt')===other).length===2,'The other report retries on time.');
@@ -1548,13 +1575,13 @@ function installCardTransport(view){
   entry(key).querySelector('button').click();
   await until(()=>requests.length===2,'The list did not retry.');
   const start=scrollY;
-  scrollBy(0,innerHeight+80);await paint();
+  scrollBy(0,innerHeight+80);await nextFrame(2);
   check(scrollY-start>=innerHeight,'The page scrolls a viewport during the retry.');
   const other=[...content.querySelectorAll('[data-list-item][data-type="change"]')]
    .find(item=>item.getBoundingClientRect().top>200 && item.getBoundingClientRect().top<400);
   await open(other);
   await until(()=>row(key) || !content.querySelector('[data-record-motion]'),'The pending card did not settle.');
-  scrollTo(0,start);await paint();
+  scrollTo(0,start);await nextFrame(2);
   await until(()=>row(key)?.querySelector('.list-toggle'),'The pending card did not return.');
   const reopened=await open(row(key));
   check(recordIsOpen(row(key)) && reopened.elements.feedback.value===words,'The reopened card shows the words.');
@@ -1861,7 +1888,6 @@ function installCardTransport(view){
 (async()=>{
  const {realFetch:fetchPage,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const words='Use the compact layout on narrow screens.\nKeep the wide layout on desktop.';
  const refusal='this item changed while Review was open.',laterRefusal='The item changed again.';
  const indexData=JSON.parse(content.querySelector('[data-review-index]').textContent);
@@ -1892,7 +1918,7 @@ function installCardTransport(view){
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
-  await paint();
+  await nextFrame(2);
   check(area?.hidden,'The count starts hidden.');
   const sort=content.querySelector('[data-sort="1"]');
   sort.click();
@@ -1904,7 +1930,7 @@ function installCardTransport(view){
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>posts.length===1,'Got it did not submit.');
-  scrollTo(0,1250);await paint();
+  scrollTo(0,1250);await nextFrame(2);
   const other=[...content.querySelectorAll('[data-list-item][data-type="change"]')]
    .find(row=>row.getBoundingClientRect().top>200 && row.getBoundingClientRect().top<400);
   other.querySelector('.list-toggle').click();
@@ -1973,11 +1999,10 @@ function installCardTransport(view){
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],host=top.document;
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
   host.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
-  await paint();
+  await nextFrame(2);
   const response=document.querySelector('[data-list-item][data-type="response"]');
   response.querySelector('.list-toggle').click();
   const form=await readyReviewCard(response);
@@ -1985,11 +2010,11 @@ function installCardTransport(view){
   form.requestSubmit(form.querySelector('[value="question"]'));
   const stack=()=>host.querySelector('[data-send-undo-stack]');
   await until(()=>stack()?.querySelector('button'),'Undo did not show.');
-  await paint();
+  await nextFrame(2);
   const undo=stack().querySelector('button'),before=stack().getBoundingClientRect();
   const toggle=document.querySelector('[data-review-draft-toggle]');
   if(!toggle?.getClientRects().length) throw new Error('The Not saved button is missing.');
-  toggle.click();await paint();
+  toggle.click();await nextFrame(2);
   const area=toggle.parentElement.getBoundingClientRect(),after=stack().getBoundingClientRect();
   check(stack().parentElement===host.body && area.bottom<=after.top &&
    area.right>after.left && Math.abs(area.right-document.documentElement.clientWidth+16)<1 &&
@@ -2019,8 +2044,8 @@ function installCardTransport(view){
         created = cache.create_submission(replace(request, evidence=evidence))
         self.assertEqual(created.saved.details.evidence, evidence)
         card = cache.get().body(created.key)
-        self.assertIn(b'Page data', card)
-        self.assertIn(b'Open &lt;1&gt;', card)
+        self.assertNotIn(b'<h3>Page data</h3>', card)
+        self.assertNotIn(b'Open &lt;1&gt;', card)
         answered = change_page.answer_item(created.saved.key, 'The display is correct.', created.saved.reply_token, self.status)
         self.assertTrue(answered)
         self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
@@ -2038,7 +2063,7 @@ function installCardTransport(view){
                          (the_list.ReportKind.INVESTIGATION, created.key, request.words))
         self.assertEqual(record.answer, 'The display is correct.')
 
-    def test_bug_card_shows_captured_page_state_and_screenshot(self) -> None:
+    def test_bug_card_shows_the_screenshot_without_page_details_or_data(self) -> None:
         owner = self.ready_submission_recipient()
         _ = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n")
@@ -2057,11 +2082,9 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(snapshot.records[created.key].state, review_items.ReviewState.WAITING)
         card = snapshot.body(created.key).decode()
-        self.assertIn('<details><summary>Page details</summary><dl class="page-state">', card)
-        self.assertIn('<dt>Page</dt><dd>Review</dd>', card)
-        self.assertIn('<dt>Filters</dt><dd>Type All · State Open · Owner &lt;builds&gt;</dd>', card)
-        self.assertIn('<dt>Render time</dt><dd>2.40 s</dd><dt>Errors</dt><dd>1 error line</dd>', card)
-        self.assertIn('</dl></details><figure><a data-image-zoom href="', card)
+        self.assertNotIn('<h3>Page data</h3>', card)
+        self.assertNotIn('<summary>Page details</summary>', card)
+        self.assertIn('<figure><a data-image-zoom href="', card)
         self.assertIn(f'id={review_submissions.PAGE_SCREENSHOT.id}" loading="lazy" alt="Screenshot of Review"', card)
         self.assertIn('<figcaption>Screenshot of Review</figcaption>', card)
 
@@ -2322,7 +2345,7 @@ function installCardTransport(view){
    const end=performance.now()+8000;
    while(!recordDetails(row)?.querySelector('.review-panel')){
     if(performance.now()>end) throw new Error('The card did not load: '+key);
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    const detail=recordDetails(row);
    if(!fixtureBodies[key].includes('data-review-summary') || detail.querySelector('[data-review-summary]'))
@@ -3257,6 +3280,55 @@ function installCardTransport(view){
                              (0, str(int(local_after.replace(tzinfo=ZoneInfo('America/New_York')).timestamp()))))
             _, entries = review_items.next_queue('question', self.fixture.production, False, snapshot.members)
             self.assertNotIn(item.queue_key, {entry.key for entry in entries})
+    def test_script_version_hashes_the_fixed_shell_that_a_refresh_never_reads(self) -> None:
+        page = review_page.render(self.root).decode()
+        for part in review_page.SHELL_PARTS:
+            self.assertIn(part, page)
+        # A shell part that leaves the hash fails here, so a shell change always reloads an open page.
+        self.assertEqual(review_page.SCRIPT_VERSION, page_version.script_version(
+            change_page.DOCUMENT_ASSETS, record_table.STYLE, record_table.DATE_TIME_STYLE, review_page.STYLE,
+            review_page.CARD_REQUEST_SCRIPT, *review_page.SHELL_PARTS, review_page.SCRIPT))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}',
+                           state=review_items.ReviewState.OPEN) for number in range(1, 46)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        self.assertEqual(markup.count(f'data-script-version="{review_page.SCRIPT_VERSION}"'), 1)
+        # Review reads the snapshot version as JSON, so the newer script version comes in that answer.
+        newer = r"""(url,options)=>{
+ const query=new URL(url,location.href).searchParams;
+ if(!query.has('version') || query.has('index') || query.has('body')) return undefined;
+ return Promise.resolve(Response.json({version:document.querySelector('[data-review]').dataset.version,
+  script:'newer-script',facts:pageRefreshFacts()}));
+}"""
+        # The rows are drawn in a window after load, so the scroll place must outlast that first draw.
+        place = r"""scrollTo({top:1200,behavior:'instant'});await new Promise(resolve=>setTimeout(resolve,200));
+  const row=[...document.querySelectorAll('[data-review] [data-list-item]')].find(row=>row.getBoundingClientRect().top>0);
+  row.querySelector('.list-toggle').click();await readyReviewCard(row);"""
+        words = "recordDetails(row).querySelector('[data-review-form]').elements.feedback"
+        toggle = "row.querySelector('.list-toggle').click();"
+        closed = "check(!recordIsOpen(row),'the item closes');"
+        opened = "!!document.querySelector('[data-review] .list-toggle[aria-expanded=\"true\"]')"
+        with self.subTest(hold='the words of an open item'):
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, placed=opened, start=f"type({words},'typed words');",
+                end=f"type({words},'');"), [[]])
+        with self.subTest(hold='none, for the words of a closed item'):
+            self.assertEqual(newer_script_reload_results(
+                markup, newer=newer, place=place, holds=False, start=f"type({words},'typed words');" + toggle + closed),
+                [[]])
+        with self.subTest(hold='an Ask save that never answers'):
+            # The item closes while the save runs, so only the save holds the reload.
+            short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
+            self.assertNotEqual(short, markup)
+            save = (f"type({words},'Which check passed?');const form={words}.form;"
+                    + "form.requestSubmit(form.querySelector('[value=\"question\"]'));" + toggle + closed)
+            self.assertEqual(newer_script_reload_results(
+                short, newer=newer, place=place, start=CONTROL_SAVE_TIMEOUT+save,
+                saves=True, end=EXPIRE_SAVE), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
@@ -3283,12 +3355,11 @@ function installCardTransport(view){
  };
  const edit=(field,words)=>{field.value=words;field.dispatchEvent(new Event('input'));};
  const ask=form=>form.requestSubmit(form.querySelector('[value="question"]'));
- const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
  const until=async(test,message)=>{
   const end=performance.now()+8000;
   while(!test()){
    if(performance.now()>end) throw new Error(message);
-   await frame();
+   await nextFrame();
   }
  };
  const settled=form=>until(()=>!form.dataset.sending,'The save did not settle.');
@@ -3315,7 +3386,7 @@ function installCardTransport(view){
   if(!VALIDATING){
    scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
    const departure=content.querySelector('[data-record-motion-key="page-owner/C1"]');
-   await frame();
+   await nextFrame();
    check(scrollY>=innerHeight,'The page scrolls one viewport during the save.');
    await until(()=>!departure?.isConnected,'The row did not finish leaving.');
    scrollTo({top:0,behavior:'instant'});
@@ -3376,12 +3447,11 @@ function installCardTransport(view){
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
  };
- const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
  const until=async(test,message)=>{
   const end=performance.now()+8000;
   while(!test()){
    if(performance.now()>end) throw new Error(message);
-   await frame();
+   await nextFrame();
   }
  };
  const refresh=()=>{
@@ -3407,7 +3477,7 @@ function installCardTransport(view){
    unavailable=true;version='unavailable';
    await refresh();
    await until(()=>bodyReads>=2,'The refresh did not request the unavailable body.');
-   await frame();
+   await nextFrame();
    check(detail()?.querySelector('form')===form && !detail()?.querySelector('[data-review-card-unavailable]') &&
     error().textContent==='Saved; the item could not refresh.',
     'The HTTP 200 error body leaves the shown form and saved message in place.');
@@ -3480,7 +3550,7 @@ function installCardTransport(view){
   const end=performance.now()+8000;
   while(!test()){
    if(performance.now()>end) throw new Error(message);
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  try{
@@ -3548,7 +3618,7 @@ function installCardTransport(view){
    form.querySelector('[data-later-preset]').click();
   }else form.requestSubmit(form.querySelector('[value="'+ACTION+'"]'));
   const end=performance.now()+8000;
-  while(opened() && performance.now()<end) await new Promise(resolve=>requestAnimationFrame(resolve));
+  while(opened() && performance.now()<end) await nextFrame();
   const error=content.querySelector('[data-hidden-action-status]');
   if(opened() || error.hidden || !error.textContent.includes('Saved; the item could not refresh.'))
    failures.push('The confirmed closing action collapses the row and reports the display failure.');
@@ -3594,7 +3664,7 @@ function installCardTransport(view){
   const end=performance.now()+8000;
   while(!condition()){
    if(performance.now()>end) throw new Error('The expected form did not load.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  const draft=(form,value)=>{
@@ -3664,7 +3734,6 @@ function installCardTransport(view){
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  WAIT_FOR_BROWSER_STATE
  const refresh=()=>{
   const review=document.querySelector('[data-review]');
@@ -3681,11 +3750,11 @@ function installCardTransport(view){
    if(row(key)) row(key).querySelector('.list-toggle').click();
    else location.hash=new URLSearchParams({item:key});
   }
-  await until(()=>recordIsOpen(row(key)) && form(key),'the open card '+key);await frame();
+  await until(()=>recordIsOpen(row(key)) && form(key),'the open card '+key);await nextFrame(2);
  };
  try{
   await until(()=>window.releaseColdBody,'the pending linked card');
-  await frame();await frame();
+  await nextFrame(2);await nextFrame(2);
   check(document.querySelectorAll('[data-list-item]').length>1,
     'F077: the table mounts while the linked body request is pending.');
   window.releaseColdBody();
@@ -3720,7 +3789,7 @@ function installCardTransport(view){
    'Feedback, choice and Later survive removal and mounting by key.');
   const feedback=form(DRAFT_KEY).elements.feedback;
   feedback.focus();
-  scrollTo(0,document.documentElement.scrollHeight);await frame();await frame();
+  scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);await nextFrame(2);
   check(document.activeElement===feedback && feedback.isConnected,'F013: scrolling keeps the focused row mounted.');
   await open(DRAFT_KEY);
   form(DRAFT_KEY).elements.feedback.focus();
@@ -3782,12 +3851,12 @@ function installCardTransport(view){
   location.hash=new URLSearchParams({item:'page-owner/C2'});
   await until(()=>row('page-owner/C2')?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true','the delayed card');
   const top=scrollY;
-  scrollTo(0,document.documentElement.scrollHeight);await frame();
+  scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);
   check(recordIsOpen(row('page-owner/C2')),'The delayed row stays open after background scroll.');
   scrollTo(0,top);releaseBody();
   const ready=async key=>{
    const end=performance.now()+1500;
-   while(!form(key) && performance.now()<end) await frame();
+   while(!form(key) && performance.now()<end) await nextFrame(2);
    return form(key);
   };
   check(await ready('page-owner/C2'),'F003: the delayed response fills the open row.');
@@ -3800,7 +3869,7 @@ function installCardTransport(view){
   pending.elements.later.value='2030-12-03T18:30';
   pending.elements.later.dispatchEvent(new Event('input'));
   pending.elements.later.blur();
-  scrollTo(0,document.documentElement.scrollHeight);await frame();
+  scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);
   check(new URLSearchParams(location.hash.slice(1)).get('item')==='page-owner/C2','The open row keeps its address during the save.');
   scrollTo(0,top);await until(()=>form('page-owner/C2'),'the pending form');
   const replacement=form('page-owner/C2');
@@ -3863,7 +3932,7 @@ function installCardTransport(view){
   latestQuestion.elements.feedback.value='Keep these newer words.';
   latestQuestion.elements.feedback.dispatchEvent(new Event('input'));
   releaseVersion();
-  await frame();await frame();
+  await nextFrame(2);await nextFrame(2);
   check(latestQuestion.elements.feedback.value==='Keep these newer words.',
    'The first recovery preserves words typed into the newer revision.');
   conflict='/stall-conflict';timeoutVersion=true;
@@ -3972,7 +4041,8 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         page = initial.render(show='all').decode()
         page, replacements = re.subn(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
         self.assertEqual(replacements, 1)
-        markup = page.replace('<head>', '<head>'+spy, 1).replace('</body>', probe+'</body>')
+        markup = page.replace('<head>', '<head><script>'+NEXT_FRAME_SCRIPT+'</script>'+spy, 1)
+        markup = markup.replace('</body>', probe+'</body>')
 
         class Probe(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -4099,7 +4169,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
    summary(number).querySelector('.list-toggle').click();
    while(!ready()){
     if(performance.now()-start>=1000) throw new Error('Card '+number+' took more than one second.');
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    check(performance.now()-start<1000,'The card result shows in under one second.');
   };
@@ -4131,7 +4201,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   openLater('initial');
   check(dateTimePickerOpen(draft),'The date picker opens while the index request waits.');
   holdIndex=false;releaseIndex('fresh');releaseIndex=null;
-  await frame();
+  await nextFrame(2);
   check(at('initial') && form(1)===draft && dateTimePickerOpen(draft),
    'The pending index leaves the open date picker in place.');
   closeDateTimePicker(draft.querySelector('[data-later-menu]'),false);
@@ -4182,7 +4252,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   await until(()=>releaseBody,'the body for the previous click');
   await click(2,()=>marker(2)==='sixth');
   const finishPrevious=releaseBody;releaseBody=null;holdBody='';
-  finishPrevious('fourth');await frame();
+  finishPrevious('fourth');await nextFrame(2);
   check(recordIsOpen(row(2)) && marker(2)==='sixth' && !recordIsOpen(row(1)),
    'The response for the previous click leaves the current card open.');
 
@@ -4204,7 +4274,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   await until(()=>at('gone'),'the index that removes the loading card');
   check(!notice.hidden && !document.querySelector('[data-record-inline-view]'),
    'An index that removes the loading card closes it and shows the notice.');
-  holdBody='';releaseBody('gone');await frame();
+  holdBody='';releaseBody('gone');await nextFrame(2);
   check(reads(4)===3 && !notice.hidden,'The late missing response leaves the notice in place.');
 
   await click(2,()=>marker(2)==='gone');
@@ -4241,7 +4311,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const held=toast();
   shown='fresh';
   summary(1).querySelector('.list-toggle').click();
-  await readyReviewCard(row(1));await frame();
+  await readyReviewCard(row(1));await nextFrame(2);
   check(content.dataset.version===snapshots.initial.version && indexReads===0,
    'The held send blocks the index refresh.');
   check(toast()===held && undo.posts.length===1,'The new body leaves the other send held.');
@@ -4329,7 +4399,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         self.assertNotEqual(initial['version'], fresh['version'])
         steps = r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   row(15).querySelector('.list-toggle').click();
   const form=await readyReviewCard(row(15));
   const words=form.elements.feedback;
@@ -4358,13 +4428,13 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   };
   refresh();
   await until(()=>recordDetails(row(15))?.textContent.includes('The refreshed proof.'),'the refreshed open row');
-  await frame();
+  await nextFrame(2);
   check(summary(14).getBoundingClientRect().top<top,'The changed row stays above the open row.');
   // Firefox lays out in 1/60 px units, so a match is closer than 0.1 px.
   const checkTop=label=>check(recordIsOpen(row(15)) && Math.abs(currentTop()-top)<0.1,
    label+' Expected '+top+' px. Found '+currentTop()+' px.');
   checkTop('The open row keeps its position after the refresh.');
-  for(let count=0;count<5;count++) await frame();
+  for(let count=0;count<5;count++) await nextFrame(2);
   checkTop('The open row keeps its position after the window redraws.');
   check(summary(14).getBoundingClientRect().height<heightAbove && summary(14).textContent.includes('Short title'),
    'The row above shows its new title and is shorter. Before '+heightAbove+' px. After '+
@@ -4397,13 +4467,13 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         self.assertIn('style="--list-log-max-height:9rem"', page)
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='900px';
-  await frame();
+  await nextFrame(2);
   row(2).querySelector('.list-toggle').click();
   await readyReviewCard(row(2));
   const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
   for(const width of [1440,600]){
    frameElement.style.width=width+'px';
-   await frame();
+   await nextFrame(2);
    const panel=recordDetails(row(2)).querySelector('.list-panel'),left=panel.firstElementChild.getBoundingClientRect();
    const log=panel.querySelector('.list-log-scroll'),box=log.getBoundingClientRect();
    check(getComputedStyle(log).overflowY==='auto' && log.scrollHeight>log.clientHeight,
@@ -4426,20 +4496,20 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             with self.subTest(width=width):
                 steps = r"""
   frameElement.style.width='WIDTHpx';frameElement.style.height='800px';
-  await frame();
+  await nextFrame(2);
   row(2).querySelector('.list-toggle').click();
   await readyReviewCard(row(2));
   const openLog=()=>recordDetails(row(2))?.querySelector('.list-log-scroll');
   const log=openLog(),entries=log.querySelectorAll('[data-log-index]').length;
   log.scrollTop=Math.round(log.scrollHeight/2);
-  await frame();
+  await nextFrame(2);
   const logTop=log.getBoundingClientRect().top;
   const first=[...log.querySelectorAll('[data-log-index]')].find(entry=>entry.getBoundingClientRect().bottom>logTop);
   const index=first.dataset.logIndex,offset=first.getBoundingClientRect().top-logTop;
   check(log.scrollTop>0,'The log scrolls before the refresh.');
   refresh();
   await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the new log entry');
-  await frame();
+  await nextFrame(2);
   const freshLog=openLog(),entry=freshLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-freshLog.getBoundingClientRect().top;
   check(freshLog.scrollTop>0 && Math.abs(found-offset)<1,
@@ -4454,7 +4524,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
                                        self.browser_snapshot(self.long_log_records(extra=1)))
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
@@ -4466,7 +4536,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const openLog=()=>recordDetails(row(2))?.querySelector('.list-log-scroll');
   const log=openLog(),entries=log.querySelectorAll('[data-log-index]').length;
   log.scrollTop=Math.round(log.scrollHeight/2);
-  await frame();
+  await nextFrame(2);
   const logTop=log.getBoundingClientRect().top;
   const first=[...log.querySelectorAll('[data-log-index]')].find(entry=>entry.getBoundingClientRect().bottom>logTop);
   const index=first.dataset.logIndex,offset=first.getBoundingClientRect().top-logTop;
@@ -4475,7 +4545,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="feedback"]'));
   await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await frame();
+  await nextFrame(2);
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');
@@ -4495,6 +4565,26 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         self.assert_saved_detail_keeps_the_open_log_position("detail_revision:'saved'")
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_probe_posts_a_timeout_when_frames_stop(self) -> None:
+        page = '<!doctype html><html><head></head><body></body></html>'
+        steps = r"""
+  window.requestAnimationFrame=()=>0;
+  const cardReady=waitForReview(()=>false);
+  async function waitForTimeout(){
+   try{
+    await until(()=>false,'a frame that never arrives');
+   }finally{
+    check(!await cardReady,'The card wait must time out.');
+   }
+  }
+  const watchdog=new Promise((_,reject)=>setTimeout(
+   ()=>reject(new Error('The probe deadline did not fire.')),15000));
+  await Promise.race([waitForTimeout(),watchdog]);
+"""
+        markup = snapshot_probe_page(page, {}, steps)
+        self.assertEqual(self.firefox_probe_results(markup), [['Error: Timed out waiting for a frame that never arrives.']])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_change_feedback_shows_its_state_and_keeps_its_detail(self) -> None:
         # 120 rows let the window drop the rows near the top while row 15 stays open.
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
@@ -4506,7 +4596,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
         steps = r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
@@ -4529,7 +4619,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const content=document.querySelector('[data-review]');
   // A refresh waits for the save to end, so ask again until the new snapshot shows.
   await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
-  await frame();
+  await nextFrame(2);
   const state=()=>summary(15)?.querySelector('.list-state')?.textContent;
   check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the refresh.');
   check(state()==='Waiting','The open row shows its saved state after the refresh. Found '+state()+'.');
@@ -4539,16 +4629,16 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   const mountedKeys=()=>[...document.querySelectorAll('[data-list-item]')].map(item=>item.dataset.key);
   const near=mountedKeys();
   scrollTo({top:far,behavior:'instant'});
-  for(let count=0;count<3;count++) await frame();
+  for(let count=0;count<3;count++) await nextFrame(2);
   // The window drops the rows near the open row, but the open row stays mounted, so its detail never reloads.
   const box=row(15)?.getBoundingClientRect();
   check(near.some(key=>!mountedKeys().includes(key)),'The window drops the rows near the open row when the page scrolls away.');
   check(box && (box.bottom<0 || box.top>innerHeight) && recordIsOpen(row(15)) && loaded(),
    'The open row stays mounted with its detail outside the viewport.');
   scrollTo({top:pageEnd-far,behavior:'instant'});
-  for(let count=0;count<3;count++) await frame();
+  for(let count=0;count<3;count++) await nextFrame(2);
   row(15).scrollIntoView({block:'center',behavior:'instant'});
-  for(let count=0;count<3;count++) await frame();
+  for(let count=0;count<3;count++) await nextFrame(2);
   check(recordIsOpen(row(15)) && loaded(),'The open row shows its detail after the page scrolls away and back.');
   check(state()==='Waiting','The open row keeps its saved state after the page scrolls away and back. Found '+state()+'.');
 """
@@ -4565,7 +4655,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         (page, initial), (_, fresh) = self.browser_snapshot(records), self.browser_snapshot(waiting)
         steps = r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
@@ -4584,7 +4674,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   form.requestSubmit(form.querySelector('[value="feedback"]'));
   const shows=()=>row(15) && recordDetails(row(15))?.textContent.includes('The saved words.');
   await until(()=>shows() || !row(15),'the saved detail or a removed row');
-  for(let count=0;count<5;count++) await frame();
+  for(let count=0;count<5;count++) await nextFrame(2);
   check(Boolean(row(15)) && recordIsOpen(row(15)),'After the save, the open row is still on the page.');
   check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After the save, the open row stays at the same pixel.');
 """.replace('OPENER', opener)
@@ -4617,7 +4707,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             snapshots['stale'] = self.browser_snapshot(renamed)[1]
         return snapshot_probe_page(page, snapshots, r"""
   frameElement.style.width='1100px';frameElement.style.height='700px';
-  await frame();
+  await nextFrame(2);
   const pageFetch=window.fetch;
   let finishSave;
   window.fetch=async(url,options={})=>{
@@ -4633,7 +4723,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
    const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
    location.hash=new URLSearchParams({item:key});
    await changed;
-   for(let count=0;count<10;count++) await frame();
+   for(let count=0;count<10;count++) await nextFrame(2);
   };
   const open15=()=>Boolean(row(15)) && recordIsOpen(row(15));
   await follow('change-15');
@@ -4653,10 +4743,10 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         """Save feedback on a linked change, leave its row, then link to it again before the next snapshot."""
         steps = r"""
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'The own save keeps the linked row open.');
   LEAVE
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(!row(15),'The handed change leaves the page after its row closes.');
   await follow('change-15');
   check(!row(15),'A new link to the handed change shows no row before the next snapshot.');
@@ -4676,7 +4766,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
     def test_browser_own_save_row_stays_open_through_a_stale_snapshot(self) -> None:
         steps = r"""
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'The own save keeps the linked row open.');
   const top=row(15).getBoundingClientRect().top;
   const content=document.querySelector('[data-review]');
@@ -4687,14 +4777,14 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   };
   shown='stale';shownMessage();
   await until(()=>content.dataset.version===snapshots.stale.version,'the stale refresh');
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   stays('a snapshot that still shows the old change');
   shownMessage();
-  for(let count=0;count<30;count++) await frame();
+  for(let count=0;count<30;count++) await nextFrame(2);
   stays('a second refresh of the same snapshot');
   // The All chip keeps the Waiting row listed; a chip that hides the row closes it by the filter rule.
   document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   stays('a chip click');
 """
         markup = self.handed_change_page(stale=True).decode().replace('AFTER_SUBMIT', steps).encode()
@@ -4704,13 +4794,13 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
     def test_browser_own_save_row_stays_open_after_a_link_to_the_same_item(self) -> None:
         steps = r"""
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'The own save keeps the linked row open.');
   const top=row(15).getBoundingClientRect().top;
   const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
   location.hash=new URLSearchParams({item:'change-15',show:'all'});
   await changed;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(open15(),'After a link to the same open item, the own row is still open.');
   check(!row(15) || Math.abs(row(15).getBoundingClientRect().top-top)<1,'After the same-item link, the own row stays at the same pixel.');
 """
@@ -4723,7 +4813,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
   await follow('change-3');
   await follow('change-15');
   finishSave();await saved;
-  for(let count=0;count<10;count++) await frame();
+  for(let count=0;count<10;count++) await nextFrame(2);
   check(!row(15),'The deferred link keeps the handed change hidden until the next snapshot.');
   const content=document.querySelector('[data-review]');
   await until(()=>{refresh();return content.dataset.version===snapshots.fresh.version;},'the refresh');
@@ -4896,6 +4986,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                         yield command
                 finally:
                     stop_process_group(browser)
+                if browser.returncode not in (0, -signal.SIGTERM):
+                    raise AssertionError(f'Firefox exited with an error: {browser.returncode}')
 
     @staticmethod
     @contextmanager
@@ -5030,8 +5122,14 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}'):
-                    self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS), 'The browser did not post the probe result.')
+                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                    if not complete.wait(TEST_HANG_GUARD_SECS):
+                        try:
+                            state = command('WebDriver:ExecuteScript', args=[], script=
+                                'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
+                        except (AssertionError, OSError) as error:
+                            state = f'unavailable ({error})'
+                        self.fail(f'The browser did not post the probe result. Page state {state!r}.')
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -5167,6 +5265,169 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', group),
                          [('all', 'All'), ('open', 'Open'), ('Done', 'Done')])
 
+    def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
+        owner = replace(self.fixture.unit, current_session=str(uuid4()))
+        first = replace(owner, id=staff.StaffId(str(uuid4())), name='shared-name', current_session=str(uuid4()))
+        second = replace(first, id=staff.StaffId(str(uuid4())), parent=staff.ReportsTo(staff.StaffId(str(uuid4()))),
+                         current_session=str(uuid4()))
+        retained = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
+                                  current_session=staff.StaffId(str(uuid4())), retirement=staff.RetiredProducer('fixture'))
+        retained_collision = replace(retained, id=staff.StaffId(str(uuid4())), name=owner.name)
+        service_collision = replace(first, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                                    current_session=staff.StaffId(str(uuid4())))
+        members = staff.StaffSnapshot((owner, first, second, retained, service_collision))
+        shared_name = staff.StaffSnapshot((*members.all_rows, retained_collision))
+        action = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', owner.name, 'Confirm the folder.', 'The release check',
+            '2026-11-17T15:00:00+00:00', 'withdrawn', 'manual', '')
+
+        for roster, reference, label, expected in (
+            (members, owner.id, owner.name, owner.id),
+            (members, owner.current_session, owner.name, owner.id),
+            (members, owner.name, owner.name, owner.id),
+            (members, retained.id, retained.name, retained.id),
+            (members, retained.name, retained.name, retained.id),
+            (members, 'Builder-unit', 'Builder-unit', 'Builder-unit'),
+            (members, 'unknown-requester', 'unknown-requester', 'unknown-requester'),
+            (members, first.name, first.name, first.name),
+            (shared_name, owner.name, owner.name, owner.name),
+            (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
+        ):
+            with self.subTest(reference=reference, retained_collision=roster is shared_name):
+                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                                                roster)
+                self.assertEqual((item.owner, item.source_unit), (expected, expected))
+
+    def test_for_you_actions_share_a_retained_producer_owner_chip(self) -> None:
+        owner = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
+                               current_session=staff.StaffId(str(uuid4())),
+                               retirement=staff.RetiredProducer('fixture'))
+        store = ActionStore()
+        for reference in (owner.id, owner.name):
+            _ = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
+                          requested_by=reference, reason='Confirm the folder.', waits='The release check',
+                          concerns='Review', dedupe_key='check-path')
+        with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
+                          if entry['type'] == 'for-you'],
+                         [(owner.id, owner.name)] * 2)
+        self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
+
+    def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
+        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
+        for kind, label in cases:
+            with self.subTest(kind=kind):
+                member = replace(self.fixture.unit, name=label)
+                requester = label if kind == 'action' else ''
+                row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
+                    'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
+                    '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
+                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                self.assertEqual((item.owner, item.source_unit), (label, label))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_owner_chip_moves_the_selected_legacy_key_after_refresh(self) -> None:
+        question_key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == question_key)
+        owner = staff.snapshot().by_id(question.owner)
+        assert owner is not None
+        legacy = replace(question, owner=staff.StaffId(owner.name), source_unit=staff.StaffId(owner.name))
+        next_question = replace(question, key=question.key + '-next', id=question.id + '-next')
+        page, initial = self.browser_snapshot([legacy])
+        _, fresh = self.browser_snapshot([question, next_question])
+        self.check_owner_refresh(page, initial, fresh, owner.name, owner.id, (question.key, next_question.key))
+
+    def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],
+                            selected: str, expected: str, keys: tuple[str, ...]) -> None:
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  const {selected,expected,keys}=OWNER_FIXTURE;
+  const ownerRow=document.querySelector('[data-filter-row="owner"]');
+  const chip=key=>ownerRow.querySelector('[data-filter-value="'+CSS.escape(key ? staffChipValue(key) : 'all')+'"]');
+  const visibleKeys=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
+   .map(row=>row.dataset.key).sort().join();
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  chip(selected).click();
+  chip(selected).focus();
+  check(chip(selected).getAttribute('aria-pressed')==='true','The original chip starts selected.');
+  refresh();
+  await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
+  check(!chip(selected),'Refresh removes the original chip.');
+  check(chip(expected)?.getAttribute('aria-pressed')==='true','Refresh selects the expected chip.');
+  check(document.activeElement===chip(expected),'Focus moves to the expected chip.');
+  check(new URLSearchParams(location.hash.slice(1)).get('owner')===expected,'The link records the expected owner.');
+  check(visibleKeys()===keys.join(),'The filter shows the expected rows after refresh.');
+"""
+        fixture = json.dumps({'selected': selected, 'expected': expected, 'keys': sorted(keys)})
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_owner_chip_groups_a_withdrawn_action_after_refresh(self) -> None:
+        question_key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == question_key)
+        owner = staff.snapshot().by_id(question.owner)
+        assert owner is not None
+        store = ActionStore(self.fixture.temporary / 'for-you-actions')
+        action = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
+                           requested_by=owner.name, reason='Confirm the folder.', waits='The release check',
+                           concerns='Review', dedupe_key='check-path')
+        _ = store.withdraw(action.key, requested_by=owner.name, reason='The check is complete.')
+
+        page, initial = self.browser_snapshot([question])
+        _, fresh = self.browser_snapshot([replace(question, title='Check the revised layout')])
+        self.assertNotEqual(initial['version'], fresh['version'])
+        steps = r"""
+  const {id,name,keys}=OWNER_FIXTURE;
+  const ownerRow=document.querySelector('[data-filter-row="owner"]');
+  const ownerChip=()=>ownerRow.querySelector('[data-filter-value="'+CSS.escape(staffChipValue(id))+'"]');
+  const visibleKeys=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
+   .map(row=>row.dataset.key).sort().join();
+  const checkChip=stage=>{
+   const chips=[...ownerRow.querySelectorAll('[data-owner-name]')].filter(chip=>chip.dataset.ownerName===name);
+   check(chips.length===1 && chips[0]===ownerChip(),stage+': one chip uses the staff ID.');
+   check(ownerChip()?.querySelector('b')?.textContent==='2',stage+': the chip counts both rows.');
+  };
+  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+  checkChip('Initial page');
+  ownerChip().click();
+  check(visibleKeys()===keys.join(),'The selected Owner chip shows both rows.');
+  refresh();
+  await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
+  checkChip('After refresh');
+  check(ownerChip()?.getAttribute('aria-pressed')==='true','Refresh keeps the Owner selection.');
+  check(visibleKeys()===keys.join(),'Refresh keeps both rows in the filter.');
+"""
+        fixture = json.dumps({'id': owner.id, 'name': owner.name, 'keys': sorted((question.key, action.key))})
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
+
+        members = staff.snapshot()
+        same_name = replace(owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
+        service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                               current_session=staff.StaffId(str(uuid4())))
+        action_item = review_items.for_you_item(for_you.action_row(store.get(action.key), owner.name), members)
+        other_id = self.fixture.unit.id
+        keys = (question.key, action.key)
+        for selected, first, second, expected, case in (
+            (owner.name, owner.id, owner.id, owner.id, 'one match'),
+            (owner.name, owner.id, same_name.id, '', 'two matches'),
+            (owner.name, other_id, other_id, '', 'no match'),
+            (owner.id, same_name.id, other_id, '', 'staff ID'),
+            (PRICE_READ_REQUESTER, service_name.id, other_id, '', 'service key'),
+        ):
+            with (self.subTest(case=case),
+                  staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
+                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), ()))):
+                page, initial = self.browser_snapshot([
+                    replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
+                _, fresh = self.browser_snapshot([
+                    replace(question, owner=first, source_unit=first),
+                    replace(action_item, owner=second, source_unit=second)])
+                self.check_owner_refresh(page, initial, fresh, selected, expected, keys)
+
     def test_for_you_shows_completion_labels_and_keeps_done_for_automatic_actions(self) -> None:
         store = ActionStore()
         opened = store.add(title='Allow AWS price reads', command='deploy.py up --approve-resources',
@@ -5234,7 +5495,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   const end=performance.now()+20000;
   while(!predicate()){
    if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  const frame=document.querySelector('[data-console-page=review]');
@@ -5330,7 +5591,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
                             ('REBUILD', rebuild.key)):
             probe = probe.replace(name, json.dumps(value))
-        shell_html = shell.replace('</body>', probe+'<img hidden src="/complete"></body>', 1).encode()
+        shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
+                                   probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
         review_start = (review_head+'</head><body><span hidden data-review-loading></span>').encode()
         review_end = review_body.removeprefix('<body>').encode()
@@ -6038,6 +6300,9 @@ window.fetch=async(url,options)=>{
    reviewClock-=60000;
    const owner=handoff?.querySelector('span');
    check(owner && getComputedStyle(owner).whiteSpace==='nowrap','The showrunner name stays together.');
+   if(innerWidth>960) check(handoff &&
+    handoff.getBoundingClientRect().height<=parseFloat(getComputedStyle(handoff).lineHeight)+1,
+    'The hand-off text fits on one desktop line.');
    check(/^\d+ (d|h|min)$/.test(row?.querySelector('[data-label="Age"]')?.textContent.trim() || ''),
     'The Age cell retains the age.');
    chip('open').click();await flush();await flush();
@@ -6261,8 +6526,6 @@ window.fetch=async(url,options)=>{
         body = base.replace('</body>', probe+'</body>').encode()
         for width in (1440, 390):
             with self.subTest(width=width):
-                base = pages['open'].replace('<head>', '<head>'+setup, 1)
-                body = base.replace('</body>', probe+'</body>').encode()
                 self.assertEqual(self.firefox_probe_results(body, width=width, reload_page=base.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -6614,7 +6877,7 @@ let reads=0;
 window.setInterval=()=>0;window.clearInterval=()=>{};
 window.fetch=async()=>{reads++;throw new Error('An index filter requested the server.');};
 </script>"""
-        probe = r"""<script>
+        probe = '<script>' + NEXT_FRAME_SCRIPT + r"""
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const expected=EXPECTED;
@@ -6671,7 +6934,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     checkCounts(show,type);
    }
   }
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
   check(reads===0,'Owner counts update without a server request.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -6702,7 +6965,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                               'F002: the unit Owner option remains when its Show view has no rows')
 
     def test_move_review_bugs_keeps_the_original_words_and_image(self) -> None:
-        from base64 import b64decode
 
         from scripts.review_links.test_review_submissions import IMAGE, PNG
 
@@ -6739,7 +7001,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         picture, = origin.images
         self.assertIn(review_page.attachment_url(key, picture), list_page.render(self.root).decode())
         self.assertEqual((review_submissions.image_folder(origin) / picture.id / picture.file).read_bytes(),
-                         b64decode(PNG))
+                         base64.b64decode(PNG))
         with patch.object(staff, "caller_identity", return_value=keeper.current_session):
             output = io.StringIO()
             with redirect_stdout(output):
@@ -6759,7 +7021,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             assert isinstance(origin, new_item_dialog.ReviewSubmission)
             image, = origin.images
             folder = review_submissions.image_folder(origin)
-            self.assertEqual((folder / image.id / image.file).read_bytes(), b64decode(PNG))
+            self.assertEqual((folder / image.id / image.file).read_bytes(), base64.b64decode(PNG))
             page = list_page.render(self.root, include_counts=False).decode()
             self.assertIn(review_page.attachment_url(key, image), page)
             self.assertIn("The menu clips its final choice.", page)
@@ -8119,7 +8381,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                         raise OSError('fixture delivery completion failed')
                     write(target, content, mode=mode)
 
-                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "") -> None:
+                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "",
+                                    **_options: str) -> None:
                     nonlocal original_sends
                     if message == original_message:
                         original_sends += 1
@@ -8163,7 +8426,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 write = atomic_file.write_bytes_atomic
                 seen: list[str] = []
 
-                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str,
+                          **_options: str) -> None:
                     self.assertTrue(recipient_key)
                     seen.append(key)
                     if key not in sent:
@@ -8575,13 +8839,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertFalse(updated.unread_answer)
 
         with self.subTest(count='six legacy Efficiency rows'):
-            zone_path = self.fixture.temporary / 'user_zone.conf'
-            _ = zone_path.write_text('zone=America/New_York\n')
-            with (patch.dict(os.environ), patch.object(user_zone_config, 'CONF', str(zone_path)),
-                  patch.object(conf_reads, 'read_text', wraps=conf_reads.read_text) as reads):
+            _ = write_config_fixture(conf.path('user_zone'), 'zone=America/New_York\n')
+            reads = self.fixture.temporary / 'efficiency-reads'
+            with patch.dict(os.environ), conf_reads.record_reads(reads):
                 _ = os.environ.pop('USER_ZONE', None)
                 self.assertEqual(review_items.efficiency(document, record=snapshot.members), 3)
-            self.assertEqual(sum(call.args[0] == str(zone_path) for call in reads.call_args_list), 1)
+            self.assertEqual(reads.read_text().splitlines().count('user_zone'), 1)
 
     def test_an_answer_returns_a_later_investigation_until_mark_read(self) -> None:
         _ = self.enterContext(patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")))
@@ -8752,16 +9015,17 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         if legacy_answer:
             lines = path.read_text().splitlines(keepends=True)
             _ = path.write_text(''.join(earlier_log + '\n' if line.startswith('review_log: ') else line for line in lines))
-        zone_path = self.fixture.temporary / 'user_zone.conf'
-        _ = zone_path.write_text('zone=America/New_York\n')
-        with patch.dict(os.environ), patch.object(user_zone_config, 'CONF', str(zone_path)):
+        _ = write_config_fixture(conf.path('user_zone'), 'zone=America/New_York\n')
+        with patch.dict(os.environ):
             _ = os.environ.pop('USER_ZONE', None)
             answered = review_page.build_snapshot(self.root)
-            with patch.object(conf_reads, 'read_text', wraps=conf_reads.read_text) as reads:
+            reads = self.fixture.temporary / 'index-reads'
+            _ = reads.write_text('')
+            with conf_reads.record_reads(reads):
                 self.assertTrue(answered.records[key].for_you(now))
                 entries = unpack_index(review_page.index_json(answered.entries))
                 self.assertTrue(answered.records[key].unread_answer)
-            self.assertEqual([call for call in reads.call_args_list if call.args[0] == str(zone_path)], [])
+            self.assertNotIn('user_zone', reads.read_text().splitlines())
         self.assertTrue(next(entry for entry in entries if entry['key'] == key).get('unreadAnswer'))
         self.assertIn(b'value="read"', answered.body(key))
         self.assertEqual(review_later.times()[key], until)
@@ -9134,7 +9398,7 @@ window.fetch=async(url,options={})=>{
    const end=performance.now()+8000;
    while(recordDetails(row())?.querySelector('[name="revision"]')?.value!=='fixture-'+revision){
     if(performance.now()>end) throw new Error('The refreshed form did not load the assignment.');
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    return readyReviewCard(row());
   };
@@ -9153,7 +9417,7 @@ window.fetch=async(url,options={})=>{
   const until=performance.now()+8000,host=window.top.document;
   while(!host.querySelector('[data-send-undo]')){
    if(performance.now()>until) throw new Error('The Approve toast did not show.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
   const toast=host.querySelector('[data-send-undo]');
   const expected=__REMOVE_OPTION__ ? 'Sending.' : 'Sent to '+name+'.';
@@ -9304,7 +9568,7 @@ window.fetch=async(url,options={})=>{
   const search=document.querySelector('#list-search');
   search.value=bug.dataset.number;
   search.dispatchEvent(new Event('input',{bubbles:true}));
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
   if(visible().length!==1 || visible()[0].dataset.key!==bug.dataset.key)
    failures.push('An ID search finds the legacy Bug row.');
  }
@@ -9314,7 +9578,7 @@ window.fetch=async(url,options={})=>{
             with self.subTest(address=address):
                 setup = '<script>history.replaceState(null,"",'+json.dumps(address)+');</script>'
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
                              matches_filters: bool = False, hold_review_only: bool = False) -> bytes:
@@ -9703,7 +9967,7 @@ window.fetch=async(url)=>{
         owner = replace(self.ready_submission_recipient(), name='Review and console delivery')
         markup = page_frame.with_owner(review_page.build_snapshot(self.root).page, 'review', owner,
                                        staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        probe = b'''<script>
+        probe = '<script>' + NEXT_FRAME_SCRIPT + r'''
 (async()=>{
  const failures=[];
  try{
@@ -9714,7 +9978,7 @@ window.fetch=async(url)=>{
   await document.fonts.ready;
   for(const width of [1280,390,320]){
    frameElement.style.width=width+'px';
-   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+   await nextFrame(2);
    const n=bounds(name), o=bounds(owner), r=bounds(row);
    const atRight=Math.abs(o.right-r.right)<=1;
    if(innerWidth!==width || row.querySelector('button') || actions.querySelectorAll('button').length!==1 ||
@@ -9728,7 +9992,7 @@ window.fetch=async(url)=>{
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
-        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
+        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe.encode() + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
@@ -9812,14 +10076,14 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
- scrollTo(0,4800);await frame();
+ scrollTo(0,4800);await nextFrame(2);
  const row=rows().find(node=>top(node)>120 && top(node)<420);
  if(!row) throw new Error('A card must be in the viewport.');
  const panel=motionKey(row),next=row.nextElementSibling;
  const before=top(row);
  row.querySelector('.list-toggle').click();
  const form=await readyReviewCard(row);
- await frame();
+ await nextFrame(2);
  const following=top(next);
  check(near(top(row),before) && following>before+recordDetails(row).getBoundingClientRect().height,
   'The row opens below its summary and leaves the summary in place.');
@@ -9828,32 +10092,32 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  check(clip && near(top(clip),before),'The summary copy starts at the original position.');
  check(next.isConnected && near(top(next),following),'The visible next card keeps its position.');
  const exit=clip.getAnimations()[0];
- halfway(exit);dispatchEvent(new Event('scroll'));await frame();
+ halfway(exit);dispatchEvent(new Event('scroll'));await nextFrame(2);
  check(near(top(clip),before),'The shrinking copy keeps its place after a redraw.');
  check(next.isConnected && top(next)<following,'The next card stays mounted while it moves up.');
  const saveTop=scrollY,height=clip.getBoundingClientRect().height,key=row.dataset.key;
  let redraws=0;
  const observer=new MutationObserver(records=>redraws+=records.length);
  observer.observe(document.querySelector('[data-filter-row="owner"] [data-filter-value="all"] b'),{childList:true});
- scrollBy(0,innerHeight+50);await frame();
+ scrollBy(0,innerHeight+50);await nextFrame(2);
  check(scrollY-saveTop>=innerHeight,'The page scrolls one viewport during the save.');
  check(copy(panel)===clip && near(clip.getBoundingClientRect().height,height),
   'A scroll during the save keeps the same fade at the same height.');
- scrollTo(0,saveTop);await frame();
+ scrollTo(0,saveTop);await nextFrame(2);
  check(redraws===0 && !rows().some(row=>row.dataset.key===key),
   'The pending card stays out of the window during the fade.');
- exit.finish();await exit.finished;await frame();
+ exit.finish();await exit.finished;await nextFrame(2);
  check(!copy(panel),'The summary copy disappears when the fade ends.');
  check(redraws===1,'The deferred redraw runs once after the fade.');
  observer.disconnect();
  const bottomFade=async words=>{
-  scrollTo(0,document.scrollingElement.scrollHeight);await frame();
+  scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   const last=rows().at(-1),lastForm=await openCard(last);
   lastForm.elements.feedback.value=words;
-  scrollTo(0,document.scrollingElement.scrollHeight);await frame();
+  scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   send(lastForm);
   const key=motionKey(last),clip=copy(key),exit=clip.getAnimations()[0];
-  scrollTo(0,document.scrollingElement.scrollHeight);await frame();
+  scrollTo(0,document.scrollingElement.scrollHeight);await nextFrame(2);
   const bottom=scrollY,position=top(clip);
   check(near(bottom,document.scrollingElement.scrollHeight-innerHeight),'The paused fade is at the page bottom.');
   return {key,exit,stays:()=>near(top(clip),position) && scrollY===bottom};
@@ -9862,16 +10126,16 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const first=await bottomFade(words),notice=document.querySelector('[data-review-notice]');
  const draft=()=>document.querySelector('[data-unsaved-review-key="'+CSS.escape(first.key)+'"]');
  showReviewDraftNotice(first.key,notice);
- await frame();
+ await nextFrame(2);
  check(!draft() && first.stays(),'Inserting a draft copy waits until the fade ends.');
- first.exit.finish();await first.exit.finished;await frame();
+ first.exit.finish();await first.exit.finished;await nextFrame(2);
  check(draft()?.previousElementSibling===notice && draft().querySelector('textarea').value===words,
   'The draft copy shows after the Review notice when the fade ends.');
  const second=await bottomFade('');
  hideReviewDraftNotice(first.key);
- await frame();
+ await nextFrame(2);
  check(draft() && second.stays(),'Removing a draft copy waits until the fade ends.');
- second.exit.finish();await second.exit.finished;await frame();
+ second.exit.finish();await second.exit.finished;await nextFrame(2);
  check(!draft(),'The draft copy disappears after the fade.');
 """)
 
@@ -9907,13 +10171,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  halfway(exit);
  const position=top(clip);
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'later',words_saved:false,state:'Open',later:Date.now()+3600000})});
- await frame();
+ await nextFrame(2);
  check(selected()===owner && !owner.hidden,'The last owner stays selected and visible during the fade.');
  check(copy(panel)===clip && near(top(clip),position) && !rows().length,
   'The fading card keeps its position and the other owner’s card stays out of view.');
  if(CANCEL) document.querySelector('[data-sort="3"]').click();
  else exit.finish();
- await frame();
+ await nextFrame(2);
  check(!copy(panel) && selected()===owner && !owner.hidden,
   'The Owner filter stays selected after the fade.');
  check(!rows().length && posts.size===1,'Later hides the last card in this view.');
@@ -9949,7 +10213,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
- motion?.finish();await frame();
+ motion?.finish();await nextFrame(2);
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');
  const place=new URLSearchParams(location.hash.slice(1));
@@ -9960,6 +10224,194 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   filterControl.ownerId(document.querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]'))===filters.owner &&
   document.querySelector('#list-search').value===filters.q,'The card submit keeps each selected control.');
 """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_timeout_bounds_result_reads_and_retries(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch;
+ try{
+  for(const mode of ['stall','pending','disconnect']){
+   const hold='a'.repeat(24);
+   let reads=0,postSignal,resultSignal;
+   window.fetch=async(url,options)=>{
+    if(url==='/save'){
+     postSignal=options.signal;
+     check(postSignal instanceof AbortSignal,mode+': the POST has a timeout signal');
+     return Response.json({hold,seconds:.05},{status:202,headers:{'X-Send-Hold':'held'}});
+    }
+    check(url==='/send-hold/'+hold,mode+': the read uses the returned hold ID');
+    if(reads===0) resultSignal=options.signal;
+    check(resultSignal instanceof AbortSignal && resultSignal!==postSignal,mode+': the result has a fresh signal');
+    check(options.signal===resultSignal,mode+': each read uses the same result signal');
+    reads++;
+    if(reads===1 && mode==='pending')
+     return Response.json({}, {headers:{'X-Send-Hold':'pending'}});
+    if(reads===1 && mode==='disconnect') throw new TypeError('The connection closed.');
+    return new Promise((_,reject)=>{
+     options.signal?.throwIfAborted();
+     options.signal?.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+    });
+   };
+   let guard;
+   const result=await Promise.race([
+    heldFetch('/save',{method:'POST',body:mode,requestTimeoutSeconds:.18},null).catch(error=>error),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),1900);}),
+   ]);
+   clearTimeout(guard);
+   check(result?.name==='TimeoutError' && result===resultSignal?.reason,mode+': the wait ends at the result timeout');
+   check(reads===(mode==='pending' ? 2 : 1),mode+': no retry starts after the timeout');
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_starts_the_result_timeout_after_natural_undo_expiry(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch,host=window.top.document;
+ try{
+  for(const stalled of [false,true]){
+   const label=stalled ? 'Stalled' : 'Healthy';
+   const hold='b'.repeat(24),requestTimeoutSeconds=.18;
+   let postSignal,resultSignal,reads=0,readStarted;
+   window.fetch=async(url,init)=>{
+    if(url==='/save'){
+     postSignal=init.signal;
+     return Response.json({hold,seconds:.4},{status:202,headers:{'X-Send-Hold':'held'}});
+    }
+    reads++;
+    resultSignal=init.signal;
+    readStarted=performance.now();
+    check(url==='/send-hold/'+hold,label+': the read uses the hold ID');
+    check(!host.querySelector('[data-send-undo] button'),label+': the read starts after Undo');
+    check(postSignal?.aborted,label+': the POST timeout expired during Undo');
+    check(resultSignal && resultSignal!==postSignal && !resultSignal.aborted,label+': the read starts with a fresh timeout');
+    if(!stalled) return Response.json({saved:true});
+    return new Promise((_,reject)=>{
+     resultSignal?.throwIfAborted();
+     resultSignal?.addEventListener('abort',()=>reject(resultSignal.reason),{once:true});
+    });
+   };
+   let guard;
+   const result=await Promise.race([
+    heldFetch('/save',{method:'POST',body:label,requestTimeoutSeconds},null,()=>{
+     check(host.querySelector('[data-send-undo] button')?.textContent==='Undo',label+': the hold shows Undo');
+    }).catch(error=>error),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),2100);}),
+   ]);
+   clearTimeout(guard);
+   check(reads===1,label+': the page reads the result once');
+   if(stalled){
+    check(result?.name==='TimeoutError' && result===resultSignal?.reason,label+': the stalled read reaches its timeout');
+    check(performance.now()-readStarted>=150,label+': the stalled read gets a full timeout');
+   }else{
+    check(result instanceof Response && (await result.json()).saved,label+': the page reads the saved result');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_the_result_at_the_minimum_timeout(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch;
+ const hold='c'.repeat(24),undoSeconds=.2;
+ let releaseDueAt,readStarted;
+ window.fetch=async(url,options)=>{
+  if(url==='/save'){
+   releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
+   return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  check(url==='/send-hold/'+hold,'The read uses the hold ID.');
+  readStarted=performance.now();
+  return new Promise((resolve,reject)=>{
+   const delay=Math.max(0,releaseDueAt-readStarted)+200;
+   const ready=setTimeout(()=>resolve(Response.json({saved:true})),delay);
+   options.signal?.addEventListener('abort',()=>{
+    clearTimeout(ready);
+    reject(options.signal.reason);
+   },{once:true});
+  });
+ };
+ let guard;
+ try{
+  const response=await Promise.race([
+   heldFetch('/save',{method:'POST',body:'Minimum timeout',requestTimeoutSeconds:1}),
+   new Promise((_,reject)=>{guard=setTimeout(()=>reject(new Error('The result wait did not end.')),2800);}),
+  ]);
+  check((await response.json()).saved,'The page reads the saved result at the one-second timeout.');
+  check(readStarted>=releaseDueAt,'The result read starts after the server grace period.');
+ }catch(error){failures.push(String(error));}
+ clearTimeout(guard);
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_a_zero_second_hold_at_once(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch,graceMs=__RELEASE_GRACE_SECONDS__*1000;
+ const hold='d'.repeat(24),resultPath='/send-hold/'+hold;
+ try{
+  for(const mode of ['ready','grace','stall']){
+   let replyAt,readAt,reads=0,resultSignal;
+   window.fetch=async(url,options)=>{
+    if(url==='/save'){
+     replyAt=performance.now();
+     return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
+    }
+    check(url===resultPath,mode+' uses the returned hold ID.');
+    readAt=performance.now();reads++;resultSignal=options.signal;
+    if(mode==='ready') return Response.json({saved:true});
+    return new Promise((resolve,reject)=>{
+     const ready=mode==='grace' ? setTimeout(()=>resolve(Response.json({saved:true})),graceMs+200) : 0;
+     resultSignal?.addEventListener('abort',()=>{
+      clearTimeout(ready);
+      reject(resultSignal.reason);
+     },{once:true});
+    });
+   };
+   let guard;
+   const result=await Promise.race([
+    heldFetch('/save',{method:'POST',body:mode,requestTimeoutSeconds:1}).catch(error=>error),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),2750);}),
+   ]);
+   clearTimeout(guard);
+   check(reads===1 && readAt-replyAt<graceMs*.65,mode+' reads the result at once.');
+   if(mode==='stall'){
+    check(result?.name==='TimeoutError' && result===resultSignal?.reason,'A stalled read reaches its deadline.');
+    check(performance.now()-readAt>=graceMs+900,'The deadline includes the grace period and the timeout.');
+   }else{
+    check(result instanceof Response && (await result.json()).saved,mode+' reads the saved result.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_undo_restores_later_and_validate_cards(self) -> None:
@@ -10005,7 +10457,6 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const spacer=document.createElement('div');spacer.style.height='400vh';document.body.append(spacer);
@@ -10020,10 +10471,10 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    }else form.querySelector('[value=validate]').click();
    const top=scrollY;
    await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Undo did not show.');
-   scrollTo(0,top+innerHeight*2);await frame();
+   scrollTo(0,top+innerHeight*2);await nextFrame(2);
    if(scrollY-top<innerHeight) failures.push('The page did not scroll far enough.');
    await until(()=>!document.querySelector('[data-record-motion]'),'The departure animation did not finish.');
-   scrollTo(0,top);await frame();
+   scrollTo(0,top);await nextFrame(2);
    if(row()) failures.push(action+' must stay hidden while held.');
    await undo();
    await until(()=>row() && recordIsOpen(row()),'Undo did not restore the card.');
@@ -10230,7 +10681,7 @@ window.fetch=async(url,options)=>{
  const height=firstClip.getBoundingClientRect().height,opacity=Number(getComputedStyle(firstClip).opacity);
  const following=top(next);
  posts.get(first.dataset.key)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
- await frame();
+ await nextFrame(2);
  const restored=copy(firstPanel);
  check(restored && restored!==firstClip,'The refused card reverses its fade.');
  check(restored?.getAnimations()[0]?.effect.getTiming().duration===
@@ -10253,22 +10704,49 @@ window.fetch=async(url,options)=>{
  const secondClip=copy(secondPanel),secondExit=secondClip.getAnimations()[0];
  halfway(secondExit);
  posts.get(firstKey)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
- await frame();
+ await nextFrame(2);
  const returning=copy(firstPanel),returnFade=returning.getAnimations()[0];
  check(returnFade!==firstExit,'The refused card starts its return fade.');
  const jumped=()=>rows().find(row=>row.dataset.key===firstKey)?.querySelector('[data-record-highlight]');
  const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
  location.hash=new URLSearchParams({jump:firstKey});
- await changed;await frame();
+ await changed;await nextFrame(2);
  check(copy(firstPanel)===returning && copy(secondPanel)===secondClip && !jumped(),
   'The link waits while both cards fade.');
- returnFade.finish();await returnFade.finished;await frame();
+ returnFade.finish();await returnFade.finished;await nextFrame(2);
  check(!copy(firstPanel) && copy(secondPanel)===secondClip && !jumped(),
   'The link waits for the second card after the first card returns.');
  if(secondClip.isConnected) secondExit.finish();
- await frame();
+ await nextFrame(2);
  check(!copy(secondPanel) && jumped(),'The link opens the first card after both fades end.');
 """)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_age_down_arrow_puts_the_largest_age_first(self) -> None:
+        change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        now = datetime.now(user_zone())
+        records = [replace(change, key=f'change-{days}', id=f'C{days}',
+                           times=replace(change.times, filed=now - timedelta(days=days))) for days in (2, 9, 5)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
+ try{
+  const ids=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.key);
+  const header=document.querySelector('[data-sort="5"]');
+  check(ids().length===3,'The three changes show.');
+  header.click();
+  check(header.textContent.endsWith('↑') && ids().join()==='change-2,change-5,change-9',
+   'The up arrow puts the smallest age first.');
+  header.click();
+  check(header.textContent.endsWith('↓') && header.parentElement.getAttribute('aria-sort')==='descending' &&
+   ids().join()==='change-9,change-5,change-2','The down arrow puts the largest age first.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
@@ -10282,10 +10760,10 @@ window.fetch=async(url,options)=>{
  const position=top(clip),following=top(next);
  check(top(first)<position && position<following,'The departing card starts between its neighbors.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
- await frame();
+ await nextFrame(2);
  check(copy(panel)===clip && near(top(clip),position),'The saved card keeps its position during the fade.');
  check(near(top(next),following),'The next card keeps its position when the save completes.');
- exit.finish();await exit.finished;await frame();
+ exit.finish();await exit.finished;await nextFrame(2);
  check(!copy(panel) && top(next)<following,'The next card fills the gap when the fade ends.');
 """)
 
@@ -10303,21 +10781,21 @@ window.fetch=async(url,options)=>{
  check(posts.has(key) && !row.isConnected,'The pending save removes the original row.');
  const firstExit=copy(panel)?.getAnimations()[0];
  if(!firstExit) throw new Error('The original row must animate when it leaves.');
- scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});await frame();
+ scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});await nextFrame(2);
  check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
- firstExit.finish();await firstExit.finished;await frame();
+ firstExit.finish();await firstExit.finished;await nextFrame(2);
  check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
- scrollTo({top:0,behavior:'instant'});await frame();
+ scrollTo({top:0,behavior:'instant'});await nextFrame(2);
  const remounted=current();
  if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
  const form=await readyReviewCard(remounted);
  check(form.dataset.sending==='true','The remounted form shows the pending save.');
  posts.get(key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
- await frame();
+ await nextFrame(2);
  check(!current(),'The completed row leaves the table.');
  const exit=copy(panel)?.getAnimations()[0];
  if(!exit) throw new Error('The remounted row must animate when it leaves.');
- exit.finish();await exit.finished;await frame();
+ exit.finish();await exit.finished;await nextFrame(2);
  check(!current() && !document.querySelector('[data-record-motion]'),'The animation leaves no row or spacer.');
 """)
 
@@ -10340,7 +10818,6 @@ Element.prototype.animate=function(...args){
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const rows=()=>[...document.querySelectorAll('[data-list-item]')];
  const top=node=>node.getBoundingClientRect().top;
  const halfway=animation=>{animation.currentTime=animation.effect.getTiming().duration/2;};
@@ -10352,7 +10829,7 @@ Element.prototype.animate=function(...args){
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   document.documentElement.style.overflowAnchor='none';
-  await frame();
+  await nextFrame(2);
 """ + steps + r"""
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -10577,7 +11054,7 @@ if(!copiedPlace && shown.join()==='page-owner/C1'){
         request_script = '<script>'+review_page.CARD_REQUEST_SCRIPT
         page = page.replace('<head>', '<head>'+setup, 1).replace(request_script, before_index+request_script, 1)
         page = page.replace('</body>', probe+'</body>', 1)
-        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_links_retry_only_marked_displayed_ids(self) -> None:
@@ -10647,7 +11124,7 @@ node.textContent=JSON.stringify(indexWithoutTarget);
                 markup = page.replace('<head>', '<head>'+script, 1)
                 markup = markup.replace(request_script, before_index+request_script, 1)
                 markup = markup.replace('</body>', probe.replace('LINK', json.dumps(link))+'</body>', 1)
-                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+                self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_back_during_a_save_keeps_the_link_for_a_change_and_question(self) -> None:
@@ -10761,17 +11238,17 @@ window.fetch=(url,options={})=>{
  }
  async function settle(key,form,response=Response.json({answer:'saved',words_saved:true,state:'Done'})){
   finishSave.get(key)(response);
-  while(form.dataset.sending) await new Promise(resolve=>requestAnimationFrame(resolve));
+  while(form.dataset.sending) await nextFrame();
  }
  const afterFades=async()=>{
   const fades=[...content.querySelectorAll('.record-motion-clip')].flatMap(node=>node.getAnimations());
   await Promise.allSettled(fades.map(animation=>animation.finished));
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  await nextFrame(2);
  };
  try{
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
   frameElement.style.width='1280px';frameElement.style.height='820px';
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  await nextFrame();
   const change='page-owner/C1',question=content.querySelector('[data-type="question"][data-list-item]').dataset.key;
   const changeForm=await start(change,'works'),questionForm=await start(question,'answer');
   const panel=recordFromDetail(questionForm).dataset.key;
@@ -10849,7 +11326,7 @@ window.fetch=(url,options)=>String(url)==='/results' ? sendProbe(url,options) :
   const end=performance.now()+8000;
   while(!predicate()){
    if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
+   await nextFrame();
   }
  };
  try{
@@ -10871,7 +11348,7 @@ window.fetch=(url,options)=>String(url)==='/results' ? sendProbe(url,options) :
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        shell = shell.replace('</body>', probe+'</body>', 1)
+        shell = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+probe+'</body>', 1)
         review_html, shell_html = (json.dumps(page).replace('</', '<\\/') for page in (review, shell))
         router = f'<script>document.write(location.pathname.endsWith("review.html") ? {review_html} : {shell_html});</script>'
         self.assertEqual(self.firefox_probe_results(router.encode()), [[]])
@@ -10972,7 +11449,7 @@ window.fetch=(url,options={})=>{
      'The link waits for the fade after the save.');
     if(clip.isConnected){
      exit.finish();await exit.finished;
-     await new Promise(resolve=>requestAnimationFrame(resolve));
+     await nextFrame();
     }
    }
    await saved;
@@ -11390,7 +11867,14 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
+  const menu=form.querySelector('[data-later-menu]');
+  const originalWidth=menu.offsetWidth;
+  menu.querySelector('[data-later-preset="week"] small').textContent='Wednesday at 09:00';
+  check(menu.offsetWidth>originalWidth,'A longer preset makes Later wider.');
   form.querySelector('[data-later-choose]').click();
+  const bounds=menu.getBoundingClientRect();
+  check(bounds.left>=0 && bounds.right<=document.documentElement.clientWidth,
+   'The Later picker fits inside the viewport: '+JSON.stringify(bounds));
   const previous=form.querySelector('[data-later-month-step="-1"]');
   const grid=form.querySelector('[data-later-grid]');
   previous.focus();
@@ -11403,7 +11887,9 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                self.assertEqual(self.firefox_probe_results(markup.encode(), width=width), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:
@@ -11579,7 +12065,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
    const end=performance.now()+8000;
    while(row().dataset.bodyLoaded!=='true' || row().dataset.bodyVersion===version){
     if(performance.now()>end) throw new Error('The card did not refresh.');
-    await new Promise(resolve=>requestAnimationFrame(resolve));
+    await nextFrame();
    }
    const current=row(),form=await readyReviewCard(current);
    check(form===wall.form,'Refresh keeps the Later form.');

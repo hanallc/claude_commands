@@ -7,7 +7,8 @@ See [Build folders](build-folders.md) for the paths, name rules, and move comman
 
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
 The move journal stores this requirement for recovery.
-If a managed move stops before relocation, resume it with `worktrees.py move`.
+If a managed move stops, resume it with the same `worktrees.py move` command.
+The retry completes cleanup at the old checkout and output names before it marks the move finished.
 Migration also supports detached checkouts.
 `worktrees.py record-branch <path>` updates an existing record from the checkout's current branch.
 The command prints the old and new branch names.

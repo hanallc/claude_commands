@@ -36,6 +36,7 @@ from scripts.agents import pane_record
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts
+from scripts.accounts.nix_env_fake import installed_program
 from scripts.buildlog import treekey
 from scripts.herdr import test_worker_panes as pane_fixtures
 from scripts.herdr import pass_notices, turn_end, worker_panes
@@ -713,6 +714,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(deliver.call_count, 2)
 
     def test_restore_lists_finished_results_newest_first(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/production.conf", "worker.history_bytes=256\n")
         for launcher in ("explicit", "assign"):
             with self.subTest(launcher=launcher):
                 opened = self.opened()
@@ -741,7 +743,7 @@ class WorkerCommandTests(unittest.TestCase):
                 state = cast(dict[str, object], json.loads(state_path.read_text()))
                 phase = cast(list[dict[str, object]], state["open_phases"])[0]
                 with (self.run_dir / "history.jsonl").open("a") as history:
-                    _ = history.write(json.dumps({"padding": "x" * worker.WORKER_HISTORY_BYTES}) + "\n")
+                    _ = history.write(json.dumps({"padding": "x" * 256}) + "\n")
                 for placement in ("current", "parallel", "closed", "reopened"):
                     state["open_phases"] = {
                         "current": [phase],
@@ -1007,8 +1009,9 @@ class WorkerCommandTests(unittest.TestCase):
         with config.open("a", encoding="utf-8") as stream:
             _ = stream.write("\n# whole: 1..300\nclaude_worker_register_wait_secs=1\n")
         row = self.fixture.worker("claude-retry", family="claude")
+        program = installed_program(self.fixture.root, "claude")
         turn = claude_worker.ClaudeTurn(row.name, self.run_dir, self.fixture.root, self.prompt, self.reply,
-            self.run_dir / "claude.log", "", "", "", str(row.id), False, {**os.environ, "CLAUDE_BIN": "/fixture/claude"})
+            self.run_dir / "claude.log", "", "", "", str(row.id), False, {**os.environ, "CLAUDE_BIN": program})
         allowed = worker_admission.admit(row.name, self.run_dir, reference=str(row.id))
         request = worker_admission.assignment_id(self.prompt)
         worker_admission.record_dispatch(allowed, request, worker_admission.SwitchState.DISPATCH_IN_FLIGHT)
@@ -2261,6 +2264,38 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertIsInstance(self.fixture.observation(opened.row), worker_panes.ClosedWorker)
                 self.assertNotIn(opened.pane, self.fixture.world.locations)
                 self.assertEqual(errors.getvalue(), "")
+
+    def test_held_astra_dispatch_skips_an_inherited_ended_run(self) -> None:
+        parent = self.fixture.parent
+        ended = self.run_dir.with_name("a-ended")
+        ended.mkdir()
+        ended_state = ended / unit_runs.STATE_FILE
+        earlier = self.fixture.worker("earlier-reviewer")
+        _ = ended_state.write_text(json.dumps({unit_runs.OWNER_FIELD: parent.id, "status": "completed", "finished_at": 1,
+            "pass": {earlier.name: {"worker_id": earlier.id, "instance_id": "earlier-pass", "status": "completed"}}}))
+        before = ended_state.read_bytes()
+        _ = staff.set_run(parent.id, staff.OpenRun(ended))
+        idle = self.fixture.worker("idle-reviewer")
+        router = PaneCommandRouter()
+        router.setup(self, self.fixture.root)
+
+        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
+            "--parent", str(parent.id), "--to", "held-reviewer", "--phase", "8", "--session-dir", str(self.run_dir),
+            "--prompt", str(self.prompt), "--reply-file", str(self.reply)]
+        environment = dict(os.environ, UNIT_RUN_DIR=str(ended), ROSTER_RUN_ROOT=str(self.run_dir.parent))
+        with self.fixture.world.process_starts():
+            result = invoke_cli(assign, assign.main, arguments, environment, self.fixture.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "submitted")
+        self.assertEqual(self.fixture.world.requests[-1][2]["UNIT_RUN_DIR"], str(self.run_dir))
+        reviewer, = (row for row in staff.find(kind="worker", parent=parent.id) if row.name == "held-reviewer")
+        self.assertEqual(worker_panes.worker_pass(reviewer, self.run_dir)["status"], "active")
+        with patch.dict(os.environ, environment):
+            directories = worker_panes.worker_run_directories(staff.snapshot())
+            self.assertEqual(worker_panes.worker_run(earlier), ended)
+        self.assertEqual(directories.by_worker[idle.id][0], self.run_dir)
+        self.assertEqual(directories.by_worker[earlier.id][0], ended)
+        self.assertEqual(ended_state.read_bytes(), before)
 
     def test_launched_agent_reads_the_kept_launch_settings(self) -> None:
         row = fixture_worker("called-agent", self.fixture.parent.id)

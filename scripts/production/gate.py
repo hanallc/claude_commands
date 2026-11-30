@@ -138,14 +138,12 @@ UNRECORDED_MODULE_RESERVATION_MIB = 640
 # behind it. The slowest measured module took 387 s at load 152 (direct/test_verify_mac_offload.py,
 # 2026-10-18); the limit is about 4.6 times that.
 DEFAULT_MODULE_TIME_LIMIT_S = 1800
-RERUN_LIMIT = 8
 RELEASE_LOCK_WAIT_S = 60
 # basedpyright resolves bpy with these Blender stubs.
 # Later versions report diagnostics in bake_textures.py.
 TYPECHECK_REQUIREMENTS = ("fake-bpy-module==20260822",)
 NIGHTLY_TYPE_DIRS = ("scripts",)
 NIGHTLY_TYPE_DIAGNOSTIC_LINES = 20
-NIGHTLY_TYPE_LINE_BYTES = 512
 # An unrecorded type job keeps its own fallback; recorded jobs all use one margin.
 TYPES_MEMORY_MIB = 3072
 MEMORY_PEAK_MARGIN = 1.2
@@ -763,6 +761,48 @@ class RollbackRecoveryRefused(GateRefused):
     """The resources are free, but the checkout still needs rollback."""
 
 
+def confirm_gate_groups_stopped(groups: set[int], *, deadline: float, sample_seconds: float) -> None:
+    """Confirm that no live process remains in the stopped groups."""
+    remaining: set[int] = set()
+    for group in groups:
+        try:
+            process_group.send_process_group(group, 0)
+        except ProcessLookupError:
+            continue
+        remaining.add(group)
+    if not remaining:
+        return
+    if sys.platform != "linux":
+        while (seconds := deadline - time.monotonic()) > 0:
+            try:
+                result = subprocess.run(["ps", "-A", "-o", "pgid=", "-o", "stat="], capture_output=True,
+                                        text=True, timeout=seconds, check=True)
+            except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+                raise GateRefused(f"cannot read the process groups after SIGKILL: {error}") from error
+            rows = [line.split() for line in result.stdout.splitlines()]
+            if result.stderr or not rows or any(len(row) != 2 or not row[0].isdigit() for row in rows):
+                raise GateRefused("cannot read the process groups after SIGKILL")
+            if all(int(group) not in remaining or state.startswith(("Z", "X")) for group, state in rows):
+                return
+            time.sleep(max(0, min(sample_seconds, deadline - time.monotonic())))
+        raise GateRefused("gate process groups did not stop after SIGKILL")
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            if int(fields[2]) not in remaining:
+                continue
+            descriptor = os.pidfd_open(int(entry.name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        try:
+            if not select.select([descriptor], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise GateRefused(f"gate group member {entry.name} did not stop")
+        finally:
+            os.close(descriptor)
+
+
 @dataclass
 class GateRecovery:
     """Own the resources and merge baseline of one gate process."""
@@ -818,7 +858,8 @@ class GateRecovery:
                 stopping.add(pid)
             except ProcessLookupError:
                 pass
-        deadline = time.monotonic() + admission_records.read_memory_config().program_stop_seconds
+        config = admission_records.read_memory_config()
+        deadline = time.monotonic() + config.program_stop_seconds
         for pid in stopping:
             try:
                 descriptor = os.pidfd_open(pid)
@@ -833,22 +874,8 @@ class GateRecovery:
                 process_group.send_process_group(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        # A dead leader can leave writers in its group.
-        for entry in Path("/proc").iterdir() if stopping else ():
-            if not entry.name.isdecimal():
-                continue
-            try:
-                fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
-                if int(fields[2]) not in stopping or fields[0] == b"Z":
-                    continue
-                descriptor = os.pidfd_open(int(entry.name))
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            try:
-                if not select.select([descriptor], [], [], admission_records.read_memory_config().program_stop_seconds)[0]:
-                    raise GateRefused(f"gate group member {entry.name} did not stop")
-            finally:
-                os.close(descriptor)
+        confirm_gate_groups_stopped(stopping, deadline=time.monotonic() + config.program_stop_seconds,
+                                    sample_seconds=config.program_sample_seconds)
         self.groups.clear()
         self.save()
         while self.tokens:
@@ -1069,11 +1096,11 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
             finally:
                 ACTIVE_GATE_RECOVERY.reset(token)
     finally:
-        if recovery.folders:
-            if not (recovery.groups or recovery.tokens or recovery.rollback):
+        if not (recovery.groups or recovery.tokens or recovery.rollback):
+            if recovery.folders:
                 recovery.finish()
-        else:
-            shutil.rmtree(directory)
+            else:
+                shutil.rmtree(directory)
 
 
 @contextmanager
@@ -1213,28 +1240,47 @@ def reap_gate_job(job: RunningGateJob, *, block: bool = False) -> None:
             job.cpu_seconds = usage.ru_utime + usage.ru_stime
 
 
-def kill_job_group(job: RunningGateJob) -> None:
-    # Also run this after the leader exits: a successful module may have leaked
-    # children. SIGKILL prevents a child that ignores TERM from surviving cleanup.
+def signal_gate_group(group: int, number: signal.Signals) -> None:
     try:
-        process_group.send_process_group(job.process.pid, signal.SIGKILL)
+        process_group.send_process_group(group, number)
     except ProcessLookupError:
         pass
-    reap_gate_job(job, block=True)
+
+
+def reap_stopped_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
+    if not jobs:
+        return
+    config = admission_records.read_memory_config()
+    deadline = time.monotonic() + config.program_stop_seconds
+    while True:
+        for job in jobs:
+            reap_gate_job(job)
+        if all(job.process.returncode is not None for job in jobs):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GateRefused("gate module leaders did not stop after SIGKILL")
+        time.sleep(min(config.program_sample_seconds, remaining))
+    confirm_gate_groups_stopped({job.process.pid for job in jobs}, deadline=deadline,
+                                sample_seconds=config.program_sample_seconds)
     recovery = ACTIVE_GATE_RECOVERY.get()
     if isinstance(recovery, GateRecovery):
-        recovery.remove_group(job.process.pid)
+        for job in jobs:
+            recovery.remove_group(job.process.pid)
+
+
+def kill_job_group(job: RunningGateJob) -> None:
+    # A module can leave children after its leader exits.
+    signal_gate_group(job.process.pid, signal.SIGKILL)
+    reap_stopped_gate_jobs([job])
 
 
 def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
-    """Stop all groups with one deadline, then reap their leaders."""
+    """Stop all groups, reap their leaders, and check for live members."""
     config = admission_records.read_memory_config()
     deadline = time.monotonic() + config.program_stop_seconds
     for job in jobs:
-        try:
-            process_group.send_process_group(job.process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        signal_gate_group(job.process.pid, signal.SIGTERM)
     while True:
         for job in jobs:
             reap_gate_job(job)
@@ -1243,7 +1289,8 @@ def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
             break
         time.sleep(min(config.program_sample_seconds, remaining))
     for job in jobs:
-        kill_job_group(job)
+        signal_gate_group(job.process.pid, signal.SIGKILL)
+    reap_stopped_gate_jobs(jobs)
 
 
 def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
@@ -1934,6 +1981,18 @@ def report_retained_gate_test_folders(tmpfs: Path) -> None:
 
 
 _GATE_RECEIVED_SIGTERM: ContextVar[bool] = ContextVar("gate_received_sigterm", default=False)
+_AWS_GATE_SETTLEMENT_REQUIRED: ContextVar[bool] = ContextVar("aws_gate_settlement_required", default=False)
+
+
+@contextmanager
+def unwind_aws_gate_on_interrupt() -> Generator[None]:
+    """Let the AWS route report settlement before the gate exits."""
+    token = _AWS_GATE_SETTLEMENT_REQUIRED.set(True)
+    try:
+        with unwind_gate_on_sigterm():
+            yield
+    finally:
+        _AWS_GATE_SETTLEMENT_REQUIRED.reset(token)
 
 
 @contextmanager
@@ -1964,8 +2023,9 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         interrupted_journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
         if handlers[stopped_by] is signal.default_int_handler:
             raise KeyboardInterrupt
-        if stopped_by is not signal.SIGTERM:
-            # Preserve the operating system's immediate exit for these signals.
+        if stopped_by is not signal.SIGTERM and not (
+                stopped_by is signal.SIGINT and _AWS_GATE_SETTLEMENT_REQUIRED.get()):
+            # These signals keep the immediate exit.
             try:
                 write_interrupted_end()
             finally:
@@ -2027,13 +2087,15 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     needs_shared_slots = shared and not under_parent
     if under_parent:
         max_running_jobs = 1
+    try:
+        settings = conf.read("gate")
+        rerun_limit = settings.whole("rerun.max_failed_modules")
+        memory_stop_reruns = settings.whole("memory_stop_reruns") if shared else 0
+    except conf.Unusable as error:
+        raise GateRefused(str(error)) from error
     if shared:
         recover_gate_runs(repo)
     governor_gib = merge_gate_governor_gib() if shared else 0.0
-    try:
-        memory_stop_reruns = conf.read("gate").whole("memory_stop_reruns") if shared else 0
-    except conf.Unusable as error:
-        raise GateRefused(str(error)) from error
     if isinstance(machine, WholeMachine):
         max_running_jobs = os.cpu_count() or 1
     if named:
@@ -2420,7 +2482,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     failed = [] if rerunning else [result for result in results
                               if result.kind is GateJobKind.TEST_MODULE and result.returncode and not result.killed_for
                               and not result.tripwire_tripped]
-                    if len(failed) > RERUN_LIMIT:
+                    if len(failed) > rerun_limit:
                         print(f"{len(failed)} modules failed; this is a real breakage, not load; no ordinary reruns", flush=True)
                         failed = []
                     memory_failed = [result for result in results if can_retry_memory_stop(result)]
@@ -3497,24 +3559,24 @@ class NightlyUnitDiagnostic:
     path: Path
 
 
-def _nightly_diagnostic_line(line: str) -> str:
+def _nightly_diagnostic_line(line: str, limit: int) -> str:
     encoded = line.encode()
-    if len(encoded) <= NIGHTLY_TYPE_LINE_BYTES:
+    if len(encoded) <= limit:
         return line
-    return encoded[:NIGHTLY_TYPE_LINE_BYTES - 3].decode(errors="ignore") + "..."
+    return encoded[:limit - 3].decode(errors="ignore") + "..."
 
 
-def _nightly_type_recheck(diagnostics: Sequence[NightlyUnitDiagnostic]) -> str:
+def _nightly_type_recheck(diagnostics: Sequence[NightlyUnitDiagnostic], limit: int) -> str:
     files = sorted({item.path.as_posix() for item in diagnostics})
     arguments = shlex.join("./" + path if path.startswith("-") else path for path in files)
-    listed = _nightly_diagnostic_line(arguments)
+    listed = _nightly_diagnostic_line(arguments, limit)
     if listed != arguments:
         return f"Files include {listed} Run `basedpyright scripts` to see every diagnostic."
     return f"Run `basedpyright {listed}` to see every diagnostic in these files."
 
 
-def _nightly_diagnostic_excerpt(lines: Sequence[str]) -> str:
-    shown = "\n".join(_nightly_diagnostic_line(line) for line in lines[:NIGHTLY_TYPE_DIAGNOSTIC_LINES])
+def _nightly_diagnostic_excerpt(lines: Sequence[str], limit: int) -> str:
+    shown = "\n".join(_nightly_diagnostic_line(line, limit) for line in lines[:NIGHTLY_TYPE_DIAGNOSTIC_LINES])
     omitted = len(lines) - NIGHTLY_TYPE_DIAGNOSTIC_LINES
     return f"{shown}\n{omitted} other diagnostic lines omitted." if omitted > 0 else shown
 
@@ -3555,12 +3617,17 @@ def _notify_nightly_type_authors(repo: Path, tip: str, result_id: str, type_fail
     details: list[str] = []
     for author, items in by_unit.values():
         lines = [item.text for item in items]
-        diagnostics_text = _nightly_diagnostic_excerpt(lines)
+        try:
+            limit = conf.read("gate").whole("nightly.type_line_bytes")
+        except conf.Unusable as error:
+            diagnostics_text = f"{error}\nRun `basedpyright scripts` to see every diagnostic."
+        else:
+            diagnostics_text = _nightly_diagnostic_excerpt(lines, limit) + "\n" + _nightly_type_recheck(items, limit)
         try:
             notice = showrunners.send_to_address(f"session:{author.current_session}",
                 f"gate-nightly:{result_id}:{author.id}",
                 "The nightly type check is red on your change. Fix it in your next phase.\n"
-                + diagnostics_text + "\n" + _nightly_type_recheck(items),
+                + diagnostics_text,
                 recipient=author.name, sender="gate")
             delivered = not notice.failed
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -3589,17 +3656,23 @@ def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
                       + " while the full-required marker exists.")
         else:
             detail = "Tests passed. A type failure does not require full test runs."
-        if type_failures:
-            lines = [line for job in type_failures for line in job.output.splitlines()]
-            summaries = type_check_summaries("\n".join(lines))
-            diagnostics = [line for line in lines if line not in summaries]
-            detail += "\nType check failed:\n" + "\n".join(
-                _nightly_diagnostic_line(line) for line in diagnostics[:NIGHTLY_TYPE_DIAGNOSTIC_LINES])
-            detail += f"\n{max(0, len(diagnostics) - NIGHTLY_TYPE_DIAGNOSTIC_LINES)} other diagnostic lines omitted."
-            if summaries:
-                detail += "\n" + summaries[-1]
-        if author_notices:
-            detail += "\n" + _nightly_diagnostic_excerpt(author_notices)
+        if type_failures or author_notices:
+            try:
+                limit = conf.read("gate").whole("nightly.type_line_bytes")
+            except conf.Unusable as error:
+                detail += f"\nType check failed:\n{error}"
+            else:
+                if type_failures:
+                    lines = [line for job in type_failures for line in job.output.splitlines()]
+                    summaries = type_check_summaries("\n".join(lines))
+                    diagnostics = [line for line in lines if line not in summaries]
+                    detail += "\nType check failed:\n" + "\n".join(
+                        _nightly_diagnostic_line(line, limit) for line in diagnostics[:NIGHTLY_TYPE_DIAGNOSTIC_LINES])
+                    detail += f"\n{max(0, len(diagnostics) - NIGHTLY_TYPE_DIAGNOSTIC_LINES)} other diagnostic lines omitted."
+                    if summaries:
+                        detail += "\n" + summaries[-1]
+                if author_notices:
+                    detail += "\n" + _nightly_diagnostic_excerpt(author_notices, limit)
         if result_id:
             detail += f"\nAssign the fix, then run gate.py nightly-assigned --result {result_id} --unit UNIT."
         owner = nightly_owner_name(args)
@@ -3781,7 +3854,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> tuple[str, ...]
         if "natedev" not in requested:
             raise GateAssignmentRefused(f"gate.py {flag} runs only on natedev")
         return ("natedev",)
-    targets = tuple(name for name in requested if name in ("natedev", "mac-linux"))
+    targets = first_step.direct_gate_targets(requested)
     if not targets:
         raise GateAssignmentRefused("Direct gates require natedev or mac-linux")
     return targets

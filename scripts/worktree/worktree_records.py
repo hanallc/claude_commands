@@ -330,10 +330,38 @@ def registered_checkout(path: Path, repo: Path, branch: str) -> bool:
         return False
 
 
+_MAIN_CHECKOUT_PREFIX = "main_checkout."
+
+
 def main_checkout_path(repo: str) -> Path:
+    """Return the main checkout of a repo word: its main_checkout key, ~/.claude for claude, else ~/rust/<word>.
+
+    Only a lower-case word with no dot can have a key; a dot starts a host override.
+    """
     alias_key = "repo_word.claude_commands"
-    alias = conf.read_or_repository("build_folders").values(alias_key).get(alias_key)
-    return Path.home() / (".claude" if repo == alias else f"rust/{repo}")
+    checkout_key = f"{_MAIN_CHECKOUT_PREFIX}{repo}"
+    keyed = repo == repo.lower() and "." not in repo
+    settings = conf.read_or_repository("build_folders").values(alias_key, *((checkout_key,) if keyed else ()))
+    if checkout := settings.get(checkout_key):
+        return Path(checkout).expanduser()
+    return Path.home() / (".claude" if repo == settings.get(alias_key) else f"rust/{repo}")
+
+
+def configured_main_checkouts() -> tuple[Path, ...]:
+    """Return each verified main checkout that a main_checkout key names on this machine.
+
+    Only the key names are read here, so a fault in another setting does not stop the scan.
+    A checkout that is absent, or whose origin names another repo word, is left out.
+    """
+    words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
+             for key in conf.read_or_repository("build_folders").keys() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
+    checkouts: list[Path] = []
+    for word in sorted(words):
+        try:
+            checkouts.append(main_checkout_for_word(word))
+        except (ValueError, Refused):
+            continue
+    return tuple(checkouts)
 
 
 def main_checkout_for_word(repo: str) -> Path:

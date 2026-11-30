@@ -23,7 +23,7 @@ from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode
 
 from scripts.console_text.test_support import accepting_console_text
-from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, firefox_until_complete
+from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -412,6 +412,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn("await motion.removeCard(card, apply);", source)
         self.assertIn("const undone = error instanceof SendUndone;", source)
         self.assertIn("showActionFailure(status, message);", source)
+        self.assertIn("saveTimeoutWords(error) || 'Not sent: '", source)
         self.assertIn("new FormData(form, event.submitter)", source)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -432,14 +433,14 @@ class ImagesTests(ImagesFixture):
         older["registered_at"] = (datetime.now(UTC) - timedelta(days=9)).isoformat(timespec="seconds")
         image_store.write_record(images.images_root(self.root) / older["id"], older)
         current = images.render(self.status).decode()
-        marker = f'data-script="{images.SCRIPT_VERSION}"'
+        marker = f'data-script-version="{images.SCRIPT_VERSION}"'
         self.assertEqual(current.count(marker), 1)
         probe = """<script>
 (async () => {
  const wait = ms => new Promise(done => setTimeout(done, ms));
  const report = failures => fetch('/results', {method: 'POST', body: JSON.stringify(failures)});
  const list = () => document.querySelector('[data-images]');
- if (list().dataset.script === 'older-script') {
+ if (document.querySelector('[data-page-status]').dataset.scriptVersion === 'older-script') {
   document.dispatchEvent(new Event('visibilitychange'));
   await wait(5000);
   await report(['an update from a newer script did not reload the page']);
@@ -601,7 +602,7 @@ class ImagesTests(ImagesFixture):
                     self.send_error(503, "The list is unavailable.")
                     return
                 if len(gets) == 1:
-                    page = current.replace(marker, 'data-script="older-script"')
+                    page = current.replace(marker, 'data-script-version="older-script"')
                 elif words == "Routine feedback.":
                     page = images.render(fixture.status).decode()
                 else:
@@ -649,6 +650,33 @@ class ImagesTests(ImagesFixture):
             (["feedback"], ["Retry after refresh fails."]), (["feedback"], ["Keep until next feedback."]),
             (["feedback"], ["Routine feedback."]),
         ])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        _ = write_config_fixture(self.temporary / "config/review_links.conf", "page_request_timeout_seconds=5\n")
+        for caption in ("First shot", "Second shot", "Third shot"):
+            _ = self.register(caption)
+        current = images.render(self.status).decode()
+        self.assertEqual(current.count(f'data-script-version="{images.SCRIPT_VERSION}"'), 1)
+        newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve({ok:true,text:async()=>NEWER_PAGE}) : undefined"
+        newer = newer.replace("NEWER_PAGE", json.dumps(current.replace(images.SCRIPT_VERSION, "newer-script"))
+                              .replace("</", "<\\/"))
+        place = "scrollTo({top:120,behavior:'instant'});"
+        field = "document.querySelectorAll('[data-images] textarea')[1]"
+        with self.subTest(hold="a visible draft"):
+            self.assertEqual(newer_script_reload_results(
+                current, newer=newer, place=place, start=f"type({field},'typed words');",
+                end=f"type({field},'');"), [[]])
+        with self.subTest(hold="none, for a hidden draft"):
+            self.assertEqual(newer_script_reload_results(
+                current, newer=newer, place=place, holds=False,
+                start=f"type({field},'typed words');{field}.closest('article').hidden=true;"), [[]])
+        with self.subTest(hold="an Approved save that never answers"):
+            # The last card leaves and comes back below the viewport, so the scroll place stays.
+            save = ("const form=[...document.querySelectorAll('[data-images] form[data-image-form]')].at(-1);"
+                    + "form.requestSubmit(form.querySelector('[value=\"approved\"]'));")
+            self.assertEqual(newer_script_reload_results(
+                current, newer=newer, place=place, start=save, saves=True), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_undo_returns_the_card_and_says_edit_and_send_again(self) -> None:
@@ -914,7 +942,7 @@ class ImagesTests(ImagesFixture):
                 producer_online = action == "approved"
 
                 def receive(recipient: str, _sender: str, message: str, *, key: str,
-                            recipient_key: str) -> Literal["skipped"] | None:
+                            recipient_key: str, **_options: bool) -> Literal["skipped"] | None:
                     saved = the_list.load(morty.id, item.id)
                     self.assertIs(saved.state, the_list.ItemState.DELIVERED if action == "approved"
                                   else the_list.ItemState.WORKING)
@@ -966,7 +994,8 @@ class ImagesTests(ImagesFixture):
         calls: list[tuple[str, str]] = []
         online = False
 
-        def send(_recipient: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+        def send(_recipient: str, _sender: str, message: str, *, key: str,
+                 recipient_key: str, **_options: bool) -> None:
             calls.append((recipient_key, key))
             self.assertIn("Keep these words.", message)
             if recipient_key == self.owner_id():
@@ -994,7 +1023,7 @@ class ImagesTests(ImagesFixture):
         calls: list[tuple[str, str]] = []
 
         def send(_recipient: str, _sender: str, _message: str, *, key: str,
-                 recipient_key: str) -> Literal["pending"] | None:
+                 recipient_key: str, **_options: bool) -> Literal["pending"] | None:
             calls.append((recipient_key, key))
             return "pending" if recipient_key == producer.id and not online else None
 
@@ -1110,16 +1139,18 @@ window.fetch = async (url, options) => {
  const realFetch = window.fetch.bind(window);
  const fresh = FRESH;
  const update = () => document.dispatchEvent(new Event('visibilitychange'));
- const version = document.querySelector('[data-images]').dataset.script;
+ const version = document.querySelector('[data-page-status]').dataset.scriptVersion;
  window.fetch = async (url, options) => {
    if (url !== location.pathname) return realFetch(url, options);
    if (options?.method === 'POST') return new Response('{"state":"done"}');
    return new Response(phase === 'sending' ? fresh : fresh.replace(
-     'data-script="' + version + '"', 'data-script="new-script"'));
+     'data-script-version="' + version + '"', 'data-script-version="new-script"'));
  };
  if (!phase) {
    first.value = firstWords;
    second.value = secondWords;
+   first.closest('article').hidden = true;
+   second.closest('article').hidden = true;
    sessionStorage.setItem('probe-phase', 'sending');
    update();
    return;
@@ -1366,7 +1397,7 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertEqual(console.news(self.root, pages, 'changes'), ())
 
                 def answer_during_delivery(recipient: str, sender: str, message: str, *,
-                                           key: str, recipient_key: str) -> None:
+                                           key: str, recipient_key: str, **_options: str) -> None:
                     self.assertTrue(key.startswith("review:"))
                     self.assertEqual(recipient_key, self.owner_id())
                     images.answer_question(self.root, record['id'], 'Q1', 'The gate passed.')
@@ -1421,7 +1452,7 @@ class ImageQuestionTests(ImagesFixture):
         outcomes: Iterator[Literal["pending", "skipped"]] = iter(("pending", "pending", "pending", "skipped"))
 
         def send(_recipient: str, _sender: str, _message: str, *, key: str,
-                 recipient_key: str) -> Literal["pending", "skipped"]:
+                 recipient_key: str, **_options: bool) -> Literal["pending", "skipped"]:
             self.assertEqual(recipient_key, self.owner_id())
             attempts.append(key)
             return next(outcomes)
@@ -2691,7 +2722,8 @@ class ImagesServerTests(ImagesFixture):
         self.assertNotIn("the owner did not get", answer.decode())
         self.assertEqual(self.sent, [])
 
-        def send(_recipient: str, _sender: str, _message: str, *, key: str, recipient_key: str) -> None:
+        def send(_recipient: str, _sender: str, _message: str, *, key: str,
+                 recipient_key: str, **_options: bool) -> None:
             self.assertTrue(key)
             if recipient_key == producer.id:
                 raise RuntimeError("producer offline")
@@ -2767,7 +2799,7 @@ class ImagesServerTests(ImagesFixture):
         hold_path = f"{send_hold.HOLD_PATH}/{receipt['hold']}"
         calls: list[tuple[str, str]] = []
 
-        def send(_target: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+        def send(_target: str, _sender: str, message: str, *, key: str, recipient_key: str, **_options: bool) -> None:
             calls.append((recipient_key, key))
             self.assertIn(words, message)
             if recipient_key == producer.id:
@@ -2795,7 +2827,8 @@ class ImagesServerTests(ImagesFixture):
         calls: list[tuple[str, str]] = []
         online = False
 
-        def send(_recipient: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+        def send(_recipient: str, _sender: str, message: str, *, key: str,
+                 recipient_key: str, **_options: bool) -> None:
             calls.append((recipient_key, key))
             self.assertIn(words, message)
             if recipient_key == producer.id and not online:

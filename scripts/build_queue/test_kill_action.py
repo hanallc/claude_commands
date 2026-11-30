@@ -57,7 +57,7 @@ class KillActionTests(unittest.TestCase):
                       launch_supervisor: Callable[[list[str], IO[bytes]], object]) -> Path:
         runs = self.root / detached_runs.DETACHED_RUNS_DIR
         before = set(runs.glob("*.json"))
-        _ = (self.root / "detached_runs.conf").write_text("# whole: 1..10\nlive_run_limit=2\n")
+        _ = write_config_fixture(self.root / "detached_runs.conf", "live_run_limit=2\n")
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:
@@ -104,10 +104,18 @@ class KillActionTests(unittest.TestCase):
             record = worker_lifecycle.read_json_object(path)
             record.update(fields)
             _ = path.write_text(json.dumps(record))
+
+        def deliver_result(record_path: Path) -> int:
+            current = worker_lifecycle.read_json_object(record_path)
+            if not current.get("stop_pass_requested"):
+                current["delivery"] = "sent: fixture"
+                atomic_file.write_text_atomic(record_path, json.dumps(current))
+            return 0
+
         with (patch.object(detached_runs, "_run", return_value=143),
               patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
               patch.object(detached_runs, "_finish_command_slice"),
-              patch.object(detached_runs, "deliver_in_fresh_process", return_value=0),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
               patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
               patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
             self.assertEqual(detached_runs.command_supervise(Namespace(record=str(path))), 0)
@@ -175,6 +183,7 @@ class KillActionTests(unittest.TestCase):
 
     def install_outside_stop_graces(self) -> None:
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=1\nkill_grace_seconds=1")
+        _ = write_config_fixture(self.root / "user_zone.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
 
     def outside_stop_fixture(self) -> Path:
@@ -732,17 +741,22 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), {TEST_HANG_GUARD_
             # Keep delivery and the independent pipe watcher outside this fixture.
             process = popen([sys.executable, "-c", """
 import sys
+from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.lib import process_stop
 
+def deliver_result(path: Path) -> int:
+    return detached_runs.command_deliver(Namespace(record=str(path)))
+
 with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; shift 2; exec "$@"'),
       patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[-1]).parent.parent / "cgroups"),
       patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
       patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
-      patch.object(detached_runs, "deliver_in_fresh_process", return_value=0),
+      patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
+      patch.object(detached_runs, "deliver", return_value="sent: fixture"),
       patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
     sys.exit(detached_runs.main(sys.argv[2:]))
 """, *argv[-3:]], stdin=subprocess.DEVNULL, stdout=log,
