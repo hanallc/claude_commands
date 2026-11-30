@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass, replace
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -336,6 +337,8 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
     match case:
         case "landed":
             fixture.expect_purged(tree, fixture.checkpoint())
+        case "allocation-collision":
+            expect_allocation_collision(fixture, variant)
         case "fresh-origin":
             _ = git(fixture.main, "update-ref", "refs/remotes/origin/main", fixture.base)
             assert git(origin(), "rev-parse", "main") == fixture.tip != fixture.base
@@ -399,6 +402,8 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             expect_report_checks_lease_after_fetch(fixture)
         case "orphan-pending":
             expect_pending_record_blocks_orphan_cleanup(fixture)
+        case "orphan-malformed":
+            expect_malformed_pending_stops_orphan_cleanup(fixture)
         case "retired":
             primary = fixture.make_tree("worktree")
             other = fixture.make_tree("other-unit", unit="other")
@@ -585,6 +590,48 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             raise AssertionError(case)
 
 
+def expect_allocation_collision(fixture: Fixture, variant: str) -> None:
+    tree = fixture.make_tree(f"collision-{variant}", allocate=False)
+    rename = session_move.rename_exclusive
+    competing = "1" * 32
+    leaf = ".worktree-output-token"
+    stages: list[Path] = []
+
+    def create_competitor(source_parent: int, source: str, target_parent: int, target: str) -> None:
+        tree.output.mkdir()
+        _ = (tree.output / leaf).write_text(competing)
+        canary(tree.output / "payload")
+        stage, = (candidate for candidate in tree.output.parent.glob(".output-*")
+                  if os.path.samestat(candidate.stat(), os.fstat(source_parent)))
+        stages.append(stage)
+        if variant == "entry":
+            canary(stage / source / "unexpected")
+        rename(source_parent, source, target_parent, target)
+
+    with ExitStack() as injected:
+        _ = injected.enter_context(mock.patch.object(session_move, "rename_exclusive", create_competitor))
+        if variant == "failure":
+            _ = injected.enter_context(mock.patch.object(removal_guard, "remove_checked_entry",
+                                                         side_effect=OSError("fixture cleanup failed")))
+        try:
+            worktrees.ensure_target_link(tree.checkout, tree.output, record_assignment=True)
+        except (OSError, ValueError) as error:
+            expected = {"entry": "staged allocation changed", "failure": "fixture cleanup failed"}
+            assert variant in expected and expected[variant] in str(error), error
+        else:
+            assert variant == "competing", variant
+    stage, = stages
+    assert stage.exists() == (variant != "competing"), stage
+    if variant == "entry":
+        assert (stage / tree.output.name / "unexpected").read_bytes() == PAYLOAD
+    if variant != "competing":
+        assert (stage / tree.output.name / leaf).read_text().strip() != competing
+    assert worktrees.assigned_output_identity(tree.checkout, tree.output) is None
+    assert (tree.output / leaf).read_text() == competing
+    assert (tree.output / "payload").read_bytes() == PAYLOAD
+    fixture.expect_kept(purge.WorktreeNeedsReview, f"{tree.output}: cannot prove the saved output token", tree=tree)
+
+
 def expect_registration_entry(fixture: Fixture, variant: str) -> None:
     tree = fixture.tree
     tip = git(tree.checkout, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Private work")
@@ -687,11 +734,11 @@ def expect_uncertain_output(fixture: Fixture, variant: str) -> None:
 
 def expect_late_file_replacement(fixture: Fixture) -> None:
     tree = fixture.tree
-    target = tree.checkout / "landed.txt"
-    replacement = tree.checkout.parent / "replacement"
+    target = tree.output / "payload"
+    replacement = tree.output.parent / "replacement"
     canary(replacement)
     prior = replacement.stat()
-    parent = tree.checkout.stat()
+    parent = tree.output.stat()
     stat_path = os.stat
     ready = False
     inspected = 0
@@ -715,6 +762,7 @@ def expect_late_file_replacement(fixture: Fixture) -> None:
     assert inspected >= 2 and not replacement.exists(), "the final stat seam did not replace the file"
     assert isinstance(result, purge.WorktreePurgePending), result
     assert target.read_bytes() == PAYLOAD and os.path.samestat(target.stat(), prior), result
+    assert tree.checkout.is_dir() and tree.entry.is_dir(), result
     fixture.verify_survivors()
 
 
@@ -834,10 +882,10 @@ def expect_replay_progress(fixture: Fixture, variant: str) -> None:
         removed = tree.output
         canary(tree.output / "replacement")
     else:
-        with stop_inside_checkout(tree.checkout, stop):
+        with stop_before_entry(tree.output, "payload", stop):
             result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
-        removed = tree.checkout / "landed.txt"
-        canary(tree.checkout / "new-work")
+        removed = tree.output / ".worktree-output-token"
+        canary(tree.output / "new-work")
     assert isinstance(result, purge.WorktreePurgePending), result
     kept = (*fixture.keep_paths(tree), *capture)
     before = tuple(map(contents, kept))
@@ -895,7 +943,7 @@ def expect_staff_write_during_scan(fixture: Fixture) -> None:
     def scan_probe(target: removal_guard.CheckedCleanupPath, approval: removal_guard.ApprovedCleanup,
                    account: Callable[[str, os.stat_result], None] | None, *,
                    mode: removal_guard.RemovalPass = removal_guard.RemovalPass.DELETE) -> None:
-        if target.path == tree.checkout and mode is removal_guard.RemovalPass.CHECK:
+        if target.path == tree.checkout and mode is removal_guard.RemovalPass.CHECK and "scan" not in checked:
             write_staff("scan")
         remove(target, approval, account, mode=mode)
 
@@ -910,11 +958,20 @@ def expect_report_checks_lease_after_fetch(fixture: Fixture) -> None:
     lock = tree.output.with_name(tree.output.name + ".lock")
     lock.touch()
     acquired = False
+    order: list[str] = []
+    cargo = worktrees.hold_idle_target
+
+    def cargo_after_origin(path: Path, stack: ExitStack) -> frozenset[int] | str:
+        order.append("cargo")
+        return cargo(path, stack)
+
     with ExitStack() as locks:
         def fetch_then_lock(path: Path, *args: str, fetch: bool = False, accepted: tuple[int, ...] = (0,),
                             input_text: str | None = None) -> str:
             nonlocal acquired
             result = run(path, *args, fetch=fetch, accepted=accepted, input_text=input_text)
+            if args[0] in ("ls-remote", "fetch"):
+                order.append(args[0])
             if args[0] == "fetch" and not acquired:
                 with worktrees.move_lock(create=False):
                     held = locks.enter_context(lock.open("r+"))
@@ -922,37 +979,51 @@ def expect_report_checks_lease_after_fetch(fixture: Fixture) -> None:
                     acquired = True
             return result
 
-        with mock.patch.object(purge, "_git", fetch_then_lock):
+        with (
+            mock.patch.object(purge, "_git", fetch_then_lock),
+            mock.patch.object(worktrees, "hold_idle_target", cargo_after_origin),
+        ):
             fixture.expect_kept(purge.WorktreeInUse, f"folder lock held: {lock}", mode=purge.PurgeMode.REPORT)
     assert acquired, "the fixture did not acquire the lease during fetch"
+    assert order == ["ls-remote", "fetch", "cargo"], order
 
 
 def expect_pending_record_blocks_orphan_cleanup(fixture: Fixture) -> None:
     tree = fixture.tree
     shutil.rmtree(tree.output)
-    claim_lock = build_folders.build_folder_claim_lock
-    created = False
 
     def stop() -> None:
         raise InterruptedError("stop after saving the pending purge")
 
-    @contextmanager
-    def claim_after_pending(path: Path, root: Path, *, exclusive: bool,
-                            create: bool = True) -> Generator[int | None]:
-        nonlocal created
-        if path == tree.output and not created:
-            created = True
-            with at_final_check(stop, after_journal=True):
-                result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
-            assert isinstance(result, purge.WorktreePurgePending), result
-        with claim_lock(path, root, exclusive=exclusive, create=create) as held:
-            yield held
-
-    with mock.patch.object(build_folders, "build_folder_claim_lock", claim_after_pending):
-        removed = purge.remove_orphan_claim_locks(build_folders.build_root())
+    with at_final_check(stop, after_journal=True):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    root = build_folders.build_root()
+    extra = tree.output.with_name("eligible-orphan")
+    with build_folders.build_folder_claim_lock(extra, root, exclusive=True):
+        pass
+    captured = tree.claim.parent / ".removal-fixture" / "captured.lock"
+    canary(captured)
+    read = cast(Callable[[Path], object], getattr(purge, "_read_pending"))
+    with mock.patch.object(purge, "_read_pending", wraps=read) as evidence:
+        removed = purge.remove_orphan_claim_locks(root)
     pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
-    assert created and pending.is_file() and tree.claim.is_file(), removed
-    assert tree.claim not in removed, removed
+    evidence.assert_called_once_with(pending)
+    assert removed == (tree.claim.with_name("eligible-orphan.lock"),), removed
+    assert tree.claim.is_file() and captured.read_bytes() == PAYLOAD
+    fixture.verify_survivors()
+
+
+def expect_malformed_pending_stops_orphan_cleanup(fixture: Fixture) -> None:
+    tree = fixture.tree
+    shutil.rmtree(tree.output)
+    pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
+    canary(pending)
+    report = io.StringIO()
+    with redirect_stdout(report):
+        assert purge.remove_orphan_claim_locks(build_folders.build_root()) == ()
+    assert tree.claim.is_file()
+    assert str(pending) in report.getvalue() and "Skipped orphan claim cleanup" in report.getvalue()
     fixture.verify_survivors()
 
 
@@ -1077,15 +1148,15 @@ def expect_replacement(fixture: Fixture, path: Path) -> None:
 
 
 @contextmanager
-def stop_inside_checkout(checkout: Path, stop: Callable[[], None]) -> Generator[None]:
+def stop_before_entry(folder: Path, entry: str, stop: Callable[[], None]) -> Generator[None]:
     unlink = os.unlink
-    checkout_status = checkout.stat()
+    folder_status = folder.stat()
 
     def unlink_entry(name: str, *, dir_fd: int | None = None) -> None:
-        if name == "target" and dir_fd is not None:
+        if name == entry and dir_fd is not None:
             parent = os.fstat(dir_fd)
-            captured = any(os.path.samestat(path.stat(), parent) for path in checkout.glob(".removal-*"))
-            if os.path.samestat(parent, checkout_status) or captured:
+            captured = any(os.path.samestat(path.stat(), parent) for path in folder.glob(".removal-*"))
+            if os.path.samestat(parent, folder_status) or captured:
                 stop()
         unlink(name, dir_fd=dir_fd)
 
@@ -1110,11 +1181,7 @@ def expect_interrupted(fixture: Fixture, variant: str) -> None:
     else:
         kept = tree.checkout, tree.entry
         removed = (tree.output / ".worktree-output-token", tree.output / "payload", tree.output)
-        if variant == "inside":
-            scope = stop_inside_checkout(tree.checkout, stop)
-            removed = (*removed, tree.checkout / "landed.txt")
-        else:
-            scope = at_tree_check(tree.checkout, removal_guard.RemovalPass.DELETE, stop)
+        scope = at_tree_check(tree.checkout, removal_guard.RemovalPass.DELETE, stop)
     with scope:
         result = purge.purge_finished_worktree(tree.record, checkpoint, purge.PurgeMode.REMOVE)
     assert result == purge.WorktreePurgePending(kept, (stopped,), removed), result
@@ -1131,7 +1198,7 @@ def expect_interrupted(fixture: Fixture, variant: str) -> None:
         canary(tree.checkout / "new-work")
         fixture.expect_kept(purge.WorktreePurgePending,
                             f"{tree.checkout}: the tree changed after the pending purge was saved",
-                            "unstaged: landed.txt", "untracked: new-work")
+                            "untracked: new-work")
         assert pending.is_file()
         return
     if variant == "replaced":
@@ -1158,7 +1225,8 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="worktree-purge-"))).resolve()
         program = shutil.which("git")
         assert program is not None, "the worktree purge proof requires Git"
-        cls.sandbox = RemovalSandbox(root / "fixture", git_program=Path(program).resolve(), open_fixture_parent=True)
+        cls.sandbox = RemovalSandbox(root / "fixture", git_program=Path(program).resolve(),
+                                     open_fixture_parent=True, timeout=230)
         cls.sandbox.configure()
         cls.source = cls.sandbox.checkout if sys.platform == "darwin" else LINUX_CHECKOUT
         if sys.platform == "darwin":
@@ -1249,8 +1317,17 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
     def test_report_checks_lease_acquired_during_fetch(self) -> None:
         self.prove("late-lease")
 
-    def test_orphan_cleanup_checks_pending_record_under_claim_lock(self) -> None:
+    def test_orphan_cleanup_reads_pending_once_and_keeps_captures(self) -> None:
         self.prove("orphan-pending")
+
+    def test_malformed_pending_record_stops_orphan_cleanup(self) -> None:
+        self.prove("orphan-malformed")
+
+    def test_allocation_collision_keeps_competing_token_and_discards_the_stage(self) -> None:
+        self.prove("allocation-collision", "competing")
+
+    def test_allocation_collision_keeps_unexpected_entries_and_cleanup_failures(self) -> None:
+        self.prove("allocation-collision", "entry", "failure")
 
     def test_purges_clean_landed_worktree(self) -> None:
         self.prove("landed")
