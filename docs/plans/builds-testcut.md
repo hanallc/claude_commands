@@ -315,7 +315,7 @@ The source scan pass walks each parsed file once: about 5.9 CPU s less on AWS (b
 - The 120 s direct test limit stops `lib/test_source_scans.py`. It runs only through the AWS pair and `--affected`.
 - Parsing the 1,852 scanned files (66.8 MB) is most of the remaining cost of the scan pass.
 
-### Phase 9 — Round 8: the private admission loop wakes on events, not on a 50 ms tick  · status: todo
+### Phase 9 — Round 8: the private admission loop wakes on events, not on a 50 ms tick  · status: done
 
 #### Work Order
 
