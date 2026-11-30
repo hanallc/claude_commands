@@ -41,6 +41,7 @@ from decimal import Decimal
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
+from math import inf
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
@@ -79,8 +80,8 @@ from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_start, scratch, session_folder, urgency
-from scripts.lib.process_group import run_process_group
+from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder, urgency
+from scripts.lib.process_group import run_process_group, stop_process_group, watch_group_leader_exit
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -2337,9 +2338,13 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         _ = self.enterContext(patch.object(change_browser, "browser_manifest", return_value=("token", "")))
         browser = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        request = uuid4().hex
+        signed = urlencode({"keeper": "keeper", "id": "L1", "action": "tell", "words": "Words", "until": "",
+                            "request": request, "token": list_page.signed_token("token", "keeper", "L1", request)})
         paths = (review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                  images.PAGE_PATH, review_page.NEW_ITEM_PATH, browser)
-        requests = [(path, b"outcome=works") for path in paths]
+        requests = [(path, signed.encode() if path in (list_page.PAGE_PATH, studio_page.PAGE_PATH) else b"outcome=works")
+                    for path in paths]
         requests.append((review_page.NEW_ITEM_PATH, b"{}" + b" " * (1024 * 1024)))
         for path, body in requests:
             with self.subTest(path=path, size=len(body)), patch.object(serve.ReviewLinksHandler, "_write_post") as write:
@@ -2374,6 +2379,68 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
         deliver.assert_not_called()
         self.assertEqual(the_list.load(morty.id, item.id), item)
+
+    def test_studio_held_ask_survives_change_review_join(self) -> None:
+        morty, item = self.list_keeper_item("An item with a held question")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        members = staff.StaffSnapshot((morty,))
+        for accessor in ("snapshot", "authority_snapshot"):
+            _ = self.enterContext(patch.object(staff, accessor, return_value=members))
+        folder = change_page.console_folder(self.root)
+        manifest = folder / change_page.BROWSER_MANIFEST
+        before = change_browser.browser_manifest(folder)[0]
+        route = the_list.ListQuestionRouting(members).receiver(morty.id, item.producer)
+        request, token = list_page.signed_item_request(list_page.ListRecord(morty.id, item), before,
+                                                      ask_signature=route.signature)
+        prefix, retry = list_page.ListFormRequestPrefix.parse(request)
+        self.assertEqual(prefix.format() + retry, request)
+        words = "Which check passed?"
+        fields = {"keeper": morty.id, "id": item.id, "request": request, "token": token,
+                  "action": "question", "words": words, "until": ""}
+        headers = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        status, hold, result = self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)
+        self.assertEqual((status, hold), (202, "held"), result)
+        hold_id = cast(str, result["hold"])
+
+        source = self.root / "change-review - source.md"
+        destination = self.root / "change-review - destination.md"
+        remap = change_routing.ListRowRemap(destination, {source: {"C1": "C1"}, destination: {"C1": "C2"}}, {})
+        updates = change_routing.remap_review_link_files(self.root, remap, [])
+        _ = manifest.write_bytes(updates[manifest] or b"")
+        self.assertNotEqual(change_browser.browser_manifest(folder)[0], before)
+
+        status, hold, result = self.held_http("POST", studio_page.PAGE_PATH,
+            urlencode({**fields, "words": "Different words"}).encode(),
+            headers={**headers, send_hold.REQUEST_HEADER: hold_id})
+        self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
+
+        self.assertTrue(self.server.send_holds.stop_if_idle())
+        restarted = send_hold.Holds(self.server.store_folder / send_hold.HOLD_FOLDER,
+                                    send_hold.replay_to(self.server.bound_address, self.port),
+                                    record_replay=self.server.review_attempts.record_hold_replay)
+        _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+        restarted.recover()
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+            endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, result = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200, result)
+            send.assert_called_once()
+        question, = the_list.load(morty.id, item.id).questions
+        self.assertEqual(question.words, words)
+        status, hold, result = self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)
+        self.assertEqual((status, hold), (400, "refused"), result)
+        self.assertEqual(result["reason"], "the List token does not match this page")
+        fresh_token = list_page.request_token(self.root, morty.id, item.id, request)
+        status, response = self.post(studio_page.PAGE_PATH, urlencode({**fields, "id": "L99999", "token": fresh_token}),
+                                     headers={send_hold.REPLAY_HEADER: "1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(response)["reason"], "the List token does not match this page")
+        status, response = self.post(studio_page.PAGE_PATH, hold_id, headers={
+            send_hold.REPLAY_HEADER: "1", send_hold.LIST_COMMIT_HEADER: "0" * 64})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(response)["reason"], "The List send does not match an accepted hold.")
 
     def raw_held_post(self, headers: list[str], body: bytes) -> bytes:
         """Send one marked Review POST with these extra header lines, end the send side, and return the answer."""
@@ -4641,7 +4708,8 @@ addEventListener('DOMContentLoaded', async () => {
         record = cast(dict[str, object], json.loads(path.read_text()))
         self.assertIsNone(record["screenshot"])
         result = cast(dict[str, str], json.loads(reply.body))
-        self.assertIn(b"Page data", cache.get().body(result["key"]))
+        self.assertEqual(record["page_data"], {"title": "Review", "rows": [["Item", "State"]]})
+        self.assertNotIn(b"<h3>Page data</h3>", cache.get().body(result["key"]))
 
     def test_r2_bug_without_a_screenshot_keeps_the_reported_viewport(self) -> None:
         folder, cache, request = self.page_bug_fixture()
@@ -4722,7 +4790,7 @@ addEventListener('DOMContentLoaded', async () => {
                 {"key": saved["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
             self.assertEqual(attachment, HttpReply(200, "image/png", image))
 
-    def test_r2_bug_with_an_expired_or_failed_capture_keeps_page_details(self) -> None:
+    def test_r2_bug_with_an_expired_or_failed_capture_keeps_the_saved_page_state(self) -> None:
         folder, cache, request = self.page_bug_fixture(screenshot=True)
         state = request.page_state
         assert state is not None and state.viewport is not None
@@ -5417,7 +5485,6 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertEqual(origin.bug_page_data, request.evidence)
-        self.assertIn(b"<summary>Page details</summary>", cache.get().body(key))
         self.assertEqual(json.loads(path.read_text())["request_id"], origin.request_id)
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
 
@@ -5457,7 +5524,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertEqual(origin.bug_page_data, request.evidence)
         body = cache.get().body(key)
-        self.assertIn(b"<summary>Page details</summary>", body)
+        self.assertNotIn(b"<summary>Page details</summary>", body)
+        self.assertNotIn(b"<h3>Page data</h3>", body)
+        self.assertIn(b'data-image-zoom href=', body)
         self.assertIn(b"Screenshot of List", body)
         path, = folder.glob("*.json")
         self.assertEqual(json.loads(path.read_text())["screenshot"], review_submissions.PAGE_SCREENSHOT.id)
@@ -5615,7 +5684,6 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertIsNone(origin.bug_page_data)
-        self.assertNotIn(b"<summary>Page details</summary>", cache.get().body(key))
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
 
     def test_edited_send_resumes_publication_of_the_first_bug(self) -> None:
@@ -7868,10 +7936,12 @@ addEventListener('DOMContentLoaded', async () => {
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
-        close = Mock()
+        process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        close = Mock(side_effect=lambda: stop_process_group(process))
         start = Mock(side_effect=failure)
         join = Mock()
-        browser = Mock(spec=Firefox, close=close)
+        browser = Mock(spec=Firefox, process=process, close=close)
         watcher = Mock(spec=threading.Thread, start=start, join=join)
         with ExitStack() as patches:
             def open_browser(*_args: object, **_kwargs: object) -> Mock:
@@ -7887,6 +7957,74 @@ addEventListener('DOMContentLoaded', async () => {
         close.assert_called_once_with()
         self.assertIs(self.server.RequestHandlerClass, handler)
         join.assert_not_called()
+
+    def test_version_notice_probe_leaves_firefox_unreaped_until_cleanup(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+
+        @contextmanager
+        def page(*_args: object, **_kwargs: object) -> Generator[None]:
+            try:
+                yield
+            finally:
+                self.assertIsNone(process.returncode)
+                stop_process_group(process)
+
+        def open_browser(folder: Path, *, timeout: float) -> SimpleNamespace:
+            self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
+            _ = (folder / "firefox.log").write_text("fixture exit\n")
+            return SimpleNamespace(process=process, page=page, close=lambda: stop_process_group(process))
+
+        with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
+             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
+            _ = self.check_version_notice_browser(b"")
+
+    def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        failure = RuntimeError("The page did not open.")
+        event = object()
+        operations: list[str] = []
+
+        def control(changes: list[object] | None, count: int, timeout: float | None) -> list[object]:
+            if changes:
+                self.assertEqual(changes, [event])
+                self.assertIsNone(process.returncode)
+                self.assertEqual((count, timeout), (0, 0))
+                operations.append("register")
+                return []
+            self.assertEqual(process.returncode, 7)
+            self.assertEqual((count, timeout), (1, None))
+            operations.append("read exit")
+            return [event]
+
+        kernel_queue = SimpleNamespace(control=control, close=lambda: operations.append("close"))
+        mac_select = SimpleNamespace(kqueue=Mock(return_value=kernel_queue), kevent=Mock(return_value=event),
+                                     KQ_FILTER_PROC=-5, KQ_EV_ADD=1, KQ_EV_ONESHOT=16, KQ_NOTE_EXIT=0x80000000)
+
+        def make_watcher(*, target: Callable[[], None], daemon: bool) -> SimpleNamespace:
+            self.assertTrue(daemon)
+
+            def join(_timeout: float) -> None:
+                target()
+
+            return SimpleNamespace(start=Mock(), join=join)
+
+        def close_browser() -> None:
+            self.assertEqual(process.wait(timeout=5), 7)
+
+        def open_browser(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            _ = patches.enter_context(patch.object(threading, "Thread", side_effect=make_watcher))
+            return SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser)
+
+        with (ExitStack() as patches, patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser),
+              patch.object(process_group, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(process_group, "os", SimpleNamespace()), patch.object(process_group, "select", mac_select),
+              self.assertRaises(RuntimeError) as raised):
+            _ = self.check_version_notice_browser(b"")
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(operations, ["register", "read exit", "close"])
 
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
@@ -7937,7 +8075,10 @@ addEventListener('DOMContentLoaded', async () => {
                              source="nate", number=number, changes={})
         notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
         state = case.root / version_notice.FILE
-        results: queue.Queue[list[str] | int] = queue.Queue()
+        class FirefoxExited(Exception):
+            pass
+
+        results: queue.Queue[list[str] | FirefoxExited] = queue.Queue()
         step = "Load the console."
         root = case.root
         shell = self.request("/console/").body.replace(b"</head>", setup + b"</head>", 1)
@@ -7976,12 +8117,18 @@ addEventListener('DOMContentLoaded', async () => {
         route = "/version-browser?" + urlencode({"page": console_page})
 
         origin = f"http://127.0.0.1:{self.port}"
-        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder:
+        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
-                watcher = threading.Thread(target=lambda: results.put(browser.process.wait()), daemon=True)
+                wait_for_exit = process_watches.enter_context(watch_group_leader_exit(browser.process))
+
+                def watch_exit() -> None:
+                    wait_for_exit(inf)
+                    results.put(FirefoxExited())
+
+                watcher = threading.Thread(target=watch_exit, daemon=True)
 
                 def run(place: str, picture: Path | None = None) -> None:
                     nonlocal step
@@ -7991,9 +8138,9 @@ addEventListener('DOMContentLoaded', async () => {
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
                             self.fail(f"The version notice probe stopped at this step. {step}")
-                        if isinstance(result, int):
+                        if isinstance(result, FirefoxExited):
                             log = (Path(folder) / "firefox.log").read_text(errors="replace")
-                            self.fail(f"Firefox exited with status {result} during this step. {step}\n{log}")
+                            raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
                         if picture is not None:
                             browser.screenshot(picture)
@@ -8005,6 +8152,8 @@ addEventListener('DOMContentLoaded', async () => {
                     run(route + "&shot=1", Path(proof))
                     state.unlink()
                 run(route)
+            except FirefoxExited as error:
+                self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
                 browser.close()
@@ -9317,6 +9466,17 @@ addEventListener('DOMContentLoaded', async () => {
         item, = (row for row in the_list.records(bug.owner) if key in row.reviews)
         return {'label': f'Bug {item.number}',
                 'href': studio_page.PAGE_PATH + list_page.item_link(bug.owner, item.number, only_item=True)}
+
+    def test_a_review_save_report_without_a_manifest_leaves_the_store_absent(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
+        removed_root = self.root / 'removed'
+        empty_cache = review_page.ReviewSnapshotCache(removed_root, start_worker=False)
+        with patch.object(self.server, 'review_cache', empty_cache):
+            status, report = self.review_save_report(form, secrets.token_hex(16), 'The reply was lost.')
+        self.assertEqual((status, report), (403, {'reason': 'Report the save from Review.'}))
+        self.assertFalse(removed_root.exists())
+        self.assertEqual(investigation.records(morty.id), [])
 
     def test_review_refusal_arrives_while_the_bug_store_is_locked(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()

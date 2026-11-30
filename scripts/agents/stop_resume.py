@@ -630,6 +630,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                         if selected.dir.resolve() != pending.home.resolve():
                             pending = replace(pending, home=selected.dir)
                             _write_producer_reservation(request, pending)
+                accounts.check_claude_launch_credit(pending.home, datetime.now(timezone.utc))
+                if recovering_admission:
                     # A retry can follow an interruption between the write and the shell update.
                     exports = shlex.join([f"{key}={value}" for key, value in account_reader.named_account_environment(pending.home).items()])
                     shell_setup = f"export {exports}"
