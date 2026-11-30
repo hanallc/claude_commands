@@ -479,7 +479,8 @@ class DetachedRunsTests(unittest.TestCase):
         _ = launcher.write_text(f"#!{sys.executable} -I\n"
             + f"import sys; sys.path.insert(0, {str(pin)!r})\n"
             + "from scripts.agents import detached_runs\n"
-            + "detached_runs.deliver_in_fresh_process = lambda _path: 0\n"
+            + "detached_runs.deliver = lambda _record, _result: 'fixture delivery'\n"
+            + "detached_runs.deliver_in_fresh_process = lambda path: detached_runs.main(['deliver', str(path)])\n"
             + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
         launcher.chmod(0o700)
         start_process = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
