@@ -8566,7 +8566,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -8645,7 +8644,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
