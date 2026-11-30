@@ -1461,8 +1461,9 @@ When the record has no usable email, the title says **No email in the login reco
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.
-The **empty at**, **role**, and **credits** cells can wrap to keep **enabled** visible.
+The **role** and **credits** cells can wrap to keep **enabled** visible.
 On a phone, the table scrolls inside the card.
+The **empty at** forecast uses the **left** percentage color from the same row.
 After **next**, **weekly reset** shows the weekly reset time.
 A running account uses green. This includes a Claude account with an unassigned session.
 Claude accounts with weekly quota left use green. Codex accounts use green when current quota or enabled credits permit work.

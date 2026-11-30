@@ -838,6 +838,8 @@ The whole-window rate needs a reading at or before the lookback start and a newe
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
+Both **empty at** and **weekly reset** show the time today, the weekday and time within six days, or the day and month.
+The **empty at** value uses the **left** percentage color from the same row.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
 The credit rate includes the balance from the usage store at its recorded time.
 A zero Codex credit balance shows a dash and the tooltip **The paid credits are used up.**

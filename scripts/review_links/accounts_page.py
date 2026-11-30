@@ -651,10 +651,10 @@ def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zon
     return ""
 
 
-def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, *, title: str = "") -> str:
+def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, now: datetime, *, title: str = "") -> str:
     if isinstance(run_out_time, run_out.RunOutAt):
         empty = run_out_time.at
-        label = empty.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
+        label = accounts.compact_account_time(empty, zone, now)
         tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
         return f'<time datetime="{empty.isoformat()}"{tooltip}>{label}</time>'
     reasons = {
@@ -732,7 +732,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
-        left = _spans(cells["left"])
+        left_spans = cells["left"]
+        left_tone = left_spans[0]["tone"]
+        left = _spans(left_spans)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
@@ -767,7 +769,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if row.tool == "claude":
             claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs, reset)
             empty, empty_title = claude_empty.empty, claude_empty.title
-        empty_text = _empty_cell(empty, reading.zone, title=empty_title)
+        empty_text = _empty_cell(empty, reading.zone, now, title=empty_title)
+        empty_class = f"left {left_tone}" if isinstance(empty, run_out.RunOutAt) else "left"
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
         credit_sort = row.credits
@@ -800,14 +803,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         }
         if row.tool == "claude":
             color = accounts.account_color(labels[label].get("color", ""))
-            targets.append((label, "".join(span["text"] for span in cells["left"]),
-                            color.css if isinstance(color, accounts.AccountColor) else "", cells["left"][0]["tone"]))
+            targets.append((label, "".join(span["text"] for span in left_spans),
+                            color.css if isinstance(color, accounts.AccountColor) else "", left_tone))
         name = _spans(cells["label"], title=_account_login_title(row.login))
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
-            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
+            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, empty_class)
         )
         enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
@@ -1559,8 +1562,8 @@ th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibil
 @media(min-width:1124px){
  .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
  .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
- /* Let the empty time, role and credits cells wrap at desktop widths. */
- .accounts-table td:is(:nth-child(7),:nth-child(8),:nth-last-child(2)){white-space:normal}
+ /* Let the role and credits cells wrap at desktop widths. */
+ .accounts-table td:is(:nth-child(8),:nth-last-child(2)){white-space:normal}
  .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
  .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
  .accounts-table th:last-child .sort-arrow{position:static;transform:none}
