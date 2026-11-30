@@ -5129,6 +5129,11 @@ function bindFeedbackForm(form,view=tableView){
    if(!metadataOnly && unpark) unpark.hidden=confirmed.state!=='Scheduled' && (!isParked(confirmed) || confirmed.state==='Closed');
    syncUnread(item,metadataOnly ? null : form,confirmed.unread,confirmed.unreadSort);
   };
+  const showRowState=()=>{
+   const state=item.querySelector('.list-state');state.textContent=item.dataset.state;
+   state.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[item.dataset.state] || 'muted');
+   return state;
+  };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
    delete item.dataset.listReviewVersion;
    if(typeof result.review_summary_html==='string'){
@@ -5150,8 +5155,7 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
    }
    syncConfirmed(metadataOnly);
-   const state=item.querySelector('.list-state');state.textContent=item.dataset.state;
-   state.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[item.dataset.state] || 'muted');
+   const state=showRowState();
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
    const sortValues=JSON.parse(item.dataset.sortValues);sortValues[4]=item.dataset.state.toLowerCase();
@@ -5522,8 +5526,12 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden || rejectsRepair) view.applyAction();},
-    {hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
+   let stateBeforeRepair;
+   const hold=holdCard(item,(hidden,undoEnded)=>{
+    // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
+    if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;item.dataset.state='Working';showRowState();}
+    if(hidden || rejectsRepair) view.applyAction();
+   },{hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -5804,6 +5812,12 @@ function bindFeedbackForm(form,view=tableView){
      void checkActionWords(item,submission,data,{unknown:current?.park_request_saved!==true});
     hold.restore();
     view.preserveRecordRowTop(()=>{
+     if(stateBeforeRepair!==undefined && !saved){
+      // A Not fixed that the server did not save keeps the row in its earlier state.
+      item.dataset.state=stateBeforeRepair;
+      showRowState();
+      view.applyAction();
+     }
      let restore=refused || releasesLink,confirmedByReadback=false;
      if(parkingReceipt || action==='remove'){
       if(current){

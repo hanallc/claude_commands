@@ -13758,6 +13758,59 @@ window.fetch=async(_url,options)=>{
         self.assertCountEqual(sent, [OWNER.id, DWIGHT.id])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_actions_do_not_return_the_row_to_needs_me(self) -> None:
+        """Each held action moves the row out of Needs me once; it stays gone while the server delivers (L853/I211)."""
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
+        for action, words, before in (("not works", "Two choices are still missing.", ""), ("works", "", ""),
+                                      ("read", "", ""), ("park", "", park), ("remove", "", "")):
+            with self.subTest(action=action):
+                title = f"The menu hides choices for {action}"
+                # Mark read moves a waiting row out of Needs me; a Repaired row stays there for its verdict.
+                item = (self.add(title, the_list.ItemState.WAITING_FOR_NATE) if action == "read"
+                        else self.file_repaired_report(title))
+                self.assertEqual(self.held_action_steps(item, action, words, before), [])
+
+    def held_action_steps(self, item: the_list.ListItem, action: str, words: str, before: str) -> list[str]:
+        """Sample the row every 25 ms after the action; return each step at which it shows again."""
+        selector = json.dumps(f'[data-number="{item.number}"]')
+        delivered = threading.Event()
+
+        def send(*_args: object, **_options: object) -> None:
+            # Delivery ends after the Undo window, so a row released before the reply shows its old state.
+            _ = delivered.wait(4)
+
+        with patch.object(change_page, "send_to_staff", side_effect=send), self.studio_review_server() as origin:
+            try:
+                self.open_studio_review_fixture(origin, "?show=needs-me")
+                self.studio_click(f"document.querySelector({selector}).querySelector('.list-toggle')")
+                steps = self.studio_evaluate(f"""(async()=>{{
+ const row=()=>document.querySelector({selector});
+ const form=recordDetails(row()).querySelector('[data-feedback-form]');
+ form.elements.words.value={json.dumps(words)};
+ form.elements.words.dispatchEvent(new Event('input'));
+ const steps=[];
+ const sample=()=>{{
+  const step=Boolean(row()?.getClientRects().length)+'|'+row()?.dataset.state;
+  if(steps.at(-1)!==step) steps.push(step);
+ }};
+ {before}
+ sample();
+ form.querySelector({json.dumps(f'[value="{action}"]')}).click();
+ const end=performance.now()+3500;
+ while(performance.now()<end){{
+  sample();
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }}
+ return steps;
+}})()""")
+            finally:
+                delivered.set()
+        shown = cast(list[str], steps)
+        left = next((index for index, step in enumerate(shown) if step.startswith("false")), len(shown))
+        return [step for step in shown[left:] if step.startswith("true")] + ([] if left < len(shown) else ["never left"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_not_fixed_shows_working_before_delivery(self) -> None:
         item = self.file_repaired_report("Fix the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -13995,9 +14048,11 @@ window.fetch=async(_url,options)=>{
                     try:
                         self.open_not_fixed_probe(origin, item, show="needs-me")
                         self.studio_click("repairButton()")
-                        self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
-                        self.assertEqual(self.studio_evaluate(f'[{status}.hidden,{status}.textContent]'),
-                                         [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                        # The row shows Working at Undo end; the pending status follows with the server reply.
+                        pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
+                        self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
+                        self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
+                                      True)
                         release.set()
                         final = f"Item #{item.number}: {message}"
                         self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
@@ -14028,12 +14083,13 @@ window.fetch=async(_url,options)=>{
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
                                                    + "repairRow().hasAttribute('data-send-held')"), True)
-                self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
-                pending = self.studio_evaluate(f"[{status}.hidden,{status}.textContent]")
+                # The row shows Working at Undo end; the pending status follows with the server reply.
+                pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
+                self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
+                self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)
                 release.set()
                 final = f"Item #{item.number}: Delivery failed: {reason}"
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
-                self.assertEqual(pending, [False, f"Item #{item.number}: Saved. Delivery is pending."])
                 self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
             finally:
                 release.set()
