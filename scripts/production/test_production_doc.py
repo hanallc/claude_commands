@@ -118,26 +118,36 @@ class ProductionDocumentTests(StaffTestCase):
         events = ("PreToolUse", "PostToolUse")
         claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
                   for event in events]
-        codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "command": f"codex-{event}-{tool}"}
+        codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "matcher": tool,
+                  "command": f"codex-{event}-{tool}"}
                  for event in events for tool in ("Bash", "apply_patch")]
 
-        def registrations(entries: list[dict[str, str]], match_field: str) -> str:
+        def registrations(entries: list[dict[str, str]]) -> str:
             return json.dumps({"hooks": {event: [
-                {"matcher": entry[match_field], "hooks": [{"type": "command", "command": entry["command"]}]}
+                {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
                 for entry in entries if entry["event"] == event] for event in events}})
 
-        _ = settings.write_text(registrations(claude, "matcher"))
+        _ = settings.write_text(registrations(claude))
         hooks = codex_home / "hooks.json"
         proof = state / GUARD_READY_FILE
+        installed = registrations(codex)
+        no_matcher = [dict(entry) for entry in codex]
+        del no_matcher[0]["matcher"]
+        wrong_tool = [{**codex[0], "matcher": "apply_patch"}, *codex[1:]]
         with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), patch.object(production_doc, "GUARD_REPOSITORY", repo):
-            for tip, drift, ready in ((revision, False, True), (revision, True, False), (other, False, False)):
-                with self.subTest(revision=tip, drift=drift):
-                    installed = registrations(codex, "tool")
-                    _ = hooks.write_text(installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash ")
-                                         if drift else installed)
+            for case, tip, registry, rows in (
+                ("current", revision, installed, codex),
+                ("command changed", revision, installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash "), codex),
+                ("matcher changed", revision, installed.replace('"matcher": "Bash"', '"matcher": "Bash|Edit"'), codex),
+                ("missing matcher", revision, installed, no_matcher),
+                ("matcher omits tool", revision, registrations(wrong_tool), wrong_tool),
+                ("revision outside main", other, installed, codex),
+            ):
+                with self.subTest(case=case):
+                    _ = hooks.write_text(registry)
                     _ = proof.write_text(json.dumps({"version": 1, "revision": tip, "recorded_at": "2026-11-20T00:00:00Z",
-                                                     "claude": claude, "codex": codex}))
-                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady), ready)
+                                                     "claude": claude, "codex": rows}))
+                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady), case == "current")
 
 
 if __name__ == "__main__":

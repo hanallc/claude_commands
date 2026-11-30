@@ -3020,13 +3020,26 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
             print("done" if request.member.name != request.name else "unchanged")
             return request
         move = request.move
-        row = request.member
+        row = staff.by_id(request.member.id)
+        if row is None:
+            raise staff.StaffNotFound(request.member.id)
+        if row.name not in {request.member.name, request.name}:
+            raise RenameRefused(f"{request.member.name} is now named {row.name}. Run the rename again.")
         if isinstance(move, DocBranchMove) or to_doc:
             production_admission.require_document_receipt(row.id)
         changed = row.name != request.name
         if not changed:
             changed = rename_qualified_workers(row)
-        row = rename_owner(row, request.name)
+        if row.name != request.name:
+            from scripts.production import change_review
+
+            previous = row
+            try:
+                row = change_review.rename_list(previous.name, request.name, lambda: rename_owner(previous, request.name))
+            except change_review.ChangeReviewError as error:
+                raise RenameRefused(str(error)) from error
+        else:
+            row = rename_owner(row, request.name)
         try:
             if isinstance(move, DocBranchMove):
                 changed = rename_move_doc(request, move) or changed
