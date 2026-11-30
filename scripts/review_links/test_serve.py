@@ -2951,7 +2951,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((item.reviews, item.latest_status), ((key,), words))
         else:
             assert isinstance(item.report, the_list.ListReport)
-            self.assertEqual((item.report.evidence_key, item.report.words), (key, words))
+            mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
+                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+            self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 
     def test_restart_recovers_a_list_notice_after_the_row_exists(self) -> None:
@@ -4674,7 +4676,8 @@ addEventListener('DOMContentLoaded', async () => {
                         "render_seconds": 2.4, "notices": ["Could not load brain."],
                         "script_errors": [asdict(error) for error in state.script_errors],
                         "page_data": {"title": "Review", "rows": [["Item", "State"], ["Console", "Open"]]},
-                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None, "words": request.words,
+                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None,
+                        "words": f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}",
                     })
                     before = path.stat()
                     retry = {**fields, "page_state": asdict(replace(state, render_seconds=3.5))}
@@ -5850,7 +5853,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(edited.words, message)
             self.assertEqual(investigation.records(request.recipient_id), [first])
             report, = folder.glob("*.json")
-            self.assertEqual(json.loads(report.read_text())["words"], request.words)
+            self.assertEqual(json.loads(report.read_text())["words"], f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             resent = replace(edited, request_id="r6-" + uuid4().hex)
             confirmed = self.new_item_http(self.new_item_body(resent), finished=True)
             self.assertEqual(confirmed.status, 200)
