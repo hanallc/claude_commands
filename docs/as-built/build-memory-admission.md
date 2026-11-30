@@ -2190,7 +2190,7 @@ The selector moves legacy `.session.json` records into `.holds` under the root l
 An existing record in `.holds` keeps precedence.
 The selector syncs the replacement record and its parent folders before it removes the legacy record.
 An unreadable legacy record keeps its folder reserved and the cutover pending.
-Before the cutover ends, the selector reserves the indexed name of each running session that has no record.
+Before the cutover ends, the selector reserves the indexed name of each running session whose folder is gone.
 Foreground launchers pass the lock descriptor to Claude across exec.
 The kernel releases the lock when the last process with that descriptor exits.
 A detached child that keeps the descriptor makes the folder look held after Claude exits.

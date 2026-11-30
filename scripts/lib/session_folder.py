@@ -304,7 +304,7 @@ def _session_runs(session_id: str, registry: session_records.RegistryRead | None
 
 
 def _reserve_indexed_running_sessions(root: Path) -> None:
-    """Reserve the indexed name of a running session whose legacy folder lost its record before the scan."""
+    """Reserve the indexed name of a running session whose legacy folder disappeared before the scan."""
     from scripts.message import session_records
 
     try:
@@ -319,9 +319,8 @@ def _reserve_indexed_running_sessions(root: Path) -> None:
         except OSError:
             continue
         folder = root / name
-        if (name.startswith(".") or Path(name).name != name
-                or _read_record_at(record_path(folder)) is not FolderRecordRead.ABSENT
-                or _read_record_at(folder / LEGACY_RECORD) is not FolderRecordRead.ABSENT):
+        if (name.startswith(".") or Path(name).name != name or os.path.lexists(folder)
+                or _read_record_at(record_path(folder)) is not FolderRecordRead.ABSENT):
             continue
         registry = session_records.read_registry() if registry is None else registry
         if _session_runs(session_id, registry):
