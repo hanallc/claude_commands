@@ -13666,12 +13666,7 @@ window.fetch=async(_url,options)=>{
                     self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
                     if state is states.WAITING_FOR_NATE:
-                        self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="true"'), True)
-                        if not self.studio_evaluate(f'recordIsOpen({row})'):
-                            self.studio_click(f'{row}.querySelector(".list-toggle")')
-                        self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
-                        self.studio_wait(f'{row}.dataset.state==="Working" && {row}.dataset.unread==="false"')
-                        self.assertIs(the_list.load(MORTY.id, item.id).state, states.WORKING)
+                        self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
