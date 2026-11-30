@@ -506,6 +506,16 @@ class KillActionTests(unittest.TestCase):
         assert isinstance(started, process_start.Started)
         run = kill_action.OutsideKillCandidate(pid, started.start, "test.py")
         recipient = staff.StaffId("starter")
+        read_table = memory_admit.process_table
+
+        def runner_rooted_table(proc: Path = kill_action.PROC) -> dict[int, memory_admit.ProcessIdentity]:
+            # A local gate is the test runner's parent. The fixture tree ends at the runner.
+            processes = read_table(proc)
+            if (runner := processes.get(os.getpid())) is not None:
+                processes[os.getpid()] = replace(runner, parent=0)
+            return processes
+
+        _ = self.enterContext(patch.object(memory_admit, "process_table", side_effect=runner_rooted_table))
         with patch.object(kill_action, "in_detached_scope", return_value=False):
             route = kill_action.outside_stop_route(run, recipient)
         self.assertEqual(route, kill_action.OutsideCommandTree())
