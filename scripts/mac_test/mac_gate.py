@@ -49,6 +49,8 @@ ATTEMPT_PATTERN = rf'{ATTEMPT_PREFIX}[A-Za-z0-9_]+'
 CHECKOUT_TASK_PREFIX = 'gate:'
 RESULT_PREFIX = 'mac_gate_result='
 CLEANUP_ERROR_PREFIX = 'mac_gate_cleanup_error='
+# Preparation prints this line when the queue places the run. The time limit starts then, not in the queue wait.
+STARTED_PREFIX = 'mac_gate_started='
 QUEUE_COMMAND = (sys.executable, str(Path(__file__).with_name('mac_queue_run.py')))
 MAC_TIME_LIMIT_S = 3600
 HDIUTIL_TIMEOUT_S = 20
@@ -509,10 +511,36 @@ def checkout_cleanup_command(root: str, stop: str, checkout: str) -> str:
             f'else rm -rf -- {root} && {fallback}; fi')
 
 
+def interrupted_checkout_is_published(host: str, checkout: str, task: str,
+                                      lease_file: Path, cleanup_locks: ExitStack) -> bool:
+    """Check the interrupted attempt's exact record before stopping it."""
+    record = copies.remote_registry() / (copies.remote_key(host, checkout) + '.json')
+    try:
+        _ = record.lstat()
+    except FileNotFoundError:
+        return False
+
+    lease = record.with_suffix('.lease')
+    try:
+        saved_lease = lease_file.read_text().strip()
+    except FileNotFoundError:
+        # Earlier attempts can have a registry record without a lease sidecar.
+        _ = cleanup_locks.enter_context(copies.remote_mirror_lease(host, lease))
+    else:
+        # The queue holds the sidecar lease through the callback.
+        if Path(saved_lease) != lease:
+            raise GateRefused(f'{host}:{checkout}: the lease does not match the Mac gate checkout')
+    mirror = copies.read_remote_mirror(record)
+    if (mirror.host, mirror.path, mirror.task) != (host, checkout, task):
+        raise GateRefused(f'{host}:{checkout}: the registry record does not match the Mac gate checkout')
+    return True
+
+
 def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     source_attempt = attempt_name(folder)
     attempt_file = argv_file.with_suffix('.json.attempt')
     if phase == 'prepare':
+        print(f'{STARTED_PREFIX}{folder.name}', flush=True)
         remote_attempt = f'{source_attempt}_{uuid4().hex}'
         write_text_atomic(attempt_file, remote_attempt)
     else:
@@ -531,34 +559,57 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     options = eligibility.ssh_options(settings)
     ssh = ['ssh', '-n', *options, host]
     checkout_file = argv_file.with_suffix('.json.checkout')
+    unpublished = argv_file.with_suffix('.json.unpublished')
+    lease_file = argv_file.with_suffix('.json.lease')
     if phase in ('cleanup', 'cleanup-ended'):
-        try:
-            checkout = checkout_file.read_text()
-        except FileNotFoundError:
-            checkout = ''
-        if phase == 'cleanup-ended':
-            from scripts.mac_test.mac_queue_run import MAC_GATE_SCRIPT
+        with ExitStack() as cleanup_locks:
+            try:
+                try:
+                    checkout = checkout_file.read_text()
+                except FileNotFoundError:
+                    checkout = ''
+                try:
+                    marker = unpublished.read_text().removesuffix('\n')
+                except FileNotFoundError:
+                    pass
+                else:
+                    marked_checkout = marker.removeprefix(f'{host}:')
+                    if (marked_checkout == marker or not Path(marked_checkout).is_absolute()
+                            or '\n' in marked_checkout or (checkout and checkout != marked_checkout)):
+                        raise GateRefused('The publication marker does not match the Mac gate checkout')
+                    checkout = marked_checkout
+                    if not interrupted_checkout_is_published(host, checkout, checkout_task(Path(remote)),
+                                                             lease_file, cleanup_locks):
+                        return 0
+            except (OSError, UnicodeError, copies.CopyError, GateRefused) as error:
+                detail = ' '.join(str(error).split())
+                print(f'{CLEANUP_ERROR_PREFIX}{folder.name}:{detail}', flush=True)
+                return 1
 
-            cleanup = f'{python} "$HOME/.claude"/{MAC_GATE_SCRIPT} stop {root}'
-            if Path(checkout).is_absolute():
-                cleanup += ' ' + shlex.join(['--checkout', checkout])
-        else:
-            cleanup = checkout_cleanup_command(root, stop, checkout)
-        result = subprocess.run([*ssh, cleanup], capture_output=True, text=True, check=False)
-        outcome = result.stdout.strip()
-        if result.returncode or outcome not in (CheckoutCleanup.REMOVED, CheckoutCleanup.RETAINED):
-            detail = ' '.join(result.stderr.split()) or 'The Mac did not confirm checkout cleanup'
-            print(f'{CLEANUP_ERROR_PREFIX}{folder.name}:{detail}', flush=True)
-            return 1
-        if result.stderr:
-            print(result.stderr, end='', file=sys.stderr)
-        if outcome == CheckoutCleanup.REMOVED and Path(checkout).is_absolute():
-            copies.unregister_remote(host, checkout)
-        return 0
+            if phase == 'cleanup-ended':
+                from scripts.mac_test.mac_queue_run import MAC_GATE_SCRIPT
+
+                cleanup = f'{python} "$HOME/.claude"/{MAC_GATE_SCRIPT} stop {root}'
+                if Path(checkout).is_absolute():
+                    cleanup += ' ' + shlex.join(['--checkout', checkout])
+            else:
+                cleanup = checkout_cleanup_command(root, stop, checkout)
+            result = subprocess.run([*ssh, cleanup], capture_output=True, text=True, check=False)
+            outcome = result.stdout.strip()
+            if result.returncode or outcome not in (CheckoutCleanup.REMOVED, CheckoutCleanup.RETAINED):
+                detail = ' '.join(result.stderr.split()) or 'The Mac did not confirm checkout cleanup'
+                print(f'{CLEANUP_ERROR_PREFIX}{folder.name}:{detail}', flush=True)
+                return 1
+            if result.stderr:
+                print(result.stderr, end='', file=sys.stderr)
+            if outcome == CheckoutCleanup.REMOVED and Path(checkout).is_absolute():
+                copies.unregister_remote(host, checkout)
+            return 0
 
     request = cloud_gate.read(folder / 'request.json')
     local_repo = Path((folder / 'local-repo').read_text())
     owner = copies.source_owner(local_repo)
+    copies.precheck_copy_owner(owner)
     repository = copies.repository_name(local_repo)
     session = os.environ.get('CODEX_THREAD_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or attempt_name(folder)
     files = [folder / 'request.json', folder / 'module_seconds.json']
@@ -575,12 +626,15 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     checkout = response.strip().removeprefix('mac_gate_checkout=')
     if not response.startswith('mac_gate_checkout=') or not Path(checkout).is_absolute() or '\n' in checkout:
         raise GateRefused('The Mac did not confirm the gate checkout')
+    write_text_atomic(unpublished, f'{host}:{checkout}\n')
     write_text_atomic(checkout_file, checkout)
     _ = argv_file.with_suffix('.json.close').write_text(checkout_cleanup_command(root, stop, checkout))
     mirror = copies.RemoteMirror(owner, copies.SelectedRepository(repository), host, checkout, session,
                                  task=checkout_task(Path(remote)))
-    _ = argv_file.with_suffix('.json.lease').write_text(str(copies.remote_lease_path(mirror)))
-    copies.register_remote(mirror)
+    with copies.remote_lease(mirror):
+        write_text_atomic(lease_file, str(copies.remote_lease_path(mirror)))
+        copies.register_remote(mirror)
+    unpublished.unlink()
     copies.reconcile_remote_mirrors(host, is_mac_gate_checkout)
     files.extend(checkout_bundle(ssh, checkout, local_repo, folder, request, probe_timeout=settings.probe_timeout_s))
     _ = subprocess.run(['scp', '-q', *options, *map(str, files), f'{host}:{remote}/'], check=True)
@@ -699,12 +753,15 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             guest_status = cleanup.enter_context(tempfile.TemporaryFile())
             status_fd = guest_status.fileno()
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding='utf-8', errors='replace', start_new_session=True,
+                                       start_new_session=True,
                                        env={**os.environ, MAC_GATE_EXIT_STATUS_FD: str(status_fd)},
                                        pass_fds=(caller, status_fd))
             with process:
                 try:
-                    output, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+                    output = read_queue_output(process, folder)
+                except subprocess.TimeoutExpired as expired:
+                    keep_queue_output((cast(bytes | None, expired.output) or b'') + stop_queue_call(process))
+                    raise
                 except BaseException:
                     with suppress(ProcessLookupError):
                         process_group.send_process_group(process.pid, signal.SIGKILL)
@@ -716,9 +773,11 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             cleanup_error = queue_cleanup_error(lines, folder)
             _ = guest_status.seek(0)
             if was_cancelled or (status and not (cleanup_error and guest_status.read() == b'0\n')):
+                keep_queue_output(output)
                 return queue_failure(lines, folder, status, cancelled=was_cancelled)
             results = [line.removeprefix(RESULT_PREFIX) for line in lines if line.startswith(RESULT_PREFIX)]
             if len(results) != 1:
+                keep_queue_output(output)
                 if status:
                     return queue_failure(lines, folder, status, cancelled=False)
                 return 'The Mac returned no unique gate result'
@@ -727,9 +786,57 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             cloud_gate.validate_run_modules(run, request)
             return MacGateResult(row, run, cleanup_error)
     except subprocess.TimeoutExpired:
-        return f'The Mac queue call exceeded {MAC_TIME_LIMIT_S:g} seconds'
+        return f'The Mac run exceeded {MAC_TIME_LIMIT_S:g} seconds after it started'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, GateRefused, GraphError, copies.CopyError, scratch.ScratchError) as error:
         return f'The Mac gate could not finish: {error}'
+
+
+def read_queue_output(process: subprocess.Popen[bytes], folder: Path) -> str:
+    """Read the queue call to its end. The time limit starts at the started line, so the queue wait is free."""
+    assert process.stdout is not None
+    output = process.stdout.fileno()
+    started = f'{STARTED_PREFIX}{folder.name}'.encode()
+    readiness = select.poll()
+    readiness.register(output, select.POLLIN)
+    received = bytearray()
+    searched = 0
+    deadline: float | None = None
+    while True:
+        if deadline is None:
+            end = received.rfind(b'\n')
+            if end >= searched:
+                if started in bytes(received[searched:end]).split(b'\n'):
+                    deadline = time.monotonic() + MAC_TIME_LIMIT_S
+                searched = end + 1
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not readiness.poll(remaining * 1000):
+                raise subprocess.TimeoutExpired(process.args, MAC_TIME_LIMIT_S, output=bytes(received))
+        chunk = os.read(output, 65536)
+        if not chunk:
+            break
+        received += chunk
+    _ = process.wait(timeout=None if deadline is None else max(deadline - time.monotonic(), 0))
+    return received.decode('utf-8', errors='replace')
+
+
+def stop_queue_call(process: subprocess.Popen[bytes]) -> bytes:
+    """Stop the queue call as a cancel does, so it runs its cleanup, removes its receipts and returns its place."""
+    with suppress(ProcessLookupError):
+        process.send_signal(signal.SIGINT)
+    try:
+        rest, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+    except BaseException:
+        with suppress(ProcessLookupError):
+            process_group.send_process_group(process.pid, signal.SIGKILL)
+        raise
+    return rest
+
+
+def keep_queue_output(output: str | bytes) -> None:
+    """Write the full output of a failed Mac run to stderr, which the caller's run log keeps."""
+    text = output.decode('utf-8', errors='replace') if isinstance(output, bytes) else output
+    print(f'Mac queue output:\n{text}', end='' if text.endswith('\n') else '\n', file=sys.stderr, flush=True)
 
 
 def queue_cleanup_error(lines: list[str], folder: Path) -> str:

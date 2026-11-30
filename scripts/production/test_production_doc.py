@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import unittest
 from dataclasses import replace
@@ -20,6 +21,27 @@ def enrolled_document(doc: Path, integration: Path, *, log: str = "production.lo
     doc.parent.mkdir(parents=True, exist_ok=True)
     _ = doc.write_text(
         f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n- **Log:** `{log}`\n")
+
+
+class ProductionUnitsSourceTests(unittest.TestCase):
+    def test_scripts_do_not_read_or_write_production_units_tables(self) -> None:
+        scripts = Path(__file__).resolve().parents[1]
+        table_reference = re.compile(
+            r"(?i:#{2}(?:[ \t]|\\[st][+*]?)+units\b)" +
+            r"|\|[ \t]*Unit[ \t]*\|[ \t]*(?:Worktree|Branch|Plan|Port|Owns)[ \t]*\|" +
+            r"""|["']Unit["'] in (\w+) and ["'](?:Worktree|Branch|Plan|Port|Owns)["'] in \1"""
+        )
+        source_suffixes = {"", ".py", ".sh", ".bash", ".zsh", ".rs", ".cjs", ".mjs", ".js", ".jq", ".tmpl", ".html"}
+        findings: list[str] = []
+        for path in sorted(scripts.rglob("*")):
+            if (path.suffix not in source_suffixes or not path.is_file()
+                    or path.name.startswith("test_") or path.stem.endswith(("_test", "_test_support"))
+                    or any(part in {"tests", "fixtures"} for part in path.relative_to(scripts).parts)):
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if table_reference.search(line):
+                    findings.append(f"{path.relative_to(scripts)}:{number}")
+        self.assertEqual(findings, [], "Read unit membership from staff.")
 
 
 class ProductionDocumentTests(StaffTestCase):

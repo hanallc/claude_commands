@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from scripts.lint.memory_test_support import config_environment
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.aws_target import ledger
@@ -266,6 +266,8 @@ class AwsSettingsFixture(unittest.TestCase):
         # Remove inherited AWS paths and credentials. The patch restores them when the test ends.
         for name in [name for name in os.environ if name.startswith("AWS_")]:
             del os.environ[name]
+        # A test in a detached run must not add gate controllers to the live run slice index.
+        _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}

@@ -69,8 +69,6 @@ class InternalLiteral:
     reason: str
 
 
-_CLI_PHASE = RemoveInPhase("config/cli.conf")
-
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
         "scripts/accounts/new_account.py", ("statusline.conf",),
@@ -178,6 +176,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/hana_result.py", "RESULT_MAX_BYTES",
         "The Hana result sender and receiver share this message size limit.",
     ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",
+        "Use a fixed sample of the previous journal tail to check for an append.",
+    ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
@@ -269,10 +271,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
         "Git pkt-line sets the payload limit after the four-byte header.",
-    ),
-    TunableLiteral(
-        "scripts/production/hand_made_limit.py", "TAIL_BYTES", "64 * 1024",
-        "cli", "hand_made.output_tail_bytes", "# whole: 1..", _CLI_PHASE,
     ),
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",

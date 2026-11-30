@@ -504,9 +504,15 @@ def owner_for(identity: staff.StaffId, members: staff.StaffSnapshot) -> staff.St
     return identity
 
 
+OWNER_UNAVAILABLE = 'Owner unavailable'
+
+
 def name(identity: staff.StaffId, members: staff.StaffSnapshot) -> str:
-    member = members.by_id(identity)
-    return member.name if member is not None else str(identity)
+    return members.page_name(identity)
+
+
+def owner_name(identity: staff.StaffId, members: staff.StaffSnapshot) -> str:
+    return members.page_name(identity, OWNER_UNAVAILABLE)
 
 
 def for_you_item(row: for_you.ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> ReviewItem:
@@ -740,7 +746,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                     tab = routing.owner_and_production(path, row).owner.tab
                     owner = next((member for member in members.rows if member.name == tab), None)
                     identity = owner.id if owner is not None else staff.StaffId(tab)
-                    owner_options[identity] = name(identity, members)
+                    owner_options[identity] = owner_name(identity, members)
         list_items: list[ReviewItem] = []
         with guard_source(path, sources, change_list=document is not None):
             for row in (*snapshot.pending, *snapshot.reviewed):
@@ -997,7 +1003,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     if owner_options is not None:
         for identity in identities_found:
             member = members.by_id(identity)
-            owner_options[identity] = name(identity, members) if member is not None else 'Owner unavailable'
+            owner_options[identity] = owner_name(identity, members) if member is not None else OWNER_UNAVAILABLE
     return found
 
 
@@ -1040,7 +1046,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         continue
                     if owner_options is not None:
                         for owner in (record.source_owner, owner_for(identity, members)):
-                            owner_options[owner] = name(owner, members)
+                            owner_options[owner] = owner_name(owner, members)
                     if investigation_state(record) in states:
                         found.append(investigation_item(record, members, path, zone=zone))
     return found
@@ -1437,7 +1443,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                 queue_key=entry.key,value=entry.value,text=proposals_table.proposal_text(entry))
     if owner_options is not None:
         for item in found.values():
-            owner_options[item.owner] = name(item.owner,members)
+            owner_options[item.owner] = owner_name(item.owner, members)
     return list(found.values())
 
 
@@ -1514,7 +1520,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                             continue
                         item = efficiency_item(path, index, line, review, owner, members, zone)
                         if owner_options is not None:
-                            owner_options[owner] = name(owner,members)
+                            owner_options[owner] = owner_name(owner, members)
                         found.append(item)
     return found
 

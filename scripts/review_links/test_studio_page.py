@@ -23,7 +23,7 @@ def producer(identity: str, name: str) -> staff.StaffRow:
 MORTY = producer("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a", "morty")
 DWIGHT = producer("920b0a64-6eee-479e-8c07-e03e4dcd4ef6", "dwight")
 BOB = producer("a898cb38-dbac-4751-b72b-d0b14ab9c38d", "bob")
-BRAIN = replace(producer("01a19d07-c162-7b43-bb48-3ee6c913b3f0", "brain"), retirement=staff.RetiredProducer("opus"))
+BRAIN = replace(producer("01a19d07-c162-7b43-bb48-3ee6c913b3f0", "brain"), unknown_fields={staff.LEGACY_PRODUCER_MARK: "opus"})
 SHOWRUNNER = staff.StaffRow(staff.StaffId("20b0427d-945b-4c40-bb24-a6bec83dd648"), "showrunner", "sdlc",
                             staff.StaffRoot(), current_session=staff.StaffId("20b0427d-945b-4c40-bb24-a6bec83dd648"))
 # A producer with List rows and no staff row.
@@ -74,9 +74,11 @@ class StudioPageTests(unittest.TestCase):
         self.assertTrue(markup.startswith('<div class="studio-tabs"><div class="record-filter-row" role="group"'
                                           + ' aria-label="Producer" data-filter-row="producer">'))
         self.assertEqual([(value, count) for value, count, _ in tab_parts(markup)],
-                         [("all", "3"), (f"staff:{GHOST}", "1"), (f"staff:{BOB.id}", "0"),
-                          (f"staff:{DWIGHT.id}", "2"), (f"staff:{MORTY.id}", "0")])
+                         [("all", "3"), (f"staff:{BOB.id}", "0"), (f"staff:{DWIGHT.id}", "2"),
+                          (f"staff:{MORTY.id}", "0"), (f"staff:{GHOST}", "1")])
         self.assertIn('<span class="studio-name">dwight</span>', markup)
+        self.assertEqual(tab_parts(markup)[-1][2].rsplit('<span class="studio-name">', 1)[1],
+                         f'{staff.NAME_UNAVAILABLE}</span>', "A producer with no staff row shows a name, never the id.")
         self.assertNotIn(BRAIN.id, markup)
         self.assertNotIn(SHOWRUNNER.id, markup)
 
