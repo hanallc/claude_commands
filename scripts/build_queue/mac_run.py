@@ -111,7 +111,8 @@ def claim_held(target: str, claim_id: str, pid: int, start: str) -> bool:
 def _release(paths: claim_state.StatePaths, owner: claim_state.ClaimProcessOwner,
              identity: claim_state.ClaimIdentity) -> None:
     # Cancellation signals wait during the release, so the stop limit bounds its lock waits.
-    stop_seconds = conf.read_or_repository("build_admission").number("program_stop_seconds")
+    stop_seconds = conf.read_or_repository(
+        "build_admission", missing_keys_from_repository=True).number("program_stop_seconds")
     deadline = claim_state.ClaimReleaseDeadline(time.monotonic() + stop_seconds)
     with cancellation.defer_cleanup_signals():
         try:

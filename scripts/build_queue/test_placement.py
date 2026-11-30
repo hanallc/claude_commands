@@ -41,6 +41,7 @@ from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.agents import worker_lifecycle
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import write_config_fixture as write_config_fixture
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
@@ -1947,10 +1948,11 @@ class PlacementTests(unittest.TestCase):
                 lock_requested = threading.Event()
                 provider_lock = mac_test.locked
 
-                def observe_lock_request(path: Path) -> AbstractContextManager[None]:
+                def observe_lock_request(path: Path, *, deadline: float = worker_lifecycle.NO_LOCK_DEADLINE,
+                                         ) -> AbstractContextManager[None]:
                     if path == paths.lock:
                         lock_requested.set()
-                    return provider_lock(path)
+                    return provider_lock(path, deadline=deadline)
 
                 def adapter() -> int:
                     args = mac_test.CliArguments()
