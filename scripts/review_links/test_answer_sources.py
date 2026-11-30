@@ -3686,22 +3686,34 @@ class AnswerSourceTests(unittest.TestCase):
 
         # File identical replies from different investigations in one List.
         reply = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: East."),)
-        report_keys: list[str] = []
+        reports: dict[str, review_items.ReviewItem] = {}
         for number in (2, 4):
             key = self.legacy_report(number, reply, answer="East.",
                                      kind=investigation.InvestigationKind.INVESTIGATION)
-            report_keys.append(key)
             path = investigation.review_record_path(OWNER.id, f"I{number}")
             record = investigation.read_review_record(path)
             item = review_items.investigation_item(record, MEMBERS, path)
+            reports[key] = item
             with patch.object(review_items, "read_current", return_value=item):
                 answer_sources.file_saved_review(item, MEMBERS)
+        rows = the_list.records(KEEPER.id)
         self.assertCountEqual(
             [(exchange.source_key, exchange.answerer, exchange.answer.text, exchange.answer.time)
-             for row in the_list.records(KEEPER.id) for exchange in row.filed_exchanges
+             for row in rows for exchange in row.filed_exchanges
              if isinstance(exchange.answer, list_exchange.ExchangeAnswer)],
-            [(key, OWNER.id, "East.", FIRST_REPLY) for key in report_keys],
+            [(key, OWNER.id, "East.", FIRST_REPLY) for key in reports],
         )
+        projected_reports = answer_sources.apply_review_handoffs(list(reports.values()), user_zone(), members=MEMBERS)
+        handoffs = {item.key: item.exchange_handoff for item in projected_reports}
+        for key in reports:
+            (row, exchange), = ((row, exchange) for row in rows for exchange in row.filed_exchanges
+                                 if exchange.source_key == key)
+            destination = investigation.ListDestination(KEEPER.id, row.number)
+            actual = the_list.confirmed_exchanges(key, destination, row.filed_exchanges)
+            self.assertEqual(actual, {exchange}, key)
+            handoff = handoffs[key]
+            hides_card = isinstance(handoff, review_items.FiledReviewExchange) and handoff.hides_card
+            self.assertTrue(hides_card, key)
 
     def test_shared_verifier_applies_conflicts_to_all_reply_proofs(self) -> None:
         tag = "Q1"
