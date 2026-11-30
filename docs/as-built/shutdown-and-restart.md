@@ -77,17 +77,17 @@ JSON status lists the names under `kept_workers`.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
 The receiving machine uses one pause lock per unit, showrunner, or producer for hold changes.
-Director deliveries, queue drains, and review releases use the same lock.
+Director deliveries, queue drains, and producer batch releases use the same lock.
 1. Resume takes the staff row operation lock. Each hold change then takes the pause lock before the staff record lock.
 2. A keyed send takes its delivery lock before the pause lock. It takes the message state lock to save delivery evidence.
-3. An ordinary send takes the pause lock before it reads or writes message and review state.
-4. A review release takes the pause lock before the review state lock. It tries the review delivery lock when it reserves the messages.
+3. An ordinary send takes the pause lock before it reads or writes message state.
+4. A producer batch release takes the pause lock before it reserves the batch.
 
 If the Mac is the remote receiving machine, the staff CLI forwards the hold change to it.
 The Mac takes the pause lock, then asks the owner to write the staff record.
 The hold commands use the staff record lock and bypass the staff operation lock.
 The hold saves normal messages, urgent messages, and worker results in one open file per director.
-Queue drains and review releases transfer waiting reports to the same file.
+Queue drains and producer batch releases transfer waiting reports to the same file.
 Both queue drains use the message's saved ID to prevent a second copy in the hold after an interrupted drain.
 A printed queue drain delivers at least once. A stop after output and before row removal can print a row twice. Only older senders queue continuations for this path.
 If the native queue drain cannot read the staff record, it raises the read error and leaves its rows in place.
@@ -97,7 +97,7 @@ The sender reports the file path with `KEPT`.
 The pause notice can reach a paused director.
 The keyed continuation and follow-up require an active director. The sender delivers both directly.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
-The sender moves queued reports and ready review releases into the hold under the pause lock.
+The sender moves queued reports and due producer batches into the hold under the pause lock.
 It seals the batch before delivery and names the sealed file in the continuation.
 The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
@@ -124,13 +124,13 @@ A manual pause clear or an exit saves a pending continuation when the director h
 The command starts the exited director before it sends that continuation.
 Start an exited director with held messages from another pane.
 A failed start leaves the hold record in place.
-The prompt hook records review activity even when the pause lock is busy.
+The prompt hook records the producer's typed input even when the pause lock is busy.
 
 #### Continuation crash limits
 
 If Claude Code cannot confirm a keyed input write, the sender keeps the continuation or follow-up pending.
 
-1. A retry after `relay-unconfirmed` keeps the notice pending. This also applies if the socket received zero bytes.
+1. A retry after `relay-unconfirmed` keeps the notice pending. A stopped relay can retry before it records uncertainty for the final part of the frame.
 2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.

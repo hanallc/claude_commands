@@ -295,7 +295,7 @@ def wait_cloud(roots: rename.RecordRoots, settings: DeploymentSettings) -> None:
 def wait_kept(settings: DeploymentSettings) -> None:
     with ExitStack() as cleanup:
         descriptors: list[int] = []
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
         if not holds.in_force:
             raise DeploymentFailed("The drain hold is absent. Set the drain hold before another run.", 2)
         for holder in holds.in_force:
@@ -319,7 +319,7 @@ def wait_kept(settings: DeploymentSettings) -> None:
 
 
 def in_force_holder() -> build_hold.Holder:
-    holds = build_hold.natedev_holds(build_hold.holder_directory()).in_force
+    holds = build_hold.home_holds(build_hold.holder_directory()).in_force
     if not holds:
         raise DeploymentFailed("The drain hold is absent. Set the drain hold before another run.", 2)
     own = build_hold.holder_path(build_hold.holder_directory(), HOLDER).name
@@ -461,7 +461,7 @@ def execute_step(number: int, paths: DeploymentPaths, state: DeploymentState) ->
     if number == 1:
         wait_cloud(discover_roots(paths), paths.settings)
     elif number == 2:
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
         if not holds.in_force:
             state.owns_hold = True
             save(paths, state)

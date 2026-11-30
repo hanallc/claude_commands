@@ -66,7 +66,7 @@ def natedev_only_flag(command: tuple[str, ...]) -> str | None:
     return None if isinstance(program, OtherCommand) else gate_natedev_only_flag(program[1])
 
 
-def natedev_only_reason(flag: str) -> str:
+def home_only_reason(flag: str) -> str:
     return f"gate.py {flag} runs only on natedev"
 
 
@@ -93,7 +93,7 @@ def is_claude_gate_source(repo_root: Path) -> bool:
 def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placement.GateTargets | NoEnabledTarget:
     """Select the enabled targets that can run a Claude gate."""
     if (flag := natedev_only_flag(command)) is not None:
-        return placement.GateTargets((), tuple((machine, natedev_only_reason(flag))
+        return placement.GateTargets((), tuple((machine, home_only_reason(flag))
             for machine in placement.GATE_MACHINES if machine != "natedev"))
     if not is_claude_gate_source(repo_root):
         return placement.GateTargets((), tuple((machine, "repo") for machine in placement.GATE_MACHINES))
