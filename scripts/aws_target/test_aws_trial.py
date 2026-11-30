@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import cast, final, override
+from typing import Literal, cast, final, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -34,7 +34,7 @@ from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, ga
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
-from scripts.build_queue import cloud_progress
+from scripts.build_queue import admission_records, cloud_progress
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
 from scripts.lib import file_lock, origin_deletion, process_stop
@@ -1347,6 +1347,125 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         self.assertEqual(status, 1)
         self.assertEqual(json.loads(output.getvalue()), {'total_cost_usd': 0, 'cost_basis': 'estimate', 'cleanup_complete': True})
 
+    def test_paired_caller_gone_before_reserve_aborts_without_a_booking(self) -> None:
+        self.check_paired_caller('before_reserve')
+
+    def test_paired_caller_gone_after_reserve_closes_the_booking_without_launch(self) -> None:
+        self.check_paired_caller('after_reserve')
+
+    def test_paired_caller_gone_after_first_launch_aborts_the_second_module(self) -> None:
+        self.check_paired_caller('after_first_launch')
+
+    def test_paired_caller_gone_with_closed_stderr_lets_the_launched_module_finish(self) -> None:
+        self.check_paired_caller('after_first_launch', closed_stderr=True)
+
+    def test_paired_live_caller_reserves_and_launches(self) -> None:
+        self.check_paired_caller('stays_live')
+
+    def check_paired_caller(self, caller_exit: Literal['before_reserve', 'after_reserve', 'after_first_launch',
+                                                     'stays_live'], *, closed_stderr: bool = False) -> None:
+        cohort = self.root / 'trials' / 'trial'
+        attempts = ('first', 'second') if caller_exit == 'after_first_launch' else ('first',)
+        second_decided = multiprocessing.get_context('fork').Event()
+        paired_request = self.request()
+        for attempt in attempts:
+            folder = cohort / attempt
+            folder.mkdir(parents=True)
+            request = trial.module_request(paired_request, 'fixture/test_sample.py', attempt, int(time.time()) + 1200)
+            cloud_gate.save(folder / 'request.json', {**request, 'rounds': 1})
+        archive = cohort / gate_source.SOURCE_ARCHIVE
+        archive.touch()
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(int(time.time()),
+            (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+
+        def module(folder: Path, _directory: Path, _settings: Path, connection: trial.LaunchBarrier,
+                   *, group: CloudGroup) -> None:
+            self.assertEqual(group.size, len(attempts))
+            try:
+                connection.send('ready')
+                decision = connection.recv()
+                _ = (folder / 'decision').write_text(str(decision))
+                if folder.name == 'second':
+                    second_decided.set()
+                if decision == 'launch':
+                    if caller_exit == 'after_first_launch' and folder.name == 'first':
+                        self.assertTrue(second_decided.wait(TEST_HANG_GUARD_SECS))
+                    request = cloud_gate.read(folder / 'request.json')
+                    instance = 'i-' + folder.name
+                    runs = [dict(module=request['module'], variant=variant, round=1, cpu_s=1.0, peak_mib=2.0,
+                        wall_s=1.0, status=0, tests=1, failures=0, errors=0, instance_type='m7a.8xlarge', box=instance)
+                        for variant in ('base', 'changed')]
+                    cloud_gate.save(folder / 'launch.json', {'instance': instance})
+                    cloud_gate.save(folder / cloud_gate.RESULT_FILE, {**request, 'runs': runs, 'verdict': 'pass'})
+                    book.resolve_gate(folder.name, ledger.GateTerminated(int(time.time()), instance))
+            finally:
+                connection.close()
+
+        output = StringIO()
+        errors = StringIO()
+        write_error = errors.write
+        reserve = trial.reserve_trial
+        send = Connection.send
+        with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as caller:
+            def stop_caller() -> None:
+                caller.kill()
+                _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
+
+            def send_then_stop_caller(connection: Connection, message: object) -> None:
+                send(connection, message)
+                if caller_exit == 'after_first_launch' and message == 'launch' and caller.returncode is None:
+                    stop_caller()
+
+            def write_stderr(message: str) -> int:
+                if closed_stderr and caller.returncode is not None:
+                    raise BrokenPipeError('The caller closed stderr')
+                return write_error(message)
+
+            def reserve_then_check_caller(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
+                                          record_query: Callable[[Decimal], None], *,
+                                          check_workers: Callable[[], None]) -> None:
+                reserve(worker, requests, record_query, check_workers=check_workers)
+                if caller_exit == 'after_reserve':
+                    stop_caller()
+
+            start = admission_records.process_start_time(caller.pid)
+            assert start is not None
+            if caller_exit == 'before_reserve':
+                stop_caller()
+            with (mock.patch.object(Connection, 'send', new=send_then_stop_caller),
+                  mock.patch.object(trial, 'paired_module', new=module),
+                  mock.patch.object(trial, 'reserve_trial', side_effect=reserve_then_check_caller) as reservation,
+                  mock.patch.object(process_stop, 'start_gate_controller', return_value=True),
+                  mock.patch.object(cloud_gate.GateWorker, 'reconcile'),
+                  mock.patch.object(cloud_gate.GateWorker, 'charges'),
+                  mock.patch.object(AwsCli, 'call', side_effect=AssertionError('AWS call')),
+                  mock.patch.object(errors, 'write', side_effect=write_stderr),
+                  redirect_stdout(output), redirect_stderr(errors)):
+                status = trial.main(['--paired-worker', str(cohort), '--caller-pid', str(caller.pid),
+                                     '--caller-start-time', start], self.settings, self.state)
+        states = [type(row.state).__name__ for row in book.read_snapshot().gate_reservations]
+        self.assertFalse(archive.exists())
+        summary = ledger.mapping(cast(object, json.loads(output.getvalue().splitlines()[-1])))
+        self.assertIs(summary['cleanup_complete'], True)
+        decisions = [(cohort / name / 'decision').read_text() for name in attempts]
+        if caller_exit == 'stays_live':
+            self.assertEqual((status, states, decisions), (0, ['GateTerminated'], ['launch']))
+            self.assertNotIn('The trial caller is no longer live', errors.getvalue())
+        elif caller_exit == 'after_first_launch':
+            self.assertEqual((status, states, decisions), (1, ['GateTerminated', 'GateAbsent'], ['launch', 'abort']))
+            self.assertTrue((cohort / 'first' / cloud_gate.RESULT_FILE).is_file())
+            self.assertFalse((cohort / 'second' / 'launch.json').exists())
+        else:
+            expected_states = [] if caller_exit == 'before_reserve' else ['GateAbsent']
+            self.assertEqual((status, states, decisions), (1, expected_states, ['abort']))
+        if caller_exit != 'stays_live' and not closed_stderr:
+            self.assertIn('paired trial: The trial caller is no longer live', errors.getvalue().splitlines())
+        if caller_exit == 'before_reserve':
+            reservation.assert_not_called()
+        else:
+            reservation.assert_called_once()
+
     def test_paired_worker_exit_during_cost_check_aborts_the_survivor(self) -> None:
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(int(time.time()),
@@ -1613,6 +1732,8 @@ with mock.patch.object(subprocess, 'call', side_effect=interrupt), mock.patch.ob
         command = cast(list[str], service.call_args.args[0])
         self.assertIn('--property=KillMode=mixed', command)
         self.assertTrue(any(value.startswith('--setenv=AWS_SHARED_CREDENTIALS_FILE=') for value in command))
+        self.assertEqual(command[command.index('--caller-pid') + 1], str(os.getpid()))
+        self.assertEqual(command[command.index('--caller-start-time') + 1], admission_records.process_start_time(os.getpid()))
         paths = list((self.state / 'paired-trials').glob('*/*/request.json'))
         self.assertEqual(len(paths), 1)
         self.assertEqual(cloud_gate.read(paths[0])['rounds'], 3)
