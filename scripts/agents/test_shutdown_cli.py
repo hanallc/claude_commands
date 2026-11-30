@@ -1030,6 +1030,33 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(git(self.checkout, "rev-parse", branch), tip)
         self.assertEqual(git(self.root / "origin.git", "rev-parse", branch), tip)
 
+    def test_retirement_fetch_preserves_refs_and_fetch_head_with_bundle_config(self) -> None:
+        origin = self.root / "origin.git"
+        ref = "refs/heads/alpha-branch"
+        writer = self.root / "writer"
+        _ = git(self.root, "clone", "-qb", "alpha-branch", str(origin), str(writer))
+        write_text_atomic(writer / "origin-only.txt", "Unmerged origin work.\n")
+        _ = git(writer, "add", "origin-only.txt")
+        _ = git(writer, "commit", "-qm", "Add work on origin")
+        advanced = git(writer, "rev-parse", "HEAD")
+        _ = git(writer, "push", "origin", ref)
+        bundle = self.root / "origin.bundle"
+        _ = git(origin, "bundle", "create", str(bundle), ref)
+        _ = git(self.checkout, "config", "fetch.bundleURI", bundle.as_uri())
+        fetch_head = Path(git(self.checkout, "rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"))
+        original = b"preserve original fetch record\n"
+        _ = fetch_head.write_bytes(original)
+        refs = git(self.checkout, "show-ref")
+
+        status, output = self.retire()
+
+        self.assertEqual(status, 1, output)
+        self.assertIn(f"unmerged commits on alpha-branch: {advanced}", output)
+        self.assertEqual(git(self.checkout, "cat-file", "-t", advanced), "commit")
+        self.assertEqual(git(self.checkout, "show-ref"), refs)
+        self.assertEqual(fetch_head.read_bytes(), original)
+        self.assertTrue(self.worktree.is_dir())
+
     def test_retirement_preserves_origin_that_advances_after_the_merge_check(self) -> None:
         for absent in (False, True):
             with self.subTest(absent=absent):
@@ -1070,7 +1097,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
     def test_remote_retirement_settles_origin_after_checkout_removal(self) -> None:
         _ = self.enterContext(mock.patch.object(shutdown, "other_machine", return_value="mac"))
-        for removal in ("kept", "removed", "advanced", "protected"):
+        for removal in ("kept", "removed", "advanced", "protected", "protected with work"):
             with self.subTest(removal=removal):
                 case = RetireUnitTests()
                 case.setUp()
@@ -1081,7 +1108,10 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                     tip = git(origin, "rev-parse", ref)
                     advanced = git(origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Unmerged origin work")
                     documents = {str(case.doc): case.doc}
-                    if removal == "protected":
+                    if removal == "protected with work":
+                        _ = git(origin, "update-ref", ref, advanced, tip)
+                    protected = removal in ("protected", "protected with work")
+                    if protected:
                         peer_doc = case.root / "peer-production.md"
                         _ = peer_doc.write_text("- **Merge branch:** alpha-branch\n", encoding="utf-8")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc("natedev", peer_doc))
@@ -1095,7 +1125,8 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                     remove = worktrees.remove_git_checkout
                     def finish_checkout(path: Path, repository: Path, *,
                                         force: bool = False, retain_record: bool = False) -> None:
-                        case.assertEqual(git(origin, "rev-parse", ref), tip)
+                        expected_tip = advanced if removal == "protected with work" else tip
+                        case.assertEqual(git(origin, "rev-parse", ref), expected_tip)
                         if removal == "kept":
                             remove(path, repository, force=force, retain_record=retain_record)
                             return
@@ -1115,9 +1146,10 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                     else:
                         case.assertEqual(code, 0, output)
                         case.assertIsInstance(case.unit_worktree(), staff.RemovedWorktree)
-                        expected = "" if removal == "removed" else f"{tip}\t{ref}"
+                        expected_tip = advanced if removal == "protected with work" else tip
+                        expected = "" if removal == "removed" else f"{expected_tip}\t{ref}"
                         case.assertEqual(git(case.checkout, "ls-remote", "origin", ref), expected, output)
-                        if removal == "protected":
+                        if protected:
                             case.assertIn("peer uses this production merge branch", output)
                 finally:
                     case.doCleanups()
@@ -2321,11 +2353,13 @@ fi
                 tip = git(origin, "rev-parse", branch)
                 _ = git(origin, "update-ref", suffix, tip)
                 _ = git(origin, "update-ref", "-d", branch, tip)
-                status, output = case.retire()
-                self.assertEqual(status, 1, output)
-                self.assertIn(f"couldn't find remote ref {branch}", output)
+                with mock.patch.object(worktrees, "remove_git_checkout", side_effect=case.remove_fixture_checkout):
+                    status, output = case.retire()
+                self.assertEqual(status, 0, output)
+                self.assertIn("alpha retired", output)
+                self.assertEqual(git(case.checkout, "ls-remote", "--heads", "origin", branch), f"{tip}\t{suffix}")
                 self.assertEqual(git(origin, "rev-parse", suffix), tip)
-                self.assertTrue(case.worktree.is_dir())
+                self.assertFalse(case.worktree.is_dir())
             finally:
                 case.doCleanups()
 

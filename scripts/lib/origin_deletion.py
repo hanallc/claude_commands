@@ -49,6 +49,19 @@ class StaleLease:
     reason: str
 
 
+@dataclass(frozen=True)
+class ProtectedRef:
+    reason: str
+
+
+def protected_ref(ref: str) -> ProtectedRef | None:
+    try:
+        reason = production_doc.origin_ref_protection(ref)
+    except production_doc.ProductionPathsError as error:
+        return ProtectedRef(str(error))
+    return ProtectedRef(reason) if reason else None
+
+
 def _git(repository: Path, timeout: float, *args: str, stable_locale: bool = False) -> subprocess.CompletedProcess[str]:
     command = ["git", "-C", str(repository), *args]
     environment = {**os.environ, "LC_ALL": "C"} if stable_locale else None
@@ -88,8 +101,8 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
                 or not expected.strip("0")
                 or _git(repository, timeout, "check-ref-format", ref).returncode):
             return Kept("invalid time limit, destination, branch ref, or expected commit", RetentionCause.GIT_FAILURE)
-        if reason := production_doc.origin_ref_protection(ref):
-            return Kept(reason)
+        if protection := protected_ref(ref):
+            return Kept(protection.reason)
         push_destination = destination
         push_config: tuple[str, ...] = ()
         if expected_push_url:
@@ -109,8 +122,18 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
             if any(line.startswith("-\t") for line in pushed.stdout.splitlines()):
                 return Deleted()
             return Absent()
-        stale = any(line in (f"!\t(delete):{ref}\t[rejected] (stale info)",
-                             f"!\t:{ref}\t[rejected] (stale info)") for line in pushed.stdout.split("\n"))
+        rejections: set[str] = set()
+        for line in pushed.stdout.split("\n"):
+            flag, _, fields = line.partition("\t")
+            target, _, status = fields.partition("\t")
+            if flag == "!" and target in (f"(delete):{ref}", f":{ref}"):
+                rejections.add(status)
+        if distinguish_lease and rejections & {
+            "[remote rejected] (incorrect old value provided)",
+            "[remote rejected] (reference does not exist)",
+        }:
+            return StaleLease(f"delete failed or branch moved; {failure_detail(pushed)}")
+        stale = "[rejected] (stale info)" in rejections
         missing = "remote ref does not exist" in pushed.stderr
         if stale or missing or (not distinguish_lease and "stale info" in pushed.stdout):
             if expected_push_url:
@@ -125,8 +148,6 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
         if distinguish_lease and stale:
             return StaleLease(detail)
         return Kept(detail, RetentionCause.GIT_FAILURE)
-    except production_doc.ProductionPathsError as error:
-        return Kept(str(error))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return Kept(str(error), RetentionCause.GIT_FAILURE)
 

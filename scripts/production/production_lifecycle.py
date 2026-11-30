@@ -538,6 +538,9 @@ class LandedOriginTip(NamedTuple):
     sha: str
 
 
+type WrapOrigin = LandedOriginTip | staff.OriginBranchAbsent | origin_deletion.ProtectedRef
+
+
 def _wrap_origin_tip(production: Production, ref: str) -> str | staff.OriginBranchAbsent:
     result = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
     if result.returncode == 2:
@@ -545,24 +548,34 @@ def _wrap_origin_tip(production: Production, ref: str) -> str | staff.OriginBran
     _ = good(result, "retire")
     tips = [line.partition("\t")[0] for line in result.stdout.split("\n")
             if line.partition("\t")[2] == ref]
+    if not tips:
+        return staff.OriginBranchAbsent()
     if len(tips) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tips[0]):
         raise LifecycleStop("retire", "failed", f"invalid origin tip for {ref}")
     return tips[0]
 
 
-def _check_wrap_origin(production: Production, branch: str) -> LandedOriginTip | staff.OriginBranchAbsent:
-    tip = _wrap_origin_tip(production, f"refs/heads/{branch}")
+def _check_wrap_origin(production: Production, branch: str) -> WrapOrigin:
+    ref = f"refs/heads/{branch}"
+    if protection := origin_deletion.protected_ref(ref):
+        return protection
+    tip = _wrap_origin_tip(production, ref)
     if isinstance(tip, staff.OriginBranchAbsent):
         return tip
-    _ = checked(production.checkout, "retire", "fetch", "--no-tags", "--no-prune", "--no-prune-tags",
-                "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "--no-auto-gc", "origin", tip)
+    _ = checked(production.checkout, "retire", "-c", "fetch.bundleURI=", "fetch", "--no-tags", "--no-prune",
+                "--no-prune-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "--no-auto-gc",
+                "origin", tip)
     if not branch_is_landed(production.checkout, tip, production.merge_branch):
         raise LifecycleStop("retire", "held", f"origin/{branch} has work absent from {production.merge_branch}")
     return LandedOriginTip(tip)
 
 
-def _delete_wrap_origin(production: Production, branch: str, tip: LandedOriginTip | staff.OriginBranchAbsent) -> None:
+def _delete_wrap_origin(production: Production, branch: str, tip: WrapOrigin) -> None:
     ref = f"refs/heads/{branch}"
+    protection = tip if isinstance(tip, origin_deletion.ProtectedRef) else origin_deletion.protected_ref(ref)
+    if protection:
+        report("retire", "kept", f"{ref} on origin: {protection.reason}")
+        return
     observed = _wrap_origin_tip(production, ref)
     if isinstance(observed, staff.OriginBranchAbsent):
         return
@@ -1180,7 +1193,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     running = isinstance(status, ProductionRunning)
     if running:
         ci_steps(production, tip, no_ci, ci_green, smoke_passed)
-    origin_tips: dict[str, LandedOriginTip | staff.OriginBranchAbsent] = {}
+    origin_tips: dict[str, WrapOrigin] = {}
     for unit in rows:
         if running and unit.worktree.exists():
             worktree_status = checked(unit.worktree, "worktree", "status", "--short")
@@ -1194,6 +1207,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         if running:
             if not local and isinstance(origin_tip, staff.OriginBranchAbsent):
                 report("worktree", "ok", f"{unit.name} already retired")
+            elif isinstance(origin_tip, origin_deletion.ProtectedRef):
+                report("worktree", "ok", f"{unit.name} clean with a protected origin ref")
             else:
                 report("worktree", "ok", f"{unit.name} clean and merged")
     if running:

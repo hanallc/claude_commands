@@ -1104,6 +1104,9 @@ class CheckedOriginTip:
     sha: str
 
 
+type RetirementOrigin = CheckedOriginTip | staff.OriginBranchAbsent | origin_deletion.ProtectedRef | OriginCheckSkipped
+
+
 @dataclass(frozen=True)
 class RetiringUnit:
     production: Production
@@ -1111,7 +1114,7 @@ class RetiringUnit:
     worktree: Path
     branch: str
     staff_member: staff.StaffRow
-    origin_check: CheckedOriginTip | staff.OriginBranchAbsent | OriginCheckSkipped = OriginCheckSkipped.SKIPPED
+    origin_check: RetirementOrigin = OriginCheckSkipped.SKIPPED
 
 class MacClaim(NamedTuple):
     path: Path
@@ -1451,10 +1454,11 @@ def retirement_last_session(unit: RetiringUnit) -> str:
 
 class RetirementBranchCommits(NamedTuple):
     commits: list[str]
-    origin_tip: str | staff.OriginBranchAbsent
+    origin_tip: str | staff.OriginBranchAbsent | origin_deletion.ProtectedRef
 
 
-def retirement_branch_commits(unit: RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> RetirementBranchCommits:
+def retirement_branch_commits(unit: RetiringUnit, branch: str, *, settings: conf.ConfigRead,
+                              protection: origin_deletion.ProtectedRef | None = None) -> RetirementBranchCommits:
     commits: list[str] = []
     branch_ref = f"refs/heads/{branch}"
     observed = retirement_git(unit, "show-ref", "--verify", "--quiet", branch_ref, settings=settings)
@@ -1462,10 +1466,12 @@ def retirement_branch_commits(unit: RetiringUnit, branch: str, *, settings: conf
         commits.append(branch_ref)
     elif observed.returncode != 1:
         raise OSError(retirement_failure(observed))
-    tip = retired_origin_tip(partial(retirement_git, unit, settings=settings), branch_ref, require_exact=True)
+    if protection:
+        return RetirementBranchCommits(commits, protection)
+    tip = retired_origin_tip(partial(retirement_git, unit, settings=settings), branch_ref)
     if isinstance(tip, str):
-        fetched = retirement_git(unit, "fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--no-auto-gc",
-                                 "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
+        fetched = retirement_git(unit, "-c", "fetch.bundleURI=", "fetch", "--no-tags", "--no-prune",
+                                 "--no-prune-tags", "--no-auto-gc", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
                                  "-q", "origin", branch_ref, settings=settings)
         if fetched.returncode:
             raise OSError(retirement_failure(fetched))
@@ -1491,16 +1497,13 @@ def retired_local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
     return commit.stdout.strip()
 
 
-def retired_origin_tip(run: git_merge_tree.GitRunner, ref: str, *,
-                       require_exact: bool = False) -> str | staff.OriginBranchAbsent:
+def retired_origin_tip(run: git_merge_tree.GitRunner, ref: str) -> str | staff.OriginBranchAbsent:
     origin = run("ls-remote", "--exit-code", "--heads", "origin", ref)
     if origin.returncode not in (0, 2):
         raise OSError(retirement_failure(origin))
     advertised = [line.partition("\t")[0] for line in origin.stdout.split("\n")
                   if line.partition("\t")[2] == ref]
     if not advertised:
-        if require_exact and origin.returncode == 0:
-            raise OSError(f"couldn't find remote ref {ref}")
         return staff.OriginBranchAbsent()
     if len(advertised) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", advertised[0]):
         raise ValueError(f"origin advertised an invalid commit for {ref}")
@@ -1689,7 +1692,7 @@ def retirement_refusals(unit: RetiringUnit, *, settings: conf.ConfigRead, check_
 
 class RetirementCheck(NamedTuple):
     refusals: list[str]
-    origin_tip: CheckedOriginTip | staff.OriginBranchAbsent | OriginCheckSkipped
+    origin_tip: RetirementOrigin
 
 
 def _check_retirement(unit: RetiringUnit, *, settings: conf.ConfigRead, check_absent_branch: bool = False) -> RetirementCheck:
@@ -1708,8 +1711,12 @@ def _check_retirement(unit: RetiringUnit, *, settings: conf.ConfigRead, check_ab
                  if not (line[:2] == " M" and retirement_recorder_line_only(unit.worktree, line[3:], settings=settings))]
         if paths:
             found.append(f"uncommitted work in {unit.worktree}: {', '.join(paths)}")
-    branch = (retirement_branch_commits(unit, unit.branch, settings=settings) if unit.branch else
-              RetirementBranchCommits(["HEAD"], staff.OriginBranchAbsent()))
+    if unit.branch:
+        protection = (unit.origin_check if isinstance(unit.origin_check, origin_deletion.ProtectedRef)
+                      else origin_deletion.protected_ref(f"refs/heads/{unit.branch}"))
+        branch = retirement_branch_commits(unit, unit.branch, settings=settings, protection=protection)
+    else:
+        branch = RetirementBranchCommits(["HEAD"], staff.OriginBranchAbsent())
     merge_refs = retirement_branch_commits(unit, unit.production.merge_branch, settings=settings).commits
     if not merge_refs:
         raise OSError(f"merge branch {unit.production.merge_branch} is absent from origin and this clone")
@@ -1772,9 +1779,13 @@ def _origin_retirement_pending(branch: str) -> str:
     return f"refs/heads/{branch} on origin changed after the retirement check; retirement is pending"
 
 
-def _retirement_delete_origin(unit: RetiringUnit, checked: CheckedOriginTip | staff.OriginBranchAbsent | OriginCheckSkipped,
-                              *, settings: conf.ConfigRead) -> list[str]:
+def _retirement_delete_origin(unit: RetiringUnit, checked: RetirementOrigin, *,
+                              settings: conf.ConfigRead) -> list[str]:
     ref = f"refs/heads/{unit.branch}"
+    protection = checked if isinstance(checked, origin_deletion.ProtectedRef) else origin_deletion.protected_ref(ref)
+    if protection:
+        print(f"Kept origin ref {ref}: {protection.reason}")
+        return []
     observed = retired_origin_tip(partial(retirement_git, unit, settings=settings), ref)
     if isinstance(observed, staff.OriginBranchAbsent):
         return []

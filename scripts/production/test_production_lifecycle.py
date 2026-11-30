@@ -1307,7 +1307,8 @@ esac
             snapshot = Path(temporary) / "snapshot"
             _ = shutil.copytree(self.root, snapshot)
             staff_bytes = self.staff.staff_file.read_bytes()
-            for change in ("before check", "before lookup", "stale lease", "timeout", "absent"):
+            for change in ("before check", "before lookup", "stale lease", "timeout", "absent",
+                           "incorrect old value provided", "reference does not exist", "other ref rejected"):
                 with self.subTest(change=change):
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
@@ -1319,6 +1320,22 @@ esac
                     advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
                     checked = production_lifecycle.checked
                     git = origin_deletion._git  # pyright: ignore[reportPrivateUsage]
+                    if change in ("incorrect old value provided", "reference does not exist"):
+                        move = f"update-ref {ref} {advanced} {alpha}"
+                        if change == "reference does not exist":
+                            move = f"update-ref -d {ref} {alpha}"
+                        hook = self.origin / "hooks/pre-receive"
+                        self.write(hook, "\n".join((
+                            "#!/bin/sh",
+                            "while read -r old new ref; do",
+                            f'  if [ "$ref" = "{ref}" ]; then',
+                            f'    [ "$old" = "{alpha}" ] || exit 1',
+                            f"    git {move} || exit 1",
+                            "  fi",
+                            "done",
+                            "",
+                        )))
+                        hook.chmod(0o755)
 
                     def before_lookup(checkout: Path, step: str, *args: str) -> str:
                         value = checked(checkout, step, *args)
@@ -1337,6 +1354,10 @@ esac
                                 _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
                             if change == "timeout":
                                 raise subprocess.TimeoutExpired(args, timeout)
+                            if change == "other ref rejected":
+                                return subprocess.CompletedProcess(
+                                    args, 1, "!\t:refs/heads/other\t[remote rejected] (incorrect old value provided)\n",
+                                    f"remote: reference does not exist: {ref}\n")
                         return git(repository, timeout, *args, stable_locale=stable_locale)
 
                     if change == "before check":
@@ -1349,7 +1370,12 @@ esac
                         self.assert_step(result, "ok")
                         self.assertEqual(origin_tip, "")
                         continue
-                    self.assertEqual(origin_tip, f"{advanced}\t{ref}")
+                    expected = f"{advanced}\t{ref}"
+                    if change == "reference does not exist":
+                        expected = ""
+                    elif change == "other ref rejected":
+                        expected = f"{alpha}\t{ref}"
+                    self.assertEqual(origin_tip, expected)
                     self.assertEqual(self.git("ls-remote", "--heads", "origin", "beta-branch"),
                                      f"{beta}\trefs/heads/beta-branch")
                     self.assertTrue(self.beta.is_dir())
@@ -1358,6 +1384,9 @@ esac
                         self.assert_step(result, "failed")
                         self.assertIn("retire: failed", result.stdout)
                         self.assertIn("timed out", result.stdout)
+                    elif change == "other ref rejected":
+                        self.assert_step(result, "failed")
+                        self.assertIn("retire: failed", result.stdout)
                     else:
                         self.assert_step(result, "held")
                         if change == "before check":
@@ -1367,6 +1396,34 @@ esac
                             self.assertIn("retirement is pending", result.stdout)
                             if change == "stale lease":
                                 self.assertIn("stale info", result.stdout)
+                            if change in ("incorrect old value provided", "reference does not exist"):
+                                self.assertIn(change, result.stdout)
+
+    def test_wrap_keeps_unmerged_protected_ref_and_ignores_suffix_match(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        ref = "refs/heads/alpha-branch"
+        advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
+        _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+        suffix = "refs/heads/archive/refs/heads/beta-branch"
+        _ = self.git("update-ref", suffix, beta, cwd=self.origin)
+        _ = self.git("update-ref", "-d", "refs/heads/beta-branch", beta, cwd=self.origin)
+        peer = self.root / "peer"
+        _ = self.git("clone", "-qb", "alpha-branch", str(self.origin), str(peer), cwd=self.root)
+        document = peer / "peer-production.md"
+        self.write(document, "- **Merge branch:** alpha-branch\n")
+        _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
+
+        result = self.run_lifecycle("wrap", "--no-ci")
+
+        self.assert_step(result, "ok")
+        self.assertIn("peer uses this production merge branch", result.stdout)
+        self.assertFalse(self.alpha.exists())
+        self.assertFalse(self.beta.exists())
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), advanced)
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "refs/heads/beta-branch"), f"{beta}\t{suffix}")
+        self.assertIn("PRODUCTION — wrapped", self.doc.read_text())
 
     def test_wrap_origin_fetch_preserves_refs_tags_and_fetch_head(self) -> None:
         self.running()
@@ -1379,6 +1436,9 @@ esac
         _ = self.git("update-ref", "refs/remotes/origin/old-unit", alpha)
         for key, value in (("fetch.prune", "true"), ("fetch.pruneTags", "true"), ("remote.origin.tagOpt", "--tags")):
             _ = self.git("config", key, value)
+        bundle = self.root / "origin.bundle"
+        _ = self.git("bundle", "create", str(bundle), ref, cwd=self.origin)
+        _ = self.git("config", "fetch.bundleURI", bundle.as_uri())
         fetch_head = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"))
         original = b"preserve original fetch record\n"
         _ = fetch_head.write_bytes(original)
@@ -1387,7 +1447,7 @@ esac
         with mock.patch.object(production_lifecycle, "checked", wraps=production_lifecycle.checked) as commands:
             with self.assertRaisesRegex(production_lifecycle.LifecycleStop, "origin/alpha-branch has work absent"):
                 _ = production_lifecycle._check_wrap_origin(production, "alpha-branch")  # pyright: ignore[reportPrivateUsage]
-        commands.assert_called_once_with(self.checkout, "retire", "fetch", "--no-tags", "--no-prune",
+        commands.assert_called_once_with(self.checkout, "retire", "-c", "fetch.bundleURI=", "fetch", "--no-tags", "--no-prune",
                                          "--no-prune-tags", "--no-write-fetch-head", "--refmap=",
                                          "--no-recurse-submodules", "--no-auto-gc", "origin", advanced)
         self.assertEqual(self.git("cat-file", "-t", advanced), "commit")
