@@ -4648,7 +4648,7 @@ def _confirm_on_natedev(identity: str, run_key: str) -> int:
     args = shlex.join(["confirm", "--id", identity, "--run", run_key])
     command = (f'CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID={caller} "$HOME/.claude/scripts/lib/py" '
                f'"$HOME/.claude/scripts/production/the_list.py" {args}')
-    limit = main_publish.CommandTimeLimit(conf.read("live_settings").whole("natedev_forward_seconds"))
+    limit = main_publish.CommandTimeLimit(conf.read("live_settings").whole("home_forward_seconds"))
     result = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev", time_limit=limit)
     if isinstance(result, str):
         raise ListError(f"natedev: {result}")

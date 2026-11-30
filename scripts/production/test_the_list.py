@@ -1450,7 +1450,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         before = path.read_bytes()
         settings = self.list_config.with_name("live_settings.conf")
-        _ = settings.write_text("# whole: 1..\nnatedev_forward_seconds=45\n")
+        _ = settings.write_text("# whole: 1..\nhome_forward_seconds=45\n")
         run_key = "fixture run"
         receipt = subprocess.CompletedProcess(["ssh"], 0, f"confirmed {item.id}\n", "")
         with (patch.object(remote, "local_machine", return_value="mac"),

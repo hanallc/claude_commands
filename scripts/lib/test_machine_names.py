@@ -26,7 +26,6 @@ COMMENT_STARTS = ("#", "//", "<!--")
 NAME_WAITS_FOR_NATE = "name, waits for nate"
 # A saved field or config key name that holds a machine name. Each one keeps its name until nate gives the new one.
 ALLOWED_NAMES: Mapping[str, str] = {
-    "natedev_forward_seconds": NAME_WAITS_FOR_NATE,
     "natedev_only": NAME_WAITS_FOR_NATE,
     "natedev_won": NAME_WAITS_FOR_NATE,
     "on_natedev": NAME_WAITS_FOR_NATE,

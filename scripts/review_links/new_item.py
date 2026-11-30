@@ -846,7 +846,7 @@ def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     environment = shlex.join(["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"])
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py" '
                + shlex.join(arguments))
-    limit = main_publish.CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
+    limit = main_publish.CommandTimeLimit(conf.read_or_repository("live_settings").whole("home_forward_seconds"))
     result = main_publish.ssh(f"{environment} {command}", ssh_program=ssh_program, host="natedev", time_limit=limit)
     if isinstance(result, str):
         print(f"new_item: natedev: {result}", file=sys.stderr)

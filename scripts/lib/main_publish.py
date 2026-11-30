@@ -244,7 +244,7 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
 def forward(script: str, arguments: list[str], *, label: str, ssh_program: str) -> int:
     """Run a ~/.claude/scripts command on natedev with these arguments and pass on its output and exit."""
     command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" ' + shlex.join(arguments)
-    limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
+    limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("home_forward_seconds"))
     done = ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
     if isinstance(done, str):
         print(f"{label}: natedev: {done}", file=sys.stderr)
