@@ -13994,7 +13994,7 @@ window.fetch=async(_url,options)=>{
             self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
             self.assertTrue(at_twelve and at_twenty_eight)
             self.assertEqual(pending, "Saved. Delivery is pending.")
-            self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent.startsWith("sent to ")')
+            self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent===""')
 
     def open_not_fixed_probe(self, origin: str, item: the_list.ListItem, *, show: str = "all") -> None:
         self.open_studio_review_fixture(origin, f"?show={show}")
@@ -14050,7 +14050,7 @@ window.fetch=async(_url,options)=>{
                     self.assertEqual(self.studio_evaluate("document.querySelector('[data-send-undo]').textContent"),
                                      "Too late to undo. Saved. Delivery is pending.")
                 release.set()
-                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.studio_wait("repairStatus()===''")
             finally:
                 release.set()
 
@@ -14103,7 +14103,7 @@ window.fetch=async(_url,options)=>{
                 self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
                               True)
                 release.set()
-                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.studio_wait("repairStatus()===''")
                 self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
             finally:
                 release.set()
@@ -14143,7 +14143,7 @@ window.fetch=async(_url,options)=>{
 })()"""), "Saved. Delivery is pending.")
                 self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairRow().hidden"), True)
                 release.set()
-                self.studio_wait("repairStatus().startsWith('sent to ')")
+                self.studio_wait("repairStatus()===''")
                 self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
             finally:
                 release.set()
@@ -17576,8 +17576,8 @@ window.fetch=async(_path,options={})=>{
 })();
 </script>'''
         for action, unread, notice in (("read", "false", ""), ("read", "true", ""),
-                                      ("tell", "false", "sent to dwight"),
-                                      ("tell", "true", "sent to dwight; update remains unread")):
+                                      ("tell", "false", ""),
+                                      ("tell", "true", "")):
             with self.subTest(action=action, unread=unread):
                 page = self.root / f"{action}-{unread}.html"
                 _ = page.write_text(markup.replace('<head>', '<head>' + setup.replace('UNREAD', unread), 1).replace('</body>',
@@ -17668,8 +17668,8 @@ window.fetch=async(_path,options={})=>{
  check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
   'Tell uses the request and token for dwight.');
  finishPost({unread:'false'});await flush();
- check(current.querySelector('[data-send-status]').textContent==='sent to dwight',
-  'The success message names dwight.');
+ check(current.querySelector('[data-send-status]').textContent==='',
+  'Tell shows no second message beside the fading Undo message.');
 '''
         steps = steps.replace("SAVED_STATE", json.dumps(saved)).replace("RECIPIENT_ID", json.dumps(DWIGHT.id))
         self.browser_action_sequence(steps, add_item=False, markup=markup, reduced_motion=True)
