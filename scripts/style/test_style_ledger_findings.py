@@ -104,11 +104,11 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
                             finding, = ledger.proposal_findings(issue)
                             case.write(case.sources[0], current)
-                            build_base = case.commit("Change the outer parameter before the build")
+                            build_base = case.commit_tracked("Change the outer parameter before the build")
                             with closing(sqlite3.connect(ledger.database)) as connection, connection:
                                 _ = connection.execute("UPDATE tickets SET base=? WHERE id='1'", (build_base,))
                             case.write(case.sources[0], current.replace("|g| g", "|checkout_info| checkout_info"))
-                            checkpoint = case.commit("Rename after changing the outer parameter")
+                            checkpoint = case.commit_tracked("Rename after changing the outer parameter")
                             ledger.set_tip(checkpoint, "main")
                             ledger.ticket_checkpoint("1", checkpoint)
                             with closing(sqlite3.connect(ledger.database)) as connection, connection:
@@ -166,7 +166,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
                     finding, = ledger.proposal_findings(issue)
                     case.write(case.sources[0], current)
-                    _ = case.commit("Change the current outer parameter before release")
+                    _ = case.commit_tracked("Change the current outer parameter before release")
                     reasons = {finding.finding_id: "release for a separate execution failure"}
                     released = ledger.bulk_release("1", reasons)
                     self.assertEqual(len(released), 1)
@@ -211,7 +211,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
                     finding, = ledger.proposal_findings(issue)
                     case.write(case.sources[0], source.replace("fn g(", "fn checkout_info("))
-                    checkpoint = case.commit("Rename the item with an unread body")
+                    checkpoint = case.commit_tracked("Rename the item with an unread body")
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint("1", checkpoint)
                     refused = ledger.ticket_merge("1")
@@ -341,7 +341,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                         if probe == "raw_pair":
                             edited = source.replace("first()", "first(checkout_info: usize)")
                         case.write(case.sources[0], edited)
-                        checkpoint = case.commit("Current snapshot must retain anchored local identity")
+                        checkpoint = case.commit_tracked("Current snapshot must retain anchored local identity")
                         ledger.set_tip(checkpoint, "main")
                         # Comparison bases intentionally name another declaration at line two.
                         comparison = ""
@@ -350,9 +350,9 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                                      "later_item": "mod other {\n    fn g() {}\n}\n",
                                      "later_local": "fn other() {\n    let g = 1;\n}\n"}
                             case.write(case.sources[0], forms[probe])
-                            comparison = case.commit("Later build comparison coordinate is unrelated")
+                            comparison = case.commit_tracked("Later build comparison coordinate is unrelated")
                             case.write(case.sources[0], edited)
-                            checkpoint = case.commit("Restore current source after unrelated comparison")
+                            checkpoint = case.commit_tracked("Restore current source after unrelated comparison")
                             ledger.set_tip(checkpoint, "main")
                         with closing(sqlite3.connect(ledger.database)) as connection, connection:
                             if probe == "missing_anchor":
@@ -395,7 +395,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),))
         finding, = ledger.proposal_findings(issue)
         self.write(self.sources[0], source.replace("|g| g", "|checkout_info| checkout_info"))
-        checkpoint = self.commit("Precisely applied rename with an independent judgment anchor")
+        checkpoint = self.commit_tracked("Precisely applied rename with an independent judgment anchor")
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
@@ -433,7 +433,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     ledger, issue, _ = case.binding_ticket(CAPTURE_BINDING_ITEM, ((2, "g", "checkout_info"),))
                     finding, = ledger.proposal_findings(issue)
                     case.write(case.sources[0], CAPTURE_BINDING_ITEM.replace("g =", "checkout_info =").replace("{g}", "{checkout_info}"))
-                    checkpoint = case.commit("Apply precisely proved format capture rename")
+                    checkpoint = case.commit_tracked("Apply precisely proved format capture rename")
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint("1", checkpoint)
                     self.assertEqual(ledger.applied_check(finding, checkpoint), AppliedInCode())

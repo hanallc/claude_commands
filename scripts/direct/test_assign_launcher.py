@@ -8,6 +8,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator
@@ -15,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Literal, TypedDict, cast, final, override
+from typing import BinaryIO, ClassVar, Literal, TypedDict, cast, final, override
 from unittest.mock import patch
 from uuid import UUID
 
@@ -54,8 +55,26 @@ class RepairState(TypedDict):
     in_flight: list[str]
 
 
+class CachedAssignLauncherFixture(HookAssignmentFixture):
+    launcher_bytecode: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.launcher_bytecode = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "PYTHONPYCACHEPREFIX": str(self.launcher_bytecode),
+            "PYTHONDONTWRITEBYTECODE": "",
+        })))
+
+
 @final
-class FailedLaunchRunTests(HookAssignmentFixture):
+class FailedLaunchRunTests(CachedAssignLauncherFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -861,7 +880,7 @@ class HerdrClaimFixture(AssignClaudeLauncherFixture):
 
 
 @final
-class AssignLauncherTests(HookAssignmentFixture):
+class AssignLauncherTests(CachedAssignLauncherFixture):
 
     def test_claude_worker_returns_through_start_and_then_follows_its_codex_thread(self) -> None:
         self.commit_project()

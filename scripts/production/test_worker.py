@@ -2785,16 +2785,6 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(self.agent.compact_inputs[current.pane], "")
 
     def test_compaction_dispatch_returns_before_completion_and_reports_detached_failure(self) -> None:
-        class DispatchClock:
-            seconds: float = 100.0
-
-            def monotonic(self) -> float:
-                self.seconds += 1
-                return self.seconds
-
-            def sleep(self, seconds: float) -> None:
-                self.seconds += seconds
-
         for outcome in ("new worker", "old helper arguments", "helper import failure", "exit zero without a byte",
                         "missing startup deadline", "failure before input", "failure after input",
                         "receipt with failed confirmation", "compacted", "timeout with proof", "no proof", "timeout", "no receipt", "first staff read",
@@ -2807,603 +2797,617 @@ class WorkerCommandTests(unittest.TestCase):
                         "confirmation fails with lock held", "compaction lock acquisition fails",
                         "recover first confirmation failure", "confirmed before uncertainty notice",
                         "pass replaced after read failure"):
-            with self.subTest(outcome=outcome):
-                if outcome == "new worker":
-                    self.check_new_worker_before_pass()
-                    continue
-                current = self.opened("detached-" + outcome.replace(" ", "-"))
-                backend = staff.backend(current.row)
-                assert isinstance(backend, staff.CodexBackend)
-                source = worker_admission.transcript_source(current.row, backend)
+            with self.subTest(outcome=outcome), ExitStack() as cleanup:
+                case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
+                case.check_detached_compaction_outcome(outcome)
+
+    def check_detached_compaction_outcome(self, outcome: str) -> None:
+        class DispatchClock:
+            seconds: float = 100.0
+
+            def monotonic(self) -> float:
+                self.seconds += 1
+                return self.seconds
+
+            def sleep(self, seconds: float) -> None:
+                self.seconds += seconds
+
+        if outcome == "new worker":
+            self.check_new_worker_before_pass()
+            return
+        current = self.opened("detached-" + outcome.replace(" ", "-"))
+        backend = staff.backend(current.row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(current.row, backend)
+        with source.open("a") as stream:
+            _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 43000 if outcome == "attached" else 43001,
+                                     "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+        if outcome == "missing startup deadline":
+            config = self.fixture.root / "conf/direct.conf"
+            original = config.read_text()
+            atomic_file.write_text_atomic(config, original.replace("worker_settle_seconds=30\n", ""))
+            before = len(self.agent.submitted)
+            try:
+                code, output, errors = self.command("assign", "impl", str(self.prompt), "--name", current.row.name,
+                    "--slot", current.row.name, "--phase", "8", "--kind", "impl", "--session-dir", str(self.run_dir),
+                    "--launcher-command", json.dumps(["assign.sh", "--to", current.row.name]))
+            finally:
+                atomic_file.write_text_atomic(config, original)
+            self.assertEqual(code, worker.ExitCode.REFUSED)
+            self.assertNotIn("submitted", output)
+            self.assertIn("worker_settle_seconds", errors)
+            self.assertEqual(worker_panes.worker_pass(current.row, self.run_dir)["status"], "error")
+            self.assertEqual(len(self.agent.submitted), before)
+            return
+        if outcome in ("old helper arguments", "helper import failure", "exit zero without a byte",
+                       "failure before input", "failure after input", "receipt with failed confirmation"):
+            self.check_compaction_helper_process(outcome, current, source)
+            return
+        self.agent.compact_proof = "absent"
+        self.agent.compact_inputs[current.pane] = ""
+        self.agent.defer_prompt_transcript = outcome in ("no receipt", "confirmed before uncertainty notice")
+        self.agent.finish_after = 1
+        self.agent.notice_failures = int(outcome == "notice failure")
+        notices_before = len(self.agent.notices)
+        failure_steps: list[str] = []
+        commands: list[list[str]] = []
+        order: list[str] = []
+        before = len(self.agent.submitted)
+        compacted = len(self.agent.compactions)
+        launcher = ["assign.sh", "--activity", "Private compaction proof"]
+        status = self.run_dir / (current.row.name + "_status")
+        atomic_file.write_text_atomic(status, "running\n")
+
+        def queue(command: list[str], _lock: file_lock.ExclusiveLock, _log: Path) -> None:
+            commands.append(command)
+
+        wait_turn_end = self.fixture.world.wait_turn_end
+
+        def finish_compaction(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
+            if outcome == "timeout":
+                return herdr.WaitTimedOut()
+            if outcome == "run starts during compaction":
+                live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
+            ended = wait_turn_end(pane, timeout_ms)
+            if outcome not in {"no proof", "hook write", "reply write", "notice failure"}:
                 with source.open("a") as stream:
-                    _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
-                        "last_token_usage": {"input_tokens": 43000 if outcome == "attached" else 43001,
-                                             "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
-                if outcome == "missing startup deadline":
-                    config = self.fixture.root / "conf/direct.conf"
-                    original = config.read_text()
-                    atomic_file.write_text_atomic(config, original.replace("worker_settle_seconds=30\n", ""))
-                    before = len(self.agent.submitted)
-                    try:
-                        code, output, errors = self.command("assign", "impl", str(self.prompt), "--name", current.row.name,
-                            "--slot", current.row.name, "--phase", "8", "--kind", "impl", "--session-dir", str(self.run_dir),
-                            "--launcher-command", json.dumps(["assign.sh", "--to", current.row.name]))
-                    finally:
-                        atomic_file.write_text_atomic(config, original)
-                    self.assertEqual(code, worker.ExitCode.REFUSED)
-                    self.assertNotIn("submitted", output)
-                    self.assertIn("worker_settle_seconds", errors)
-                    self.assertEqual(worker_panes.worker_pass(current.row, self.run_dir)["status"], "error")
+                    _ = stream.write(json.dumps({"type": "compacted"}) + "\n")
+                self.agent.compact_inputs[pane] = ""
+                order.append("compacted")
+            return herdr.WaitTimedOut() if outcome == "timeout with proof" else ended
+
+        send_keys = self.fixture.world.send_keys
+
+        def clear(pane: str, *keys: str, target: str, expected_text: str = "") -> None:
+            send_keys(pane, *keys, target=target, expected_text=expected_text)
+            self.agent.compact_inputs[pane] = ""
+
+        def compact_composer(pane: str) -> herdr.ComposerInput:
+            return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
+
+        with (ExitStack() as live_runs, patch.object(worker, "_spawn_compaction", side_effect=queue),
+              patch.object(worker, "time", new=DispatchClock()),
+              patch.object(self.fixture.world, "wait_turn_end", side_effect=finish_compaction),
+              patch.object(self.fixture.world, "composer", side_effect=compact_composer),
+              patch.object(self.fixture.world, "send_keys", side_effect=clear),
+              patch.object(self.agent, "during_prompt", new=lambda: order.append("prompt")),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            result = worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse(current.row.name), "impl", self.prompt,
+                session_dir=self.run_dir, slot=current.row.name, phase="8", kind="impl", launcher_command=launcher,
+                reply=self.run_dir / (current.row.name + "_reply.md"),
+                completion_actions=pass_recorder.CompletionActions(status_file=str(status),
+                    summary_file=str(self.run_dir / "failed-summary.md") if outcome == "reply write" else ""))
+            self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
+            if outcome == "attached":
+                self.assertEqual(commands, [])
+                self.assertEqual(order, ["prompt"])
+                self.assertEqual(len(self.agent.submitted), before + 1)
+                return
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(len(self.agent.compactions), compacted)
+            self.assertEqual(len(self.agent.submitted), before)
+            self.assertIn("compaction runs detached; the prompt follows", output.getvalue())
+            self.assertIsInstance(progress_history.active_dispatch(current.row.id, self.run_dir), progress_history.ActiveDispatch)
+            order.append("returned")
+            if outcome in ("confirmed before uncertainty notice", "pass replaced after read failure"):
+                pending = worker_panes.worker_pass(current.row, self.run_dir)
+                completion_id = progress_history.dispatch_delivery(pending).completion_id
+                state_path = self.run_dir / unit_runs.STATE_FILE
+                changed_state: list[bytes] = []
+                dispatch_notice = worker._dispatch_notice  # pyright: ignore[reportPrivateUsage]
+                read_confirmation = progress_history.dispatch_submission_confirmed
+
+                def confirm_at_notice(owner: staff.StaffId, identity: staff.StaffId, run: Path,
+                                      pass_id: str, passed: dict[str, object],
+                                      result: Literal["busy", "error", "uncertain"], detail: str) -> None:
+                    with file_lock.exclusive(run / f"compact-{completion_id}.lock", wait=False) as lock:
+                        self.assertIs(lock, file_lock.LockResult.ACQUIRED)
+                        with worker_panes.worker_id_lock(identity):
+                            progress_history.confirm_assignment_submission(run, pass_id, completion_id)
+                            changed_state.append(state_path.read_bytes())
+                    dispatch_notice(owner, identity, run, pass_id, passed, result, detail)
+
+                def replace_on_first_read(run: Path, pass_id: str, delivery_id: str) -> bool:
+                    if not changed_state:
+                        replacement = progress_history.begin_dispatch(run, slot=current.row.name,
+                            phase="8", role="impl", worker_name=current.row.name, worker_id=current.row.id,
+                            launcher_command=["replacement"], prompt=self.prompt, kind="impl", lens="")
+                        self.assertNotEqual(replacement, pass_id)
+                        changed_state.append(state_path.read_bytes())
+                        raise OSError("first confirmation read failed")
+                    return read_confirmation(run, pass_id, delivery_id)
+
+                if outcome == "confirmed before uncertainty notice":
+                    with patch.object(worker, "_dispatch_notice", new=confirm_at_notice):
+                        code = worker.main(commands[0][2:])
+                    self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+                    self.assertIn("submission is unproved", errors.getvalue())
+                    self.assertEqual(len(self.agent.submitted), before + 1)
+                    self.assertEqual(len(self.agent.compactions), compacted + 1)
+                else:
+                    with patch.object(progress_history, "dispatch_submission_confirmed", new=replace_on_first_read):
+                        code = worker.main(commands[0][2:])
+                    self.assertEqual(code, worker.ExitCode.OK)
                     self.assertEqual(len(self.agent.submitted), before)
-                    continue
-                if outcome in ("old helper arguments", "helper import failure", "exit zero without a byte",
-                               "failure before input", "failure after input", "receipt with failed confirmation"):
-                    self.check_compaction_helper_process(outcome, current, source)
-                    continue
-                self.agent.compact_proof = "absent"
-                self.agent.compact_inputs[current.pane] = ""
-                self.agent.defer_prompt_transcript = outcome in ("no receipt", "confirmed before uncertainty notice")
-                self.agent.finish_after = 1
-                self.agent.notice_failures = int(outcome == "notice failure")
-                notices_before = len(self.agent.notices)
-                failure_steps: list[str] = []
-                commands: list[list[str]] = []
-                order: list[str] = []
-                before = len(self.agent.submitted)
-                compacted = len(self.agent.compactions)
-                launcher = ["assign.sh", "--activity", "Private compaction proof"]
-                status = self.run_dir / (current.row.name + "_status")
-                atomic_file.write_text_atomic(status, "running\n")
-
-                def queue(command: list[str], _lock: file_lock.ExclusiveLock, _log: Path) -> None:
-                    commands.append(command)
-
-                wait_turn_end = self.fixture.world.wait_turn_end
-
-                def finish_compaction(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
-                    if outcome == "timeout":
-                        return herdr.WaitTimedOut()
-                    if outcome == "run starts during compaction":
-                        live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
-                    ended = wait_turn_end(pane, timeout_ms)
-                    if outcome not in {"no proof", "hook write", "reply write", "notice failure"}:
-                        with source.open("a") as stream:
-                            _ = stream.write(json.dumps({"type": "compacted"}) + "\n")
-                        self.agent.compact_inputs[pane] = ""
-                        order.append("compacted")
-                    return herdr.WaitTimedOut() if outcome == "timeout with proof" else ended
-
-                send_keys = self.fixture.world.send_keys
-
-                def clear(pane: str, *keys: str, target: str, expected_text: str = "") -> None:
-                    send_keys(pane, *keys, target=target, expected_text=expected_text)
-                    self.agent.compact_inputs[pane] = ""
-
-                def compact_composer(pane: str) -> herdr.ComposerInput:
-                    return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
-
-                with (ExitStack() as live_runs, patch.object(worker, "_spawn_compaction", side_effect=queue),
-                      patch.object(worker, "time", new=DispatchClock()),
-                      patch.object(self.fixture.world, "wait_turn_end", side_effect=finish_compaction),
-                      patch.object(self.fixture.world, "composer", side_effect=compact_composer),
-                      patch.object(self.fixture.world, "send_keys", side_effect=clear),
-                      patch.object(self.agent, "during_prompt", new=lambda: order.append("prompt")),
-                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                    result = worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse(current.row.name), "impl", self.prompt,
-                        session_dir=self.run_dir, slot=current.row.name, phase="8", kind="impl", launcher_command=launcher,
-                        reply=self.run_dir / (current.row.name + "_reply.md"),
-                        completion_actions=pass_recorder.CompletionActions(status_file=str(status),
-                            summary_file=str(self.run_dir / "failed-summary.md") if outcome == "reply write" else ""))
-                    self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
-                    if outcome == "attached":
-                        self.assertEqual(commands, [])
-                        self.assertEqual(order, ["prompt"])
-                        self.assertEqual(len(self.agent.submitted), before + 1)
-                        continue
-                    self.assertEqual(len(commands), 1)
                     self.assertEqual(len(self.agent.compactions), compacted)
-                    self.assertEqual(len(self.agent.submitted), before)
-                    self.assertIn("compaction runs detached; the prompt follows", output.getvalue())
-                    self.assertIsInstance(progress_history.active_dispatch(current.row.id, self.run_dir), progress_history.ActiveDispatch)
-                    order.append("returned")
-                    if outcome in ("confirmed before uncertainty notice", "pass replaced after read failure"):
-                        pending = worker_panes.worker_pass(current.row, self.run_dir)
-                        completion_id = progress_history.dispatch_delivery(pending).completion_id
-                        state_path = self.run_dir / unit_runs.STATE_FILE
-                        changed_state: list[bytes] = []
-                        dispatch_notice = worker._dispatch_notice  # pyright: ignore[reportPrivateUsage]
-                        read_confirmation = progress_history.dispatch_submission_confirmed
+                self.assertEqual(len(self.agent.notices), notices_before)
+                self.assertEqual([state_path.read_bytes()], changed_state)
+                self.assertEqual(status.read_text(), "running\n")
+                return
+            if outcome == "admission waits for dispatch":
+                self.check_admission_waits_for_compaction(current, commands[0][2:], finish_compaction, errors)
+                self.assertEqual(order, ["returned", "compacted", "prompt"])
+                self.assertEqual(len(self.agent.submitted), before + 1)
+                return
+            if outcome == "confirmed held compaction lock":
+                passed = worker_panes.worker_pass(current.row, self.run_dir)
+                instance = str(passed["instance_id"])
+                completion_id = progress_history.dispatch_delivery(passed).completion_id
+                progress_history.confirm_assignment_submission(self.run_dir, instance, completion_id)
+                pane_reads = list(self.fixture.world.reads)
+                path = self.run_dir / f"compact-{completion_id}.lock"
+                with (ThreadPoolExecutor(max_workers=1) as executor,
+                      patch.object(staff, "snapshot", wraps=staff.snapshot) as snapshot):
+                    lock = file_lock.take_exclusive(path)
+                    assert isinstance(lock, file_lock.ExclusiveLock)
+                    try:
+                        finished = executor.submit(worker.main, commands[0][2:])
+                        self.assertEqual(finished.result(timeout=30), worker.ExitCode.OK)
+                        inherited = os.dup(lock.descriptor)
+                        self.assertEqual(worker.main([*commands[0][2:], "--lock-fd", str(inherited)]),
+                                         worker.ExitCode.OK)
+                        with self.assertRaises(OSError):
+                            _ = os.fstat(inherited)
+                        with file_lock.exclusive(path, wait=False) as competing:
+                            self.assertIs(competing, file_lock.LockResult.BUSY)
+                    finally:
+                        lock.close()
+                    self.assertEqual(snapshot.call_count, 2)
+                self.assertEqual(self.fixture.world.reads, pane_reads)
+                self.assertEqual(len(self.agent.submitted), before)
+                self.assertEqual(len(self.agent.compactions), compacted)
+                self.assertEqual(len(self.agent.notices), notices_before)
+                return
+            if outcome in ("first confirmation read fails", "second confirmation read fails"):
+                pending = worker_panes.worker_pass(current.row, self.run_dir)
+                instance = str(pending["instance_id"])
+                completion_id = progress_history.dispatch_delivery(pending).completion_id
+                path = self.run_dir / f"compact-{completion_id}.lock"
+                state_path = self.run_dir / unit_runs.STATE_FILE
+                confirmed_state: list[bytes] = []
+                confirmation_reads = 0
+                failing_read = 1 if outcome == "first confirmation read fails" else 2
+                read_confirmation = progress_history.dispatch_submission_confirmed
 
-                        def confirm_at_notice(owner: staff.StaffId, identity: staff.StaffId, run: Path,
-                                              pass_id: str, passed: dict[str, object],
-                                              result: Literal["busy", "error", "uncertain"], detail: str) -> None:
-                            with file_lock.exclusive(run / f"compact-{completion_id}.lock", wait=False) as lock:
-                                self.assertIs(lock, file_lock.LockResult.ACQUIRED)
-                                with worker_panes.worker_id_lock(identity):
-                                    progress_history.confirm_assignment_submission(run, pass_id, completion_id)
-                                    changed_state.append(state_path.read_bytes())
-                            dispatch_notice(owner, identity, run, pass_id, passed, result, detail)
+                def fail_confirmation(run: Path, pass_id: str, delivery_id: str) -> bool:
+                    nonlocal confirmation_reads
+                    confirmation_reads += 1
+                    if confirmation_reads == failing_read:
+                        progress_history.confirm_assignment_submission(run, pass_id, delivery_id)
+                        confirmed_state.append(state_path.read_bytes())
+                        raise SystemExit("transient confirmation read failure")
+                    return read_confirmation(run, pass_id, delivery_id)
 
-                        def replace_on_first_read(run: Path, pass_id: str, delivery_id: str) -> bool:
-                            if not changed_state:
-                                replacement = progress_history.begin_dispatch(run, slot=current.row.name,
-                                    phase="8", role="impl", worker_name=current.row.name, worker_id=current.row.id,
-                                    launcher_command=["replacement"], prompt=self.prompt, kind="impl", lens="")
-                                self.assertNotEqual(replacement, pass_id)
-                                changed_state.append(state_path.read_bytes())
-                                raise OSError("first confirmation read failed")
-                            return read_confirmation(run, pass_id, delivery_id)
-
-                        if outcome == "confirmed before uncertainty notice":
-                            with patch.object(worker, "_dispatch_notice", new=confirm_at_notice):
-                                code = worker.main(commands[0][2:])
-                            self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-                            self.assertIn("submission is unproved", errors.getvalue())
-                            self.assertEqual(len(self.agent.submitted), before + 1)
-                            self.assertEqual(len(self.agent.compactions), compacted + 1)
-                        else:
-                            with patch.object(progress_history, "dispatch_submission_confirmed", new=replace_on_first_read):
-                                code = worker.main(commands[0][2:])
-                            self.assertEqual(code, worker.ExitCode.OK)
-                            self.assertEqual(len(self.agent.submitted), before)
-                            self.assertEqual(len(self.agent.compactions), compacted)
-                        self.assertEqual(len(self.agent.notices), notices_before)
-                        self.assertEqual([state_path.read_bytes()], changed_state)
-                        self.assertEqual(status.read_text(), "running\n")
-                        continue
-                    if outcome == "admission waits for dispatch":
-                        self.check_admission_waits_for_compaction(current, commands[0][2:], finish_compaction, errors)
-                        self.assertEqual(order, ["returned", "compacted", "prompt"])
-                        self.assertEqual(len(self.agent.submitted), before + 1)
-                        continue
-                    if outcome == "confirmed held compaction lock":
-                        passed = worker_panes.worker_pass(current.row, self.run_dir)
-                        instance = str(passed["instance_id"])
-                        completion_id = progress_history.dispatch_delivery(passed).completion_id
-                        progress_history.confirm_assignment_submission(self.run_dir, instance, completion_id)
-                        pane_reads = list(self.fixture.world.reads)
-                        path = self.run_dir / f"compact-{completion_id}.lock"
-                        with (ThreadPoolExecutor(max_workers=1) as executor,
-                              patch.object(staff, "snapshot", wraps=staff.snapshot) as snapshot):
-                            lock = file_lock.take_exclusive(path)
-                            assert isinstance(lock, file_lock.ExclusiveLock)
-                            try:
-                                finished = executor.submit(worker.main, commands[0][2:])
-                                self.assertEqual(finished.result(timeout=30), worker.ExitCode.OK)
-                                inherited = os.dup(lock.descriptor)
-                                self.assertEqual(worker.main([*commands[0][2:], "--lock-fd", str(inherited)]),
-                                                 worker.ExitCode.OK)
-                                with self.assertRaises(OSError):
-                                    _ = os.fstat(inherited)
-                                with file_lock.exclusive(path, wait=False) as competing:
-                                    self.assertIs(competing, file_lock.LockResult.BUSY)
-                            finally:
-                                lock.close()
-                            self.assertEqual(snapshot.call_count, 2)
-                        self.assertEqual(self.fixture.world.reads, pane_reads)
-                        self.assertEqual(len(self.agent.submitted), before)
-                        self.assertEqual(len(self.agent.compactions), compacted)
-                        self.assertEqual(len(self.agent.notices), notices_before)
-                        continue
-                    if outcome in ("first confirmation read fails", "second confirmation read fails"):
-                        pending = worker_panes.worker_pass(current.row, self.run_dir)
-                        instance = str(pending["instance_id"])
-                        completion_id = progress_history.dispatch_delivery(pending).completion_id
-                        path = self.run_dir / f"compact-{completion_id}.lock"
-                        state_path = self.run_dir / unit_runs.STATE_FILE
-                        confirmed_state: list[bytes] = []
-                        confirmation_reads = 0
-                        failing_read = 1 if outcome == "first confirmation read fails" else 2
-                        read_confirmation = progress_history.dispatch_submission_confirmed
-
-                        def fail_confirmation(run: Path, pass_id: str, delivery_id: str) -> bool:
-                            nonlocal confirmation_reads
-                            confirmation_reads += 1
-                            if confirmation_reads == failing_read:
-                                progress_history.confirm_assignment_submission(run, pass_id, delivery_id)
-                                confirmed_state.append(state_path.read_bytes())
-                                raise SystemExit("transient confirmation read failure")
-                            return read_confirmation(run, pass_id, delivery_id)
-
-                        helper = commands[0][2:]
-                        with patch.object(progress_history, "dispatch_submission_confirmed", new=fail_confirmation):
-                            if failing_read == 1:
-                                lock = file_lock.take_exclusive(path)
-                                assert isinstance(lock, file_lock.ExclusiveLock)
-                                try:
-                                    self.assertEqual(worker.main([*helper, "--lock-fd", str(lock.descriptor)]),
-                                                     worker.ExitCode.OK)
-                                finally:
-                                    with self.assertRaises(OSError):
-                                        _ = os.fstat(lock.descriptor)
-                            else:
-                                self.assertEqual(worker.main(helper), worker.ExitCode.OK)
-                        with file_lock.exclusive(path, wait=False) as available:
-                            self.assertIs(available, file_lock.LockResult.ACQUIRED)
-                        self.assertEqual(confirmation_reads, failing_read + 1)
-                        self.assertEqual([state_path.read_bytes()], confirmed_state)
-                        self.assertEqual(errors.getvalue(), "")
-                        self.assertEqual(len(self.agent.submitted), before)
-                        self.assertEqual(len(self.agent.compactions), compacted)
-                        self.assertEqual(len(self.agent.notices), notices_before)
-                        self.assertEqual(status.read_text(), "running\n")
-                        continue
-                    if outcome in ("confirmation fails with lock held", "compaction lock acquisition fails"):
-                        passed = worker_panes.worker_pass(current.row, self.run_dir)
-                        delivery = progress_history.dispatch_delivery(passed)
-                        path = self.run_dir / f"compact-{delivery.completion_id}.lock"
-                        state_path = self.run_dir / unit_runs.STATE_FILE
-                        state_before = state_path.read_bytes()
-                        reply = Path(delivery.reply_file)
-                        error_reply = reply.with_name(reply.stem + "_dispatch_error" + reply.suffix)
-                        fallback = self.run_dir / f"compact-{passed['instance_id']}_dispatch_error.txt"
-                        replies = {reply: "Existing reply\n", error_reply: "Existing error reply\n",
-                                   fallback: "Existing compaction error\n"}
-                        for target, content in replies.items():
-                            atomic_file.write_text_atomic(target, content)
-                        if outcome == "confirmation fails with lock held":
-                            read_confirmation = progress_history.dispatch_submission_confirmed
-                            first = True
-
-                            def fail_first_read(run: Path, instance: str, completion: str) -> bool:
-                                nonlocal first
-                                if first:
-                                    first = False
-                                    raise OSError("first confirmation read failed")
-                                return read_confirmation(run, instance, completion)
-
-                            with ThreadPoolExecutor(max_workers=1) as executor:
-                                with (file_lock.exclusive(path) as owned,
-                                      patch.object(progress_history, "dispatch_submission_confirmed", new=fail_first_read)):
-                                    self.assertIs(owned, file_lock.LockResult.ACQUIRED)
-                                    finished = executor.submit(worker.main, commands[0][2:])
-                                    code = finished.result(timeout=30)
-                            self.assertEqual(code, worker.ExitCode.BUSY)
-                            self.assertIn("compaction lock is busy", errors.getvalue())
-                        else:
-                            exclusive = file_lock.exclusive
-
-                            @contextmanager
-                            def fail_compaction_lock(path_to_lock: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
-                                if path_to_lock == path:
-                                    raise OSError("compaction lock open failed")
-                                with exclusive(path_to_lock, wait=wait) as held:
-                                    yield held
-
-                            with patch.object(file_lock, "exclusive", new=fail_compaction_lock):
-                                code = worker.main(commands[0][2:])
-                            self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-                            self.assertIn("compaction lock open failed", errors.getvalue())
-                        self.assertEqual(state_path.read_bytes(), state_before)
-                        self.assertEqual({target: target.read_text() for target in replies}, replies)
-                        self.assertEqual(status.read_text(), "running\n")
-                        self.assertEqual(len(self.agent.submitted), before)
-                        self.assertEqual(len(self.agent.compactions), compacted)
-                        self.assertEqual(len(self.agent.notices), notices_before)
-                        continue
-                    if outcome in ("missing worker", "moved worker"):
-                        if outcome == "missing worker":
-                            _ = self.fixture.world.stop(current.row, self.fixture.world)
-                            self.fixture.world.remove_pane(current.pane)
-                            self.assertEqual(staff.retire(current.row.id), current.row)
-                        else:
-                            other = fixture_member("unit", name="new-worker-owner", parent=self.fixture.parent.parent)
-                            _ = staff.move(current.row.id, staff.ReportsTo(other.id))
-                        with patch.object(send, "send", wraps=send.send) as notify:
-                            self.assertEqual(worker.main(commands[0][2:]), worker.ExitCode.BUSY)
-                        notify.assert_called_once()
-                        options = cast(send.Options, notify.call_args.args[0])
-                        owner = self.fixture.parent
-                        family = "codex" if isinstance(staff.backend(owner), staff.CodexBackend) else "session"
-                        self.assertEqual(options.selection, send.RosterLookup(f"{family}:{owner.current_session}"))
-                        self.assertEqual(len(self.agent.notices), notices_before + 1)
-                        self.assertIn(shlex.join(commands[0]), self.agent.notices[-1])
-                        state = worker_panes.run_state(self.run_dir)
-                        passes = cast(dict[str, dict[str, object]], state["pass"])
-                        saved = passes[current.row.name]
-                        instance = commands[0][commands[0].index("--dispatch-id") + 1]
-                        self.assertEqual((saved["instance_id"], saved["status"]), (instance, "active"))
-                        self.assertNotIn("confirmed_delivery_ids", saved)
-                        self.assertIsInstance(progress_history.hook_completion(saved), progress_history.NoHookCompletion)
-                        self.assertEqual(len(self.agent.submitted), before)
-                        self.assertEqual(len(self.agent.compactions), compacted)
-                        self.assertEqual(status.read_text(), "running\n")
-                        continue
-                    if outcome in ("rename before helper lock", "confirmed closed pane", "changed native session"):
-                        passed = worker_panes.worker_pass(current.row, self.run_dir)
-                        instance = str(passed["instance_id"])
-                        completion_id = progress_history.dispatch_delivery(passed).completion_id
-                        acquire = worker_panes.worker_lock
-
-                        @contextmanager
-                        def change_session(parent: staff.StaffId, name: staff.WorkerName, *, blocking: bool = False
-                                           ) -> Generator[worker_panes.WorkerLockHold | worker_panes.Kept]:
-                            with acquire(parent, name, blocking=blocking) as hold:
-                                _ = staff.update_current_session(current.row.current_session,
-                                    staff.StaffId(fixture_runtime_id("compaction-changed-session")))
-                                yield hold
-
-                        with ExitStack() as changes:
-                            if outcome == "confirmed closed pane":
-                                progress_history.confirm_assignment_submission(self.run_dir, instance, completion_id)
-                                self.fixture.world.remove_pane(current.pane)
-                            elif outcome == "rename before helper lock":
-                                _ = changes.enter_context(self.rename_at_worker_lock(current.row, "renamed-compaction"))
-                            else:
-                                _ = changes.enter_context(patch.object(worker_panes, "worker_lock", new=change_session))
-                            code = worker.main(commands[0][2:])
-                        confirmed = outcome == "confirmed closed pane"
-                        self.assertEqual(code, worker.ExitCode.OK if confirmed else worker.ExitCode.BUSY)
-                        saved = worker_panes.worker_pass(current.row, self.run_dir)
-                        self.assertEqual((saved["instance_id"], saved["status"]), (instance, "active"))
-                        self.assertIsInstance(progress_history.hook_completion(saved), progress_history.NoHookCompletion)
-                        if confirmed:
-                            self.assertEqual(saved["confirmed_delivery_ids"], [completion_id])
-                            self.assertEqual(len(self.agent.notices), notices_before)
-                        else:
-                            self.assertNotIn("confirmed_delivery_ids", saved)
-                            self.assertIn("the worker changed before dispatch", errors.getvalue())
-                            self.assertEqual(len(self.agent.notices), notices_before + 1)
-                            self.assertIn(f"busy; pass {instance}", self.agent.notices[-1])
-                            self.assertIn(shlex.join(commands[0]), self.agent.notices[-1])
-                        self.assertEqual(len(self.agent.submitted), before)
-                        self.assertEqual(len(self.agent.compactions), compacted)
-                        self.assertEqual(self.agent.compact_inputs[current.pane], "")
-                        self.assertEqual(status.read_text(), "running\n")
-                        continue
-                    if outcome in ("live detached run", "busy twice", "confirmed before notice", "replaced before notice",
-                                   "replaced after handoff", "run starts during compaction"):
-                        passed = worker_panes.worker_pass(current.row, self.run_dir)
-                        pass_id = str(passed["instance_id"])
-                        completion_id = progress_history.dispatch_delivery(passed).completion_id
-
-                        def retry() -> None:
-                            result = worker.assign(self.fixture.parent.id, "impl", self.prompt, name=current.row.name,
-                                session_dir=self.run_dir, slot=current.row.name, phase="8", kind="impl",
-                                launcher_command=launcher)
-                            self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
-
-                        def check_pending() -> None:
-                            saved = worker_panes.worker_pass(current.row, self.run_dir)
-                            self.assertEqual(saved["status"], "active")
-                            self.assertNotIn("confirmed_delivery_ids", saved)
-                            self.assertEqual(saved, passed)
-                            self.assertEqual(status.read_text(), "running\n")
-
-                        def busy_events() -> list[str]:
-                            notices = pass_notices.read(self.run_dir, pass_id)
-                            assert notices is not None
-                            return [entry.source_event_id for entry in notices.notices.values()
-                                    if entry.source_event_id.startswith("busy:")]
-
-                        send_notice = send.send
-                        agent_command = worker._agent_command  # pyright: ignore[reportPrivateUsage]
-
-                        def retry_from_notice(options: send.Options) -> None:
-                            text = options.text or ""
-                            retry_line = text.split("\nRetry this delivery: ", 1)[1].splitlines()[0]
-                            command = shlex.split(retry_line)
-                            self.assertEqual(command, commands[0])
-                            self.assertEqual(worker.main(command[2:]), worker.ExitCode.OK)
-
-                        def replace_pass() -> None:
-                            replacement = progress_history.begin_dispatch(self.run_dir, slot=current.row.name,
-                                phase="8", role="impl", worker_name=current.row.name, worker_id=current.row.id,
-                                launcher_command=["replacement"], prompt=self.prompt, kind="impl", lens="")
-                            self.assertNotEqual(replacement, pass_id)
-
-                        def receive(options: send.Options) -> send.Result:
-                            with worker_panes.worker_id_lock(current.row.id), file_lock.exclusive(
-                                    self.run_dir / f"compact-{completion_id}.lock", wait=False) as lock:
-                                self.assertIs(lock, file_lock.LockResult.ACQUIRED)
-                            check_pending()
-                            self.assertEqual(len(busy_events()), 1)
-                            self.assertEqual(len(self.agent.submitted), before)
-                            self.assertEqual(len(self.agent.compactions), compacted)
-                            if outcome == "replaced after handoff":
-                                replace_pass()
-                            delivered = send_notice(options)
-                            live_runs.close()
-                            state_path = self.run_dir / unit_runs.STATE_FILE
-                            state_before_retry = state_path.read_bytes()
-                            with patch.object(worker, "_agent_command", new=agent_command):
-                                retry_from_notice(options)
-                            if outcome == "replaced after handoff":
-                                self.assertEqual(state_path.read_bytes(), state_before_retry)
-                                self.assertEqual(len(self.agent.submitted), before)
-                            return delivered
-
-                        dispatch_notice = worker._dispatch_notice  # pyright: ignore[reportPrivateUsage]
-
-                        def change_before_notice(parent: staff.StaffId, identity: staff.StaffId, run: Path,
-                                                 instance: str, pending: dict[str, object],
-                                                 result: Literal["busy", "error", "uncertain"], detail: str) -> None:
-                            check_pending()
-                            live_runs.close()
-                            if outcome == "replaced before notice":
-                                replace_pass()
-                            else:
-                                retry()
-                                self.assertEqual(len(commands), 2)
-                                self.assertEqual(worker.main(commands[1][2:]), worker.ExitCode.OK)
-                            dispatch_notice(parent, identity, run, instance, pending, result, detail)
-
-                        if outcome != "run starts during compaction":
-                            live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
-                        with ExitStack() as notice:
-                            if outcome == "live detached run":
-                                _ = notice.enter_context(patch.object(send, "send", side_effect=receive))
-                                with patch.object(worker, "_agent_command") as input_command:
-                                    self.assertEqual(worker.main(commands[0][2:]), worker.ExitCode.BUSY)
-                                input_command.assert_not_called()
-                            else:
-                                if outcome in ("confirmed before notice", "replaced before notice"):
-                                    _ = notice.enter_context(patch.object(worker, "_dispatch_notice", side_effect=change_before_notice))
-                                if outcome == "replaced after handoff":
-                                    _ = notice.enter_context(patch.object(send, "send", side_effect=receive))
-                                self.assertEqual(worker.main(commands[0][2:]), worker.ExitCode.BUSY)
-                        self.assertIn("a detached run is live", errors.getvalue())
-                        if outcome == "confirmed before notice":
-                            self.assertEqual(len(self.agent.notices), notices_before)
-                        else:
-                            if outcome not in ("live detached run", "replaced before notice", "replaced after handoff"):
-                                check_pending()
-                            if outcome == "replaced before notice":
-                                self.assertEqual(len(self.agent.notices), notices_before)
-                                self.assertEqual(len(self.agent.submitted), before)
-                                continue
-                            if outcome == "replaced after handoff":
-                                self.assertEqual(len(self.agent.notices), notices_before + 1)
-                                self.assertIn(f"the dispatch attempt found the worker busy; pass {pass_id}", self.agent.notices[-1])
-                                continue
-                            if outcome != "live detached run":
-                                self.assertEqual(len(self.agent.submitted), before)
-                                self.assertEqual(len(self.agent.compactions), compacted + int(outcome == "run starts during compaction"))
-                            self.assertEqual(len(self.agent.notices), notices_before + 1)
-                            self.assertIn(f"busy; pass {pass_id}", self.agent.notices[-1])
-                            self.assertIn("a detached run is live", self.agent.notices[-1])
-                            self.assertIn(shlex.join(launcher), self.agent.notices[-1])
-                            if outcome == "run starts during compaction":
-                                self.assertEqual(order, ["returned", "compacted"])
-                                continue
-                            if outcome == "busy twice":
-                                first_notice, = busy_events()
-                                live_runs.close()
-                                retry()
-                                with (pane_fixtures.live_detached_run(self.run_dir, current.row),
-                                      patch.object(send, "send", wraps=send_notice) as send_again):
-                                    self.assertEqual(worker.main(commands[1][2:]), worker.ExitCode.BUSY)
-                                check_pending()
-                                first, identity = busy_events()
-                                self.assertEqual(first, first_notice)
-                                send_again.assert_called_once()
-                                options = cast(send.Options, send_again.call_args.args[0])
-                                notices = pass_notices.read(self.run_dir, str(pass_id))
-                                assert notices is not None
-                                event, = (key for key, entry in notices.notices.items() if entry.source_event_id == identity)
-                                self.assertEqual(options.key, f"worker-completion:{pass_id}:{event}")
-                                self.assertEqual(len(self.agent.notices), notices_before + 2)
-                                self.assertEqual(self.agent.notices[-1], self.agent.notices[-2])
-                                self.assertEqual(len(self.agent.compactions), compacted)
-                                self.assertEqual(len(self.agent.submitted), before)
-                                continue
-                            self.assertEqual(len(commands), 1)
-                        submitted = worker_panes.worker_pass(current.row, self.run_dir)
-                        self.assertEqual(submitted["instance_id"], passed["instance_id"])
-                        self.assertEqual(submitted["confirmed_delivery_ids"], [passed["instance_id"]])
-                        self.assertEqual(order, ["returned", "compacted", "prompt"])
-                        self.assertEqual(len(self.agent.submitted), before + 1)
-                        continue
-                    snapshot = staff.snapshot
-                    reads = 0
-
-                    def staff_read() -> staff.StaffSnapshot:
-                        nonlocal reads
-                        reads += 1
-                        if reads == 1:
-                            raise staff.StaffUnreadable("first staff read failed")
-                        return snapshot()
-
-                    complete_dispatch = progress_history.complete_dispatch
-                    save_hook_completion = progress_history.save_hook_completion
-                    save_reply = worker.save_reply
-                    run_finished = turn_end.run_finished
-
-                    def check_recovery_lock() -> None:
-                        if outcome == "recover first confirmation failure":
-                            with file_lock.exclusive(recovery_lock, wait=False) as competing:
-                                self.assertIs(competing, file_lock.LockResult.BUSY)
-
-                    def end_pass(run: Path, slot: str, instance: str, *,
-                                 status: Literal["completed", "error"] = "completed") -> None:
-                        check_recovery_lock()
-                        failure_steps.append("pass end")
-                        complete_dispatch(run, slot, instance, status=status)
-
-                    def save_completion(run: Path, instance: str, completion: progress_history.HookCompletion) -> None:
-                        check_recovery_lock()
-                        failure_steps.append("hook completion")
-                        save_hook_completion(run, instance, completion)
-
-                    def write_reply(path: Path, text: str) -> None:
-                        check_recovery_lock()
-                        failure_steps.append("error reply")
-                        save_reply(path, text)
-
-                    def notify(owner: staff.StaffId) -> detached_runs.CompletionReplay:
-                        if outcome == "recover first confirmation failure":
-                            with file_lock.exclusive(recovery_lock, wait=False) as available:
-                                self.assertIs(available, file_lock.LockResult.ACQUIRED)
-                        failure_steps.append("notice")
-                        with (patch.object(progress_history, "complete_dispatch", new=complete_dispatch),
-                              patch.object(progress_history, "save_hook_completion", new=save_hook_completion),
-                              patch.object(worker, "save_reply", new=save_reply)):
-                            return run_finished(owner)
-
-                    pending = worker_panes.worker_pass(current.row, self.run_dir)
-                    delivery = progress_history.dispatch_delivery(pending)
-                    recovery_lock = self.run_dir / f"compact-{delivery.completion_id}.lock"
+                helper = commands[0][2:]
+                with patch.object(progress_history, "dispatch_submission_confirmed", new=fail_confirmation):
+                    if failing_read == 1:
+                        lock = file_lock.take_exclusive(path)
+                        assert isinstance(lock, file_lock.ExclusiveLock)
+                        try:
+                            self.assertEqual(worker.main([*helper, "--lock-fd", str(lock.descriptor)]),
+                                             worker.ExitCode.OK)
+                        finally:
+                            with self.assertRaises(OSError):
+                                _ = os.fstat(lock.descriptor)
+                    else:
+                        self.assertEqual(worker.main(helper), worker.ExitCode.OK)
+                with file_lock.exclusive(path, wait=False) as available:
+                    self.assertIs(available, file_lock.LockResult.ACQUIRED)
+                self.assertEqual(confirmation_reads, failing_read + 1)
+                self.assertEqual([state_path.read_bytes()], confirmed_state)
+                self.assertEqual(errors.getvalue(), "")
+                self.assertEqual(len(self.agent.submitted), before)
+                self.assertEqual(len(self.agent.compactions), compacted)
+                self.assertEqual(len(self.agent.notices), notices_before)
+                self.assertEqual(status.read_text(), "running\n")
+                return
+            if outcome in ("confirmation fails with lock held", "compaction lock acquisition fails"):
+                passed = worker_panes.worker_pass(current.row, self.run_dir)
+                delivery = progress_history.dispatch_delivery(passed)
+                path = self.run_dir / f"compact-{delivery.completion_id}.lock"
+                state_path = self.run_dir / unit_runs.STATE_FILE
+                state_before = state_path.read_bytes()
+                reply = Path(delivery.reply_file)
+                error_reply = reply.with_name(reply.stem + "_dispatch_error" + reply.suffix)
+                fallback = self.run_dir / f"compact-{passed['instance_id']}_dispatch_error.txt"
+                replies = {reply: "Existing reply\n", error_reply: "Existing error reply\n",
+                           fallback: "Existing compaction error\n"}
+                for target, content in replies.items():
+                    atomic_file.write_text_atomic(target, content)
+                if outcome == "confirmation fails with lock held":
                     read_confirmation = progress_history.dispatch_submission_confirmed
+                    first = True
 
-                    def fail_before_recovery(run: Path, instance: str, completion: str) -> bool:
-                        nonlocal reads
-                        reads += 1
-                        if reads == 1:
+                    def fail_first_read(run: Path, instance: str, completion: str) -> bool:
+                        nonlocal first
+                        if first:
+                            first = False
                             raise OSError("first confirmation read failed")
                         return read_confirmation(run, instance, completion)
 
-                    with ExitStack() as failures:
-                        if outcome == "first staff read":
-                            _ = failures.enter_context(patch.object(staff, "snapshot", side_effect=staff_read))
-                        if outcome == "hook write":
-                            _ = failures.enter_context(patch.object(progress_history, "save_hook_completion",
-                                side_effect=OSError("hook completion write failed")))
-                        if outcome == "recover first confirmation failure":
-                            _ = failures.enter_context(patch.object(progress_history, "dispatch_submission_confirmed",
-                                                                     new=fail_before_recovery))
-                        if outcome in ("notice failure", "recover first confirmation failure"):
-                            _ = failures.enter_context(patch.object(progress_history, "complete_dispatch", side_effect=end_pass))
-                            _ = failures.enter_context(patch.object(progress_history, "save_hook_completion", side_effect=save_completion))
-                            _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=write_reply))
-                            _ = failures.enter_context(patch.object(turn_end, "run_finished", side_effect=notify))
-                        if outcome == "reply write":
-                            _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=OSError("reply write failed")))
-                        code = worker.main(commands[0][2:])
-                if outcome in {"compacted", "timeout with proof"}:
-                    self.assertEqual(code, worker.ExitCode.OK)
-                    self.assertEqual(order, ["returned", "compacted", "prompt"])
-                    self.assertEqual(len(self.agent.submitted), before + 1)
-                    self.assertIsInstance(progress_history.active_dispatch(current.row.id, self.run_dir), progress_history.ActiveDispatch)
-                elif outcome == "no receipt":
-                    self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-                    passed = worker_panes.worker_pass(current.row, self.run_dir)
-                    self.assertEqual(passed.get("status"), "active")
-                    self.assertIsInstance(progress_history.hook_completion(passed), progress_history.NoHookCompletion)
-                    self.assertIn(current.pane, self.fixture.world.locations)
-                    self.assertIn("submission is unproved", self.agent.notices[-1])
-                    self.assertEqual(len(self.agent.submitted), before + 1)
-                    self.assertEqual(status.read_text(), "running\n")
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        with (file_lock.exclusive(path) as owned,
+                              patch.object(progress_history, "dispatch_submission_confirmed", new=fail_first_read)):
+                            self.assertIs(owned, file_lock.LockResult.ACQUIRED)
+                            finished = executor.submit(worker.main, commands[0][2:])
+                            code = finished.result(timeout=30)
+                    self.assertEqual(code, worker.ExitCode.BUSY)
+                    self.assertIn("compaction lock is busy", errors.getvalue())
                 else:
-                    self.assertNotEqual(code, worker.ExitCode.OK)
-                    self.assertEqual(worker_panes.worker_pass(current.row, self.run_dir).get("status"), "error")
-                    self.assertEqual(status.read_text(), "running\n" if outcome in {"hook write", "reply write"} else "error\n")
-                    if outcome == "notice failure":
-                        self.assertEqual(len(self.agent.notices), notices_before)
-                        self.assertEqual(failure_steps[:4], ["pass end", "hook completion", "error reply", "notice"])
-                        self.assertEqual(errors.getvalue().count("dispatch notice failed: director message failed"), 1)
-                        # The notice record keeps the failed notice, and a retry sends it once.
-                        pass_notices.retry(self.run_dir)
-                        self.assertEqual(len(self.agent.notices), notices_before + 1)
-                        self.assertIn("error", self.agent.notices[-1])
+                    exclusive = file_lock.exclusive
+
+                    @contextmanager
+                    def fail_compaction_lock(path_to_lock: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+                        if path_to_lock == path:
+                            raise OSError("compaction lock open failed")
+                        with exclusive(path_to_lock, wait=wait) as held:
+                            yield held
+
+                    with patch.object(file_lock, "exclusive", new=fail_compaction_lock):
+                        code = worker.main(commands[0][2:])
+                    self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+                    self.assertIn("compaction lock open failed", errors.getvalue())
+                self.assertEqual(state_path.read_bytes(), state_before)
+                self.assertEqual({target: target.read_text() for target in replies}, replies)
+                self.assertEqual(status.read_text(), "running\n")
+                self.assertEqual(len(self.agent.submitted), before)
+                self.assertEqual(len(self.agent.compactions), compacted)
+                self.assertEqual(len(self.agent.notices), notices_before)
+                return
+            if outcome in ("missing worker", "moved worker"):
+                if outcome == "missing worker":
+                    _ = self.fixture.world.stop(current.row, self.fixture.world)
+                    self.fixture.world.remove_pane(current.pane)
+                    self.assertEqual(staff.retire(current.row.id), current.row)
+                else:
+                    other = fixture_member("unit", name="new-worker-owner", parent=self.fixture.parent.parent)
+                    _ = staff.move(current.row.id, staff.ReportsTo(other.id))
+                with patch.object(send, "send", wraps=send.send) as notify:
+                    self.assertEqual(worker.main(commands[0][2:]), worker.ExitCode.BUSY)
+                notify.assert_called_once()
+                options = cast(send.Options, notify.call_args.args[0])
+                owner = self.fixture.parent
+                family = "codex" if isinstance(staff.backend(owner), staff.CodexBackend) else "session"
+                self.assertEqual(options.selection, send.RosterLookup(f"{family}:{owner.current_session}"))
+                self.assertEqual(len(self.agent.notices), notices_before + 1)
+                self.assertIn(shlex.join(commands[0]), self.agent.notices[-1])
+                state = worker_panes.run_state(self.run_dir)
+                passes = cast(dict[str, dict[str, object]], state["pass"])
+                saved = passes[current.row.name]
+                instance = commands[0][commands[0].index("--dispatch-id") + 1]
+                self.assertEqual((saved["instance_id"], saved["status"]), (instance, "active"))
+                self.assertNotIn("confirmed_delivery_ids", saved)
+                self.assertIsInstance(progress_history.hook_completion(saved), progress_history.NoHookCompletion)
+                self.assertEqual(len(self.agent.submitted), before)
+                self.assertEqual(len(self.agent.compactions), compacted)
+                self.assertEqual(status.read_text(), "running\n")
+                return
+            if outcome in ("rename before helper lock", "confirmed closed pane", "changed native session"):
+                passed = worker_panes.worker_pass(current.row, self.run_dir)
+                instance = str(passed["instance_id"])
+                completion_id = progress_history.dispatch_delivery(passed).completion_id
+                acquire = worker_panes.worker_lock
+
+                @contextmanager
+                def change_session(parent: staff.StaffId, name: staff.WorkerName, *, blocking: bool = False
+                                   ) -> Generator[worker_panes.WorkerLockHold | worker_panes.Kept]:
+                    with acquire(parent, name, blocking=blocking) as hold:
+                        _ = staff.update_current_session(current.row.current_session,
+                            staff.StaffId(fixture_runtime_id("compaction-changed-session")))
+                        yield hold
+
+                with ExitStack() as changes:
+                    if outcome == "confirmed closed pane":
+                        progress_history.confirm_assignment_submission(self.run_dir, instance, completion_id)
+                        self.fixture.world.remove_pane(current.pane)
+                    elif outcome == "rename before helper lock":
+                        _ = changes.enter_context(self.rename_at_worker_lock(current.row, "renamed-compaction"))
                     else:
-                        self.assertEqual(len(self.agent.notices), notices_before + 1)
-                        self.assertIn("error", self.agent.notices[-1])
-                    if outcome == "recover first confirmation failure":
-                        self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-                        self.assertIn("first confirmation read failed", errors.getvalue())
-                        self.assertEqual(failure_steps, ["pass end", "hook completion", "error reply", "notice"])
-                    self.assertEqual(len(self.agent.submitted), before)
+                        _ = changes.enter_context(patch.object(worker_panes, "worker_lock", new=change_session))
+                    code = worker.main(commands[0][2:])
+                confirmed = outcome == "confirmed closed pane"
+                self.assertEqual(code, worker.ExitCode.OK if confirmed else worker.ExitCode.BUSY)
+                saved = worker_panes.worker_pass(current.row, self.run_dir)
+                self.assertEqual((saved["instance_id"], saved["status"]), (instance, "active"))
+                self.assertIsInstance(progress_history.hook_completion(saved), progress_history.NoHookCompletion)
+                if confirmed:
+                    self.assertEqual(saved["confirmed_delivery_ids"], [completion_id])
+                    self.assertEqual(len(self.agent.notices), notices_before)
+                else:
+                    self.assertNotIn("confirmed_delivery_ids", saved)
+                    self.assertIn("the worker changed before dispatch", errors.getvalue())
+                    self.assertEqual(len(self.agent.notices), notices_before + 1)
+                    self.assertIn(f"busy; pass {instance}", self.agent.notices[-1])
+                    self.assertIn(shlex.join(commands[0]), self.agent.notices[-1])
+                self.assertEqual(len(self.agent.submitted), before)
+                self.assertEqual(len(self.agent.compactions), compacted)
                 self.assertEqual(self.agent.compact_inputs[current.pane], "")
+                self.assertEqual(status.read_text(), "running\n")
+                return
+            if outcome in ("live detached run", "busy twice", "confirmed before notice", "replaced before notice",
+                           "replaced after handoff", "run starts during compaction"):
+                passed = worker_panes.worker_pass(current.row, self.run_dir)
+                pass_id = str(passed["instance_id"])
+                completion_id = progress_history.dispatch_delivery(passed).completion_id
+
+                def retry() -> None:
+                    result = worker.assign(self.fixture.parent.id, "impl", self.prompt, name=current.row.name,
+                        session_dir=self.run_dir, slot=current.row.name, phase="8", kind="impl",
+                        launcher_command=launcher)
+                    self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
+
+                def check_pending() -> None:
+                    saved = worker_panes.worker_pass(current.row, self.run_dir)
+                    self.assertEqual(saved["status"], "active")
+                    self.assertNotIn("confirmed_delivery_ids", saved)
+                    self.assertEqual(saved, passed)
+                    self.assertEqual(status.read_text(), "running\n")
+
+                def busy_events() -> list[str]:
+                    notices = pass_notices.read(self.run_dir, pass_id)
+                    assert notices is not None
+                    return [entry.source_event_id for entry in notices.notices.values()
+                            if entry.source_event_id.startswith("busy:")]
+
+                send_notice = send.send
+                agent_command = worker._agent_command  # pyright: ignore[reportPrivateUsage]
+
+                def retry_from_notice(options: send.Options) -> None:
+                    text = options.text or ""
+                    retry_line = text.split("\nRetry this delivery: ", 1)[1].splitlines()[0]
+                    command = shlex.split(retry_line)
+                    self.assertEqual(command, commands[0])
+                    self.assertEqual(worker.main(command[2:]), worker.ExitCode.OK)
+
+                def replace_pass() -> None:
+                    replacement = progress_history.begin_dispatch(self.run_dir, slot=current.row.name,
+                        phase="8", role="impl", worker_name=current.row.name, worker_id=current.row.id,
+                        launcher_command=["replacement"], prompt=self.prompt, kind="impl", lens="")
+                    self.assertNotEqual(replacement, pass_id)
+
+                def receive(options: send.Options) -> send.Result:
+                    with worker_panes.worker_id_lock(current.row.id), file_lock.exclusive(
+                            self.run_dir / f"compact-{completion_id}.lock", wait=False) as lock:
+                        self.assertIs(lock, file_lock.LockResult.ACQUIRED)
+                    check_pending()
+                    self.assertEqual(len(busy_events()), 1)
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(len(self.agent.compactions), compacted)
+                    if outcome == "replaced after handoff":
+                        replace_pass()
+                    delivered = send_notice(options)
+                    live_runs.close()
+                    state_path = self.run_dir / unit_runs.STATE_FILE
+                    state_before_retry = state_path.read_bytes()
+                    with patch.object(worker, "_agent_command", new=agent_command):
+                        retry_from_notice(options)
+                    if outcome == "replaced after handoff":
+                        self.assertEqual(state_path.read_bytes(), state_before_retry)
+                        self.assertEqual(len(self.agent.submitted), before)
+                    return delivered
+
+                dispatch_notice = worker._dispatch_notice  # pyright: ignore[reportPrivateUsage]
+
+                def change_before_notice(parent: staff.StaffId, identity: staff.StaffId, run: Path,
+                                         instance: str, pending: dict[str, object],
+                                         result: Literal["busy", "error", "uncertain"], detail: str) -> None:
+                    check_pending()
+                    live_runs.close()
+                    if outcome == "replaced before notice":
+                        replace_pass()
+                    else:
+                        retry()
+                        self.assertEqual(len(commands), 2)
+                        self.assertEqual(worker.main(commands[1][2:]), worker.ExitCode.OK)
+                    dispatch_notice(parent, identity, run, instance, pending, result, detail)
+
+                if outcome != "run starts during compaction":
+                    live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
+                with ExitStack() as notice:
+                    if outcome == "live detached run":
+                        _ = notice.enter_context(patch.object(send, "send", side_effect=receive))
+                        with patch.object(worker, "_agent_command") as input_command:
+                            self.assertEqual(worker.main(commands[0][2:]), worker.ExitCode.BUSY)
+                        input_command.assert_not_called()
+                    else:
+                        if outcome in ("confirmed before notice", "replaced before notice"):
+                            _ = notice.enter_context(patch.object(worker, "_dispatch_notice", side_effect=change_before_notice))
+                        if outcome == "replaced after handoff":
+                            _ = notice.enter_context(patch.object(send, "send", side_effect=receive))
+                        self.assertEqual(worker.main(commands[0][2:]), worker.ExitCode.BUSY)
+                self.assertIn("a detached run is live", errors.getvalue())
+                if outcome == "confirmed before notice":
+                    self.assertEqual(len(self.agent.notices), notices_before)
+                else:
+                    if outcome not in ("live detached run", "replaced before notice", "replaced after handoff"):
+                        check_pending()
+                    if outcome == "replaced before notice":
+                        self.assertEqual(len(self.agent.notices), notices_before)
+                        self.assertEqual(len(self.agent.submitted), before)
+                        return
+                    if outcome == "replaced after handoff":
+                        self.assertEqual(len(self.agent.notices), notices_before + 1)
+                        self.assertIn(f"the dispatch attempt found the worker busy; pass {pass_id}", self.agent.notices[-1])
+                        return
+                    if outcome != "live detached run":
+                        self.assertEqual(len(self.agent.submitted), before)
+                        self.assertEqual(len(self.agent.compactions), compacted + int(outcome == "run starts during compaction"))
+                    self.assertEqual(len(self.agent.notices), notices_before + 1)
+                    self.assertIn(f"busy; pass {pass_id}", self.agent.notices[-1])
+                    self.assertIn("a detached run is live", self.agent.notices[-1])
+                    self.assertIn(shlex.join(launcher), self.agent.notices[-1])
+                    if outcome == "run starts during compaction":
+                        self.assertEqual(order, ["returned", "compacted"])
+                        return
+                    if outcome == "busy twice":
+                        first_notice, = busy_events()
+                        live_runs.close()
+                        retry()
+                        with (pane_fixtures.live_detached_run(self.run_dir, current.row),
+                              patch.object(send, "send", wraps=send_notice) as send_again):
+                            self.assertEqual(worker.main(commands[1][2:]), worker.ExitCode.BUSY)
+                        check_pending()
+                        first, identity = busy_events()
+                        self.assertEqual(first, first_notice)
+                        send_again.assert_called_once()
+                        options = cast(send.Options, send_again.call_args.args[0])
+                        notices = pass_notices.read(self.run_dir, str(pass_id))
+                        assert notices is not None
+                        event, = (key for key, entry in notices.notices.items() if entry.source_event_id == identity)
+                        self.assertEqual(options.key, f"worker-completion:{pass_id}:{event}")
+                        self.assertEqual(len(self.agent.notices), notices_before + 2)
+                        self.assertEqual(self.agent.notices[-1], self.agent.notices[-2])
+                        self.assertEqual(len(self.agent.compactions), compacted)
+                        self.assertEqual(len(self.agent.submitted), before)
+                        return
+                    self.assertEqual(len(commands), 1)
+                submitted = worker_panes.worker_pass(current.row, self.run_dir)
+                self.assertEqual(submitted["instance_id"], passed["instance_id"])
+                self.assertEqual(submitted["confirmed_delivery_ids"], [passed["instance_id"]])
+                self.assertEqual(order, ["returned", "compacted", "prompt"])
+                self.assertEqual(len(self.agent.submitted), before + 1)
+                return
+            snapshot = staff.snapshot
+            reads = 0
+
+            def staff_read() -> staff.StaffSnapshot:
+                nonlocal reads
+                reads += 1
+                if reads == 1:
+                    raise staff.StaffUnreadable("first staff read failed")
+                return snapshot()
+
+            complete_dispatch = progress_history.complete_dispatch
+            save_hook_completion = progress_history.save_hook_completion
+            save_reply = worker.save_reply
+            run_finished = turn_end.run_finished
+
+            def check_recovery_lock() -> None:
+                if outcome == "recover first confirmation failure":
+                    with file_lock.exclusive(recovery_lock, wait=False) as competing:
+                        self.assertIs(competing, file_lock.LockResult.BUSY)
+
+            def end_pass(run: Path, slot: str, instance: str, *,
+                         status: Literal["completed", "error"] = "completed") -> None:
+                check_recovery_lock()
+                failure_steps.append("pass end")
+                complete_dispatch(run, slot, instance, status=status)
+
+            def save_completion(run: Path, instance: str, completion: progress_history.HookCompletion) -> None:
+                check_recovery_lock()
+                failure_steps.append("hook completion")
+                save_hook_completion(run, instance, completion)
+
+            def write_reply(path: Path, text: str) -> None:
+                check_recovery_lock()
+                failure_steps.append("error reply")
+                save_reply(path, text)
+
+            def notify(owner: staff.StaffId) -> detached_runs.CompletionReplay:
+                if outcome == "recover first confirmation failure":
+                    with file_lock.exclusive(recovery_lock, wait=False) as available:
+                        self.assertIs(available, file_lock.LockResult.ACQUIRED)
+                failure_steps.append("notice")
+                with (patch.object(progress_history, "complete_dispatch", new=complete_dispatch),
+                      patch.object(progress_history, "save_hook_completion", new=save_hook_completion),
+                      patch.object(worker, "save_reply", new=save_reply)):
+                    return run_finished(owner)
+
+            pending = worker_panes.worker_pass(current.row, self.run_dir)
+            delivery = progress_history.dispatch_delivery(pending)
+            recovery_lock = self.run_dir / f"compact-{delivery.completion_id}.lock"
+            read_confirmation = progress_history.dispatch_submission_confirmed
+
+            def fail_before_recovery(run: Path, instance: str, completion: str) -> bool:
+                nonlocal reads
+                reads += 1
+                if reads == 1:
+                    raise OSError("first confirmation read failed")
+                return read_confirmation(run, instance, completion)
+
+            with ExitStack() as failures:
+                if outcome == "first staff read":
+                    _ = failures.enter_context(patch.object(staff, "snapshot", side_effect=staff_read))
+                if outcome == "hook write":
+                    _ = failures.enter_context(patch.object(progress_history, "save_hook_completion",
+                        side_effect=OSError("hook completion write failed")))
+                if outcome == "recover first confirmation failure":
+                    _ = failures.enter_context(patch.object(progress_history, "dispatch_submission_confirmed",
+                                                             new=fail_before_recovery))
+                if outcome in ("notice failure", "recover first confirmation failure"):
+                    _ = failures.enter_context(patch.object(progress_history, "complete_dispatch", side_effect=end_pass))
+                    _ = failures.enter_context(patch.object(progress_history, "save_hook_completion", side_effect=save_completion))
+                    _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=write_reply))
+                    _ = failures.enter_context(patch.object(turn_end, "run_finished", side_effect=notify))
+                if outcome == "reply write":
+                    _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=OSError("reply write failed")))
+                code = worker.main(commands[0][2:])
+        if outcome in {"compacted", "timeout with proof"}:
+            self.assertEqual(code, worker.ExitCode.OK)
+            self.assertEqual(order, ["returned", "compacted", "prompt"])
+            self.assertEqual(len(self.agent.submitted), before + 1)
+            self.assertIsInstance(progress_history.active_dispatch(current.row.id, self.run_dir), progress_history.ActiveDispatch)
+        elif outcome == "no receipt":
+            self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+            passed = worker_panes.worker_pass(current.row, self.run_dir)
+            self.assertEqual(passed.get("status"), "active")
+            self.assertIsInstance(progress_history.hook_completion(passed), progress_history.NoHookCompletion)
+            self.assertIn(current.pane, self.fixture.world.locations)
+            self.assertIn("submission is unproved", self.agent.notices[-1])
+            self.assertEqual(len(self.agent.submitted), before + 1)
+            self.assertEqual(status.read_text(), "running\n")
+        else:
+            self.assertNotEqual(code, worker.ExitCode.OK)
+            self.assertEqual(worker_panes.worker_pass(current.row, self.run_dir).get("status"), "error")
+            self.assertEqual(status.read_text(), "running\n" if outcome in {"hook write", "reply write"} else "error\n")
+            if outcome == "notice failure":
+                self.assertEqual(len(self.agent.notices), notices_before)
+                self.assertEqual(failure_steps[:4], ["pass end", "hook completion", "error reply", "notice"])
+                self.assertEqual(errors.getvalue().count("dispatch notice failed: director message failed"), 1)
+                # The notice record keeps the failed notice, and a retry sends it once.
+                pass_notices.retry(self.run_dir)
+                self.assertEqual(len(self.agent.notices), notices_before + 1)
+                self.assertIn("error", self.agent.notices[-1])
+            else:
+                self.assertEqual(len(self.agent.notices), notices_before + 1)
+                self.assertIn("error", self.agent.notices[-1])
+            if outcome == "recover first confirmation failure":
+                self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+                self.assertIn("first confirmation read failed", errors.getvalue())
+                self.assertEqual(failure_steps, ["pass end", "hook completion", "error reply", "notice"])
+            self.assertEqual(len(self.agent.submitted), before)
+        self.assertEqual(self.agent.compact_inputs[current.pane], "")
 
     def check_compaction_helper_process(self, outcome: str, current: worker_panes.OpenWorker, source: Path) -> None:
         row = current.row

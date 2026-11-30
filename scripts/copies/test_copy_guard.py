@@ -407,10 +407,13 @@ class CopyGuardTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def prepare_repository(self) -> None:
         self.repo = self.root / "checkout"
         self.seed.copy_to(self.repo, self.root / "origin.git")
 
     def test_hook_refuses_each_repository_tree_making_form(self) -> None:
+        self.prepare_repository()
         (self.root / ".claude").symlink_to(self.repo, target_is_directory=True)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root)})))
         source = shlex.quote(str(self.repo))
@@ -443,6 +446,7 @@ class CopyGuardTests(unittest.TestCase):
                 self.assertIn("copies.py", copy_guard.refusal(command, self.root))
 
     def test_worktree_git_pointer_also_counts_as_repository_source(self) -> None:
+        self.prepare_repository()
         linked = self.root / "linked worktree"
         _ = subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--detach", str(linked)],
                            check=True, capture_output=True, timeout=10)
@@ -450,6 +454,7 @@ class CopyGuardTests(unittest.TestCase):
         self.assertIn("copies.py run", copy_guard.refusal(f"cp -a {shlex.quote(str(linked))} destination", self.root))
 
     def test_original_worktree_helper_is_allowed_but_bare_worktree_add_is_refused(self) -> None:
+        self.prepare_repository()
         scripts = Path(__file__).resolve().parents[1]
         helper = scripts / "worktree/make_worktree.sh"
         workspace = self.root / "workspace"
@@ -487,6 +492,7 @@ class CopyGuardTests(unittest.TestCase):
         self.assertTrue((checkout / ".git").is_file())
 
     def test_control_flow_and_substitutions_cannot_hide_tree_creation(self) -> None:
+        self.prepare_repository()
         source = shlex.quote(str(self.repo))
         makers = (f"git clone {source} destination", f"git -C {source} worktree add destination HEAD",
                   f"cp -a {source} destination", f"rsync -a {source}/ destination/")
@@ -635,6 +641,7 @@ class CopyGuardTests(unittest.TestCase):
                     self.assertEqual(before_visit[-1], copy_guard.NoForbiddenOperation())
 
     def test_conditional_cd_and_assignment_do_not_hide_the_real_repository_source(self) -> None:
+        self.prepare_repository()
         ordinary = self.root / "documents"
         ordinary.mkdir()
         source = shlex.quote(str(self.repo))
@@ -646,6 +653,7 @@ class CopyGuardTests(unittest.TestCase):
                 self.assertIn("copies.py run", copy_guard.refusal(command, self.repo))
 
     def test_branch_arguments_require_linear_invocation_work(self) -> None:
+        self.prepare_repository()
         for count in (8, 12, 16):
             assignments = [f"if test condition; then value{index}=left; else value{index}=right; fi"
                            for index in range(count)]
@@ -705,6 +713,7 @@ class CopyGuardTests(unittest.TestCase):
                 self.assertNotIn("copies.py", reason)
 
     def test_passes_the_service_and_non_repository_copy_commands(self) -> None:
+        self.prepare_repository()
         ordinary = self.root / "documents"
         ordinary.mkdir()
         commands = [
@@ -1195,6 +1204,7 @@ outer()
         self.assertEqual({finding.path.name for finding in findings}, {"add_unit.py", "unlisted.py"})
 
     def test_scan_resolves_keyword_variable_and_multiline_argv_without_losing_git_options(self) -> None:
+        self.prepare_repository()
         scripts = self.root / "scripts"
         scripts.mkdir()
         programs = {

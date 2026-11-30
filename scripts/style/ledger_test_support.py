@@ -17,7 +17,7 @@ import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
 from unittest import mock
@@ -30,6 +30,7 @@ from scripts.style.style_reader_test_support import oracle_reader
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 if TYPE_CHECKING:
@@ -106,8 +107,7 @@ class _StaffRecordTemplate:
     text: str
 
 
-# The first fixture of each assignment set writes the record through the staff API (about 50 writes).
-# Later fixtures write the same record with their own folders in its paths.
+# The first fixture seeds the staff record. Later fixtures replace the paths with their own paths.
 _staff_records: dict[tuple[StyleUnitAssignment, ...], _StaffRecordTemplate] = {}
 
 
@@ -135,9 +135,13 @@ def style_staff_fixture(root: Path, repo: Path,
                 for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
             ))
             record = staff.apply_seed(staff.SeedInput(tuple(members)))
-            for row in record.find(kind="unit", parent=owner.id):
-                _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
-                                      expected=row.worktree)
+            machine = remote.local_machine()
+            rows = tuple(
+                replace(row, worktree=staff.RemovedWorktree(machine, root / ("unused-" + row.name)))
+                if row.kind == "unit" and row.reports_to(owner.id) else row
+                for row in record.rows
+            )
+            write_text_atomic(record_file, replace(record, rows=rows).encode() + "\n")
             _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
             _staff_records[assignments] = _StaffRecordTemplate(root, repo, record_file.read_text(encoding="utf-8"))
         else:
@@ -345,8 +349,15 @@ class LedgerTestCase(unittest.TestCase):
 
     def commit(self, message: str) -> str:
         _ = self.git("add", "--all")
-        summary = self.git("-c", "core.abbrev=no", "commit", "-m", message)
-        # The summary line names the new commit in full, so no rev-parse process is needed.
+        return self._commit(message)
+
+    def commit_tracked(self, message: str) -> str:
+        """Commit changes to tracked paths, including deletions."""
+        return self._commit(message, "--all")
+
+    def _commit(self, message: str, *options: str) -> str:
+        summary = self.git("-c", "core.abbrev=no", "commit", *options, "-m", message)
+        # Read the full commit ID from the summary.
         named = re.match(r"\[.*? ([0-9a-f]{40,64})\] ", summary)
         if named is None:
             raise AssertionError(f"git commit printed no commit id: {summary}")
@@ -614,7 +625,7 @@ class LedgerTestCase(unittest.TestCase):
         rule = self.rule("prefer-type-named-fields-and-bindings")
         path = self.sources[0]
         self.write(path, source)
-        base = self.commit("Binding declarations before the ticket")
+        base = self.commit_tracked("Binding declarations before the ticket")
         ledger = self.ledger()
         issue = self.root / "bindings.md"
         _ = ledger.next_ticket_id()

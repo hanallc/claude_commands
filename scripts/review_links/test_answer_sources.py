@@ -3567,7 +3567,9 @@ class AnswerSourceTests(unittest.TestCase):
         hidden = visible = 0
         unknown_with_copy = unknown_without_copy = 0
         for number in range(1, 65):
-            with self.subTest(case=number):
+            case_state = self.state / f"case-{number}"
+            with (self.subTest(case=number),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(case_state)})):
                 historical_tag = choices.choice(("", "historical"))
                 reply_tag = question_path.answer_log_id(historical_tag) if historical_tag and choices.choice((True, False)) else ""
                 log = (ReviewLog(START, "nate", "question: Which side?", historical_tag),
@@ -3681,6 +3683,25 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertGreater(visible, 0)
         self.assertGreater(unknown_with_copy, 0)
         self.assertGreater(unknown_without_copy, 0)
+
+        # File identical replies from different investigations in one List.
+        reply = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: East."),)
+        report_keys: list[str] = []
+        for number in (2, 4):
+            key = self.legacy_report(number, reply, answer="East.",
+                                     kind=investigation.InvestigationKind.INVESTIGATION)
+            report_keys.append(key)
+            path = investigation.review_record_path(OWNER.id, f"I{number}")
+            record = investigation.read_review_record(path)
+            item = review_items.investigation_item(record, MEMBERS, path)
+            with patch.object(review_items, "read_current", return_value=item):
+                answer_sources.file_saved_review(item, MEMBERS)
+        self.assertCountEqual(
+            [(exchange.source_key, exchange.answerer, exchange.answer.text, exchange.answer.time)
+             for row in the_list.records(KEEPER.id) for exchange in row.filed_exchanges
+             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)],
+            [(key, OWNER.id, "East.", FIRST_REPLY) for key in report_keys],
+        )
 
     def test_shared_verifier_applies_conflicts_to_all_reply_proofs(self) -> None:
         tag = "Q1"

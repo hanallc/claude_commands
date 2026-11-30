@@ -1212,6 +1212,8 @@ FIXTURE_CLAIM = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + '
 class MacLinuxRouteTests(unittest.TestCase):
     bootstrap_cache: ClassVar[Path]
     dataclass_cache: ClassVar[Path]
+    config_seed: ClassVar[Path]
+    guest_user: ClassVar[str]
     root: Path = Path()
     guest_home: Path = Path()
     trace: Path = Path()
@@ -1243,6 +1245,27 @@ class MacLinuxRouteTests(unittest.TestCase):
              + 'from scripts.test_times import gate_record\n',
              str(CHECKOUT)], check=True, timeout=20)
 
+        cls.config_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-config-')))
+        cls.guest_user = pwd.getpwuid(os.getuid()).pw_name
+        config = cls.config_seed
+        _ = write_config_fixture(config / 'build_targets.conf',
+            f'enabled.mac-linux=on\n{target_config.UNREACHABLE_WAIT_KEY}=20\n')
+        _ = write_config_fixture(config / 'mac_linux.conf',
+            f'ssh.hops=fixture-mac fixture-guest\nguest.user={cls.guest_user}\ntest.jobs=2\n'
+            + 'run.time_limit_seconds=7\nssh.connect_attempts=3\n')
+        _ = write_config_fixture(config / 'mac_test.conf', 'unreachable_backoff_s=30\n')
+        _ = (config / 'build_admission.conf').write_text(
+            '# range: 0.01..\nquery_timeout_seconds=1\n', encoding='utf-8')
+        _ = (config / 'machines.conf').write_text(
+            'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
+            + 'mac.platform=darwin\nmac.hosts=fixture-mac\n', encoding='utf-8')
+        target_gate_key = 'roots.' + 'gate.mac-linux'
+        _ = write_config_fixture(config / 'build_folders.conf',
+                                 f"{target_gate_key}={config / 'guest-gate-root'}\n")
+        build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', config,
+                                                            conf.local_host_key_name())
+        _ = write_config_fixture(config / 'test_times.conf')
+
     def test_route_build_roots_stay_inside_the_fixture(self) -> None:
         config = self.root / 'config/build_folders.conf'
         copied = self.repo / 'config/build_folders.conf'
@@ -1264,7 +1287,6 @@ class MacLinuxRouteTests(unittest.TestCase):
         self.trace.touch()
         self.repo = self.root / 'repository'
         self.repo.mkdir()
-        account = pwd.getpwuid(os.getuid()).pw_name
         binaries = self.root / 'bin'
         binaries.mkdir()
         guest_hop = self.root / 'ssh-guest-hop.py'
@@ -1279,24 +1301,13 @@ class MacLinuxRouteTests(unittest.TestCase):
         # keeps the real one.
         self.executable(binaries / 'dbus-run-session', '#!/bin/sh\n[ "$1" = -- ] && shift\nexec "$@"\n')
         config = self.root / 'config'
-        config.mkdir()
+        _ = shutil.copytree(self.config_seed, config)
         self.registry = config / 'build_targets.conf'
-        _ = write_config_fixture(self.registry, f'enabled.mac-linux=on\n{target_config.UNREACHABLE_WAIT_KEY}=20\n')
-        _ = write_config_fixture(config / 'mac_linux.conf',
-            f'ssh.hops=fixture-mac fixture-guest\nguest.user={account}\ntest.jobs=2\n'
-            + 'run.time_limit_seconds=7\nssh.connect_attempts=3\n')
-        _ = write_config_fixture(config / 'mac_test.conf', 'unreachable_backoff_s=30\n')
-        _ = (config / 'build_admission.conf').write_text(
-            '# range: 0.01..\nquery_timeout_seconds=1\n', encoding='utf-8')
-        _ = (config / 'machines.conf').write_text(
-            'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
-            + 'mac.platform=darwin\nmac.hosts=fixture-mac\n', encoding='utf-8')
         gate_root = self.root / 'guest-gate-root'
         gate_root.mkdir()
-        target_gate_key = 'roots.' + 'gate.mac-linux'
-        _ = write_config_fixture(config / 'build_folders.conf', f'{target_gate_key}={gate_root}\n')
-        _ = write_config_fixture(config / 'test_times.conf')
-        write_private_build_roots(config / 'build_folders.conf', self.root / 'build')
+        folders = config / 'build_folders.conf'
+        _ = folders.write_bytes(folders.read_bytes().replace(
+            os.fsencode(self.config_seed) + b'/', os.fsencode(self.root) + b'/'))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             'GATE_STATE_DIR': str(self.root / 'gate-state'),
             'GATE_PASSED_DIR': str(self.root / 'gate-passes'),
@@ -1311,7 +1322,7 @@ class MacLinuxRouteTests(unittest.TestCase):
             'FIXTURE_SOURCE_TREE': str(CHECKOUT),
             'FIXTURE_SOURCE_BYTES': str(self.root / 'source.bytes'),
             'FIXTURE_BUNDLE_FORMS': str(self.root / 'bundle.forms'),
-            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass',
+            'FIXTURE_GUEST_USER': self.guest_user, 'FIXTURE_GUEST_RESULT': 'pass',
             'FIXTURE_RUN_SECONDS': '7', 'FIXTURE_RUN_GROUP': str(self.root / 'run.group'),
             'FIXTURE_TRANSFER_SECONDS': str(mac_linux.TRANSFER_ALLOWANCE_SECONDS),
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
@@ -1347,8 +1358,6 @@ class MacLinuxRouteTests(unittest.TestCase):
         _ = self.git('remote', 'add', 'origin', 'https://example.test/claude_commands.git')
         for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
             (self.repo / folder).mkdir(parents=True)
-        build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', self.root,
-                                                            conf.local_host_key_name())
         guest_config = self.repo / 'config/build_folders.conf'
         _ = shutil.copyfile(config / 'build_folders.conf', guest_config)
         write_private_build_roots(guest_config, Path('~/build'))

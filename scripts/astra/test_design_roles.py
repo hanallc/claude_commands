@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from scripts.production import staff, worker_admission
 from scripts.production.staff_test_support import (
-    fixture_member, fixture_runtime_id, fixture_unit_location, fixture_session, fixture_worker,
-    showrunner_relationship, unit_membership,
+    fixture_member, fixture_runtime_id, fixture_session, fixture_worker, unit_membership,
 )
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
@@ -678,13 +677,8 @@ class DurableRolesTests(HeldRolePaneCase):
     def setUp(self) -> None:
         super().setUp()
         self.root = self.panes.root
-        from scripts.production.staff_test_support import production_membership, recorded_showrunner
         membership = self.panes.command_case.fixture
         document = membership.production("demo", "design-unit")
-        _ = recorded_showrunner("demo", document)
-        production_membership("demo", "design")
-        unit = unit_membership("demo", "design")
-        _ = staff.update_current_session(unit.current_session, staff.native_id(self.holder_session))
         self.repository = self.root / "checkout"
         self.repository.mkdir()
         _ = document.write_text(document.read_text()
@@ -692,10 +686,9 @@ class DurableRolesTests(HeldRolePaneCase):
         _ = (self.repository / "design.md").write_text("# Design\n")
         self.launches, self.dispatches = [], []
         self.holder_session, self.lose_creation_ack, self.fail_dispatch = '17759e5d-1377-577b-b283-19888bbfc1f5', False, False
-        unit = staff.by_path("demo/design")
-        assert unit is not None
-        _ = staff.update_current_session(unit.current_session, staff.native_id(self.holder_session))
-        _ = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.repository), expected=unit.worktree)
+        unit = unit_membership("demo", "design")
+        unit = staff.update_current_session(unit.current_session, staff.native_id(self.holder_session))
+        unit = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.repository), expected=unit.worktree)
         config = Path(os.environ["CONF_DIR"]) / "models.conf"
         _ = write_registry(config, {'assignments': {'design_roles': 'codex'}, 'design_roles.codex': {'designer': 'gpt-fixture:xhigh', 'reviewer': 'gpt-review-fixture:high'}, 'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
@@ -714,16 +707,14 @@ class DurableRolesTests(HeldRolePaneCase):
             agent_accounts.CodexHomeHoldingLogin("codex1", self.root / "codex-home", "fixture@example.invalid")))
         design_roles.register_repository("fixture-repo", {"natedev": design_roles.UnitCheckout(unit.id),
                                                     "macbook": str(self.root / "mac-checkout")})
+        membership.parent_id = unit.id
         self.run_a = self.phase("run-a", "instance-a")
         self.run_b = self.phase("run-b", "instance-b")
         self.panes.world.locations.clear()
         self.panes.world.foreground.clear()
         self.panes.world.layouts.clear()
-        parent = staff.by_path("demo/design")
-        assert parent is not None
-        self.panes.command_case.fixture.parent_id = parent.id
-        self.panes.world.add(parent, "w1:p0", family="codex")
-        fixture_session(parent.current_session, staff.CodexBackend(self.root / "codex-home"))
+        self.panes.world.add(unit, "w1:p0", family="codex")
+        fixture_session(unit.current_session, staff.CodexBackend(self.root / "codex-home"))
         activate = self.panes.world.activate
 
         def native_start(identity: str, pane: str, family: Literal["claude", "codex"]) -> None:
@@ -898,13 +889,13 @@ class DurableRolesTests(HeldRolePaneCase):
         directory = self.root / name
         phase = directory / "phases/1"
         phase.mkdir(parents=True)
-        owner = fixture_unit_location(showrunner_relationship("demo"), "design", self.repository)
+        owner = self.panes.command_case.fixture.parent_id
         _ = (phase / "delegated_phase_reservation_state.json").write_text(json.dumps({
             "kind": "enrolled_awaiting_first_touch", "phase": "1"}))
         _ = (phase / "files").write_text("design.md\n")
         history = prepare_recorder_history(self.root / (name + ".jsonl"))
         _ = (directory / "progress_history_state.json").write_text(json.dumps({
-            "run_id": name, "owner_staff_id": owner.id, "history_file": str(history),
+            "run_id": name, "owner_staff_id": owner, "history_file": str(history),
             "phase": {"id": "1", "instance_id": instance, "status": "open"},
             "open_phases": [{"id": "1", "instance_id": instance, "status": "open"}],
         }))

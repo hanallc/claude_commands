@@ -31,6 +31,7 @@ from scripts.buildlog import mac_outcome
 from scripts.buildlog import moments, report, holds, health
 from scripts.buildlog.cgroup_test_support import GIB, slice_reading
 from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.user_zone import user_zone
 from scripts.buildlog import rust_release, sync
 from scripts.buildlog import store
@@ -39,13 +40,23 @@ from scripts.buildlog.test_holds import timed_hold_events, write_holder, write_m
 from scripts.buildlog.test_index import COORDINATION_VARIABLES, STAMP, Record, call, ci_job, ci_run, encode, local_day, point_root_at, sample, step
 from scripts.buildlog.test_record_rerun import refresh_machine_health
 from scripts.buildlog.test_memory_window import isolated_journal, configured_host_cli, configured_local_host
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 
 HISTORY_STAMP = "2026-09-30T12:00:00Z"
 
 
 def write_edited_crate_maximum(folder: Path, maximum: int) -> None:
     _ = write_config_fixture(folder / "buildlog.conf", f"report.max_edited_crates={maximum}\n")
+
+
+def report_fixture_state(folder: Path) -> dict[str, str]:
+    return {
+        "HOME": str(folder),
+        "XDG_STATE_HOME": str(folder / "state"),
+        "ADMISSION_SOCKET": str(folder / "admission.sock"),
+        "BUILD_TARGETS_STATE_DIR": str(folder / "build-targets"),
+        "BUILDLOG_TRANSCRIPTS": str(folder / "transcripts"),
+    }
 
 
 def table_cells(heading: str, rows: list[str]) -> list[dict[str, str]]:
@@ -75,15 +86,17 @@ def setUpModule() -> None:
 class ReportSpeedTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        _ = isolated_journal(self)
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {name: str(temporary / name) for name in COORDINATION_VARIABLES})))
-        configuration = temporary / "config"
-        install_cost_settings(account_fixture_path(temporary))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **mac_natedev_environment(configuration), "HOME": str(temporary),
+            **report_fixture_state(temporary),
+            **{name: str(temporary / name) for name in COORDINATION_VARIABLES},
         })))
-        write_edited_crate_maximum(configuration, 3)
+        with fsync_skipped():
+            _ = isolated_journal(self)
+            configuration = temporary / "config"
+            install_cost_settings(account_fixture_path(temporary))
+            _ = cast(object, self.enterContext(mock.patch.dict(os.environ, mac_natedev_environment(configuration))))
+            write_edited_crate_maximum(configuration, 3)
 
     def test_report_command_from_a_temporary_log_shows_lead_and_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="buildlog-report-output-") as temporary:
@@ -224,33 +237,40 @@ def token_holder(record_id: str, acquired_at: str, released_at: str, worker: str
 
 class ReportTests(unittest.TestCase):
     initial_config: ClassVar[dict[str, bytes]]
+    empty_index: ClassVar[bytes]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     records: list[Record]  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, fsync_skipped():
             config = Path(temporary)
-            _ = mac_natedev_environment(config)
+            environment = {**mac_natedev_environment(config), **report_fixture_state(config)}
             write_edited_crate_maximum(config, 3)
             cls.initial_config = {path.name: path.read_bytes() for path in config.glob("*.conf")}
+            # Reuse the schema for report logic tests. Each test imports its own records.
+            database = index.index_path_in(config)
+            with mock.patch.dict(os.environ, environment), closing(index.open_for_update(database)):
+                pass
+            cls.empty_index = database.read_bytes()
 
     @override
     def setUp(self) -> None:
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temporary) / "buildlog"
+        self.root.mkdir()
+        _ = index.index_path_in(self.root).write_bytes(self.empty_index)
         config = self.root.parent / "config"
         config.mkdir()
         for name, contents in self.initial_config.items():
             _ = (config / name).write_bytes(contents)
         _ = self.enterContext(mock.patch.object(store, "host_name", side_effect=configured_local_host))
-        point_root_at(self, self.root)
-        for host in ("natedev", "Mac"):
-            _ = refresh_machine_health(self, host, self.root, self.root)
-        self.enterContext(mock.patch.dict(os.environ, {
-            "HOME": temporary, "BUILD_TARGETS_STATE_DIR": str(self.root.parent / "build-targets"),
-        }))
+        self.enterContext(mock.patch.dict(os.environ, report_fixture_state(Path(temporary))))
+        with fsync_skipped():
+            point_root_at(self, self.root)
+            for host in ("natedev", "Mac"):
+                _ = refresh_machine_health(self, host, self.root, self.root)
         _ = self.enterContext(mock.patch.object(subprocess, "run"))
         _ = self.enterContext(mock.patch.object(ci, "gh_get"))
         self.records = []
@@ -396,10 +416,9 @@ class ReportTests(unittest.TestCase):
         return {row[0]: row[1:] for row in rows}
 
     def rebuilds_lines(self, day: str = "2026-10-02") -> list[str]:
-        lines = self.render(day).splitlines()
-        start = lines.index("### Rebuilds")
-        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("### ")), len(lines))
-        return lines[start:end]
+        _ = index.update()
+        with closing(index.read_only()) as connection:
+            return report.rebuilds_section(connection, day, report.RebuildClasses())
 
     def mac_tests_lines(self, day: str = "2026-10-02") -> list[str]:
         _ = index.update()
@@ -2255,7 +2274,8 @@ class ReportTests(unittest.TestCase):
             ),
         )
 
-        lines = self.render().splitlines()
+        text = self.render()
+        lines = text.splitlines()
 
         waiting_rows = self.waiting_rows()
         waiting = waiting_rows["Memory admission"]
@@ -2291,7 +2311,7 @@ class ReportTests(unittest.TestCase):
         ]
         self.assertIn("| 2026-10-02 | 1 | 0 | — | — |", per_edit)
 
-        rebuilds = self.rebuilds_lines()
+        rebuilds = self.section_lines(text, "### Rebuilds")
         self.assertIn(
             "| edited crate (1–3 crates) | 1 | 10.0 s | 10.0 s | 20.0 s | 100% | 100% |",
             rebuilds,
@@ -3427,13 +3447,14 @@ class PowerProfileTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "buildlog"
-        point_root_at(self, self.root)
         self.addCleanup(time.tzset)
         config = self.root.parent / "config"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **config_environment(config), "TZ": "UTC", "USER_ZONE": "UTC",
+            **report_fixture_state(self.root.parent), "TZ": "UTC", "USER_ZONE": "UTC",
         })))
-        write_edited_crate_maximum(config, 3)
+        with fsync_skipped():
+            point_root_at(self, self.root)
+            write_edited_crate_maximum(config, 3)
         # These fixtures exercise build/profile comparisons. Memory moments
         # have independent fixtures and must not change the profile assertions.
         _ = cast(object, self.enterContext(mock.patch.object(moments, "MOMENTS", tuple(
