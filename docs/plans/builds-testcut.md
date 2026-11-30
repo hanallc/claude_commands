@@ -314,3 +314,28 @@ The source scan pass walks each parsed file once: about 5.9 CPU s less on AWS (b
 **Gotchas:**
 - The 120 s direct test limit stops `lib/test_source_scans.py`. It runs only through the AWS pair and `--affected`.
 - Parsing the 1,852 scanned files (66.8 MB) is most of the remaining cost of the scan pass.
+
+### Phase 9 — Round 8: the private admission loop wakes on events, not on a 50 ms tick  · status: todo
+
+#### Work Order
+
+**Goal:** the 227 test modules that start the private admission loop use less AWS CPU, with each test and each assertion kept (builds, 06:42 EST: "Continue with merge_checkpoint and gate_suites"). The merge checkpoint and gate suite fixtures already reuse one class seed; their cost is in the code under test and in this loop.
+
+**Spec:**
+1. Set `SERVING_POLL_SECONDS` in `scripts/build_queue/admission_test_support.py` from `0.05` to `1.0`. `run_once` waits for the next scheduled pass, source check or config retry, or for a socket, eventfd or watch event; the cap only adds idle turns.
+2. Keep `serving`, `loop_turn` and `wake_loop` as they are. A test that changes state from its own thread still wakes the loop through `loop_turn`.
+3. Run named single tests from `production/test_gate_suites_reruns.py` and `build_queue/test_admission_client_wait.py`. Each test and each assertion stays.
+
+**Files:**
+- `scripts/build_queue/admission_test_support.py` — shared
+
+**Workers:** none. The Codex workers have no capacity (quota alert, 05:45 EST), so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- Count a gain only from an AWS pair with a control ratio near 1.0 (Phase 7).
+- On natedev, two gate rerun tests used 1.94 CPU s at 0.05 and 1.35 to 1.59 CPU s at 1.0. Three client wait tests showed no gain: they wake the loop through `loop_turn` many times.
+- The pair runs all 227 transitive users and 10 controls. Three usual controls (`buildlog/test_record.py`, `hooks/test_brp_launch_gate.py`, `production/test_gate_suites_admission.py`) import the loop and are users here.
+
+**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more. The Round flow `--affected` run on the tip is green.
