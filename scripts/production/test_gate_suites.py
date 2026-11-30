@@ -206,7 +206,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 mock.patch.object(os, "wait4", return_value=(process.pid, signal.SIGTERM, resource.getrusage(resource.RUSAGE_SELF))), \
                 contextlib.redirect_stdout(io.StringIO()):
             report = gate.stop_at_time_limit([job], [failed], 10, 12)
-        self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL)])
+        self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL), (process.pid, 0)])
         self.assertIn("limit 2 s; elapsed 3.000 s; running modules: hooks/test_busy.py", report)
         self.assertIn("message/test_red.py", report)
         self.assertIn("Traceback (most recent call last):\nAssertionError: fixture failure", report)

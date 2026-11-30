@@ -4032,26 +4032,82 @@ class GateDispatchJournalTests(unittest.TestCase):
         dispatch = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('fixture', 1, '1'))
         pending = placement.DispatchPathPending('The worker\n\tstill holds the lock')
         declined = cloud_gate.CloudDeclined('No worker verdict')
+        run_gate = cloud_gate.run
+        report_gate = cloud_gate.report_assigned_gate
+
+        def import_verdict(repo: Path, verdict: gate.GateRun, error: OSError | KeyboardInterrupt
+                           ) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
+            request: dict[str, object] = {
+                'head': 'commit', 'commit': 'commit', 'tree': 'tree', 'attempt': 'worker',
+                'mode': 'gate', 'modules': ['scripts/fixture/test_ok.py'], 'placement_claim': claim.claim_id,
+            }
+            row = {**request, 'host': 'fixture-box', 'verdict': 'fail',
+                   'gate': gate_box.encode_run(verdict),
+                   'record': gate_box.completion_record(
+                       verdict, 'worker', 'commit', 'tree', 'fixture-box', 1, 2, 'gate')}
+            with (TemporaryDirectory() as directory,
+                  mock.patch.object(gate, 'checked_git', return_value='commit'),
+                  mock.patch.object(cloud_gate, 'import_record', side_effect=error)):
+                folder = Path(directory)
+
+                def service(command: Sequence[str]) -> int:
+                    self.assertEqual(command, ('fixture-service',))
+                    cloud_gate.save(folder / 'outcome.json', {'status': 'complete', 'result': row})
+                    return 0
+
+                return cloud_gate.run_service(repo, folder, request, ('fixture-service',), service,
+                                              ledger.CostLedger(folder), dispatch=dispatch)
 
         with (mock.patch.object(cloud_gate, 'begin_assigned_gate', return_value=dispatch),
               mock.patch.object(gate_dispatch.GateDispatchJournal, 'settle', return_value=pending) as settle,
-              mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(assignment, claim)),
+              mock.patch.object(admission_client, 'consume_permission',
+                                return_value=wire.FirstAuthorization(assignment, claim)) as consume,
               mock.patch.object(admission_client, 'report_execution') as report,
+              mock.patch.object(cloud_gate, 'append_launch') as append_launch,
               mock.patch.object(cloud_gate, 'run') as run):
-            for status in (0, 1):
-                with self.subTest(status=status), redirect_stderr(StringIO()) as errors:
+            for status, import_fails, settlement in (
+                (0, False, pending),
+                (1, False, pending),
+                (1, True, pending),
+                (1, True, 'launch ended'),
+            ):
+                with (self.subTest(status=status, import_fails=import_fails, settlement=settlement),
+                      redirect_stderr(StringIO()) as errors):
+                    report.reset_mock()
+                    append_launch.reset_mock()
+                    settle.return_value = settlement
                     verdict = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', status, 1, ''),), 1, 2)
+                    dispatch.outcome = cloud_gate.CloudRunIncomplete()
                     run.return_value = cloud_gate.CloudCompleted(verdict)
-                    result = cloud_gate.route(root, mode=gate.SuiteMode.GATE, full=True,
-                                              module_time_limit_s=10, assignment=assignment)
-                    self.assertIs(result, verdict)
-                    self.assertEqual(errors.getvalue(), 'AWS gate settlement remains open. The worker still holds the lock\n')
+
+                    def fail_import(repo: Path, **_options: object) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
+                        return import_verdict(repo, verdict, OSError('Cannot import the record'))
+
+                    with ExitStack() as patches:
+                        if import_fails:
+                            _ = patches.enter_context(mock.patch.object(cloud_gate, 'run_cloud', side_effect=fail_import))
+                            run.side_effect = run_gate
+                        result = cloud_gate.route(root, mode=gate.SuiteMode.GATE, full=True,
+                                                  module_time_limit_s=10, assignment=assignment)
+                    if import_fails:
+                        self.assertFalse(result.passed)
+                        append_launch.assert_not_called()
+                    else:
+                        self.assertIs(result, verdict)
+                    warnings = ['Warning: AWS gate result handling failed. Cannot import the record'] if import_fails else []
+                    if isinstance(settlement, placement.DispatchPathPending):
+                        warnings.append('AWS gate settlement remains open. The worker still holds the lock')
+                    path = pending if isinstance(settlement, placement.DispatchPathPending) else placement.DispatchPathSettled()
+                    self.assertEqual(errors.getvalue().splitlines(), warnings)
                     report.assert_called_once()
                     sent = cast(wire.ExecutionReport, report.call_args.args[0])
                     self.assertEqual((sent.claim, sent.outcome, sent.path),
-                                     (claim, placement.AttemptCompleted(status), pending))
-                    report.reset_mock()
+                                     (claim, placement.AttemptCompleted(status), path))
 
+            dispatch.outcome = cloud_gate.CloudRunIncomplete()
+            report.reset_mock()
+            settle.return_value = pending
+            run.side_effect = None
             run.return_value = declined
             with redirect_stderr(StringIO()) as errors, self.assertRaises(gate.AwsGateLaunchPending) as raised:
                 _ = cloud_gate.route(root, mode=gate.SuiteMode.GATE, full=True,
@@ -4062,7 +4118,109 @@ class GateDispatchJournalTests(unittest.TestCase):
             sent = cast(wire.ExecutionReport, report.call_args.args[0])
             self.assertEqual((sent.claim, sent.outcome, sent.path),
                              (claim, placement.AttemptDeclined(declined.reason), pending))
-            self.assertEqual(settle.call_args_list, [mock.call(claim, dispatch.holder)] * 3)
+            self.assertEqual(settle.call_args_list, [mock.call(claim, dispatch.holder)] * 5)
+
+            def interrupt_run(repo: Path, **options: object) -> None:
+                self.assertEqual(repo, root)
+                self.assertIs(options['dispatch'], dispatch)
+                signal.raise_signal(signal.SIGINT)
+
+            finished: list[wire.ExecutionReport] = []
+
+            def interrupt_report(request: wire.ExecutionReport) -> wire.DispatchStatus:
+                signal.raise_signal(signal.SIGINT)
+                finished.append(request)
+                return wire.DispatchStatus(request.assignment, placement.CurrentAssignment(), placement.PermissionConsumed(0))
+
+            reason = 'The AWS gate ended without a verdict'
+            refused = placement.PrelaunchRefused(f'AWS gate took no run. {reason}')
+            for stage, settlement, outcome, path in (
+                ('run', pending, placement.AttemptDeclined(reason), pending),
+                ('run', 'no launch', refused, placement.DispatchPathSettled()),
+                ('run', 'launch ended', placement.AttemptCancelled(reason), placement.DispatchPathSettled()),
+                ('permission reply', 'no launch', refused, placement.DispatchPathSettled()),
+                ('result import', pending, placement.AttemptCompleted(1), pending),
+                ('before report', pending, placement.AttemptDeclined(declined.reason), pending),
+            ):
+                with self.subTest(stage=stage, settlement=settlement):
+                    dispatch.outcome = cloud_gate.CloudRunIncomplete()
+                    settle.reset_mock()
+                    report.reset_mock()
+                    run.reset_mock()
+                    finished.clear()
+                    settle.return_value = settlement
+                    run.side_effect = interrupt_run
+                    report.side_effect = interrupt_report
+                    if stage == 'permission reply':
+                        def interrupt_permission(request: wire.ConsumePermission) -> None:
+                            self.assertEqual((request.assignment, request.claim, request.holder),
+                                             (assignment, claim, dispatch.holder))
+                            signal.raise_signal(signal.SIGINT)
+                        consume.side_effect = interrupt_permission
+                    if stage == 'result import':
+                        def interrupt_import(repo: Path, **options: object) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
+                            self.assertIs(options['dispatch'], dispatch)
+                            verdict = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', 1, 1, ''),), 1, 2)
+                            return import_verdict(repo, verdict, KeyboardInterrupt())
+                        run.side_effect = interrupt_import
+                    if stage == 'before report':
+                        run.side_effect = None
+
+                    def before_report(assigned: placement.PlacementAssignment, current: cloud_gate.AssignedCloudGate
+                                      ) -> gate_dispatch.GateDispatchSettlement | placement.DispatchPathPending:
+                        if stage == 'before report':
+                            signal.raise_signal(signal.SIGINT)
+                        return report_gate(assigned, current)
+
+                    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+                    try:
+                        with (mock.patch.object(cloud_gate, 'report_assigned_gate', side_effect=before_report),
+                              self.assertRaises(KeyboardInterrupt)):
+                            _ = cloud_gate.route(root, mode=gate.SuiteMode.GATE, full=True,
+                                                 module_time_limit_s=10, assignment=assignment)
+                    finally:
+                        _ = signal.signal(signal.SIGINT, previous)
+                        consume.side_effect = None
+                    if stage == 'permission reply':
+                        run.assert_not_called()
+                    settle.assert_called_once_with(claim, dispatch.holder)
+                    report.assert_called_once()
+                    sent = cast(wire.ExecutionReport, report.call_args.args[0])
+                    self.assertEqual(finished, [sent])
+                    self.assertEqual((sent.assignment, sent.claim, sent.outcome, sent.path),
+                                     (assignment, claim, outcome, path))
+
+            with self.subTest(signal='SIGTERM'), TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                sent_path = scratch / 'sent'
+                dispatch.outcome = cloud_gate.CloudRunIncomplete()
+                settle.return_value = 'no launch'
+
+                def stop_run(repo: Path, **options: object) -> None:
+                    self.assertEqual(repo, scratch)
+                    self.assertIs(options['dispatch'], dispatch)
+                    signal.raise_signal(signal.SIGTERM)
+
+                def stop_during_report(request: wire.ExecutionReport) -> wire.DispatchStatus:
+                    signal.raise_signal(signal.SIGTERM)
+                    _ = sent_path.write_text(wire.encode_request(request))
+                    return wire.DispatchStatus(request.assignment, placement.CurrentAssignment(), placement.PermissionConsumed(0))
+
+                def route_with_default_sigterm() -> int:
+                    _ = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    _ = cloud_gate.route(scratch, mode=gate.SuiteMode.GATE, full=True,
+                                         module_time_limit_s=10, assignment=assignment)
+                    return 0
+
+                run.side_effect = stop_run
+                report.side_effect = stop_during_report
+                result = forked_main(route_with_default_sigterm, ['gate.py'], os.environ, scratch,
+                                     timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+                sent = wire.parse_request(sent_path.read_bytes())
+                assert isinstance(sent, wire.ExecutionReport), sent
+                self.assertEqual((sent.assignment, sent.claim, sent.outcome, sent.path),
+                                 (assignment, claim, refused, placement.DispatchPathSettled()))
 
     def test_assigned_route_reports_no_launch_or_an_unknown_result(self) -> None:
         for launch_pending in (False, True):
