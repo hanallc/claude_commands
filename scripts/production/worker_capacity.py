@@ -423,7 +423,8 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, 
             text = report_text([stopped]) + f"\nKilled Codex session: {target['session']}."
             if isinstance(stopped.canceled_passes, int) and stopped.canceled_passes and (pass_id := target.get("open_pass")):
                 text += f"\nCanceled pass ID {pass_id}."
-            notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
+            key = "stopped" if isinstance(outcome, WorkerStopped) and isinstance(outcome.canceled_passes, int) else "killed"
+            notices.append(CleanupNotice(director, text, f"{request}:{identity}:{key}"))
         elif director and isinstance(outcome, WorkerStopped) and (text := report_text([outcome])):
             notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
         if isinstance(outcome, WorkerWithUnknownPane) and director:
@@ -479,6 +480,14 @@ def _queue_account_notices(path: Path, notices: tuple[CleanupNotice, ...]) -> No
 
 
 def _retry_account_report(path: Path) -> int:
+    from scripts.whoami import quota_alert
+
+    with quota_alert.state_file(stop_on_mode_entry=False) as state:
+        reports = state.get("weekly_zero_stop_reports", {})
+        if pending := reports.get(path.stem):
+            _queue_account_notices(path, tuple(CleanupNotice(notice["recipient"], notice["text"], key)
+                                               for key, notice in pending.items()))
+            del reports[path.stem]
     if not path.is_file():
         return 0
     with file_lock.exclusive(path.with_suffix(".delivery.lock"), wait=False) as delivery:
@@ -519,6 +528,10 @@ def _run_account_cleanup(home: Path, token: str) -> int:
                 _queue_account_notices(path, report.notices)
             except OSError as error:
                 print(f"worker-capacity: cannot save the report: {error}", file=sys.stderr, flush=True)
+                with quota_alert.state_file(stop_on_mode_entry=False) as state:
+                    pending = state.setdefault("weekly_zero_stop_reports", {}).setdefault(digest, {})
+                    for notice in report.notices:
+                        _ = pending.setdefault(notice.key, {"recipient": notice.recipient, "text": notice.text})
             return result
 
         result = quota_alert.run_weekly_zero_cleanup(home, token, cleanup)

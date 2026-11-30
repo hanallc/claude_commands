@@ -736,8 +736,10 @@ The cleanup checks each worker's account, session, and open pass under the worke
 It uses pane evidence for that worker.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-After the worker check, cleanup queues one kill notice for the saved director.
+After the worker check, cleanup queues a report for the saved director.
 The notice includes canceled passes and the result and log paths for continuing detached runs.
+A kill-only notice uses a separate delivery key.
+Quota state retains notices if the report file write fails.
 The message service accepts each notice once. A sent or queued notice ends its report retry.
 The quota pass retries failed reports separately from cleanup.
 The cleanup records completion after it finishes the worker records.

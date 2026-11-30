@@ -483,6 +483,11 @@ class WeeklyZeroStopCleanup(TypedDict):
     completed: NotRequired[Literal[True]]
 
 
+class SavedCleanupNotice(TypedDict):
+    recipient: str
+    text: str
+
+
 class ClaudeExpiryAttempt(TypedDict):
     weekly_reset: str
     attempted_at: str
@@ -530,6 +535,7 @@ class State(TypedDict):
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
     weekly_zero_stop_cleanups: NotRequired[dict[str, WeeklyZeroStopCleanup]]
+    weekly_zero_stop_reports: NotRequired[dict[str, dict[str, SavedCleanupNotice]]]
     weekly_zero_stop_accounts: NotRequired[dict[str, WeeklyZeroStopAccount]]
 
 
@@ -560,6 +566,7 @@ class StoredState(TypedDict):
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
     weekly_zero_stop_cleanups: NotRequired[dict[str, WeeklyZeroStopCleanup]]
+    weekly_zero_stop_reports: NotRequired[dict[str, dict[str, SavedCleanupNotice]]]
     weekly_zero_stop_accounts: NotRequired[dict[str, WeeklyZeroStopAccount]]
 
 
@@ -625,6 +632,8 @@ def _stored_state(state: State) -> StoredState:
         saved["no_worker_mode"] = state["no_worker_mode"]
     if cleanups := state.get("weekly_zero_stop_cleanups"):
         saved["weekly_zero_stop_cleanups"] = cleanups
+    if reports := state.get("weekly_zero_stop_reports"):
+        saved["weekly_zero_stop_reports"] = reports
     if stop_accounts := state.get("weekly_zero_stop_accounts"):
         saved["weekly_zero_stop_accounts"] = stop_accounts
     if "codex_zero" in state:
@@ -919,6 +928,8 @@ def state_file(*, stop_on_mode_entry: bool = True) -> Generator[State]:
                 state["no_worker_mode"] = saved["no_worker_mode"]
             if "weekly_zero_stop_cleanups" in saved:
                 state["weekly_zero_stop_cleanups"] = saved["weekly_zero_stop_cleanups"]
+            if "weekly_zero_stop_reports" in saved:
+                state["weekly_zero_stop_reports"] = saved["weekly_zero_stop_reports"]
             if "weekly_zero_stop_accounts" in saved:
                 state["weekly_zero_stop_accounts"] = saved["weekly_zero_stop_accounts"]
             if "pending_routing" in saved:
@@ -2342,8 +2353,10 @@ def _resolve_worker_owners() -> None:
 
 
 def _retry_weekly_zero_reports() -> None:
-    for path in (STATE.parent / "quota-stop-reports").glob("*.json"):
-        digest = path.stem
+    with state_file(stop_on_mode_entry=False) as state:
+        digests = set(state.get("weekly_zero_stop_reports", {}))
+    digests.update(path.stem for path in (STATE.parent / "quota-stop-reports").glob("*.json"))
+    for digest in sorted(digests):
         if re.fullmatch("[0-9a-f]{64}", digest):
             _ = _start_detached("Codex account stop report", "production/worker_capacity.py",
                 lambda: ["retry-report", digest], unit_options=(f"--unit=quota-codex-report-{digest}",))
