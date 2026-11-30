@@ -43,13 +43,6 @@ class Kept:
     cause: RetentionCause = RetentionCause.PROTECTION
 
 
-@dataclass(frozen=True)
-class StaleLease:
-    """Git rejected deletion because the ref differs from the checked SHA."""
-
-    reason: str
-
-
 def _git(repository: Path, timeout: float, *args: str) -> subprocess.CompletedProcess[str]:
     command = ["git", "-C", str(repository), *args]
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -69,24 +62,6 @@ def _git(repository: Path, timeout: float, *args: str) -> subprocess.CompletedPr
 def delete(repository: Path, destination: str, ref: str, expected: str, *,
            timeout: float = 30, expected_push_url: str = "") -> Deleted | Absent | Kept:
     """Read current staff authority just before the push. Use a lease on the expected commit."""
-    result = _delete(repository, destination, ref, expected, timeout, expected_push_url, distinguish_lease=False)
-    assert not isinstance(result, StaleLease)
-    return result
-
-
-def delete_checked(repository: Path, destination: str, ref: str, expected: str, *,
-                   timeout: float = 30) -> Deleted | Absent | Kept | StaleLease:
-    """Report a stale lease separately from other failures."""
-    return _delete(repository, destination, ref, expected, timeout, "", distinguish_lease=True)
-
-
-def _stale_lease(output: str, ref: str) -> bool:
-    return any(line in (f"!\t(delete):{ref}\t[rejected] (stale info)",
-                        f"!\t:{ref}\t[rejected] (stale info)") for line in output.splitlines())
-
-
-def _delete(repository: Path, destination: str, ref: str, expected: str, timeout: float,
-            expected_push_url: str, *, distinguish_lease: bool) -> Deleted | Absent | Kept | StaleLease:
     try:
         if (timeout <= 0 or not ref.startswith("refs/heads/") or not destination or destination.startswith("-")
                 or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", expected)
@@ -108,14 +83,13 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
             push_destination = f"origin-deletion-{uuid4().hex}"
             push_config = ("-c", f"remote.{push_destination}.url={expected_push_url}",
                            "-c", f"remote.{push_destination}.pushurl={expected_push_url}")
-        command = (*push_config, "push", "--porcelain", f"--force-with-lease={ref}:{expected}", push_destination, "--delete", ref)
-        pushed = _git(repository, timeout, *command)
+        pushed = _git(repository, timeout, *push_config, "push", "--porcelain", f"--force-with-lease={ref}:{expected}",
+                      push_destination, "--delete", ref)
         if pushed.returncode == 0:
             if any(line.startswith("-\t") for line in pushed.stdout.splitlines()):
                 return Deleted()
             return Absent()
-        stale = _stale_lease(pushed.stdout, ref) if distinguish_lease else "stale info" in pushed.stdout
-        if stale or "remote ref does not exist" in pushed.stderr:
+        if "stale info" in pushed.stdout or "remote ref does not exist" in pushed.stderr:
             if expected_push_url:
                 targets = [expected_push_url]
             else:
@@ -124,10 +98,7 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
             if targets and all(_git(repository, timeout, "ls-remote", "--exit-code", "--heads", "--", target, ref)
                                .returncode == 2 for target in targets):
                 return Absent()
-        detail = f"delete failed or branch moved; {failure_detail(pushed)}"
-        if distinguish_lease and stale:
-            return StaleLease(detail)
-        return Kept(detail, RetentionCause.GIT_FAILURE)
+        return Kept(f"delete failed or branch moved; {failure_detail(pushed)}", RetentionCause.GIT_FAILURE)
     except production_doc.ProductionPathsError as error:
         return Kept(str(error))
     except (OSError, ValueError, subprocess.SubprocessError) as error:

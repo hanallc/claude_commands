@@ -11,7 +11,8 @@ import fcntl
 import json
 import os
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -23,7 +24,8 @@ from typing import NamedTuple, cast
 
 
 from scripts.production import ci_points, investigation, session_staff, staff, unit_config
-from scripts.agents import pane_record, shutdown, stop_resume
+from scripts.agents import pane_record, stop_resume
+from scripts.agents import shutdown
 from scripts.lib import git_files, land_main, main_publish, main_push_lock, main_sync, origin_deletion
 from scripts.herdr import herdr, worker_panes
 from scripts.agents.remote import local_machine
@@ -43,9 +45,10 @@ from scripts.production.production_admission import (
 )
 from scripts.production.checkpoint_gate import Stop, report
 from scripts.production.merge_checkpoint import (
-    MergedCheckpoint, PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-    branch_is_landed, git, good, merged_checkpoints, promote_checkout_and_check_worktrees, promote_local_checkout, pull_mac_checkout,
+    PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
+    branch_is_landed, git, good, merged_checkpoints, promote_local_checkout, pull_mac_checkout,
 )
+from scripts.production.merge_checkpoint import MergedCheckpoint, promote_checkout_and_check_worktrees
 from scripts.production import production_doc, promotion as publication
 from scripts.production.production_names import (
     CARGO_LINER_PRODUCTION, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, MOVE_RECORD,
@@ -57,8 +60,9 @@ from scripts.production.update_registration import (
 
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
-from scripts.lib import berth_board, conf
-from scripts.worktree import purge, worktrees
+from scripts.lib import berth_board
+from scripts.worktree import worktrees
+from scripts.worktree import purge
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
 PHASE_TABLE = Path(__file__).resolve().parent.parent / "direct" / "phase_table.py"
@@ -535,66 +539,6 @@ def branch_merge_state(production: Production, branch: str) -> BranchMergeState:
     return BranchMergeState.MERGED if landed else BranchMergeState.UNMERGED
 
 
-@dataclass(frozen=True)
-class ObservedOriginTip:
-    sha: str
-
-
-@dataclass(frozen=True)
-class LandedOriginTip:
-    sha: str
-
-
-class OriginBranchAbsent(Enum):
-    ABSENT = "absent"
-
-
-def _wrap_origin_tip(production: Production, ref: str) -> ObservedOriginTip | OriginBranchAbsent:
-    remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
-    if remote.returncode == 2:
-        return OriginBranchAbsent.ABSENT
-    if remote.returncode:
-        raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
-    fields = remote.stdout.split()
-    if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[0]):
-        raise LifecycleStop("retire", "failed", f"invalid origin tip for {ref}")
-    return ObservedOriginTip(fields[0])
-
-
-def _check_wrap_origin(production: Production, branch: str) -> LandedOriginTip | OriginBranchAbsent:
-    ref = f"refs/heads/{branch}"
-    tip = _wrap_origin_tip(production, ref)
-    if tip is OriginBranchAbsent.ABSENT:
-        return tip
-    _ = checked(production.checkout, "retire", "fetch", "--no-tags", "--no-prune", "--no-prune-tags",
-                "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "origin", tip.sha)
-    if not branch_is_landed(production.checkout, tip.sha, production.merge_branch):
-        raise LifecycleStop("retire", "held", f"origin/{branch} has work absent from {production.merge_branch}")
-    return LandedOriginTip(tip.sha)
-
-
-def _delete_wrap_origin(production: Production, branch: str, tip: LandedOriginTip | OriginBranchAbsent) -> None:
-    ref = f"refs/heads/{branch}"
-    pending = f"{ref} on origin changed after the merged check; retirement is pending"
-    observed = _wrap_origin_tip(production, ref)
-    if observed is OriginBranchAbsent.ABSENT:
-        return
-    if tip is OriginBranchAbsent.ABSENT or observed.sha != tip.sha:
-        raise LifecycleStop("retire", "held", pending)
-    result = origin_deletion.delete_checked(production.checkout, "origin", ref, tip.sha)
-    if isinstance(result, origin_deletion.StaleLease):
-        detail = " ".join(result.reason.splitlines())
-        raise LifecycleStop("retire", "held", f"{pending}. {detail}")
-    if isinstance(result, origin_deletion.Kept):
-        detail = " ".join(result.reason.splitlines())
-        if result.cause is origin_deletion.RetentionCause.PROTECTION:
-            report("retire", "kept", f"{ref} on origin: {detail}")
-            return
-        raise LifecycleStop("retire", "failed", f"{ref} on origin: {detail}")
-    elif isinstance(result, origin_deletion.Deleted):
-        report("retire", "ok", f"deleted origin/{branch}")
-
-
 def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow, ...]:
     """The runner's unit rows in staff order; a parked retirement names the branch, else git does."""
     resolver = session_staff.RowResolver(record)
@@ -939,7 +883,6 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
     return published.sha
 
 
-
 def _promote_main_with_purge(production: Production, lines: list[str], no_ci: bool,
                  ci_green: CommitVerdict | VerdictMissing,
                  smoke_passed: CommitVerdict | VerdictMissing,
@@ -1094,7 +1037,6 @@ def record_wrap_merge_branch(production: Production) -> None:
         raise LifecycleStop("retire", "held", f"{production.doc}: changed while recording Merge branch")
     write_text_atomic(production.doc, updated)
     report("retire", "ok", f"recorded Merge branch {production.merge_branch}")
-
 
 
 def retire_reservations(worktree: Path) -> None:
@@ -1289,8 +1231,6 @@ def tidy_state(production_name: str, document: Path, *, identities: QuestionStaf
     report("tidy", "ok", f"removed {names}" if removed else "no state files")
 
 
-
-
 def wrap(production: Production, lines: list[str], no_ci: bool,
          ci_green: CommitVerdict | VerdictMissing,
          smoke_passed: CommitVerdict | VerdictMissing, done: tuple[str, ...]) -> int:
@@ -1310,8 +1250,8 @@ def _wrap_for_policy(production: Production, lines: list[str], no_ci: bool,
 
 
 def _wrap_legacy(production: Production, lines: list[str], no_ci: bool,
-                 ci_green: CommitVerdict | VerdictMissing, smoke_passed: CommitVerdict | VerdictMissing,
-                 done: tuple[str, ...], *, checked_tip: CommitVerdict | VerdictMissing) -> int:
+         ci_green: CommitVerdict | VerdictMissing,
+         smoke_passed: CommitVerdict | VerdictMissing, done: tuple[str, ...], *, checked_tip: CommitVerdict | VerdictMissing) -> int:
     held = False
     status = doc_status(lines)
     enrolled = staff.declares_merge_checkout(lines)
@@ -1361,8 +1301,6 @@ def _wrap_legacy(production: Production, lines: list[str], no_ci: bool,
             if merged is BranchMergeState.UNMERGED:
                 raise LifecycleStop("worktree", "held", f"{unit.name} branch {unit.branch} is not merged")
             report("worktree", "ok", f"{unit.name} clean and merged")
-    origin_tips = {item.unit.branch: _check_wrap_origin(production, item.unit.branch) for item in prepared}
-    if isinstance(status, ProductionRunning):
         current = checked(production.checkout, "wrap", "rev-parse", "HEAD")
         if current != tip:
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
@@ -1402,10 +1340,115 @@ def _wrap_legacy(production: Production, lines: list[str], no_ci: bool,
             # The preparation check also accepts equal patches after a cherry-pick.
             _ = checked(production.checkout, "retire", "branch", "-D", unit.branch)
             report("retire", "ok", f"deleted local {unit.branch}")
-        _delete_wrap_origin(production, unit.branch, origin_tips[unit.branch])
+        ref = f"refs/heads/{unit.branch}"
+        remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
+        if remote.returncode == 0:
+            result = origin_deletion.delete(production.checkout, "origin", ref, remote.stdout.split()[0])
+            if isinstance(result, origin_deletion.Kept):
+                report("retire", "kept", f"{ref} on origin: {' '.join(result.reason.splitlines())}")
+            elif isinstance(result, origin_deletion.Deleted):
+                report("retire", "ok", f"deleted origin/{unit.branch}")
+        elif remote.returncode != 2:
+            raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
     held = retire_wrap_rows(rows, record, runner) or held
-    return _finish_wrap(production, lines, record, rows, checkpoints, status, tip,
-                        commit_count=commit_count, no_ci=no_ci, held=held, enrolled=enrolled)
+    if isinstance(status, ProductionRunning):
+        release_edges(production.name, record=record)
+        archived = command(
+            "phase-notes",
+            production.checkout,
+            sys.executable,
+            str(PHASE_TABLE),
+            "archive",
+            "--production-doc",
+            str(production.doc),
+        )
+        count = len(archived.splitlines())
+        report(
+            "phase-notes",
+            "ok",
+            f"archived {count} phase note{'' if count == 1 else 's'}"
+            if count
+            else "no phase notes to archive",
+        )
+        notifier = Path.home() / ".claude/scripts/message/notifier.sh"
+        _ = command("notifier", production.checkout, str(notifier), "remove", showrunners.timer_name(production.name))
+        report("notifier", "ok", "update timer removed")
+        with investigation.recipient_locks(runner.id):
+            original = production.doc.read_bytes()
+            document = original.decode("utf-8")
+            current_status = doc_status(document.splitlines())
+            if isinstance(current_status, ProductionPlanned):
+                raise LifecycleStop("wrap", "held", "production status changed to planned")
+            if isinstance(current_status, ProductionRunning):
+                updated = re.sub(r"(?m)^> \*\*Status: PRODUCTION — running\.\*\*",
+                                 "> **Status: PRODUCTION — wrapped.**", document, count=1)
+                mode = production.doc.stat().st_mode & 0o777
+                with prepared_replacement(production.doc, updated.encode("utf-8"), mode=mode) as temporary:
+                    if production.doc.stat().st_mode & 0o777 != mode or production.doc.read_bytes() != original:
+                        raise LifecycleStop("wrap", "held", f"{production.doc}: document changed during wrap")
+                    os.replace(temporary, production.doc)
+                    sync_folder(production.doc.parent)
+    doc_paths = [] if enrolled else [doc_path_in_checkout(production, production.doc)]
+    archive = None if enrolled else archived_doc(production)
+    final_doc = archive if archive is not None else production.doc
+    binding = staff.WrappedDoc(local_machine(), final_doc)
+    prepare_document_rebind(runner, binding)
+    if archive is not None:
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        doc_paths.append(doc_path_in_checkout(production, archive))
+        _ = checked(production.checkout, "wrap", "mv", "--", *doc_paths)
+        report("wrap", "ok", f"moved the doc out of productions/ to {doc_paths[1]}")
+    elif doc_paths:
+        renames = checked(production.checkout, "wrap", "diff", "--cached", "--name-status",
+                          "--diff-filter=R", "--find-renames", "-z").split("\0")
+        doc_paths[:0] = [source for source, destination in zip(renames[1::3], renames[2::3])
+                        if destination == doc_paths[-1]]
+    if not final_doc.is_file():
+        raise LifecycleStop("staff", "held", f"wrapped production doc is missing: {final_doc}")
+    wrapped_runner = complete_document_rebind(runner, binding)
+    record = replace(record, rows=tuple(wrapped_runner if row.id == wrapped_runner.id else row for row in record.rows))
+    if record.pending_retire:
+        _ = staff.retire_pending()
+    if doc_paths and git(production.checkout, "diff", "--quiet", "HEAD", "--", *doc_paths).returncode == 1:
+        _ = checked(production.checkout, "wrap", "add", "--", doc_paths[-1])
+        _ = checked(production.checkout, "wrap", "commit", "--only", "-m",
+                    f"production({production.name}): wrapped", "--", *doc_paths)
+        report("wrap", "ok", "production doc committed")
+    elif doc_paths:
+        report("wrap", "ok", "production doc already committed")
+    current_tip = checked(production.checkout, "wrap", "rev-parse", "HEAD")
+    remote_tip = git(production.checkout, "ls-remote", "origin", f"refs/heads/{production.merge_branch}")
+    if remote_tip.returncode:
+        raise LifecycleStop("wrap", "failed", remote_tip.stderr.strip())
+    if not remote_tip.stdout.startswith(current_tip):
+        if (publication.is_main_branch(production.merge_branch)
+                and isinstance(production.merge_checkout, production_doc.LegacyProduction)):
+            _ = checked(production.checkout, "wrap", "push", "origin", "main")
+        else:
+            push_integration_tip(production, current_tip, "wrap")
+        report("wrap", "ok", "production doc pushed")
+    else:
+        report("wrap", "ok", "production doc already pushed")
+    if isinstance(status, ProductionWrapped):
+        subject = checked(production.checkout, "wrap", "log", "-1", "--format=%s")
+        if subject == f"production({production.name}): wrapped":
+            tip = checked(production.checkout, "wrap", "rev-parse", "HEAD^")
+    print("| Area | Result |\n| --- | --- |")
+    for unit in rows:
+        merged = [entry for entry in checkpoints if entry.unit == unit.name]
+        detail = (f"{unit.name}: {len(merged)} phases merged, last {merged[-1].commit[:7]}" if merged
+                  else f"{unit.name}: no phases merged")
+        print(f"| Units | {detail} |")
+    print(f"| Merge branch | `{production.merge_branch}` at {current_tip[:7]}, pushed |")
+    print(f"| CI | {'skipped: no CI' if no_ci else 'green'} |")
+    print(f"| Close-out | {', '.join(close_out_items(lines)) or 'none'} |")
+    main_result = (f"promoted to {tip[:7]} ({commit_count} commits)" if isinstance(status, ProductionRunning)
+                   else f"promoted to {tip[:7]} by the earlier run")
+    print(f"| Main | {main_result} |")
+    print("| Next | close herdr sessions |")
+    if not held:
+        tidy_state(production.name, final_doc, identities=QuestionStaff.for_record(record))
+    return 1 if held else 0
 
 
 @purge.one_hold_sweep()
@@ -1470,8 +1513,7 @@ def _wrap_with_purge(production: Production, lines: list[str], no_ci: bool,
     for unit in rows:
         request = shutdown.RetiringUnit(production, unit.name, unit.worktree, unit.branch, unit.member)
         try:
-            outcome = shutdown.retire_unit(request, settings=conf.read("production"), record=record,
-                                           for_wrap=True)
+            outcome = shutdown.retire_unit(request, record=record, for_wrap=True)
             pending = (0 if isinstance(outcome, shutdown.RetirementComplete) and not outcome.retains_branch
                        else shutdown.report_retirement(request, outcome))
         except LifecycleStop as error:
@@ -1490,14 +1532,14 @@ def _wrap_with_purge(production: Production, lines: list[str], no_ci: bool,
     if isinstance(status, ProductionRunning):
         _ = capture_release(production.name, record=record)
     record_wrap_merge_branch(production)
-    return _finish_wrap(production, lines, record, rows, checkpoints, status, tip,
-                        commit_count=commit_count, no_ci=no_ci, held=held, enrolled=enrolled, purge_worktrees=True)
+    return _finish_wrap_with_purge(production, lines, record, rows, checkpoints, status, tip,
+                        commit_count=commit_count, no_ci=no_ci, held=held, enrolled=enrolled)
 
 
-def _finish_wrap(production: Production, lines: list[str], record: staff.StaffSnapshot,
+def _finish_wrap_with_purge(production: Production, lines: list[str], record: staff.StaffSnapshot,
                  rows: tuple[UnitRow, ...], checkpoints: tuple[MergedCheckpoint, ...],
                  status: ProductionRunning | ProductionWrapped, tip: str, *,
-                 commit_count: str, no_ci: bool, held: bool, enrolled: bool, purge_worktrees: bool = False) -> int:
+                 commit_count: str, no_ci: bool, held: bool, enrolled: bool) -> int:
     runner = production.owner
     if isinstance(status, ProductionRunning):
         release_edges(production.name, record=record)
@@ -1556,10 +1598,7 @@ def _finish_wrap(production: Production, lines: list[str], record: staff.StaffSn
     wrapped_runner = complete_document_rebind(runner, binding)
     record = replace(record, rows=tuple(wrapped_runner if row.id == wrapped_runner.id else row for row in record.rows))
     if record.pending_retire:
-        if purge_worktrees:
-            _ = staff.retire_pending_with_purge()
-        else:
-            _ = staff.retire_pending()
+        _ = staff.retire_pending_with_purge()
     if doc_paths and git(production.checkout, "diff", "--quiet", "HEAD", "--", *doc_paths).returncode == 1:
         _ = checked(production.checkout, "wrap", "add", "--", doc_paths[-1])
         _ = checked(production.checkout, "wrap", "commit", "--only", "-m",
@@ -1580,7 +1619,7 @@ def _finish_wrap(production: Production, lines: list[str], record: staff.StaffSn
         report("wrap", "ok", "production doc pushed")
     else:
         report("wrap", "ok", "production doc already pushed")
-    if purge_worktrees and publication.is_main_branch(production.merge_branch):
+    if publication.is_main_branch(production.merge_branch):
         _ = purge.end_finished_worktrees(purge.CheckpointPublication(
             production.checkout, purge.PublishedCheckpoint("main", current_tip)), policy=purge.PurgeMode.REMOVE)
     if isinstance(status, ProductionWrapped):

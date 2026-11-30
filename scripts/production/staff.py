@@ -2170,8 +2170,7 @@ mv -f "$temporary" "$directory/staff.json"
 
 
 def _staff_transaction(edit: Callable[
-        [list[StaffRow], set[StaffId], dict[PriorityRequestKey, PriorityRequestOutcome]], _Result], *,
-        generation_unit: StaffId | None = None) -> _Result:
+        [list[StaffRow], set[StaffId], dict[PriorityRequestKey, PriorityRequestOutcome]], _Result]) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -2187,8 +2186,52 @@ def _staff_transaction(edit: Callable[
             pending = set(original.pending_retire)
             proofs = dict(original.priority_request_proofs)
             result = edit(proposed, pending, proofs)
-            generation_changed = (generation_unit is not None
-                                  and _row_generation(original.by_id(generation_unit))
+            if path.resolve() == _default_file().resolve():
+                previous = {row.id: row for row in original.all_rows}
+                for row in proposed:
+                    if previous.get(row.id) != row:
+                        for location in _location_paths(row):
+                            if _under_test_root(location):
+                                raise StaffRefused(f"test-root path cannot enter the real staff record: {location}")
+                        # The fixture backend uses UUID version 5; native backends use versions 4 and 7.
+                        if any(identity[14:15] == "5" for identity in (row.id, row.current_session)):
+                            raise StaffRefused("fixture runtime id cannot enter the real staff record")
+            proposed.sort(key=lambda row: row.id)
+            if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
+                    and pending == set(original.pending_retire) and proofs == original.priority_request_proofs):
+                # A prior replace may have succeeded before its folder sync failed.
+                atomic_file.sync_folder(path.parent)
+                print("unchanged", file=sys.stderr)
+            else:
+                _store(proposed, pending, proofs)
+            return result
+    except worker_lifecycle.OperationDeadlineExpired:
+        raise
+    except OSError as error:
+        if isinstance(error, StaffUnreadable):
+            raise
+        raise StaffUnreadable(f"cannot write staff record: {error}") from error
+
+
+def _staff_generation_transaction(edit: Callable[
+        [list[StaffRow], set[StaffId], dict[PriorityRequestKey, PriorityRequestOutcome]], _Result], *,
+        generation_unit: StaffId) -> _Result:
+    from scripts.lib import atomic_file
+    from scripts.agents import worker_lifecycle
+
+    path = _file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _record_lock_path(path).open("a", encoding="utf-8") as lock:
+            worker_lifecycle.acquire_flock(lock)
+            for temporary in path.parent.glob(f".{path.name}.*"):
+                temporary.unlink()
+            original = _load(initial=True)
+            proposed = list(original.all_rows)
+            pending = set(original.pending_retire)
+            proofs = dict(original.priority_request_proofs)
+            result = edit(proposed, pending, proofs)
+            generation_changed = (_row_generation(original.by_id(generation_unit))
                                   != _row_generation(_row_by_id(proposed, generation_unit)))
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
@@ -2653,7 +2696,7 @@ def restore_unit_with_generation(staff_id: StaffId, worktree: PresentWorktree) -
         rows[rows.index(existing)] = restored
         return restored
 
-    return _staff_transaction(lambda rows, pending, proofs: edit(rows, pending), generation_unit=staff_id)
+    return _staff_generation_transaction(lambda rows, pending, proofs: edit(rows, pending), generation_unit=staff_id)
 
 
 def rename(staff_id: StaffId, new_name: str) -> StaffRow:
@@ -2864,7 +2907,7 @@ def set_worktree_with_generation(unit: StaffId, worktree: PresentWorktree | Remo
         rows[rows.index(row)] = changed
         return changed
 
-    return _staff_transaction(lambda rows, pending, proofs: edit(rows), generation_unit=unit)
+    return _staff_generation_transaction(lambda rows, pending, proofs: edit(rows), generation_unit=unit)
 
 
 @dataclass(frozen=True)
@@ -3343,8 +3386,6 @@ class _Arguments:
     conditional: bool = False
     branch: str = ""
     expected_branch: str = ""
-    generation: str = ""
-    expected_generation: str = ""
     worktree: list[str] | None = None
     doc: list[str] | None = None
 
@@ -3458,11 +3499,6 @@ def _parser() -> argparse.ArgumentParser:
     _ = restore_parser.add_argument("target")
     _ = restore_parser.add_argument("--machine", required=True)
     _ = restore_parser.add_argument("--path", required=True)
-    restore_generation_parser = verbs.add_parser("restore-unit-with-generation", help=argparse.SUPPRESS)
-    _ = restore_generation_parser.add_argument("target")
-    _ = restore_generation_parser.add_argument("--machine", required=True)
-    _ = restore_generation_parser.add_argument("--path", required=True)
-    _ = restore_generation_parser.add_argument("--generation", required=True)
     rename_parser = verbs.add_parser("rename", help=argparse.SUPPRESS)
     _ = rename_parser.add_argument("target")
     _ = rename_parser.add_argument("--name", required=True)
@@ -3478,25 +3514,20 @@ def _parser() -> argparse.ArgumentParser:
     defer_parser = verbs.add_parser("defer-retire", help=argparse.SUPPRESS)
     _ = defer_parser.add_argument("ids", nargs="*")
     pending_parser = verbs.add_parser("retire-pending", help=argparse.SUPPRESS)
-    purge_pending_parser = verbs.add_parser("retire-pending-with-purge", help=argparse.SUPPRESS)
     location_parsers: list[argparse.ArgumentParser] = []
-    for command, states in (("set-worktree", ("present", "removed")),
-                            ("set-worktree-with-generation", ("present", "removed")), ("set-doc", ("live", "wrapped")),
+    for command, states in (("set-worktree", ("present", "removed")), ("set-doc", ("live", "wrapped")),
                             ("verify-doc-change", ("live", "wrapped", "unfilled"))):
         location_parser = verbs.add_parser(command)
         _ = location_parser.add_argument("target")
         _ = location_parser.add_argument("--machine", required=command != "verify-doc-change", default="")
         _ = location_parser.add_argument("--path", required=command != "verify-doc-change", default="")
         _ = location_parser.add_argument("--state", required=True, choices=states)
-        if command in ("set-worktree", "set-worktree-with-generation"):
+        if command == "set-worktree":
             _ = location_parser.add_argument("--expected-state", required=True, choices=("unfilled", "present", "removed"))
             _ = location_parser.add_argument("--expected-machine", default="")
             _ = location_parser.add_argument("--expected-path", default="")
             _ = location_parser.add_argument("--branch", default="")
             _ = location_parser.add_argument("--expected-branch", default="")
-            if command == "set-worktree-with-generation":
-                _ = location_parser.add_argument("--generation", required=True)
-                _ = location_parser.add_argument("--expected-generation", default="")
         else:
             _ = location_parser.add_argument("--expected-state", choices=("unfilled", "live", "wrapped"), default="")
             _ = location_parser.add_argument("--expected-machine", default="")
@@ -3504,8 +3535,7 @@ def _parser() -> argparse.ArgumentParser:
             if command == "verify-doc-change":
                 _ = location_parser.add_argument("--conditional", action="store_true")
         location_parsers.append(location_parser)
-    for verb in (*location_parsers, show, get, add, restore_parser, restore_generation_parser,
-                 rename_parser, move_parser, retire_parser, apply_parser, defer_parser, pending_parser, purge_pending_parser):
+    for verb in (*location_parsers, show, get, add, restore_parser, rename_parser, move_parser, retire_parser, apply_parser, defer_parser, pending_parser):
         _ = verb.add_argument("--json", action="store_true")
     return parser
 
@@ -3589,19 +3619,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                     RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
                                     ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
         return set_worktree(StaffId(arguments.target), worktree, expected=expected)
-    if arguments.verb == "set-worktree-with-generation":
-        worktree = (PresentWorktree(arguments.machine, Path(arguments.path)) if arguments.state == "present"
-                    else RemovedWorktree(arguments.machine, Path(arguments.path),
-                                         ParkedBranch(arguments.branch) if arguments.branch else BranchUnrecorded()))
-        expected = (WorktreeUnfilled() if arguments.expected_state == "unfilled" else
-                    PresentWorktree(arguments.expected_machine, Path(arguments.expected_path))
-                    if arguments.expected_state == "present" else
-                    RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
-                                    ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
-        if not isinstance(expected, WorktreeUnfilled):
-            expected = worktree_with_generation(expected, arguments.expected_generation)
-        return set_worktree_with_generation(StaffId(arguments.target),
-                                            worktree_with_generation(worktree, arguments.generation), expected=expected)
     if arguments.verb == "set-doc":
         doc = (LiveDoc(arguments.machine, Path(arguments.path)) if arguments.state == "live"
                else WrappedDoc(arguments.machine, Path(arguments.path)))
@@ -3610,8 +3627,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return defer_retire(tuple(StaffId(value) for value in arguments.ids))
     if arguments.verb == "retire-pending":
         return retire_pending()
-    if arguments.verb == "retire-pending-with-purge":
-        return retire_pending_with_purge()
     if arguments.verb == "ensure":
         assert arguments.kind is not None
         # The record decoder owns the location JSON boundary and wrong-kind checks.
@@ -3633,9 +3648,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                                PresentWorktree(arguments.machine, Path(arguments.path)), arguments.unit_type or "direct"))
     if arguments.verb == "restore-unit":
         return restore_unit(StaffId(arguments.target), PresentWorktree(arguments.machine, Path(arguments.path)))
-    if arguments.verb == "restore-unit-with-generation":
-        return restore_unit_with_generation(StaffId(arguments.target), worktree_with_generation(
-            PresentWorktree(arguments.machine, Path(arguments.path)), arguments.generation))
     if arguments.verb == "rename":
         return rename(StaffId(arguments.target), arguments.name)
     if arguments.verb == "move":
@@ -3779,9 +3791,85 @@ def cli_result(action: Callable[[], int]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    if raw and raw[0] in ("restore-unit-with-generation", "set-worktree-with-generation", "retire-pending-with-purge"):
+        return _purge_staff_command(raw)
     arguments = _Arguments()
     _ = _parser().parse_args(argv, namespace=arguments)
     return cli_result(lambda: _main(arguments))
+
+
+@dataclass
+class _PurgeArguments:
+    verb: str = ""
+    target: str = ""
+    machine: str = ""
+    path: str = ""
+    state: str = ""
+    branch: str = ""
+    generation: str = ""
+    expected_state: str = ""
+    expected_machine: str = ""
+    expected_path: str = ""
+    expected_branch: str = ""
+    expected_generation: str = ""
+    json: bool = False
+
+
+def _write_purge_staff(arguments: _PurgeArguments) -> StaffRow | tuple[StaffId, ...]:
+    with operation() if is_owner() else nullcontext():
+        if arguments.verb == "retire-pending-with-purge":
+            return retire_pending_with_purge()
+        if arguments.verb == "restore-unit-with-generation":
+            return restore_unit_with_generation(StaffId(arguments.target), worktree_with_generation(
+                PresentWorktree(arguments.machine, Path(arguments.path)), arguments.generation))
+        return _set_staff_generation(arguments)
+
+
+def _set_staff_generation(arguments: _PurgeArguments) -> StaffRow:
+    worktree = (PresentWorktree(arguments.machine, Path(arguments.path)) if arguments.state == "present"
+                else RemovedWorktree(arguments.machine, Path(arguments.path),
+                                     ParkedBranch(arguments.branch) if arguments.branch else BranchUnrecorded()))
+    expected = (WorktreeUnfilled() if arguments.expected_state == "unfilled" else
+                PresentWorktree(arguments.expected_machine, Path(arguments.expected_path))
+                if arguments.expected_state == "present" else
+                RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
+                                ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
+    if not isinstance(expected, WorktreeUnfilled):
+        expected = worktree_with_generation(expected, arguments.expected_generation)
+    return set_worktree_with_generation(StaffId(arguments.target),
+                                        worktree_with_generation(worktree, arguments.generation), expected=expected)
+
+
+def _purge_staff_command(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} {argv[0]}")
+    if argv[0] != "retire-pending-with-purge":
+        _ = parser.add_argument("target")
+        _ = parser.add_argument("--machine", required=True)
+        _ = parser.add_argument("--path", required=True)
+        _ = parser.add_argument("--generation", required=True)
+    if argv[0] == "set-worktree-with-generation":
+        _ = parser.add_argument("--state", required=True, choices=("present", "removed"))
+        _ = parser.add_argument("--expected-state", required=True, choices=("unfilled", "present", "removed"))
+        for flag in ("branch", "expected-branch", "expected-machine", "expected-path", "expected-generation"):
+            _ = parser.add_argument(f"--{flag}", default="")
+    _ = parser.add_argument("--json", action="store_true")
+    arguments = _PurgeArguments(verb=argv[0])
+    _ = parser.parse_args(argv[1:], namespace=arguments)
+
+    def apply() -> int:
+        result = _write_purge_staff(arguments)
+        if isinstance(result, tuple):
+            print(json.dumps(result))
+        elif arguments.json:
+            print(json.dumps(result.to_json(), sort_keys=True))
+        else:
+            print(f"{result.id}  {result.kind:<10}  {result.name}")
+        return 0
+
+    return cli_result(apply)
 
 
 if __name__ == "__main__":

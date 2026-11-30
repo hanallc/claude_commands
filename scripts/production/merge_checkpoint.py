@@ -39,7 +39,8 @@ from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, promotion
-from scripts.worktree import purge, worktree_records, worktrees
+from scripts.worktree import worktree_records, worktrees
+from scripts.worktree import purge
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
 from scripts.production.showrunners import owner_for
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
@@ -227,6 +228,17 @@ def _purge_pushed_worktrees(production: ProductionDocument, tip: str, previous: 
     return purge.end_finished_worktrees(purge.CheckpointPublication(
         production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous),
         policy=policy).mode
+
+
+def _previous_report_tip(production: ProductionDocument) -> str:
+    branch = production.merge_branch.removeprefix("refs/heads/")
+    if branch == "main" or _CHECKPOINT_SOURCES.get():
+        return ""
+    try:
+        return land_main.remote_branch_commit(production.checkout, "origin", branch,
+            time_limit=land_main.CommandTimeLimit(build_folders.repository_git_timeout()))
+    except (OSError, ValueError, subprocess.SubprocessError, land_main.LandError):
+        return ""
 
 
 @contextmanager
@@ -1241,8 +1253,9 @@ def _push_git_for_policy(production: ProductionDocument, tested_tip: str | bool,
         raise checkpoint_gate.Stop("worktrees", "held", policy.reason, "repair the worktree removal policy")
     if policy is purge.PurgeMode.REMOVE:
         return _push_git_with_purge(production, tested_tip)
+    previous = _previous_report_tip(production)
     tip = _push_git_legacy(production, tested_tip)
-    _ = _purge_pushed_worktrees(production, tip, "", policy=purge.PurgeMode.REPORT)
+    _ = _purge_pushed_worktrees(production, tip, previous, policy=purge.PurgeMode.REPORT)
     return tip
 
 
@@ -1537,8 +1550,9 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
         raise checkpoint_gate.Stop("worktrees", "held", policy.reason, "repair the worktree removal policy")
     if policy is purge.PurgeMode.REMOVE:
         return _push_validate_with_purge(production, fix_commit, may_undo, log, cancel_prior, tested_tip=tested_tip)
+    previous = _previous_report_tip(production)
     tip = _push_validate_legacy(production, fix_commit, may_undo, log, cancel_prior, tested_tip=tested_tip)
-    _ = _purge_pushed_worktrees(production, tip, "", policy=purge.PurgeMode.REPORT)
+    _ = _purge_pushed_worktrees(production, tip, previous, policy=purge.PurgeMode.REPORT)
     return tip
 
 

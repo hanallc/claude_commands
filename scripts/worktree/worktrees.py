@@ -57,7 +57,6 @@ from scripts.worktree.worktree_records import (
     read_move as read_move,
     write_move as write_move,
     MakeStage as MakeStage,
-    PurgeMode, purge_policy, checkout_record_with_generation,
     RecordedWorktreeOutput as RecordedWorktreeOutput,
     Refused as Refused,
     UnassignedOutput as UnassignedOutput,
@@ -74,6 +73,7 @@ from scripts.worktree.worktree_records import (
     state_folder,
     worktree_branches,
 )
+from scripts.worktree.worktree_records import PurgeMode, checkout_record_with_generation, purge_policy
 
 if TYPE_CHECKING:
     from scripts.lint import tmp_sweep

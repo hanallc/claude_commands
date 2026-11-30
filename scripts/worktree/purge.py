@@ -422,7 +422,7 @@ def _oid(value: str) -> bool:
     return re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value) is not None
 
 
-def _origin_tips(repo: Path, reason: EndReason) -> dict[str, str]:
+def _origin_tips(repo: Path, reason: EndReason, *, mode: PurgeMode) -> dict[str, str]:
     names = {"refs/heads/main"}
     if isinstance(reason, PublishedCheckpoint):
         _ = _git(repo, "check-ref-format", f"refs/heads/{reason.destination}")
@@ -436,7 +436,8 @@ def _origin_tips(repo: Path, reason: EndReason) -> dict[str, str]:
     main = tips.get("refs/heads/main")
     if main is None:
         raise _Unsafe("origin did not advertise main")
-    _fetch_tips(repo, main)
+    if mode is PurgeMode.REMOVE:
+        _fetch_tips(repo, main)
     return tips
 
 
@@ -674,11 +675,11 @@ def _registration_commits(repo: Path, checkout: git_files.Checkout | None,
 
 
 def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings: _Findings,
-                 status: list[_CommitStatus], worktree_commits: tuple[str, frozenset[str]]) -> str:
+                 status: list[_CommitStatus], worktree_commits: tuple[str, frozenset[str]], *, mode: PurgeMode) -> str:
     head = _git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}").strip()
     if not _oid(head) or _git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
         raise _Unsafe("cannot verify complete Git history")
-    tips = _origin_tips(repo, reason)
+    tips = _origin_tips(repo, reason, mode=mode)
     main = tips["refs/heads/main"]
     orig_head, reflog = worktree_commits
     if orig_head and _git(repo, "cat-file", "-t", orig_head).strip() != "commit":
@@ -702,7 +703,7 @@ def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings
         if destination is None:
             findings.review.append("origin did not advertise the destination branch")
             return head
-        if destination != main:
+        if destination != main and mode is PurgeMode.REMOVE:
             _fetch_tips(repo, destination)
         if _git(repo, "rev-list", "-n", "1", reason.tip, "--not", destination).strip():
             findings.review.append("the checkpoint commit is absent from its origin branch")
@@ -1143,6 +1144,15 @@ def _append_pending(journal: Path, event: object) -> None:
         os.fsync(file.fileno())
 
 
+def _sync_journal(journal: Path) -> None:
+    descriptor = os.open(journal, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    sync_folder(journal.parent)
+
+
 def _recorded_removals(pending: _Pending, paths: tuple[Path, ...]) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     completed: dict[Path, None] = {}
     staged: dict[Path, Path] = {}
@@ -1301,7 +1311,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     commits: tuple[str, frozenset[str]] = "", frozenset()
     try:
         commits = _registration_commits(repo, registration, findings)
-        head = _git_landing(repo, record.branch, record.base, reason, findings, status, commits)
+        head = _git_landing(repo, record.branch, record.base, reason, findings, status, commits, mode=mode)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         findings.review.append(str(error))
 
@@ -1517,7 +1527,6 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
 
     try:
         if mode is PurgeMode.REPORT:
-            stack.enter_context(worktrees.move_lock(create=False))
             cleanup.check_protected_masks()
             if targets:
                 first, *additional = targets
@@ -1758,14 +1767,14 @@ def _end_report(path: Path, branch: str, count: int | None, detail: str) -> None
     print(f"Worktree purge: {_end_heading(path, branch, count)}. {' '.join(detail.splitlines())}", flush=True)
 
 
-def _outside_main(record: WorktreeRecord, main_tips: dict[Path, str]) -> int | None:
+def _outside_main(record: WorktreeRecord, main_tips: dict[Path, str], mode: PurgeMode) -> int | None:
     repo = Path(record.repo)
     try:
         _canonical(repo)
         if git_files.at(repo).toplevel != repo or _git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
             return None
         if repo not in main_tips:
-            main_tips[repo] = _origin_tips(repo, UnitRetirement(""))["refs/heads/main"]
+            main_tips[repo] = _origin_tips(repo, UnitRetirement(""), mode=mode)["refs/heads/main"]
         return int(_git(repo, "rev-list", "--count", f"refs/heads/{record.branch}", "--not", main_tips[repo]))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -1878,6 +1887,14 @@ def read_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
             raise _Unsafe(f"{path}: unreadable or contradictory retirement receipt")
 
 
+def read_durable_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
+    with worktrees.move_lock():
+        receipt = read_retirement(row)
+        if receipt is not None:
+            _sync_journal(receipt.path)
+        return receipt
+
+
 def _checkout_generation(key: str, path: Path, repo: Path, branch: str) -> CheckoutGeneration:
     identity = removal_guard.identity(path.lstat()) if _present(path) else None
     return CheckoutGeneration(key, path, branch, repo, key[:32], identity)
@@ -1901,6 +1918,7 @@ def _save_generation(owner: CheckoutGeneration) -> tuple[Path, _Transaction]:
         _write_generation(path, owner)
         return path, _Transaction(owner)
     _verify_generation(state.generation, owner)
+    _sync_journal(path)
     return path, state
 
 
@@ -1951,26 +1969,14 @@ def _save_retirement_start(path: Path, state: _Transaction, evidence: Retirement
         raise _Unsafe(f"{path}: retirement belongs to another unit or session")
 
 
-def finish_retirement(row: staff.StaffRow, *, retains_branch: bool) -> None:
-    if isinstance(row.worktree, staff.WorktreeUnfilled) or os.path.lexists(row.worktree.path):
-        raise _Unsafe("checkout removal is not confirmed")
-    with worktrees.move_lock():
-        receipt = read_retirement(row)
-        if receipt is None or receipt.legacy or (evidence := receipt.evidence) is None or receipt.successor:
-            raise _Unsafe("retirement generation is unavailable")
-        if evidence.removed:
-            if evidence.retains_branch != retains_branch:
-                raise _Unsafe("retirement branch retention changed")
-        else:
-            _append_pending(receipt.path, ["retired", retains_branch])
-
-
 def record_successor(row: staff.StaffRow, record: WorktreeRecord) -> str:
     path = Path(record.path)
     with worktrees.move_lock():
         if checkout_record_with_generation(path) != record:
             raise _Unsafe(f"{path}: the successor worktree record changed")
         predecessor = read_retirement(row)
+        if predecessor is not None:
+            _sync_journal(predecessor.path)
         previous = predecessor.generation.record if predecessor is not None else ""
         current = record.generation if isinstance(record, WorktreeGenerationRecord) else ""
         if predecessor is not None and predecessor.successor and predecessor.successor != current:
@@ -1982,27 +1988,109 @@ def record_successor(row: staff.StaffRow, record: WorktreeRecord) -> str:
         _ = _save_generation(owner)
         if predecessor is not None and not predecessor.legacy and not predecessor.successor:
             _append_pending(predecessor.path, ["successor", owner.record])
+            sync_folder(predecessor.path.parent)
     return owner.record
 
 
-def _complete_retirement(row: staff.StaffRow, record: WorktreeRecord) -> None:
+def _retirement_completion_row(row: staff.StaffRow, key: str) -> staff.PresentWorktree | staff.RemovedWorktree:
+    membership = staff.authority_snapshot()
+    current = membership.by_id(row.id)
+    if (current is None or current.current_session != row.current_session or current.worktree != row.worktree
+            or isinstance(location := current.worktree, staff.WorktreeUnfilled)
+            or staff.worktree_generation(location) != key or os.path.lexists(location.path)):
+        raise _Unsafe("the staff retirement evidence changed")
+    try:
+        _ = _prove_stopped(membership, current)
+    except _InUse as error:
+        raise ValueError(str(error)) from error
+    return location
+
+
+def _complete_retirement(row: staff.StaffRow, branch: str, key: str, *,
+                         record: WorktreeRecord | None, requires_completed: bool = False) -> RetirementReceipt:
     """Publish the completed retirement to the staff row."""
-    with staff.row_operation(str(row.id)):
-        membership = staff.authority_snapshot()
-        current = membership.by_id(row.id)
-        if (current is None or current.current_session != row.current_session or current.worktree != row.worktree
-                or isinstance(location := current.worktree, staff.WorktreeUnfilled)
-                or staff.worktree_generation(location) != _record_key(record)
-                or location.path != Path(record.path) or os.path.lexists(location.path)):
-            raise ValueError(f"{record.path}: staff retirement evidence changed")
-        try:
-            _ = _prove_stopped(membership, current)
-        except _InUse as error:
-            raise ValueError(str(error)) from error
-        finish_retirement(current, retains_branch=True)
-        removed = staff.RemovedWorktree(location.machine, location.path, staff.ParkedBranch(record.branch))
+    with staff.row_operation(str(row.id)), worktrees.move_lock():
+        location = _retirement_completion_row(row, key)
+        receipt = read_retirement(row)
+        if (receipt is None or receipt.legacy or (evidence := receipt.evidence) is None
+                or receipt.successor or receipt.generation.branch != branch):
+            raise _Unsafe("the retirement generation is unavailable")
+        pending = _read_pending(receipt.path)
+        if (pending is None or not pending.done or not pending.registration_removed
+                or _present(pending.registration)
+                or record is not None and isinstance(record.layout, RecordedWorktreeOutput)
+                and _present(record.layout.output)):
+            raise _Unsafe("the checkout removal is not confirmed")
+        if requires_completed and not evidence.removed:
+            raise _Unsafe("the retirement completion is pending")
+        if evidence.removed:
+            if not evidence.retains_branch:
+                raise _Unsafe("the retirement branch retention changed")
+            _sync_journal(receipt.path)
+        else:
+            _append_pending(receipt.path, ["retired", True])
+            sync_folder(receipt.path.parent)
+            receipt = replace(receipt, evidence=replace(evidence, removed=True, retains_branch=True))
+        removed = staff.RemovedWorktree(location.machine, location.path, staff.ParkedBranch(branch))
         _ = staff.set_worktree_with_generation(row.id,
             staff.worktree_with_generation(removed, staff.worktree_generation(location)), expected=location)
+        return receipt
+
+
+def _confirm_legacy_retirement(row: staff.StaffRow, repo: Path, branch: str) -> None:
+    """Verify a retirement recorded before checkout generations existed."""
+    with staff.row_operation(str(row.id)), worktrees.move_lock():
+        location = _retirement_completion_row(row, "")
+        if (not isinstance(location, staff.RemovedWorktree) or location.branch != staff.ParkedBranch(branch)
+                or not branch):
+            raise _Unsafe("the recorded retirement branch changed")
+        for path in _end_folder().glob("*.json"):
+            pending = _read_end(path)
+            if isinstance(pending.reason, UnitRetirement) and Path(pending.record.path) == location.path:
+                raise _Unsafe("the retirement generation is unavailable")
+        for journal in _purge_folder().glob("*.json"):
+            state = _read_transaction(journal)
+            if state is not None and state.generation.original == location.path:
+                raise _Unsafe("the retirement generation is unavailable")
+        if f"worktree {location.path}" in _git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):
+            raise _Unsafe("the checkout removal is not confirmed")
+        tips = _origin_tips(repo, PublishedCheckpoint(branch, ""), mode=PurgeMode.REMOVE)
+        main = tips["refs/heads/main"]
+        local = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", accepted=(0, 1)).strip()
+        if any(tip and not _contains(repo, main, tip) for tip in (local, tips.get(f"refs/heads/{branch}"))):
+            raise _Unsafe(f"{branch}: branch removal is not confirmed")
+        if (receipt := read_retirement(row)) is not None:
+            _sync_journal(receipt.path)
+        _ = staff.set_worktree_with_generation(row.id, location, expected=location)
+
+
+def confirm_retirement(row: staff.StaffRow, branch: str, *, repo: Path) -> RetirementReceipt | None:
+    """Confirm durable retirement before reporting an already removed worktree."""
+    if not isinstance(location := row.worktree, staff.RemovedWorktree):
+        raise _Unsafe("retirement completion requires a removed worktree")
+    key = staff.worktree_generation(location)
+    if not key:
+        _confirm_legacy_retirement(row, repo, branch)
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise _Unsafe("the retirement generation is unavailable")
+    path = _end_folder() / f"{key}.json"
+    with _end_lock(path):
+        try:
+            pending = _read_end(path)
+        except FileNotFoundError:
+            pending = None
+        if pending is not None and (not isinstance(reason := pending.reason, UnitRetirement)
+                or reason.unit not in (row.id, row.name)
+                or reason.session and reason.session != row.current_session
+                or Path(pending.record.path) != location.path or pending.record.branch != branch):
+            raise _Unsafe(f"{path}: the end record does not match the retirement")
+        receipt = _complete_retirement(row, branch, key, record=pending.record if pending is not None else None,
+                                       requires_completed=True)
+        if pending is not None:
+            path.unlink()
+        sync_folder(path.parent)
+        return receipt
 
 
 def _retry_retirement(record: WorktreeRecord, reason: UnitRetirement) -> staff.StaffRow | None:
@@ -2181,7 +2269,8 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
             result = WorktreeInUse((checkout,), ("the unit retirement is no longer confirmed",))
         else:
             try:
-                if (owner is not None and not isinstance(owner.worktree, staff.WorktreeUnfilled)
+                if (effective_mode is PurgeMode.REMOVE and owner is not None
+                        and not isinstance(owner.worktree, staff.WorktreeUnfilled)
                         and owner.worktree.path == checkout):
                     stack.enter_context(staff.row_operation(str(owner.id)))
                     if isinstance(owner.worktree, staff.PresentWorktree):
@@ -2190,14 +2279,14 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
             except (_InUse, worktrees.WorktreeMoveLockHeld) as error:
                 result = WorktreeInUse((checkout,), (str(error),))
         if result.outside_main is None:
-            result = replace(result, outside_main=_outside_main(record, main_tips))
+            result = replace(result, outside_main=_outside_main(record, main_tips, effective_mode))
         # Report mode creates only the first end record for a publication to a branch other than main.
         if defer and mode is PurgeMode.REPORT and not _present(path):
             _write_end(path, candidate, create=True)
         if effective_mode is PurgeMode.REMOVE and removed_checkout(result, checkout):
             if (owner is not None and not isinstance(location := owner.worktree, staff.WorktreeUnfilled)
                     and location.path == checkout):
-                _complete_retirement(owner, record)
+                _ = _complete_retirement(owner, record.branch, _record_key(record), record=record)
             path.unlink()
             sync_folder(path.parent)
         _end_report(checkout, record.branch, result.outside_main, _result_detail(result, defer))
@@ -2267,7 +2356,7 @@ def end_finished_worktrees(event: EndEvent, *, policy: PurgeMode | PolicyUnavail
             results[checkout] = _end_one(path, pending, event, mode, unused_days, main_tips)
         except (OSError, ValueError, RuntimeError, staff.StaffRefused, worktrees.Refused,
                 removal_guard.Refused, subprocess.SubprocessError) as error:
-            count = _outside_main(record, main_tips)
+            count = _outside_main(record, main_tips, PurgeMode.REPORT)
             results[checkout] = WorktreePurgePending((checkout,), (str(error),), outside_main=count)
             _end_report(checkout, record.branch, count, f"Purge pending. {error}")
     if isinstance(event, Nightly) and mode is PurgeMode.REMOVE:
