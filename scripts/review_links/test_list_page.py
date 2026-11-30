@@ -1315,7 +1315,6 @@ if(example.filterOn){
             (root / folder).mkdir(parents=True)
             for size in studio_page.SIZES:
                 _ = (root / folder / f"01-{size}.webp").write_bytes(b"RIFF")
-        _ = write_config_fixture(self.root / "config/review_links.conf", f"studio_avatar_root={root}\n")
         return root
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
@@ -6923,10 +6922,9 @@ document.body.append(result);
         config = self.root / "config"
         changes = self.root / "change-reviews"
         _ = shutil.copytree(self.browser_root / "config", config)
-        with (config / "review_links.conf").open("a") as settings:
-            _ = settings.write(f"studio_avatar_root={self.root / 'avatars'}\n")
-        _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = write_config_fixture(config / "statusline.conf", f"rebuild.cache={self.root / 'rebuild-cache'}\n")
+        _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
             f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}

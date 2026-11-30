@@ -245,8 +245,7 @@ class WaitingTests(unittest.TestCase):
             "HERDR_PROC": str(self.root / "proc"),
             "HERDR_PLATFORM": "linux",
             "FAKE_HERDR_LOG": str(self.root / "herdr.jsonl"),
-            "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json"),
-            "SHOWRUNNERS_CONFIG": str(self.root / "showrunners.json")}))
+            "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json")}))
         _ = self.enterContext(mock.patch.object(herdr, "run_program", in_process_fake_herdr))
         self.host_pids = {}
         fake_unit_host.write(os.environ, [

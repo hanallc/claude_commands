@@ -1267,12 +1267,11 @@ fi
                  + '    esac\n'
                  + 'fi\n')
         self.executable(self.repo / 'scripts/lib/py', shim
-                        # The startup hook gives each guest start the dataclass code cache, as scripts/lib/py does.
-                        # The guest run shell turns the cache off; the fixture guest uses a cache of this class.
+                        # Use the startup hook and a private dataclass code cache for the fixture guest.
                         + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
                         + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
                         + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(self.dataclass_cache))}\n'
-                        + f'exec {shlex.quote(sys.executable)} -B "${{options[@]}}" -X {cache_option}'
+                        + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
                         + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
         _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
         _ = self.git('add', '.')

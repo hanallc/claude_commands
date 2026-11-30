@@ -703,6 +703,8 @@ class ReviewLinksServerTests(unittest.TestCase):
         token = fields['token']
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
         payload = {**asdict(request), 'token': token}
+        limits = new_item_dialog.read_new_item_limits()
+        oversized = limits.body_read_bytes + limits.capture_read_chars + 1
 
         def encoded(fields: dict[str, object]) -> bytes:
             return json.dumps(fields).encode()
@@ -719,7 +721,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 (b'\xff', '', {}, 400),
                 (b'{', '', {}, 400),
                 (encoded({**payload, 'images': 'invalid'}), '', {}, 400),
-                (encoded(payload), '', {'Content-Length': '9999999999'}, 400),
+                (encoded(payload), '', {'Content-Length': str(oversized)}, 400),
                 (encoded({"token": token, "kind": "scheduled", "page": [], "page_recipient": "selected"}), '', {}, 400),
                 (encoded({"token": token, "kind": "scheduled", "page": "list", "page_recipient": "selected",
                           "recipient_id": owner.id, "request_id": "s1-" + uuid4().hex,
@@ -1392,7 +1394,8 @@ addEventListener('DOMContentLoaded', async () => {
                           page="list", request_id="r6-" + uuid4().hex,
                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
         server = self.server
-        key = server.page_captures.start(live_capture(replace(FIXTURE_CAPTURE, place=list_page.PAGE_PATH)), limit=FIXTURE_CAPTURE_LIMIT)
+        capture = live_capture(replace(FIXTURE_CAPTURE, place=list_page.PAGE_PATH))
+        key = server.page_captures.start(capture, limit=FIXTURE_CAPTURE_LIMIT)
         image = new_item_dialog.PageScreenshot(base64.b64decode(PNG), new_item_dialog.PageViewport(876, 640, True))
         _ = server.page_captures.complete(key, image)
         body = json.dumps({**asdict(request), "token": server.new_item_token, "capture_key": key}).encode()
@@ -1411,7 +1414,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(retry.status, 200, retry.body)
                 saved = cast(dict[str, str], json.loads(retry.body))
                 self.assertEqual(self.new_item_http(body, finished=True).status, 200)
-                replacement = server.page_captures.start(live_capture(replace(FIXTURE_CAPTURE, place=list_page.PAGE_PATH)), limit=FIXTURE_CAPTURE_LIMIT)
+                replacement = server.page_captures.start(capture, limit=FIXTURE_CAPTURE_LIMIT)
                 _ = server.page_captures.complete(replacement, image)
                 changed = json.dumps({**asdict(request), "token": server.new_item_token,
                                       "capture_key": replacement}).encode()
@@ -5050,7 +5053,7 @@ addEventListener('DOMContentLoaded', async () => {
             fresh = replace(attempt, request_id="r6-" + uuid4().hex)
             fresh_body = json.dumps({**asdict(fresh), "token": token,
                                      "capture_key": fresh.request_id + uuid4().hex,
-                                     "defer_capture": asdict(page_capture)}).encode() + padding
+                                     "defer_capture": capture_fields(page_capture)}).encode() + padding
             refused = self.new_item_http(fresh_body, finished=True)
             self.assertEqual((refused.status, json.loads(refused.body)),
                              (400, {"error": "Invalid New item request size."}))
@@ -6148,7 +6151,8 @@ addEventListener('DOMContentLoaded', async () => {
         screenshot = new_item_dialog.PageScreenshot(base64.b64decode(PNG), new_item_dialog.PageViewport(876, 640, True))
         with review_submissions.browser_draft_token(review_submissions.CurrentBrowserDraftToken(digest)):
             filed = cache.create_submission(request, screenshot=screenshot)
-        fields = {**asdict(request), "token": original_token, "capture_key": server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)}
+        capture_key = server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
+        fields = {**asdict(request), "token": original_token, "capture_key": capture_key}
 
         child = staff.local_snapshot().by_id(request.recipient_id)
         assert child is not None and isinstance(child.doc, staff.LiveDoc)
@@ -6211,7 +6215,8 @@ addEventListener('DOMContentLoaded', async () => {
         if pending:
             _ = receipt.rename(pending_file)
         server = self.server
-        fields = {**asdict(request), "token": server.new_item_token, "capture_key": server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)}
+        capture_key = server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
+        fields = {**asdict(request), "token": server.new_item_token, "capture_key": capture_key}
         restarted_cache = review_page.ReviewSnapshotCache(cache.root, start_worker=False)
         members = staff.snapshot()
         with (patch.object(server, "new_item_token", secrets.token_urlsafe()),

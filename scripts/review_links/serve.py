@@ -2545,8 +2545,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 check_live_body_size()
             if "page_capture" in fields:
                 key = new_item_dialog.read_capture_key(fields["capture_key"]) if "capture_key" in fields else ""
-                self.new_item_capture(new_item_dialog.read_live_page_capture(fields["page_capture"], limits=limits.capture), key,
-                                      limit=limits.active_captures)
+                capture = new_item_dialog.read_live_page_capture(fields["page_capture"], limits=limits.capture)
+                self.new_item_capture(capture, key, limit=limits.active_captures)
                 return
             if "discard_capture" in fields:
                 server.page_captures.discard(new_item_dialog.read_capture_key(fields["discard_capture"]))
@@ -4219,7 +4219,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except conf.Unusable as error:
             print(f"review-links send hold limits: {error}", file=sys.stderr)
             self.close_connection = True
-            self.json_response(503, {"reason": "Send limits are unavailable. Send again."})
+            self.hold_admission_refusal(route.path, 503, "Send limits are unavailable. Send again.")
             return
         capture_budget = limits.capture_read_chars if route.path == review_page.NEW_ITEM_PATH else 0
         if not 0 < size <= limits.body_read_bytes + capture_budget:

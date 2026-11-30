@@ -76,10 +76,6 @@ _CONTEXT_DEFERRAL_PHASE = RemoveInPhase("Context deferral rules to the common fo
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
-        "scripts/production/stall_watch_config.py", ("*",),
-        "Read the status patterns without loading the watcher in the Stop hook.", ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
         "scripts/accounts/accounts.py", ("accounts.toml",),
         "Read tunables from config/accounts.toml.", _TOML_PHASE,
     ),
@@ -159,8 +155,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
 )
 
 VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
-    VariableException("STALL_WATCH_CONFIG", "Select the status pattern override for the watcher and the Stop hook.",
-                      ExceptionLifetime.PERMANENT),
     VariableException("MODELS_CONFIG_FILE", "Keep the exact registry path in a newly launched Claude worker.",
                       ExceptionLifetime.PERMANENT),
     VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),

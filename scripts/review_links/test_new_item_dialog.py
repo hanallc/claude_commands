@@ -1736,7 +1736,7 @@ const open = async () => {
 
   const large = document.createElement('div');
   large.hidden = true;
-  large.textContent = 'A'.repeat(32 * 1024 * 1024);
+  large.textContent = 'A'.repeat(__CAPTURE_DOCUMENT_LIMIT__ + 1);
   main.append(large);
   await open();
   const fallback = dialog.querySelector('[data-fallback]');
@@ -3057,7 +3057,10 @@ window.fetch = (path, options) => {
     def test_capture_keeps_the_live_view_and_falls_back_over_the_limit(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         fixture = DialogFixture(temporary)
-        page = bug_fixture_page(script=LIVE_VIEW_PROBE)
+        document_limit = 256 * 1024
+        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_capture_document_bytes={document_limit}\n")
+        page = bug_fixture_page(script=LIVE_VIEW_PROBE).replace(
+            b"__CAPTURE_DOCUMENT_LIMIT__", str(document_limit).encode())
         capture_dialogs({1440: fixture}, pages={1440: page})
         self.assertEqual(fixture.results, [])
 
