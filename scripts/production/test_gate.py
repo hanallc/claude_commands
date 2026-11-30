@@ -19,6 +19,7 @@ import os
 import py_compile
 from pathlib import Path
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -109,14 +110,23 @@ time.sleep(60)
 
 @unittest.skipUnless(Path("/proc/self/task").is_dir(), "The process tree reads /proc")
 class GateProcessTreeTests(unittest.TestCase):
+    @contextmanager
+    def ready_process_tree(self, fixture: subprocess.Popen[bytes] | subprocess.Popen[str],
+                           ready: Path) -> Generator[None]:
+        try:
+            wait_until(lambda: ready.exists() or process_group.group_leader_has_exited(fixture),
+                       ready.parent, processes=(fixture,))
+            self.assertFalse(process_group.group_leader_has_exited(fixture), "The fixture exited before readiness.")
+            yield
+        finally:
+            process_group.stop_process_group(fixture)
+
     def test_the_children_walk_finds_the_same_tree_as_the_full_scan(self) -> None:
         self.assertTrue(gate._children_files_exist())  # pyright: ignore[reportPrivateUsage]
         with tempfile.TemporaryDirectory() as temporary:
             ready = Path(temporary) / "ready"
             fixture = subprocess.Popen([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)], start_new_session=True)
-            try:
-                wait_until(lambda: ready.exists() or fixture.poll() is not None, Path(temporary), processes=(fixture,))
-                self.assertIsNone(fixture.poll())
+            with self.ready_process_tree(fixture, ready):
                 roots = {os.getpid(), fixture.pid}
                 walked = gate.process_tree(roots)
                 with mock.patch.object(gate, "_children_files_exist", return_value=False):
@@ -125,8 +135,31 @@ class GateProcessTreeTests(unittest.TestCase):
                 self.assertEqual(len(walked[fixture.pid]), 5)
                 self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
                 self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
+
+    def test_readiness_failure_stops_the_children_of_an_exited_fixture(self) -> None:
+        command = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=sys.stdin)
+print(child.pid, flush=True)
+sys.exit(7)
+"""
+        read_fd, write_fd = os.pipe()
+        with tempfile.TemporaryDirectory() as temporary, os.fdopen(write_fd, "wb"), os.fdopen(read_fd, "rb") as stdin:
+            fixture = subprocess.Popen([sys.executable, "-c", command], stdin=stdin, stdout=subprocess.PIPE,
+                                       text=True, start_new_session=True)
+            self.addCleanup(process_group.stop_process_group, fixture)
+            assert fixture.stdout is not None
+            self.assertTrue(select.select([fixture.stdout], [], [], 10)[0], "The fixture did not report the child PID.")
+            descriptor = os.pidfd_open(int(cast(str, fixture.stdout.readline())))
+            try:
+                self.assertFalse(select.select([descriptor], [], [], 0)[0], "The fixture child already exited.")
+                with self.assertRaisesRegex(AssertionError, "The fixture exited before readiness"), \
+                     self.ready_process_tree(fixture, Path(temporary) / "ready"):
+                    self.fail("The fixture did not reach readiness.")
+                self.assertEqual(fixture.returncode, 7)
+                self.assertTrue(select.select([descriptor], [], [], 3)[0], "The fixture child survived cleanup.")
             finally:
-                process_group.stop_process_group(fixture)
+                os.close(descriptor)
 
 
 class GateBytecodeTests(unittest.TestCase):

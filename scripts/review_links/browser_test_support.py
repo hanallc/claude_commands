@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import stop_process_group
+from scripts.lib.process_group import group_leader_has_exited, stop_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console
@@ -273,7 +273,7 @@ class Firefox(_Browser):
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + (30 if timeout is None else timeout)
             while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
+                if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
             address = ("127.0.0.1", int(port_file.read_text()))
@@ -427,7 +427,7 @@ class MarionetteFirefox(Browser):
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + 30
             while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
+                if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
             address = ("127.0.0.1", int(port_file.read_text()))
@@ -533,7 +533,7 @@ def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
 def shared_firefox() -> MarionetteFirefox:
     """Return the shared Firefox; start it on first use and again after a failure closed it."""
     browser = _SharedFirefox.browser
-    if browser is not None and not browser.closed and browser.process.poll() is None:
+    if browser is not None and not browser.closed and not group_leader_has_exited(browser.process):
         return browser
     if browser is not None:
         browser.close()
@@ -646,7 +646,7 @@ def chrome_page_dom(chrome: str, destination: str, window_size: tuple[int, int] 
     """Load one page in the module's Chrome for these arguments; start it on first use and again after it stopped."""
     key = (chrome, *arguments)
     browser = _SharedPageChrome.browsers.get(key)
-    if browser is not None and (browser.closed or browser.process.poll() is not None):
+    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
         browser.close()
         browser = None
     if browser is None:

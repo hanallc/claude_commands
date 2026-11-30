@@ -34,6 +34,7 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.process_group import group_leader_has_exited, stop_process_group, wait_for_group_leader_exit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -457,7 +458,7 @@ class ListPageTests(unittest.TestCase):
     def chrome(self) -> _Chrome:
         cls = type(self)
         browser = cls._chrome
-        if browser is None or browser.closed or browser.process.poll() is not None:
+        if browser is None or browser.closed or group_leader_has_exited(browser.process):
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
@@ -468,6 +469,25 @@ class ListPageTests(unittest.TestCase):
             self._test_chrome = browser
             self.addCleanup(browser.close_test_pages)
         return browser
+
+    def test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup(self) -> None:
+        process = subprocess.Popen(["sh", "-c", "exit 7"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        wait_for_group_leader_exit(process, timeout=5)
+
+        def close_chrome() -> None:
+            self.assertIsNone(process.returncode)
+            stop_process_group(process)
+
+        close = Mock(side_effect=close_chrome)
+        browser = Mock(spec=_Chrome, process=process, closed=False, close=close)
+        replacement = Mock(spec=_Chrome)
+        with (patch.object(type(self), "_chrome", browser),
+              patch(f"{__name__}._Chrome", return_value=replacement)):
+            self.assertIs(self.chrome(), replacement)
+
+        close.assert_called_once_with()
+        self.assertEqual(process.returncode, 7)
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:
