@@ -285,6 +285,11 @@ class PageRecipient(StrEnum):
     SELECTED = "selected"
 
 
+class _WordsPrefix(StrEnum):
+    NONE = ""
+    ENHANCEMENT = "Enhancement: "
+
+
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
@@ -296,6 +301,12 @@ class NewItemRequest:
     page: str = ""
     page_state: BugPageState | None = None
     page_recipient: PageRecipient = PageRecipient.PAGE_OWNER
+    unit_id: staff.StaffId = staff.StaffId("")
+    words_prefix: _WordsPrefix = _WordsPrefix.NONE
+
+    def filing_words(self) -> str:
+        words = read_words(self.words, "Your words")
+        return self.words_prefix + words.lstrip() if self.words_prefix else words
 
 
 @dataclass(frozen=True)
@@ -604,7 +615,8 @@ def read_request(value: object, *, has_capture: bool = False) -> NewItemRequest:
     """Decode the JSON fields for Send."""
     data = _mapping(value, "New item")
     page = _text(data.get("page", ""), "Console page", 32, allow_empty=True)
-    kind = read_kind(data.get("kind"))
+    enhancement = data.get("kind") == "enhancement"
+    kind = SubmissionKind.INVESTIGATION if enhancement else read_kind(data.get("kind"))
     if page and page not in page_frame.OWNER_PAGES:
         raise SubmissionError("Open the New item dialog from a page owner.")
     try:
@@ -632,11 +644,15 @@ def read_request(value: object, *, has_capture: bool = False) -> NewItemRequest:
                     _text(image.get("base64_data"), "Image data", max_base64_size()))
         for entry in _entries(data.get("images"), "Images", MAX_IMAGES)
         for image in (_mapping(entry, "Image"),))
+    words = _text(data.get("words"), "Your words", MAX_WORDS_LENGTH)
+    unit = staff.StaffId(_text(data.get("unit_id", ""), "Unit ID", 128, allow_empty=True))
+    if unit and (page != "list" or page_recipient != PageRecipient.SELECTED):
+        raise SubmissionError("Select a unit from the List.")
     return NewItemRequest(
         read_request_id(data.get("request_id")), kind,
         staff.StaffId(_text(data.get("recipient_id"), "Recipient ID", 128)),
-        _text(data.get("words"), "Your words", MAX_WORDS_LENGTH),
-        evidence, images, page, page_state, page_recipient)
+        words, evidence, images, page, page_state, page_recipient, unit,
+        _WordsPrefix.ENHANCEMENT if enhancement else _WordsPrefix.NONE)
 
 
 def read_image_reference(value: object) -> ImageReference:
@@ -760,7 +776,8 @@ KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
          ("feedback", "Feedback", "message-circle-question"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"))
+         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
+         ("enhancement", "Enhancement", "sparkle"))
 
 
 def render() -> str:
@@ -871,6 +888,7 @@ STYLE = '''
 #review-new-item .new-item-chip[data-kind="proposal"] { --item-icon: #ed7da9; }
 #review-new-item .new-item-chip[data-kind="investigation"] { --item-icon: #1cc1b5; }
 #review-new-item .new-item-chip[data-kind="bug"] { --item-icon: #ed876b; }
+#review-new-item .new-item-chip[data-kind="enhancement"] { --item-icon: #efbd63; }
 #review-new-item .new-item-chip input:not(:checked) + span svg { color: var(--item-icon); }
 #review-new-item [data-recipients-status] { margin: 0; color: var(--ink-2, #c3c2b7); }
 #review-new-item [data-recipient-group] { display: flow-root; }
@@ -1611,8 +1629,9 @@ SCRIPT = r'''(() => {
     startCapture();
     updateSend();
     send.focus();
-   } else if (onList) {
+   } else if (onList || typeof saved.list_key === 'string') {
     close({sent: true});
+    if (!onList) dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     dialog.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
    } else {
     showConfirmation(saved);

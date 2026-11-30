@@ -9,11 +9,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
 
-from scripts.production import producer_map, staff, the_list
+from scripts.production import staff
 from scripts.lib import main_publish
 from scripts.review_links import for_you, new_item, new_item_dialog, review_page, review_submissions
 
@@ -40,7 +39,6 @@ MEMBERS = staff.StaffSnapshot((DWIGHT, BOB, SPACETIME, MODELS, NATEDEV, POSTMAST
 TO_ROW = (SPACETIME, NATEDEV, CARGO, DWIGHT, BOB)
 ADDRESS = for_you.ConsoleAddress("192.0.2.1", 8765)
 LIST_KEY = f"{SPACETIME.id}/L3"
-SET_ASSIGNEE = new_item.set_assignee
 EXCHANGE = new_item.exchange
 
 
@@ -82,25 +80,18 @@ class FakeServer:
 class NewItemTests(unittest.TestCase):
     config: Path = Path()
     server: FakeServer = FakeServer()
-    assignee_updates: list[tuple[str, staff.StaffRow, producer_map.MappedProducer]] = []
 
     @override
     def setUp(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = folder / "producer_map.conf"
         _ = self.config.write_text("# The producer of a showrunner or of a unit.\n", encoding="utf-8")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(folder), "SHOWRUNNER_STATE_DIR": str(folder / "state")})))
         self.server = FakeServer()
         _ = self.enterContext(mock.patch.object(new_item, "exchange", side_effect=self.server.exchange))
         _ = self.enterContext(mock.patch.object(for_you, "console_address", return_value=ADDRESS))
         _ = self.enterContext(mock.patch("platform.system", return_value="Linux"))
         _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=MEMBERS))
-        self.assignee_updates = []
-
-        def set_assignee(list_key: str, assignee: staff.StaffRow, mapped: producer_map.MappedProducer) -> None:
-            self.assignee_updates.append((list_key, assignee, mapped))
-
-        _ = self.enterContext(mock.patch.object(new_item, "set_assignee", side_effect=set_assignee))
 
     def map_row(self, row: staff.StaffRow, producer: staff.StaffRow) -> None:
         with self.config.open("a", encoding="utf-8") as stream:
@@ -117,14 +108,14 @@ class NewItemTests(unittest.TestCase):
         self.assertEqual(code, new_item.Outcome.USAGE)
         self.assertEqual(output.splitlines(), [
             "/new_item <type> <assignee> <description> [extra, such as a time]",
-            "Types: bug, question, investigation, proposal, efficiency, feedback",
+            "Types: bug, question, investigation, proposal, efficiency, feedback, enhancement",
             "Assignee: a producer, a showrunner or a unit",
         ])
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
 
-    def test_six_types_and_each_files_as_a_server_kind(self) -> None:
+    def test_seven_types_and_each_files_as_a_server_kind(self) -> None:
         self.assertEqual([kind.value for kind in new_item.ItemType],
-                         ["bug", "question", "investigation", "proposal", "efficiency", "feedback"])
+                         ["bug", "question", "investigation", "proposal", "efficiency", "feedback", "enhancement"])
         investigation = new_item_dialog.SubmissionKind.INVESTIGATION
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.FEEDBACK], investigation)
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.EFFICIENCY], investigation)
@@ -135,7 +126,7 @@ class NewItemTests(unittest.TestCase):
                 code, output, _ = self.run_main(item_type.value.upper(), "bob", "Check the chart.")
                 self.assertEqual(code, 0)
                 self.assertEqual(output, f"{item_type.value.capitalize()} \u2192 bob. List item 3.\n")
-                self.assertEqual(self.server.posts[-1]["kind"], new_item.FILED_KINDS[item_type].value)
+                self.assertEqual(self.server.posts[-1]["kind"], new_item.FILED_KINDS[item_type])
                 # Only efficiency files as another kind with a mark; feedback files as the window files it.
                 words = "Efficiency: Check the chart." if item_type == new_item.ItemType.EFFICIENCY else "Check the chart."
                 self.assertEqual(self.server.posts[-1]["words"], words)
@@ -146,7 +137,6 @@ class NewItemTests(unittest.TestCase):
         code, output, _ = self.run_main("bug", "bob", "A waiting row has no drag grip.")
         self.assertEqual((code, output), (0, "Bug \u2192 bob. List item 3.\n"))
         self.assertEqual(self.server.posts[0]["recipient_id"], BOB.id)
-        self.assertEqual(self.assignee_updates, [])
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -155,7 +145,17 @@ class NewItemTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(output, "Question \u2192 spacetime. Producer: dwight (set for spacetime). List item 3.\n")
         self.assertEqual(self.server.posts[0]["words"], "Can the server start with no saved world?\n\nAnswer by Monday.")
-        self.assertEqual(self.assignee_updates, [])
+
+    def test_enhancement_sends_the_unit_words_to_its_showrunner(self) -> None:
+        self.map_row(MODELS, DWIGHT)
+        words = "Add a graph for the frame time."
+        code, output, errors = self.run_main("enhancement", "models", words)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(output, "Enhancement → models, a unit of spacetime. "
+                         + "Producer: dwight (set for models). List item 3.\n")
+        sent, = self.server.posts
+        self.assertEqual((sent["kind"], sent["words"], sent["recipient_id"]), ("enhancement", words, SPACETIME.id))
+        self.assertEqual(self.server.posts[0]["unit_id"], MODELS.id)
 
     def test_a_unit_uses_its_showrunner_row(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -163,7 +163,7 @@ class NewItemTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(output, "Bug \u2192 models, a unit of spacetime. Producer: dwight (from spacetime). List item 3.\n")
         self.assertEqual(self.server.posts[0]["recipient_id"], SPACETIME.id)
-        self.assertEqual(self.assignee_updates, [(LIST_KEY, MODELS, producer_map.MappedProducer(DWIGHT, SPACETIME))])
+        self.assertEqual(self.server.posts[0]["unit_id"], MODELS.id)
 
     def test_a_unit_row_wins_over_its_showrunner_row(self) -> None:
         self.map_row(NATEDEV, DWIGHT)
@@ -173,7 +173,7 @@ class NewItemTests(unittest.TestCase):
         self.assertEqual(output,
                          "Proposal \u2192 postmaster, a unit of natedev. Producer: bob (set for postmaster). List item 3.\n")
         self.assertEqual(self.server.posts[0]["recipient_id"], NATEDEV.id)
-        self.assertEqual(self.assignee_updates, [(LIST_KEY, POSTMASTER, producer_map.MappedProducer(BOB, POSTMASTER))])
+        self.assertEqual(self.server.posts[0]["unit_id"], POSTMASTER.id)
 
     def test_an_item_for_this_session_says_so(self) -> None:
         output, errors = io.StringIO(), io.StringIO()
@@ -262,7 +262,7 @@ class NewItemTests(unittest.TestCase):
         forward.assert_called_once_with("review_links/new_item.py", [*arguments, "--session", "mac-session"],
                                         label="new_item", ssh_program="fixture-ssh")
         self.assertEqual(output.getvalue(), new_item.usage() + "\n")
-        self.assertEqual((self.server.reads, self.server.posts, self.assignee_updates), (0, [], []))
+        self.assertEqual((self.server.reads, self.server.posts), (0, []))
 
     def test_post_body_has_the_window_fields(self) -> None:
         self.map_row(MODELS, BOB)
@@ -272,30 +272,37 @@ class NewItemTests(unittest.TestCase):
         request_id = body.pop("request_id")
         self.assertTrue(review_submissions.is_draft_id(request_id))
         self.assertEqual(body, {
-            "token": "fixture-token", "kind": "proposal", "recipient_id": SPACETIME.id,
+            "token": "fixture-token", "kind": "proposal", "recipient_id": SPACETIME.id, "unit_id": MODELS.id,
             "words": "Add a chart.\n\nNext week.", "evidence": {"kind": "none"}, "images": [],
             "page": "list", "page_recipient": "selected"})
         request = new_item_dialog.read_request({**body, "request_id": request_id})
         self.assertEqual((request.kind, request.recipient_id, request.page_recipient),
                          (new_item_dialog.SubmissionKind.PROPOSAL, SPACETIME.id, new_item_dialog.PageRecipient.SELECTED))
 
-    def test_set_assignee_names_the_unit_and_gives_the_assignee_producer(self) -> None:
-        item = cast(the_list.ListItem, cast(object, SimpleNamespace(producer=DWIGHT.id)))
-        updates: list[tuple[staff.StaffId, str, the_list.ItemChanges, str]] = []
+    def test_a_retry_keeps_the_draft_id_until_the_server_confirms(self) -> None:
+        def lose_reply(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], target: str,
+                       body: bytes = b"") -> new_item.ServerReply:
+            reply = self.server.exchange(address, method, target, body)
+            if method == "POST":
+                raise new_item.ServerUnavailable(new_item.MAY_BE_FILED)
+            return reply
 
-        def update(keeper: staff.StaffId, identity: str, changes: the_list.ItemChanges, *, source: str) -> the_list.ListItem:
-            updates.append((keeper, identity, changes, source))
-            return item
+        def refuse_retry(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], target: str,
+                         body: bytes = b"") -> new_item.ServerReply:
+            reply = self.server.exchange(address, method, target, body)
+            return new_item.ServerReply(403, {"error": "The token expired."}) if method == "POST" else reply
 
-        with mock.patch.object(the_list, "load", return_value=item), mock.patch.object(the_list, "update", side_effect=update):
-            SET_ASSIGNEE(LIST_KEY, MODELS, producer_map.MappedProducer(DWIGHT, SPACETIME))
-            SET_ASSIGNEE(LIST_KEY, MODELS, producer_map.MappedProducer(BOB, MODELS))
-            SET_ASSIGNEE(LIST_KEY, NATEDEV, producer_map.MappedProducer(DWIGHT, NATEDEV))
-            SET_ASSIGNEE(LIST_KEY, NATEDEV, producer_map.MappedProducer(BOB, NATEDEV))
-        self.assertEqual(updates, [
-            (SPACETIME.id, "L3", {"unit": "models"}, new_item.SOURCE),
-            (SPACETIME.id, "L3", {"unit": "models", "producer": BOB.id}, new_item.SOURCE),
-            (SPACETIME.id, "L3", {"producer": BOB.id}, new_item.SOURCE)])
+        command = ("enhancement", "bob", "Add a frame time graph.")
+        with mock.patch.object(new_item, "exchange", side_effect=lose_reply):
+            self.assertEqual(self.run_main(*command)[0], new_item.Outcome.FAILED)
+        with mock.patch.object(new_item, "exchange", side_effect=refuse_retry):
+            self.assertEqual(self.run_main(*command)[0], new_item.Outcome.FAILED)
+        self.assertEqual(self.run_main(*command)[0], new_item.Outcome.FILED)
+        self.assertEqual(self.run_main(*command)[0], new_item.Outcome.FILED)
+        first, refused, retry, next_item = self.server.posts
+        self.assertEqual(first, refused)
+        self.assertEqual(first, retry)
+        self.assertNotEqual(retry["request_id"], next_item["request_id"])
 
 
 if __name__ == "__main__":

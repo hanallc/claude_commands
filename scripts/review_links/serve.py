@@ -43,7 +43,7 @@ from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import admission_client, admission_protocol as admission, memory_files
 from scripts.lib import atomic_file, conf, scratch
 from scripts.lib.file_lock import exclusive
-from scripts.production import change_routing, change_review, staff, tidy_wrapped
+from scripts.production import change_routing, change_review, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, staff_names
 from scripts.review_links.review_link import private_name
@@ -1753,8 +1753,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                       or isinstance(details.capture_intent, new_item_dialog.DeferredCaptureIntent))
                 evidence_page = site + review_page.PAGE_PATH if has_saved_evidence else ""
                 status = server.delivery_status
-                # Concurrent Sends wait for the delivery of the same item.
-                with exclusive(review_submissions.image_folder(saved).parent / ".lock"):
+                # Concurrent Sends share the List row and delivery.
+                folder = review_submissions.image_folder(saved).parent
+                with exclusive(folder / ".lock"):
+                    if details.page:
+                        response["list_key"] = review_actions.file_submission_list_item(
+                            saved, created.members, review_page.PAGE_PATH, created.key)
                     delivery = review_actions.prepare_submission_delivery(
                         saved, saved.words, status, evidence_page=evidence_page)
                     outcome = self.deliver_review(server, delivery, report_outcome=True)
@@ -1790,6 +1794,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         except (reply_tokens.UnavailableReplyToken, review_actions.SubmissionDeliveryPending) as error:
             print(f"review-links New item Send: {error}", file=sys.stderr)
+            self.json_response(503, {"error": f"{error} Try Send again."})
+            return
+        except the_list.ListError as error:
             self.json_response(503, {"error": f"{error} Try Send again."})
             return
         except (OSError, ValueError, RuntimeError, TypeError) as error:

@@ -1,6 +1,7 @@
 """Apply Review actions through the existing stores and message sender."""
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 import shlex
@@ -13,9 +14,10 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from scripts.lib import atomic_file
+from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import change_review, change_routing, investigation, proposal_issue, staff, update_registration
+from scripts.production import change_review, change_routing, investigation, proposal_issue, staff, the_list, update_registration
 from scripts.production.production_doc import Production
 from scripts.review_links import change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import question_record, reply_tokens
@@ -323,12 +325,58 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
     return delivery
 
 
+def file_submission_list_item(saved: review_submissions.SavedSubmission, members: staff.StaffSnapshot,
+                              review_path: str, key: str) -> str:
+    """Return the List key for this Send. The caller holds the request lock."""
+    receipt = review_submissions.image_folder(saved).parent / "list-item"
+    try:
+        list_key = receipt.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        list_key = ""
+    if list_key and list_key != "pending":
+        return list_key
+
+    keeper = the_list.producer_id(members, "morty")
+    marker = "&request=" + hashlib.sha256(saved.request_id.encode()).hexdigest()
+    if list_key == "pending":
+        # The row and its original evidence save together.
+        for item in the_list.records(keeper, include_closed=True):
+            original = item.log[0].what if item.log else None
+            evidence = original.fields.get("evidence", "") if isinstance(original, the_list.FieldChange) else ""
+            if evidence.endswith(marker):
+                list_key = f"{keeper}/{item.id}"
+                atomic_file.write_text_atomic(receipt, list_key + "\n", new_file_mode=0o600)
+                return list_key
+
+    assignment = review_submissions.list_assignment(saved, members)
+    words = saved.words
+    title = next(line.strip() for line in words.splitlines() if line.strip())[:120].rstrip()
+    evidence = review_path + "?show=all#" + urlencode({"show": "open", "jump": key}) + marker
+    atomic_file.write_text_atomic(receipt, "pending\n", new_file_mode=0o600)
+    with staff.supplied_snapshot(members):
+        item = the_list.add(keeper, title, owner=saved.owner, source="nate via New item",
+                            changes={"producer": assignment.producer, "unit": assignment.unit,
+                                     "latest_status": words, "evidence": evidence})
+    list_key = f"{keeper}/{item.id}"
+    atomic_file.write_text_atomic(receipt, list_key + "\n", new_file_mode=0o600)
+    return list_key
+
+
 def recover_submission_deliveries(status: change_page.DeliveryStatus, review_path: str) -> None:
     """Claim the first messages that were interrupted before the claim saved."""
     for pending in review_submissions.pending_initial_deliveries(status.root):
         try:
             page = pending.evidence_origin + review_path if pending.evidence_origin else ""
-            delivery = _claim_submission_delivery(pending.address, status, evidence_page=page)
+            with exclusive(pending.folder / ".lock"):
+                with review_submissions.submission_for_delivery(pending.address) as located:
+                    if isinstance(located, review_submissions.NoNativeSubmission):
+                        continue
+                    saved = located.saved()
+                if saved.details.page:
+                    members = staff.snapshot()
+                    key = review_items.submission_item(saved, members).key
+                    _ = file_submission_list_item(saved, members, review_path, key)
+                delivery = _claim_submission_delivery(pending.address, status, evidence_page=page)
             try:
                 change_page.deliver(delivery, status)
             finally:

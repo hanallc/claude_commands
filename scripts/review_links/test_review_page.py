@@ -267,6 +267,7 @@ class ReviewPageTests(unittest.TestCase):
                 row = snapshot.records[created.key]
                 self.assertEqual((row.state, row.type, row.owner), (review_items.ReviewState.WAITING, review_type, recipient.id))
                 self.assertEqual(review_items.source_path(row), created.saved.path)
+                self.assertIs(created.members, snapshot.members)
                 self.assertIn(created.saved.path.parent, snapshot.source_stamps)
                 entries = {entry['key']: entry for entry in unpack_index(review_page.index_json(snapshot.entries))}
                 self.assertEqual(entries[created.key].get('waitingWhy'), f'{recipient.name} answers this')

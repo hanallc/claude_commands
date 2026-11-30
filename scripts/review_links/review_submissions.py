@@ -25,7 +25,7 @@ from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import investigation, proposal_issue, record_store, staff, update_registration
+from scripts.production import investigation, producer_map, proposal_issue, record_store, staff, update_registration
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.review_links import image_store, new_item_dialog, page_frame, reply_tokens, review_events, review_link
@@ -241,7 +241,7 @@ class ListDraftFiling:
 
 @dataclass(frozen=True)
 class ListDraftSend:
-    """A List draft with fields to read only if no saved item exists."""
+    """A List draft with fields read when filing or comparing a retry."""
 
     request_id: str
     prepare: Callable[[], ListDraftFiling]
@@ -966,6 +966,46 @@ def _complete_receipt(folder: Path, saved: NativeSubmissionDestination, hint: Re
     return _saved_submission(saved, record, edited=edited)
 
 
+@dataclass(frozen=True)
+class ListAssignment:
+    """The producer and unit selected when the Review record is filed."""
+
+    producer: staff.StaffId
+    unit: str = ""
+
+
+def _resolve_list_assignment(recipient: staff.StaffRow, members: staff.StaffSnapshot,
+                             unit_id: staff.StaffId) -> ListAssignment:
+    assignee = recipient
+    if unit_id:
+        unit = members.by_id(unit_id)
+        if (unit is None or unit not in staff.active(members, "unit")
+                or recipient.id not in investigation.owner_chain(unit_id, members)):
+            raise SubmissionError("Select an active unit of the recipient.")
+        assignee = unit
+    mapping = producer_map.producer_for(assignee.id, members)
+    if not isinstance(mapping, producer_map.MappedProducer):
+        raise SubmissionError(f"{assignee.name} has no producer yet. Which producer?")
+    return ListAssignment(mapping.producer.id, assignee.name if unit_id else "")
+
+
+def list_assignment(saved: SavedSubmission, members: staff.StaffSnapshot) -> ListAssignment:
+    """Read the assignment saved before the native write."""
+    path = image_folder(saved).parent / "list-assignment.json"
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        recipient = members.by_id(saved.owner)
+        if recipient is None:
+            raise SubmissionError("The recipient is unavailable.")
+        return _resolve_list_assignment(recipient, members, staff.StaffId(""))
+    fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
+    producer, unit = fields.get("producer"), fields.get("unit")
+    if not isinstance(producer, str) or not producer or not isinstance(unit, str):
+        raise OSError("Invalid saved List assignment.")
+    return ListAssignment(staff.StaffId(producer), unit)
+
+
 def _stage_initial_delivery(folder: Path, address: SubmissionAddress,
                             delivery: InitialDelivery | NoInitialDelivery) -> None:
     if isinstance(delivery, InitialDelivery):
@@ -982,6 +1022,7 @@ class PendingInitialDelivery:
 
     address: SubmissionAddress
     evidence_origin: str
+    folder: Path
 
 
 def pending_initial_deliveries(root: Path) -> Iterator[PendingInitialDelivery]:
@@ -995,7 +1036,7 @@ def pending_initial_deliveries(root: Path) -> Iterator[PendingInitialDelivery]:
             origin = fields["evidence_origin"]
             if not isinstance(origin, str) or path.parent != _request_folder(request):
                 raise ValueError("Invalid first message.")
-            yield PendingInitialDelivery(address, origin)
+            yield PendingInitialDelivery(address, origin, path.parent)
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -1436,6 +1477,7 @@ def _discard_unfiled_send(folder: Path) -> None:
         shutil.rmtree(images)
     (folder / "pending.json").unlink(missing_ok=True)
     (folder / "first-message.json").unlink(missing_ok=True)
+    (folder / "list-assignment.json").unlink(missing_ok=True)
     atomic_file.sync_folder(folder)
 
 
@@ -1449,20 +1491,27 @@ def _check_capture_target(target: ScopedSubmissionKey | new_item_dialog.NoBoundC
 def _browser_payload_hash(request: NewItemRequest, words: str, evidence: Evidence,
                           uploads: tuple[_ImageUpload, ...], screenshot: new_item_dialog.SubmissionScreenshot) -> str:
     digest = "" if isinstance(screenshot, new_item_dialog.NoPageScreenshot) else screenshot.digest
-    return _fingerprint([request.kind, request.recipient_id, words, new_item_dialog.evidence_fields(evidence),
-                         _image_fingerprints(uploads), request.page, request.page_recipient,
-                         asdict(request.page_state) if request.page_state else None, digest])
+    payload: list[object] = [request.kind, request.recipient_id, words, new_item_dialog.evidence_fields(evidence),
+                             _image_fingerprints(uploads), request.page, request.page_recipient,
+                             asdict(request.page_state) if request.page_state else None, digest]
+    if request.unit_id:
+        payload.append(request.unit_id)
+    return _fingerprint(payload)
 
 
-def _matches_list_capture_retry(send: ListDraftSend, intent: new_item_dialog.SubmissionCaptureIntent,
-                                item: LocatedSubmission) -> bool:
+def _matches_list_retry(send: ListDraftSend, intent: new_item_dialog.SubmissionCaptureIntent,
+                        item: LocatedSubmission) -> bool:
     original = item.details.capture_intent
-    if (not isinstance(original, new_item_dialog.DeferredCaptureIntent)
-            or not isinstance(intent, new_item_dialog.DeferredCaptureIntent)
-            or original.capture_key != intent.capture_key):
+    if isinstance(original, new_item_dialog.DeferredCaptureIntent):
+        if not isinstance(intent, new_item_dialog.DeferredCaptureIntent) or original.capture_key != intent.capture_key:
+            return False
+    elif isinstance(intent, new_item_dialog.DeferredCaptureIntent):
         return False
     try:
         filing = send.prepare()
+        if filing.refusal is not None or (
+                filing.capture_requested and isinstance(filing.screenshot, new_item_dialog.NoPageScreenshot)):
+            return False
         request = filing.request
         if request.kind == SubmissionKind.PROPOSAL:
             request = replace(request, page_recipient=new_item_dialog.PageRecipient.SELECTED)
@@ -1470,7 +1519,7 @@ def _matches_list_capture_retry(send: ListDraftSend, intent: new_item_dialog.Sub
             return False
         evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence))
         return item.destination.payload_hash == _browser_payload_hash(
-            request, read_words(request.words, "Your words"), evidence, _decode_images(request.images), filing.screenshot)
+            request, request.filing_words(), evidence, _decode_images(request.images), filing.screenshot)
     except SubmissionError:
         return False
 
@@ -1489,7 +1538,7 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
                 if item.details.page != "list":
                     raise SubmissionConflict("This draft belongs to another page.")
                 _check_capture_target(capture_target, item.destination)
-                edited = not _matches_list_capture_retry(send, capture_intent, item)
+                edited = not _matches_list_retry(send, capture_intent, item)
                 return _complete_receipt(folder, item.destination, lookup.hint, item.record, edited=edited)
         alias = folder / "list-receipt-key"
         try:
@@ -1610,7 +1659,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
         raise SubmissionError("Invalid draft request ID.")
     address = (SubmissionAddress(kind, request.recipient_id, request_id) if legacy_draft or browser_draft
                else _request_address(kind, request.recipient_id, request_id))
-    words = read_words(request.words, "Your words")
+    words = request.filing_words()
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence))
     uploads = _decode_images(request.images)
     if list_draft:
@@ -1725,6 +1774,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
             assert current is not None
             recipient = lookup.recipient
             assert recipient is not None
+            assignment = (_resolve_list_assignment(recipient, current, request.unit_id)
+                          if request.page and isinstance(initial_delivery, InitialDelivery) else None)
             destination = proposal_folder(recipient, current) if kind == SubmissionKind.PROPOSAL else NoNativeFolder(kind)
             if kind == SubmissionKind.PROPOSAL and isinstance(destination, NoNativeFolder):
                 raise SubmissionError("Select a recipient with a native proposal folder.")
@@ -1763,6 +1814,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
                 if list_draft and saved.has_capture_intent:
                     _write_location(_request_folder(submitted_draft_id) / "list-capture-target.json", saved)
                 _write_location(pending_file, saved)
+                if assignment is not None:
+                    _write_request_file(folder / "list-assignment.json",
+                                        {"producer": assignment.producer, "unit": assignment.unit})
                 _stage_initial_delivery(folder, address, initial_delivery)
                 destinations[:] = [saved]
 

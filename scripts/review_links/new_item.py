@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import platform
@@ -14,11 +15,11 @@ from enum import IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from typing import Literal, cast
 
-from scripts.lib import conf, main_publish
-from scripts.production import investigation, producer_map, staff, the_list
+from scripts.lib import atomic_file, conf, main_publish
+from scripts.lib.file_lock import exclusive
+from scripts.production import investigation, producer_map, record_store, staff
 from scripts.review_links import for_you, new_item_dialog, review_page
 
-SOURCE = "nate via /new_item"
 OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 MAY_BE_FILED = "The item may be filed. Check the List before a retry."
@@ -31,16 +32,21 @@ class ItemType(StrEnum):
     PROPOSAL = "proposal"
     EFFICIENCY = "efficiency"
     FEEDBACK = "feedback"
+    ENHANCEMENT = "enhancement"
 
 
-# The console server takes four kinds. Feedback and efficiency file as an investigation.
-FILED_KINDS: dict[ItemType, new_item_dialog.SubmissionKind] = {
+type _WireKind = new_item_dialog.SubmissionKind | Literal["enhancement"]
+
+
+# The server files Feedback, Efficiency and Enhancement as investigations.
+FILED_KINDS: dict[ItemType, _WireKind] = {
     ItemType.BUG: new_item_dialog.SubmissionKind.BUG,
     ItemType.QUESTION: new_item_dialog.SubmissionKind.QUESTION,
     ItemType.INVESTIGATION: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.FEEDBACK: new_item_dialog.SubmissionKind.INVESTIGATION,
+    ItemType.ENHANCEMENT: ItemType.ENHANCEMENT.value,
 }
 
 
@@ -220,31 +226,39 @@ def recipient_for(member: staff.StaffRow, options: Options, members: staff.Staff
     return found
 
 
-def request_body(options: Options, kind: new_item_dialog.SubmissionKind, recipient: Recipient, words: str) -> bytes:
-    """Send the List window fields for a new List draft."""
-    return json.dumps({
-        "token": options.token, "request_id": "r6-" + secrets.token_hex(16), "kind": kind.value,
-        "recipient_id": recipient.id, "words": words, "evidence": {"kind": "none"}, "images": [],
-        "page": "list", "page_recipient": new_item_dialog.PageRecipient.SELECTED.value,
-    }).encode()
+def _send(address: for_you.ConsoleAddress, options: Options, item_type: ItemType, recipient: Recipient,
+          assignee: staff.StaffRow, words: str) -> ServerReply:
+    """Keep the draft ID until the server confirms a save or refuses the request."""
+    digest = hashlib.sha256(json.dumps([item_type, assignee.id, words]).encode()).hexdigest()
+    folder = record_store.state_root() / "new-item-sends"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    draft = folder / digest
+    with exclusive(draft.with_suffix(".lock")):
+        previously_sent = True
+        try:
+            request_id = draft.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            previously_sent = False
+            request_id = "r6-" + secrets.token_hex(16)
+            atomic_file.write_text_atomic(draft, request_id + "\n", new_file_mode=0o600)
+        payload: dict[str, object] = {
+            "token": options.token, "request_id": request_id, "kind": FILED_KINDS[item_type],
+            "recipient_id": recipient.id, "words": words, "evidence": {"kind": "none"}, "images": [],
+            "page": "list", "page_recipient": new_item_dialog.PageRecipient.SELECTED.value,
+        }
+        if assignee.kind == "unit":
+            payload["unit_id"] = assignee.id
+        reply = exchange(address, "POST", review_page.NEW_ITEM_PATH, json.dumps(payload).encode())
+        confirmed = reply.status == 200 and isinstance(reply.fields.get("list_key"), str)
+        if confirmed or (not previously_sent and reply.status in (400, 403)):
+            draft.unlink()
+        return reply
 
 
 def words_text(item_type: ItemType, description: str, extra: str) -> str:
-    """A type that files as another server kind names itself first; feedback files as the window files it."""
-    marked = FILED_KINDS[item_type].value != item_type.value and item_type != ItemType.FEEDBACK
-    first = f"{item_type.value.capitalize()}: {description.strip()}" if marked else description.strip()
+    """Keep the Efficiency prefix and append extra words."""
+    first = f"Efficiency: {description.strip()}" if item_type == ItemType.EFFICIENCY else description.strip()
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
-
-
-def set_assignee(list_key: str, member: staff.StaffRow, mapped: producer_map.MappedProducer) -> None:
-    """The List item names a unit assignee and takes the assignee's producer, not the recipient's."""
-    keeper, _, identity = list_key.partition("/")
-    item = the_list.load(staff.StaffId(keeper), identity)
-    changes: the_list.ItemChanges = {"unit": member.name} if member.kind == "unit" else {}
-    if mapped.producer.id != item.producer:
-        changes["producer"] = mapped.producer.id
-    if changes:
-        _ = the_list.update(staff.StaffId(keeper), identity, changes, source=SOURCE)
 
 
 class Arguments(argparse.Namespace):
@@ -290,8 +304,8 @@ def main(arguments: list[str] | None = None) -> int:
         if isinstance(recipient, Refusal):
             print(f"new_item: {recipient.reason}", file=sys.stderr)
             return Outcome.REFUSED
-        reply = exchange(address, "POST", review_page.NEW_ITEM_PATH, request_body(
-            options, FILED_KINDS[item_type], recipient, words_text(item_type, args.description, args.extra)))
+        reply = _send(address, options, item_type, recipient, member,
+                      words_text(item_type, args.description, args.extra))
         list_key = reply.fields.get("list_key")
         if reply.status != 200 or not isinstance(list_key, str):
             print(f"new_item: {_server_error(reply)}", file=sys.stderr)
@@ -302,13 +316,6 @@ def main(arguments: list[str] | None = None) -> int:
     caller = members.by_current_session(args.session) if args.session else None
     filed = result_line(item_type, member, mapped, members,
                         this_session=caller is not None and caller.id == member.id, list_key=list_key)
-    if member.id != recipient.id:
-        try:
-            set_assignee(list_key, member, mapped)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"new_item: filed, but the List item does not name the assignee and its producer: {filed} {error}",
-                  file=sys.stderr)
-            return Outcome.FAILED
     print(filed)
     return Outcome.FILED
 

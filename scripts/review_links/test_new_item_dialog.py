@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -150,7 +151,7 @@ async function sendSaved() {
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check([...dialog.querySelectorAll('[name="kind"]')].length === 5, 'Five keyboard-selectable types are present.');
+   check([...dialog.querySelectorAll('[name="kind"]')].length === 6, 'Six keyboard-selectable types are present.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -329,7 +330,7 @@ async function sendSaved() {
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
     const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation', 'The owner dialog has all five types.');
+    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement', 'The owner dialog has all six types.');
    }
    async function sendOwner() {
     selectType('feedback');
@@ -661,7 +662,7 @@ OWNER_OPTIONS_PROBE = r"""
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
   const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation', 'All five types appear in order.');
+  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement', 'All six types appear in order.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -1179,6 +1180,7 @@ class DialogFixture:
     results: list[str] = field(default_factory=list)
     posts: list[review_submissions.NewItemRequest] = field(default_factory=list)
     wire_posts: list[dict[str, object]] = field(default_factory=list)
+    replies: list[dict[str, object]] = field(default_factory=list)
     token: str = FORM_TOKEN
     recipient_reads: int = 0
     completed: bool = False
@@ -1192,7 +1194,9 @@ class DialogFixture:
                 "XDG_STATE_HOME": str(self.root / "key-state"), "CONF_DIR": str(self.root / "config")}
 
 
-def capture_dialogs(output: Path, fixtures: dict[int, DialogFixture], *, pages: dict[int, bytes] | None = None) -> None:
+def capture_dialogs(output: Path, fixtures: dict[int, DialogFixture], *,
+                    pages: dict[int, bytes] | None = None,
+                    endpoint: Callable[[str, bytes | None], tuple[int, bytes]] | None = None) -> None:
     if pages is None:
         pages = {width: fixture_page(width, photo=False) for width in fixtures}
     documents = pages
@@ -1233,6 +1237,10 @@ def capture_dialogs(output: Path, fixtures: dict[int, DialogFixture], *, pages: 
         def do_GET(self) -> None:
             address = urlsplit(self.path)
             if address.path == ENDPOINT:
+                if endpoint is not None:
+                    status, body = endpoint(self.path, None)
+                    self.response(status, "application/json", body)
+                    return
                 fixture = self.fixture()
                 if parse_qs(address.query).get("capture_key") == [CAPTURE_KEY]:
                     image = fixture.screenshot
@@ -1278,6 +1286,12 @@ def capture_dialogs(output: Path, fixtures: dict[int, DialogFixture], *, pages: 
                 return
             fixture = self.fixture()
             fields = cast(dict[str, object], json.loads(data))
+            if endpoint is not None:
+                fixture.wire_posts.append(fields)
+                status, body = endpoint(self.path, data)
+                fixture.replies.append(cast(dict[str, object], json.loads(body)))
+                self.response(status, "application/json", body)
+                return
             if "page_capture" in fields:
                 if isinstance(fixture.screenshot, new_item_dialog.PageScreenshot):
                     self.send_json(202, {"capture_key": CAPTURE_KEY})
@@ -1433,24 +1447,35 @@ class NewItemDialogTests(unittest.TestCase):
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_five_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_six_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         fixtures = {width: DialogFixture(temporary / str(width), owner_reason=OWNER_REASON) for width in (1440, 390)}
         capture_dialogs(temporary / "options.png", fixtures,
                         pages={width: fixture_page(width, photo=False, script=OWNER_OPTIONS_PROBE) for width in fixtures})
         self.assertEqual({width: fixture.results for width, fixture in fixtures.items()}, {1440: [], 390: []})
 
-    def test_render_mounts_one_dialog_with_five_types(self) -> None:
+    def test_render_mounts_one_dialog_with_six_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 5)
-        self.assertEqual(markup.count('<span data-button-face>'), 5)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 6)
+        self.assertEqual(markup.count('<span data-button-face>'), 6)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('<svg aria-hidden="true"', markup)
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
         self.assertIn('data-capture-slot hidden', markup)
+
+    def test_enhancement_prefix_does_not_reduce_the_words_limit(self) -> None:
+        words = "a" * new_item_dialog.MAX_WORDS_LENGTH
+        fields: dict[str, object] = {
+            "kind": "enhancement", "request_id": "fixture", "recipient_id": OWNER,
+            "words": words, "evidence": {"kind": "none"}, "images": [],
+        }
+        request = new_item_dialog.read_request(fields)
+        self.assertEqual(request.filing_words(), "Enhancement: " + words)
+        with self.assertRaisesRegex(new_item_dialog.SubmissionError, "at most 40000 characters"):
+            _ = new_item_dialog.read_request({**fields, "words": words + "a"})
 
     def test_page_data_and_capture_size_are_checked(self) -> None:
         fields = {"kind": "page-data", "title": "The List", "rows": [["Item", "State"], ["Console", "Open"]]}
