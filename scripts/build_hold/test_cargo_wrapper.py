@@ -149,7 +149,7 @@ class CargoWrapperTest(unittest.TestCase):
         (self.tools / "readlink").symlink_to(readlink)
         seed_interpreter_cache(self.root / "cache", self.tools / "python3")
         self.cgroup = self.root / "cgroup"
-        _ = self.cgroup.write_text("0::/user.slice/app-agents.slice/session.scope\n")
+        _ = self.cgroup.write_text("0::/user.slice/app.slice/session.scope\n")
         bus = self.enterContext(socket.socket(socket.AF_UNIX))
         bus.bind(str(self.runtime / "bus"))
         self.cargo_log = self.root / "cargo.json"
@@ -447,12 +447,38 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertFalse(self.queue_log.exists())
                 self.assertFalse(self.folder_log.exists())
 
+    def invoke_as(self, parent: str, *command: str) -> subprocess.CompletedProcess[str]:
+        """Run a command below a shell whose process name is the parent, as a Claude or Codex tool call is."""
+        shell = self.tools / parent
+        if not shell.exists():
+            shell.symlink_to(self.tools / "bash")
+        for log in (self.cargo_log, self.scope_log, self.hold_log, self.python_log, self.queue_log, self.folder_log):
+            log.unlink(missing_ok=True)
+        return subprocess.run(
+            [str(shell), "-c", '"$@"; exit $?', parent, *command], env=self.env, cwd=self.cwd,
+            input="cargo input\n", capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+            check=False,
+        )
+
+    def agent_script(self, relative: str, source: str) -> Path:
+        script = self.root / "scripts" / relative
+        script.parent.mkdir(parents=True, exist_ok=True)
+        _ = script.write_text(source)
+        return script
+
     def test_an_agent_build_command_is_refused_with_its_verify_command(self) -> None:
         # Old code: cargo line 268 sent each of these calls to queue_place.py, a job only natedev could take.
+        # d7e660b40 passed the last three variable sets; this check reads no variable.
         _ = (self.hold / "holder").write_text("held")
+        _ = self.cgroup.write_text("0::/user.slice/app-agents.slice/session.scope\n")
         base = dict(self.env)
         verify = "~/.claude/scripts/direct/verify.sh"
-        for session in ({"CLAUDE_CODE_SESSION_ID": "claude-session"}, {"CODEX_THREAD_ID": "codex-thread"}):
+        for parent, variables in (
+            ("claude", {}), ("codex", {}),
+            ("claude", {"BUILD_QUEUE_LOCAL_REASON": "a reason set by hand"}),
+            ("codex", {"OSTYPE": "darwin"}),
+            ("claude", {"CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": ""}),
+        ):
             for args, command in (
                 (["clippy", "-p", "hana", "--all-targets"], f"{verify} lint hana"),
                 (["check"], f"{verify} check"),
@@ -464,51 +490,81 @@ class CargoWrapperTest(unittest.TestCase):
                 (["doc", "-p", "hana"], f"{verify} doc hana"),
                 (["fix", "-p", "hana"], f"{verify} lint hana"),
             ):
-                with self.subTest(session=session, args=args):
-                    self.env = {**base, **session}
-                    done = self.invoke(*args)
+                with self.subTest(parent=parent, variables=variables, args=args):
+                    self.env = {**base, **variables}
+                    done = self.invoke_as(parent, str(self.front / "cargo"), *args)
                     self.assertEqual(done.returncode, 2, done.stderr)
                     self.assertEqual(done.stderr.splitlines()[-1], f"Run: {command}")
                     for log in (self.cargo_log, self.queue_log, self.python_log, self.hold_log, self.folder_log):
                         self.assertFalse(log.exists(), log)
 
-    def test_an_agent_keeps_the_queue_route_for_non_verify_commands_and_named_reasons(self) -> None:
-        # Old code had no agent check. The new check must not refuse these calls.
-        base = {**self.env, "CLAUDE_CODE_SESSION_ID": "claude-session"}
-        for args, variables in (
-            (["run", "--example", "box"], {}),
-            (["install", "crate"], {}),
-            (["mend"], {}),
-            (["bench"], {}),
-            (["check", "-p", "hana"], {"BUILD_QUEUE_LOCAL_REASON": "the release dependency check waits on crates.io"}),
-        ):
-            with self.subTest(args=args):
+    def test_only_this_checkouts_agent_scripts_pass_an_agent_build_command(self) -> None:
+        # d7e660b40 passed any caller that set BUILD_QUEUE_LOCAL_REASON; old main code line 268 queued every caller.
+        _ = self.cgroup.write_text("0::/user.slice/app-agents.slice/session.scope\n")
+        source = "#!/usr/bin/env bash\ncargo check -p hana\n"
+        relatives = ("production/smoke_launch.sh", "release/update_workspace_deps.sh",
+                     "new_rust_project/rust_generate.sh", "validate_and_push/validate_ci.sh")
+        for relative in relatives:
+            script = self.agent_script(relative, source)
+            with self.subTest(script=relative):
+                done = self.invoke_as("claude", "bash", str(script))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_queue(["check", "-p", "hana"])
+        script = self.root / "scripts" / relatives[1]
+        other = self.root / "elsewhere" / "scripts" / relatives[1]
+        other.parent.mkdir(parents=True)
+        _ = other.write_text(source)
+        with self.subTest(script="an equal copy at another path"):
+            done = self.invoke_as("codex", "bash", str(other))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assert_queue(["check", "-p", "hana"])
+        _ = other.write_text(source.replace("\n", "\n# A changed line.\n", 1))
+        startup = self.root / "startup.sh"
+        _ = startup.write_text(":\n")
+        refused: tuple[tuple[str, list[str], dict[str, str]], ...] = (
+            ("a changed copy", ["bash", str(other)], {}),
+            ("a command string", ["bash", "-c", "cargo check -p hana", str(script)], {}),
+            ("a startup file", ["bash", str(script)], {"BASH_ENV": str(startup)}),
+            ("a script name in a variable", [str(self.front / "cargo"), "check", "-p", "hana"],
+             {"BUILD_QUEUE_LOCAL_REASON": "the release dependency check waits on crates.io"}),
+        )
+        base = dict(self.env)
+        for name, command, variables in refused:
+            with self.subTest(refused=name):
                 self.env = {**base, **variables}
-                done = self.invoke(*args)
+                done = self.invoke_as("claude", *command)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertEqual(done.stderr.splitlines()[-1], "Run: ~/.claude/scripts/direct/verify.sh check hana")
+                self.assertFalse(self.queue_log.exists())
+                self.assertFalse(self.cargo_log.exists())
+
+    def test_an_agent_keeps_the_queue_route_for_non_verify_commands(self) -> None:
+        # Old code had no agent check. The new check must not refuse these calls.
+        _ = self.cgroup.write_text("0::/user.slice/app-agents.slice/session.scope\n")
+        for args in (["run", "--example", "box"], ["install", "crate"], ["mend"], ["bench"]):
+            with self.subTest(args=args):
+                done = self.invoke_as("claude", str(self.front / "cargo"), *args)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assert_cargo(args)
                 self.assert_queue(args)
-        self.env = base
-        done = self.invoke("metadata")
+        done = self.invoke_as("codex", str(self.front / "cargo"), "metadata")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_cargo(["metadata"])
         self.assertFalse(self.queue_log.exists())
 
-    def test_an_agent_build_command_in_a_build_scope_or_on_macos_starts_cargo(self) -> None:
+    def test_a_build_command_outside_an_agent_keeps_its_route(self) -> None:
         # A verify step, a hand_made program or an editor runs cargo in a build scope; old code line 93 starts it.
-        base = {**self.env, "CODEX_THREAD_ID": "codex-thread"}
         _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
-        self.env = base
-        done = self.invoke("clippy", "-p", "hana")
+        done = self.invoke_as("claude", str(self.front / "cargo"), "clippy", "-p", "hana")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_cargo(["clippy", "-p", "hana"])
         self.assertFalse(self.queue_log.exists())
+        # A shell in the agents slice with no Claude or Codex process above it is not an agent.
         _ = self.cgroup.write_text("0::/user.slice/app-agents.slice/session.scope\n")
-        self.env = {**base, "OSTYPE": "darwin"}
-        done = self.invoke("build")
+        done = self.invoke_as("zsh", str(self.front / "cargo"), "build")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_cargo(["build"])
-        self.assertFalse(self.queue_log.exists())
+        self.assert_queue(["build"])
 
     def test_layout_refusal_stops_before_queue_admission(self) -> None:
         self.env["FOLDER_EXIT"] = "1"
@@ -593,7 +649,7 @@ class CargoWrapperTest(unittest.TestCase):
         parent_slice = "/sys/fs/cgroup/user.slice/builds.slice/builds-detached.slice"
         base = dict(self.env)
         for cgroup, variables in (
-            ("/user.slice/app-agents.slice/session.scope", {}),
+            ("/user.slice/app.slice/session.scope", {}),
             (detached_run, {}),
             (detached_run, {"BUILDLOG_STEP_SCOPE": other_step}),
             (detached_run, {"BUILDLOG_STEP_SCOPE": parent_slice}),

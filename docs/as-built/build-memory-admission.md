@@ -1488,14 +1488,20 @@ Each step scope of `invoke.sh` and each reserved program scope of `queue_place` 
 A stale value from another scope does not start cargo at once and does not skip the folder step.
 `cargo_folder.folder_step_due` uses the same rule.
 Any other call under `builds-detached.slice` follows the same hold and queue path as a call from a shell.
-On Linux, the wrapper refuses a building call of an agent with status 2, before the hold check (List 847).
-An agent is a caller with `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` set.
+On Linux, the wrapper refuses a building call of an agent with status 2 (List 847).
+The check runs before the build scope check and the hold check.
+An agent is a process in `app-agents.slice` with a `claude` or `codex` process above it in the same cgroup.
+The check reads the cgroup and the process tree, not a variable, so no variable turns it off.
+`CARGO_WRAPPER_CGROUP_FILE` can add the agents slice for a test, but never removes it.
 A direct call would become a queue job that only natedev can take (`admission_records.DIRECT_CARGO`).
 The refusal prints the `verify.sh` command for the call: `check`, `lint` (clippy and fix), `test` (test and nextest, with `--filter` for a test name), `build` or `doc`, with the `-p` package.
 `run`, `bench`, `miri`, `install` and `mend` have no `verify.sh` step and keep the queue route.
-A script that must run cargo where it starts sets `BUILD_QUEUE_LOCAL_REASON`, and the wrapper keeps its queue route.
-`smoke_launch.sh`, `update_workspace_deps.sh`, `rust_generate.sh` and the self-mend build of `validate_ci.sh` set it.
-A call of nate's terminal has neither session variable and keeps the queue route.
+Four scripts run cargo where they start: `smoke_launch.sh`, `update_workspace_deps.sh`, `rust_generate.sh` and the self-mend build of `validate_ci.sh`.
+A call passes when a `bash` process above it runs one of them as its first argument and the file equals the wrapper checkout's copy.
+That process must have no `BASH_ENV` or `ENV`, because a startup file runs other commands inside it.
+The scripts still set `BUILD_QUEUE_LOCAL_REASON` for the queue route; the wrapper does not read it.
+A call of nate's terminal is outside the agents slice and keeps the queue route.
+A verify step runs in `builds.slice`, outside the agents slice, and starts cargo at once.
 These building calls check `hold_applies.py` when the hold directory has an entry.
 An applicable hold refuses the command.
 Unreadable state prints a note and allows the command.
