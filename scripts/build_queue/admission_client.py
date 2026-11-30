@@ -2146,7 +2146,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     placement_wait_state = args.assignment_file.with_name(args.assignment_file.name + ".wait")
     queued_episode_state = args.assignment_file.with_name(args.assignment_file.name + ".queued")
     already_queued = False
-    previous_assignment: placement.PlacementAssignment | None = None
     keep_wait = False
     pinned_refusal_reported = False
     wait_result = os.environ.get("BUILDLOG_PLACEMENT_WAIT_RESULT", "") if args.wait_events else ""
@@ -2200,9 +2199,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             except (FileNotFoundError, ValueError, wire.AdmissionUnavailable):
                 pass
             else:
-                if assigned.assignment.episode == episode:
-                    previous_assignment = assigned.assignment
-                    already_queued = True
+                already_queued = already_queued or assigned.assignment.episode == episode
         def refresh_local() -> wire.AdmitRequest:
             return step_request(step_argv, os.getcwd(), wire.Owner(args.pid, start), args.since,
                                 args.sidecar, episode, run=parse_run_identity(args.run))
@@ -2264,17 +2261,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                                         unit=identity.unit, report_refusal=report_refusal)
                 answer = request_placement(request, report_refusal=report_refusal)
                 output.placement_notices(answer, placement_events=args.wait_events)
-            if (args.pinned_refusals and isinstance(answer, wire.DispatchStatus)
-                    and answer.state == placement.ClosedAssignment("busy")
-                    and isinstance(answer.retry, placement.RetryAt)
-                    and previous_assignment is not None and answer.assignment == previous_assignment
-                    and previous_assignment.owner == owner and previous_assignment.since == request.since
-                    and previous_assignment.destination.target == args.target
-                    and previous_assignment.destination.provider != "local"):
-                destination = previous_assignment.destination
-                answer = wire.PlacementWait(episode, request.since, 0,
-                    (placement.CandidateEligibility(destination, placement.TemporaryExclusion("busy")),),
-                    wire.PlacementResourceWait(destination.target, "busy"))
             if not isinstance(answer, wire.PlacementWait):
                 break
             if _leave_queue():

@@ -1163,58 +1163,6 @@ class ClientTests(unittest.TestCase):
             self.assertEqual((status, output.getvalue()), (78, resource))
             self.assertEqual((result.returncode, result.stdout, result.stderr), (78, resource + "waiting_ssh mac\n", ""))
 
-    def test_pinned_remote_busy_status_keeps_the_placement_episode(self) -> None:
-        from scripts.build_queue import placement
-        from scripts.build_queue.placement_test_support import placement_request
-
-        cases = (
-            ("busy", True, True, 78),
-            ("busy", True, False, 2),
-            ("busy", False, True, 2),
-            ("unreachable", True, True, 2),
-            ("command", False, True, 2),
-        )
-        for reason, retryable, same_attempt, expected in cases:
-            with self.subTest(reason=reason, retryable=retryable, same_attempt=same_attempt), AdmissionFixture() as fixture:
-                request = placement_request(fixture)
-                destination = request.constraints.candidates[0].destination
-                constraints = replace(request.constraints, selection=placement.PinnedHost(destination.target))
-                assignment = placement.PlacementAssignment(request.episode, "first", destination,
-                    constraints.source_key, request.owner, constraints.session, request.since)
-                refused = wire.DispatchStatus(assignment if same_attempt else replace(assignment, attempt="other"),
-                    placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason),
-                    retry=placement.RetryAt(fixture.clock.now()) if retryable else placement.DoNotRetry(reason))
-                granted = wire.Assignment(replace(assignment, attempt="second"))
-                responses = [Exchange(reply_bytes(wire.Ok())), Exchange(reply_bytes(refused))]
-                if expected == 78:
-                    responses.extend((Exchange(reply_bytes(wire.Ok())), Exchange(reply_bytes(granted))))
-                transport = ScriptedTransport(fixture.clock, *responses)
-                saved = fixture.root / "assignment.json"
-                client.write_assignment(saved, wire.Assignment(assignment))
-                args = ["place-step", "--once", "--wait-events", "--pinned-refusals", "--target", destination.target,
-                    "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
-                    "--assignment-file", str(saved), "--", *constraints.command]
-                local = fixture.request(owner=wire.Owner(request.owner.pid, request.owner.start_time))
-                with (mock.patch.object(client, "CLOCK", fixture.clock),
-                      mock.patch.object(socket, "socket", side_effect=transport.socket),
-                      mock.patch.object(client, "DefaultSelector", side_effect=transport.selector),
-                      mock.patch.object(records, "process_start_time", return_value=request.owner.start_time),
-                      mock.patch.object(client, "step_request", return_value=local),
-                      mock.patch.object(client, "placement_constraint_builder", return_value=mock.Mock(return_value=constraints)),
-                      redirect_stdout(io.StringIO()) as output):
-                    self.assertEqual(client.main(args), expected, output.getvalue())
-                    if expected == 78:
-                        self.assertEqual(client.read_assignment(saved).assignment, assignment)
-                        self.assertEqual(output.getvalue().splitlines()[0],
-                                         'resource {"resource":"mac","reason":"busy","holder":{"kind":"none"}}')
-                        self.assertEqual(client.main(args), 0)
-                        self.assertEqual(client.read_assignment(saved), granted)
-                        requests = [item for item in transport.requests if isinstance(item, wire.PlacementRequest)]
-                        self.assertEqual([(item.episode, item.since, item.constraints.selection) for item in requests],
-                                         [(request.episode, request.since, constraints.selection)] * 2)
-                    else:
-                        self.assertEqual(output.getvalue(), f"refused\t{reason}\n")
-
     def test_fixed_route_does_not_pin_a_step_with_an_eligible_remote(self) -> None:
         from scripts.build_queue import execution_identity, placement
 
