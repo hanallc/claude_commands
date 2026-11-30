@@ -2357,7 +2357,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     if retry_launch:
                         request['retry_launch'] = retry_launch
                     if attempt.interruptions:
-                        # The Builds page tooltip says that AWS took back the machine and the run continued.
+                        # The Builds page tooltip says that AWS ended the machine and the run continued.
                         request['spot_retry'] = attempt.interruptions
                         _ = request.setdefault('box_started_at', time.time())
                     if isinstance(dispatch, AssignedCloudGate):

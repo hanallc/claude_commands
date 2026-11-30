@@ -43,9 +43,9 @@ class NoSpotRetry:
 
 @dataclass(frozen=True)
 class SpotRetry:
-    """AWS took back the run's machine; the run continued on a new machine from where it stopped.
+    """AWS ended the run's machine; the run continued on a new machine with the tests that had not passed.
 
-    machines counts the machines AWS took back, lost_at is when it took back the last one,
+    machines counts the machines AWS ended, lost_at is when it ended the last one,
     kept_modules counts the passed modules the new machine kept, and started_at is when the new machine began.
     """
     machines: int

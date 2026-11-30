@@ -956,7 +956,7 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
 
 
 class SpotRetryFields(TypedDict):
-    """The tooltip facts of a run that continued on a new machine after AWS took back its machine."""
+    """The tooltip facts of a run that continued on a new machine after AWS ended its machine."""
     spot_note: str
     kept_modules: int
     machine_since: str
@@ -1915,12 +1915,12 @@ def cloud_stage(row: wire.CloudRow) -> str:
 
 
 def spot_retry_fields(spot: remote_use.SpotRetry, zone: tzinfo) -> SpotRetryFields:
-    """Say that AWS took back the machine and that the run continued from where it stopped."""
+    """Say that AWS ended the machine, when, and that the run continued with the tests that had not passed."""
     def at(instant: float) -> str:
         return targets.clock(datetime.fromtimestamp(instant, UTC), zone)
     taken = "the machine" if spot.machines == 1 else f"{spot.machines} machines"
     when = "" if spot.lost_at <= 0 else f" at {at(spot.lost_at)}" if spot.machines == 1 else f"; the last at {at(spot.lost_at)}"
-    return {"spot_note": f"AWS took back {taken}{when}. The run continued on a new machine from where it stopped.",
+    return {"spot_note": f"AWS ended {taken}{when}. The run continued on a new machine with the tests that had not passed.",
             "kept_modules": spot.kept_modules,
             "machine_since": at(spot.started_at) if spot.started_at > 0 else ""}
 
