@@ -5259,7 +5259,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             before = provider.read_bytes()
             local = fixture.request()
             granted = only_admitted(fixture.server.handle_request(local))
-            entered, finish = threading.Event(), threading.Event()
+            entered, finish, probed = threading.Event(), threading.Event(), threading.Event()
             read_started: list[float] = []
             evidence_key = fixture.server.host_evidence_key(request, assignment.destination)
 
@@ -5268,7 +5268,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
                     if key == evidence_key and entered.is_set():
                         return False
-                    return super()._probe(key, subscription)
+                    try:
+                        return super()._probe(key, subscription)
+                    finally:
+                        if key == evidence_key and entered.is_set():
+                            probed.set()
 
             def blocked_probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
                 read_started.append(fixture.clock.now())
@@ -5306,6 +5310,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                     finish.set()
                     reader = fixture.server.host_readers.get(evidence_key)
                     if reader is not None:
+                        # A closed worker publishes no later reading, so the blocked probe ends first.
+                        LauncherHangGuard("Remote evidence probe end").event(probed)
                         reader.close()
                         LauncherHangGuard("Remote evidence probe cleanup").join(reader.thread)
             assert reader is not None
