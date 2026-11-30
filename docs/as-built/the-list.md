@@ -39,7 +39,8 @@ The saved Item can be Closed.
 The item in the `Item` cell records the user's verdict words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
-When a join moves a change row, it updates all review links and report evidence keys for the row.
+When a join moves a change row, it updates the review links and report evidence keys for the row.
+If the join drops a duplicate row, only the item in the retained row's `Item` cell keeps the review key.
 A join stops if it would give two reports the same evidence key.
 The add request ID follows the row through a join.
 The List refuses to unlink the primary item from its change review row.

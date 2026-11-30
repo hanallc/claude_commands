@@ -3312,6 +3312,28 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(change_review.pending(target)[0][change_review.ITEM], item.id)
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C1",))
 
+    def test_join_keeps_one_list_item_for_a_duplicate_change(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--change", "Same change", "--check", "Read", "--see", "Result")
+        for path in (source, target):
+            self.assertEqual(run_with_image(*args, "--list", str(path)), (0, "C1\n", ""))
+        kept = change_review.pending(source)[0][change_review.ITEM]
+        dropped = change_review.pending(target)[0][change_review.ITEM]
+        _ = the_list.link(KEEPER_ID, dropped, ("another/C2",), source="test")
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+
+        row, = change_review.pending(target)
+        self.assertEqual((row["#"], row[change_review.ITEM]), ("C1", kept))
+        item = the_list.load(KEEPER_ID, kept)
+        report = the_list.ListReport(the_list.ReportKind.VALIDATION, "linus/C1", "Check the change.")
+        destination = the_list.file_report(KEEPER_ID, report, item.title, owner=item.owner, producer=KEEPER_ID,
+                                           unit="", source="test")
+        self.assertEqual(destination.number, item.number)
+        self.assertEqual(the_list.load(KEEPER_ID, kept).reviews, ("linus/C1",))
+        self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
+
     def test_join_moves_the_report_key_with_its_row(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),

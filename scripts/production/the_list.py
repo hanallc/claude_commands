@@ -5306,12 +5306,18 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
 
 
 def remap_change_item_keys(names: change_routing.ListRowRemap,
-                           primary: Mapping[str, set[str]], locks: ExitStack | None) -> dict[Path, bytes]:
+                           primary: Mapping[str, set[str]], kept_item_by_key: Mapping[str, str],
+                           locks: ExitStack | None) -> dict[Path, bytes]:
     """Prepare List updates for the same write that moves the change rows."""
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
+
+    def review_keys(item: ListItem) -> tuple[str, ...]:
+        keys = (*map(names.key, item.reviews), *sorted(primary.get(item.id, ())))
+        return tuple(dict.fromkeys(key for key in keys if kept_item_by_key.get(key, item.id) == item.id))
+
     def moves(item: ListItem) -> bool:
-        return (item.id in primary or any(names.key(key) != key for key in item.reviews)
+        return (item.id in primary or review_keys(item) != item.reviews
                 or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key)
 
     records = scan_list_records()
@@ -5341,8 +5347,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         note = issues.located_numbered_note(before)
         fields = note.decoded_fields()
         item = _read_item(store, identity, fields, note.body)
-        keys = (*item.reviews, *sorted(primary.get(identity, ())))
-        chosen = tuple(dict.fromkeys(map(names.key, keys)))
+        chosen = review_keys(item)
         changed: dict[str, str] = {}
         if chosen != item.reviews:
             changed["reviews"] = json.dumps(chosen, ensure_ascii=False)
