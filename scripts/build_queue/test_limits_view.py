@@ -262,13 +262,14 @@ class BuildLimitsTests(unittest.TestCase):
                          gpu_tests=records.GpuTestSlots(2, frozenset({"hana"})))
         reading = replace(baseline, explanation=replace(explanation, policy=policy,
             decided_from=replace(explanation.decided_from, local_machine="natedev")))
-        route = limits_view.HanaRoute("hana-aws", HanaControlTransport(conf.path("hana_aws"), "fixture-host"),
-            hana_placement.EnabledHanaRoute(self.hana_origin, ("check",), 1, 100))
-        saved = limits_view.background(frozenset({self.hana_origin, "https://example.invalid/team/quiet"}),
-            limits_view.Metric("money", 2, 35, "USD"), 16, limits_view.AwsRoutes((route,)),
-            {route: 0}, limits_view.Origins())
-        claims = limits_view.MacReading((), {"hana": 1}, claims_readable=True)
-        section = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=claims)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            route = limits_view.HanaRoute("hana-aws", HanaControlTransport(conf.path("hana_aws"), "fixture-host"),
+                hana_placement.EnabledHanaRoute(self.hana_origin, ("check",), 1, 100))
+            saved = limits_view.background(frozenset({self.hana_origin, "https://example.invalid/team/quiet"}),
+                limits_view.Metric("money", 2, 35, "USD"), 16, limits_view.AwsRoutes((route,)),
+                {route: 0}, limits_view.Origins())
+            claims = limits_view.MacReading((), {"hana": 1}, claims_readable=True)
+            section = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=claims)
         rendered = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
             renderBuildLimits(data.build_limits);
             return $('build-limits-content').innerHTML;
