@@ -738,13 +738,17 @@ Runs awaiting the owner instruction keep their delivery state.
 The next run stays scheduled.
 The record keeps its earlier log entries when the schedule changes or ends.
 A producer can change its own schedules. Morty can change all schedules.
-Herdr upkeep checks the List on natedev after it restores the shared server.
-The job uses its existing lock and interval.
+Herdr upkeep starts the List check on natedev after it restores the shared server.
+The check runs as the systemd user unit `the-list-scheduled` (`the_list.py fire-scheduled`), so it does not use the upkeep time limit.
+Only one check runs at a time: upkeep starts no second unit while one is active.
+The unit stops after four notice time limits and one more for cleanup.
 It reads the next check time from each item header.
 It loads the item when a run, notice, or confirmation deadline is due.
 The next scan gives a deferred item an earlier turn.
 If no deferred item has priority, a scan that reaches its time limit resumes after the last item it inspected.
 Delivery has separate time limits for a notice, an item, and the whole check.
+The notice time limit is the full `send.py` budget, because a session send can take 40 s.
+The item limit is 1.5 notice limits, and the check limit is 4 notice limits.
 The first send attempt for each item can use less than the notice time limit.
 The List checks the time left for a later notice before preparation and before launch.
 If the time is shorter than the notice time limit, the notice stays ready for the next pass.
@@ -769,7 +773,9 @@ The start message includes `--run` to select that exact run.
 The owner saved for that run or morty can confirm.
 On the Mac, the command forwards the confirmation to natedev.
 The confirmation time starts when the sender accepts the owner's instruction or the List marks its delivery uncertain.
-If the confirmation time passes, the List sends one phone text to nate and a second message to the producer.
+If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
+It sends no phone text to nate.
+A run saved before this change can still hold a phone notice; the List never sends it.
 The List stores the result on the run's start line.
 Each future run can start while an earlier run awaits confirmation.
 After the active runs finish, an item still in Working returns to Scheduled if runs remain.

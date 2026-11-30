@@ -44,6 +44,7 @@ from scripts.build_queue import admission_client, admission_protocol as admissio
 from scripts.lib import atomic_file, conf, scratch, session_folder
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
+from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
@@ -3002,9 +3003,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
-                if fields.get("version-card") == ["1"] and server.mode is not ServerMode.LIST_FIXTURE:
-                    self.version_list_document(query, fields.get("item", [""])[0], delivery)
-                    return
+                if fields.get("version-card") == ["1"]:
+                    detail_only = fields.get("detail") == ["1"]
+                    if detail_only or server.mode is not ServerMode.LIST_FIXTURE:
+                        self.version_list_document(query, fields.get("item", [""])[0], delivery,
+                                                   detail_only=detail_only)
+                        return
                 live = server.mode is ServerMode.LIVE
                 reviews = server.list_review_records()
                 content = list_page.render(server.root, include_counts=live, defer_counts=True,
@@ -3019,8 +3023,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.html_response(200, content, delivery_pending=delivery)
 
-    def version_list_document(self, query: str, key: str, delivery: bool) -> None:
-        """Serve one List row for the version notice overlay."""
+    def version_list_document(self, query: str, key: str, delivery: bool, *, detail_only: bool) -> None:
+        """Serve one List item or its detail."""
         if self.tailscale_refusal() or not self.same_origin():
             self.send_error(403)
             return
@@ -3035,9 +3039,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (FileNotFoundError, the_list.ListError):
             self.send_error(404)
             return
-        content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
-                                   query=query, review_records=server.list_review_records(),
-                                   version_item=entry)
+        reviews = server.list_review_records()
+        if detail_only:
+            content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
+                                                   review_records=reviews)
+        else:
+            content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
+                                       query=query, review_records=reviews, version_item=entry)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
@@ -3781,7 +3789,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(server.root, members, server.linked_review_updates(members))
+                    content += list_page.render_review_updates(
+                        server.root, members, server.list_review_records(fresh_for=members),
+                        disk_cache=server.list_review_cache)
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -4477,25 +4487,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
 
 class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
-    def published(self) -> review_page.ReviewSnapshot | None:
-        """Return the published snapshot without waiting for a build."""
+    def linked_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
+        """Return the published records without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
-        return None if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot
-
-    def linked_records(self) -> list_page.ImmediateReviewRecords:
-        """Return the published records without waiting for a build."""
-        snapshot = self.published()
-        return list_page.LinkedReviewRead.FROM_DISK if snapshot is None else snapshot.records
-
-
-@dataclass(frozen=True)
-class StoredLinkedReviews:
-    """Keep one full Review read with the snapshot and staff rows it was read with."""
-
-    snapshot: review_page.ReviewSnapshot
-    members: tuple[staff.StaffRow, ...]
-    read: list_page.FullReviewRead
+        if isinstance(snapshot, review_page.SnapshotUnavailable):
+            return list_page.LinkedReviewRead.FROM_DISK
+        if fresh_for is not None and (
+                snapshot.partial or snapshot.notices
+                or snapshot.members != fresh_for or snapshot.zone != user_zone()
+                or not list_page.review_sources_current(snapshot.source_stamps)):
+            return list_page.LinkedReviewRead.FROM_DISK
+        return snapshot.records
 
 
 @dataclass(frozen=True)
@@ -4532,8 +4535,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.studio_notice_recovery: threading.Thread | None = None
         self.branch_deletions: set[Path] = set()
         self.branch_deletions_lock: threading.Lock = threading.Lock()
-        self._linked_reviews_lock: threading.Lock = threading.Lock()
-        self._linked_reviews: StoredLinkedReviews | None = None
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
@@ -4545,6 +4546,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope)
+        self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
@@ -4795,26 +4797,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if done is not None:
             _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
 
-    def list_review_records(self) -> list_page.ImmediateReviewRecords:
+    def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
         if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
-            return cache.linked_records()
+            return cache.linked_records(fresh_for=fresh_for)
         return list_page.LinkedReviewRead.FROM_DISK
-
-    def linked_review_updates(self, members: staff.StaffSnapshot
-                              ) -> list_page.FullReviewRead | list_page.ImmediateReviewRecords:
-        """Reuse one full Review read until the Review snapshot changes."""
-        cache = self.review_cache
-        snapshot = cache.published() if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root else None
-        if snapshot is None:
-            return self.list_review_records()
-        with self._linked_reviews_lock:
-            stored = self._linked_reviews
-            if stored is None or stored.snapshot is not snapshot or stored.members != members.rows:
-                records = {review.key: review for review in list_page.read_linked_reviews(self.root, members=members)}
-                stored = StoredLinkedReviews(snapshot, members.rows, list_page.FullReviewRead(records))
-                self._linked_reviews = stored
-            return stored.read
 
     def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture, *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""

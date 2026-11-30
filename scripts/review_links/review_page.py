@@ -251,6 +251,7 @@ class ReviewSnapshot:
     undo_enabled: bool = False
     delivery_window_seconds: int = record_table.DELIVERY_WINDOW_SECONDS
     submission_keys: dict[str, str] = field(default_factory=dict)
+    partial: bool = False
 
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
@@ -1059,7 +1060,7 @@ class ReviewSnapshotCache:
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
-                                      submission_keys=submission_keys),
+                                      submission_keys=submission_keys, partial=True),
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh
@@ -3341,7 +3342,7 @@ function typeChipShow(show,type){
 function availableForFilters(entry,{query,keys,now=Date.now()}){
  const linked=keys?.has(entry.key);
  return (!keys?.size || linked) && (linked || view.linkedItem===entry.key || reviewQueue(entry,now)!=='later') &&
-  (!query || entry.id.toLowerCase().includes(query) || entry.title.toLowerCase().includes(query));
+  (!query || fuzzyMatches(query,[entry.id.toLowerCase(),entry.title.toLowerCase()]));
 }
 function ownerHasType(entry,{owner,type}){
  return rowOwners(entry).includes(owner) && rowTypes(entry).includes(type);

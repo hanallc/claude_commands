@@ -10,6 +10,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -43,8 +44,7 @@ from scripts.lib import conf, operation_deadline, process_group
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.message import send_result, session_send
-from scripts.notify import push_texts
+from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange
 from scripts.production import delivery_state, goal, investigation, record_store, repeat_rule, session_pane, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
@@ -799,11 +799,13 @@ class RunNotice(StrEnum):
     OWNER_START = "owner start"
     PRODUCER_START = "producer start"
     PRODUCER_TIMEOUT = "producer timeout"
+    # Only older records hold this phone push; the List never sends it.
     USER_TIMEOUT = "user timeout"
 
 
 _START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
-_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
+_TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
+_OLDER_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
 
 
 class NoticeState(StrEnum):
@@ -819,7 +821,7 @@ class ScheduledNotice:
     state: NoticeState = NoticeState.READY
 
     def needs_check(self) -> bool:
-        return self.state in (NoticeState.READY, NoticeState.SENDING)
+        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING)
 
 
 @dataclass(frozen=True)
@@ -2065,8 +2067,9 @@ def _validate(item: ListItem) -> None:
         confirmation = delivery.confirmation
         if isinstance(confirmation, AwaitingConfirmation):
             _validate_time(confirmation.deadline)
-        kinds = (*_START_NOTICES, *_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else _START_NOTICES
-        if (len(delivery.notices) != len(kinds) or {notice.kind for notice in delivery.notices} != set(kinds)
+        timeouts = (_TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
+        kinds = {notice.kind for notice in delivery.notices}
+        if (len(delivery.notices) != len(kinds) or kinds not in [{*_START_NOTICES, *timeout} for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)
@@ -2752,16 +2755,23 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
 
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
-            sources: list[Path] | None = None) -> list[ListItem]:
+            sources: list[Path] | None = None,
+            on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
     """Read the available rows for display."""
+    store = _store(keeper)
+
     def read(identity: str) -> ListItem | None:
         try:
             return load(keeper, identity)
-        except OSError as error:
+        except (OSError, ListError) as error:
+            if on_read_error is not None:
+                on_read_error(store.folder() / f"{identity}.md", error)
+            if isinstance(error, ListError):
+                raise
             print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
             return None
 
-    items = _store(keeper).records(read, sources=sources)
+    items = store.records(read, sources=sources)
     visible: list[ListItem] = []
     for item in items:
         if item is None:
@@ -2788,7 +2798,8 @@ class ScannedListRow:
 
 
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
-                         aliases: dict[Path, list[staff.StaffId]] | None = None) -> list[ScannedListRow]:
+                         aliases: dict[Path, list[staff.StaffId]] | None = None,
+                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
     found: list[ScannedListRow] = []
     seen: set[Path] = set()
@@ -2801,6 +2812,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
         return found
     except OSError as error:
         print(f"List folders {root}: {error}", file=sys.stderr)
+        if on_read_error is not None:
+            on_read_error(root, error)
         return found
     for owner in owners:
         keeper = staff.StaffId(owner.name)
@@ -2818,9 +2831,11 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 aliases.setdefault(physical, []).append(keeper)
             if physical in seen:
                 continue
-            items = records(keeper, include_closed=include_closed, sources=sources)
+            items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
         except OSError as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
+            if on_read_error is not None:
+                on_read_error(path, error)
             continue
         seen.add(physical)
         found.extend(ScannedListRow(keeper, item) for item in items)
@@ -3028,10 +3043,12 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
             _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
 
 
-def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None) -> list[ScannedListRow]:
+def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
+                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
     """Read only the List rows whose filed exchange or report key is in keys.
 
     The status line reads and watches the one index file, not every List row (List 391).
+    on_read_error gets the path of each row that cannot be read, so a caller does not keep a result without it.
     """
     if sources is not None:
         sources.append(handoff_index_path())
@@ -3046,6 +3063,8 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
         try:
             found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
         except (OSError, ListError) as error:
+            if on_read_error is not None:
+                on_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
     return found
 
@@ -5111,9 +5130,6 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
     else:
         heading = f"Scheduled List item {number} has no confirmation"
         message = f"{heading}. {delivery.title} was due at {due}."
-    if notice is RunNotice.USER_TIMEOUT:
-        rendered = push_texts.render("nate.adhoc", sender="the List", title=heading, description=message)
-        return [*push_texts.user_send_argv(rendered, key=key), "--user-asked", *repeat]
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
                                   "--to", f"staff:{recipient}", "--text", message)
@@ -5149,8 +5165,13 @@ class ScheduledNoticeCapture:
     errors: IO[bytes]
 
 
+def _scheduled_send_seconds() -> float:
+    """Give each notice the full send.py budget. A session send takes about 6 s and can take 40 s."""
+    return send_budget.seconds()
+
+
 def _scheduled_send_budget_is_short(budget: float) -> bool:
-    return budget < _SCHEDULED_SEND_SECONDS
+    return budget < _scheduled_send_seconds()
 
 
 def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNotice,
@@ -5167,10 +5188,11 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
         inherited_deadline = worker_lifecycle.effective_deadline()
         launch_time = monotonic()
         time_left = inherited_deadline - launch_time
-        if time_left <= 0 or (require_full_budget and _scheduled_send_budget_is_short(time_left)):
+        send_seconds = _scheduled_send_seconds()
+        if time_left <= 0 or (require_full_budget and time_left < send_seconds):
             return False
-        budget = min(time_left, _SCHEDULED_SEND_SECONDS)
-        deadline = min(inherited_deadline, launch_time + _SCHEDULED_SEND_SECONDS)
+        budget = min(time_left, send_seconds)
+        deadline = min(inherited_deadline, launch_time + send_seconds)
         child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
                                  stdout=output, stderr=errors, start_new_session=True,
                                  pass_fds=(report_fd,), env=environment)
@@ -5209,9 +5231,13 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     raise ListError(detail)
 
 
-_SCHEDULED_SEND_SECONDS = 2.0
-_SCHEDULED_ITEM_SECONDS = 3.0
-_SCHEDULED_CHECK_SECONDS = 8.0
+# Budgets in whole send budgets: an item can send its first notice in full, and a check can finish a few items.
+_SCHEDULED_ITEM_SENDS = 1.5
+_SCHEDULED_CHECK_SENDS = 4.0
+SCHEDULED_JOB_UNIT = "the-list-scheduled"
+_SCHEDULED_JOB_START_SECONDS = 5.0
+# A test or an isolated run keeps its state folders in the job.
+_SCHEDULED_JOB_ENVIRONMENT = ("PATH", "SHOWRUNNER_STATE_DIR", "STAFF_FILE")
 _SCHEDULED_CHECK_READY = "ready"
 _SCHEDULED_CHECK_IDLE = "idle"
 _SCHEDULED_CHECK_FIELDS = frozenset({"scheduled_check", "schedule", "run_delivery"})
@@ -5331,7 +5357,7 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
     wait = _confirmation_wait()
     attempted = deferred = False
     try:
-        with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SECONDS):
+        with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SENDS * _scheduled_send_seconds()):
             for delivery in prepared.run_deliveries:
                 for notice in delivery.notices:
                     if not notice.needs_check():
@@ -5353,7 +5379,7 @@ def fire_scheduled(interval: timedelta) -> None:
     """Process due List runs under the natedev upkeep job lock."""
     if remote.local_machine() != staff.OWNER_MACHINE:
         return
-    deadline = monotonic() + operation_deadline.remaining(_SCHEDULED_CHECK_SECONDS)
+    deadline = monotonic() + operation_deadline.remaining(_SCHEDULED_CHECK_SENDS * _scheduled_send_seconds())
     with operation_deadline.within(deadline):
         keeper = producer_id(staff.snapshot(), "morty")
         store = _store(keeper)
@@ -5392,6 +5418,32 @@ def fire_scheduled(interval: timedelta) -> None:
         resume_after = deferred_after or resume_after
         if resume_after != previous:
             write_text_atomic(cursor, resume_after + "\n")
+
+
+def start_scheduled_job(interval: timedelta) -> None:
+    """Start the scheduled check as its own user unit, so Herdr upkeep does not wait for its sends.
+
+    One unit name lets one check run at a time; a start while it runs changes nothing.
+    """
+    if remote.local_machine() != staff.OWNER_MACHINE:
+        return
+    run_limit = math.ceil((_SCHEDULED_CHECK_SENDS + 1) * _scheduled_send_seconds())
+    environment = [f"--setenv={name}={os.environ[name]}" for name in _SCHEDULED_JOB_ENVIRONMENT
+                   if name in os.environ]
+    root = Path(__file__).resolve().parents[2]
+    command = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={SCHEDULED_JOB_UNIT}",
+               f"--property=RuntimeMaxSec={run_limit}", *environment,
+               str(root / "scripts/lib/py"), str(Path(__file__).resolve()),
+               "fire-scheduled", "--interval-seconds", str(interval.total_seconds())]
+    limit = operation_deadline.remaining(_SCHEDULED_JOB_START_SECONDS)
+    started = subprocess.run(command, capture_output=True, text=True, timeout=limit, check=False)
+    if started.returncode == 0:
+        return
+    active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", f"{SCHEDULED_JOB_UNIT}.service"],
+                            capture_output=True, timeout=operation_deadline.remaining(_SCHEDULED_JOB_START_SECONDS),
+                            check=False)
+    if active.returncode != 0:
+        raise ListError(started.stderr.strip() or "the scheduled check did not start")
 
 
 def save_page_schedule(keeper: staff.StaffId, identity: str, operation: ScheduleOperation,
@@ -7609,6 +7661,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     """Build the command parser once for each program name. Parsing does not change it."""
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    scheduled = commands.add_parser("fire-scheduled", help="send the due scheduled run notices (the user unit runs it)")
+    _ = scheduled.add_argument("--interval-seconds", type=float, required=True, help="the Herdr upkeep interval")
     confirm = commands.add_parser("confirm", help="confirm the current scheduled run")
     _ = confirm.add_argument("--id", required=True)
     _ = confirm.add_argument("--run", default="", help="the run ID in the start message")
@@ -7746,6 +7800,9 @@ def main(argv: list[str] | None = None) -> int:
             _line(add_evidence, "evidence to add")
         if name == "confirm" and sys.platform == "darwin":
             return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
+        if name == "fire-scheduled":
+            fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
+            return 0
         record = staff.snapshot()
         session = staff.runtime_id() if name == "withdraw-ask" else staff.caller_identity()
         caller = record.by_current_session(session) if session or name != "withdraw-ask" else None
