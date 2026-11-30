@@ -673,7 +673,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         from scripts.aws_target import cloud_gate
 
         added = "ignored.txt"
-        self.write(self.checkout / ".git/info/exclude", f"/{added}\n")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excludes:
+            _ = excludes.write(f"\n/{added}\n")
         self.write(self.checkout / added, "ignored until staged\n")
         private_copy = git_index.private_copy
 

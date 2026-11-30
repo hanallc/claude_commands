@@ -714,9 +714,9 @@ def checkpoint_record_path(production: ProductionDocument, relative: str, step: 
     """Use an existing record in its original checkout."""
     checkout = production.checkout
     current = git_record_path(checkout, relative, step)
-    if current.exists() or isinstance(production.merge_checkout, production_doc.LegacyProduction):
+    if current.exists() or isinstance(production.enrolled_main, production_doc.LegacyProduction):
         return current
-    main = production.merge_checkout
+    main = production.enrolled_main
     previous = git_record_path(main, relative, step)
     return previous if previous.exists() else current
 
@@ -1914,8 +1914,7 @@ def child_handoff_wait(production: str, checkpoint: str) -> Generator[None, None
 def record_pushed_merges(production: ProductionDocument, merge_head: str, source_checkpoint: str,
                          tip: str, *, phase_id: str, issue: str = "") -> None:
     """Receipts survive promotion failures and include origin/main integration merges."""
-    repository = production_field(production.doc.read_text(encoding="utf-8").splitlines(), "Repository")
-    project = Path(repository).expanduser().name
+    project = session_staff.showrunner_git(production.doc).repository.name
     merges = good(git(production.checkout, "rev-list", "--ancestry-path", "--merges", "--reverse",
                       f"{merge_head}..{tip}"), "receipt").splitlines()
     for commit in [merge_head, *merges]:

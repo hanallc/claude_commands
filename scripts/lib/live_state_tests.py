@@ -101,7 +101,7 @@ def kept_sites(path: str, access: Access, effect: Effect, reason: str,
 KEPT_PLACES: tuple[KeptPlace, ...] = (
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
-        (661, "test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
+        (662, "test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
          'code = shutdown.retirement_clear_worktree(unit, settings=conf.read("production"),'),
     )),
     *kept_sites("scripts/agents/test_shutdown_cli.py", Access.TEMPORARY, Effect.READ,
@@ -489,9 +489,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
-        (1951, "test_tests_only_sigterm_closes_the_active_record",
+        (1953, "test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
-        (1970, "test_tests_only_sigterm_closes_the_active_record",
+        (1972, "test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
     )),
     *kept_sites("scripts/production/test_staff_mac_copy.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
@@ -510,7 +510,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/style/test_style_sync.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "On macOS, pause the verifier PID from the lint fixture report.", (
-        (1368, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
+        (1366, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
          'os.kill(verifier, signal.SIGSTOP)'),
     )),
 )
