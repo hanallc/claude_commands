@@ -553,6 +553,8 @@ def repo_word(repository: Path) -> str:
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise InvalidFolderForm(f"{repository}: cannot read the origin URL") from error
     word = _form_name(location.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
+    if word != word.lower():
+        return word  # A configuration key is lower case, so this word has no alias.
     key = f"repo_word.{word}"
     return _form_name(_settings().values(key).get(key, word))
 

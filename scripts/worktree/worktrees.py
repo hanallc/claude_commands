@@ -64,6 +64,7 @@ from scripts.worktree.worktree_records import (
     checkout_record as checkout_record,
     main_checkout as main_checkout,
     main_checkout_for_word as _shared_main_checkout_for_word,
+    configured_main_checkouts,
     main_checkout_path,
     read_record as read_record,
     record_file as record_file,
@@ -2555,9 +2556,12 @@ def _migration_linked_trees(repo: Path, repairs: dict[Path, MoveJournal]) -> tup
 
 
 def _migration_main_checkouts(home: Path) -> tuple[Path, ...]:
-    candidates = [home / ".claude", *(home / "rust").iterdir()] if (home / "rust").is_dir() else [home / ".claude"]
-    return tuple(sorted(path.resolve() for path in candidates
-                        if not path.is_symlink() and (path / ".git").is_dir()))
+    """Find ~/.claude, each checkout under ~/rust, and each checkout that a main_checkout key names."""
+    candidates = [home / ".claude", *configured_main_checkouts()]
+    if (home / "rust").is_dir():
+        candidates.extend((home / "rust").iterdir())
+    return tuple(sorted({path.resolve() for path in candidates
+                         if not path.is_symlink() and (path / ".git").is_dir()}))
 
 
 def _repository_names(checkout: Path, *, follow_local_origin: bool) -> RepositoryNames:
