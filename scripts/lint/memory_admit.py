@@ -1941,8 +1941,10 @@ def ended_step_slot(row: Reservation, ended_at: float,
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
+    finalization = row.get("finalization")
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
-                            ended_at + policy.timing.slot_gap_seconds, facts)
+                            ended_at + policy.timing.slot_gap_seconds, facts,
+                            ended_peak=finalization["peak"] if finalization is not None else 0)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:

@@ -5207,6 +5207,34 @@ class RunnerAuthorizationTests(unittest.TestCase):
             self.assertNotIn("memory_kill_retry", rows[first.owner.pid])
             self.assertIs(rows[retry.owner.pid].get("memory_kill_retry"), True)
 
+    def test_a_memory_stop_retry_needs_at_least_the_killed_peak(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            fixture.allow_next_start()
+            with fixture.loop_turn():
+                killed = only_admitted(fixture.server.handle_request(fixture.request(need=4 * GIB, run=run)))
+            # The killed step peaked above its 4 GiB estimate.
+            fixture.scoped_peak(killed, 20 * GIB)
+            with fixture.loop_turn():
+                reply, = fixture.server.handle_request(wire.ReleaseRequest("killed-release", killed.reservation, 137))
+            self.assertEqual(reply, wire.Ok())
+            self.assertEqual(gate.between_steps(fixture.server.slots[killed.reservation]).ended_peak, 20 * GIB)
+
+            # The retry asks for its 4 GiB estimate and is charged the 20 GiB killed peak.
+            fixture.allow_next_start()
+            retry = replace(fixture.request(need=4 * GIB, run=run), memory_kill_retry=True)
+            with fixture.loop_turn():
+                admitted = only_admitted(fixture.server.handle_request(retry))
+            self.assertEqual(admitted.need, 20 * GIB)
+            self.assertEqual(fixture.server.reservations[retry.episode].need, 20 * GIB)
+
+            # A first attempt of the same run keeps its estimate.
+            fixture.release(admitted)
+            fixture.allow_next_start()
+            with fixture.loop_turn():
+                first = only_admitted(fixture.server.handle_request(fixture.request(need=4 * GIB, run=run)))
+            self.assertEqual(first.need, 4 * GIB)
+
     def test_release_completes_when_the_runner_owns_a_read_only_sample_folder(self) -> None:
         with AdmissionFixture() as fixture:
             folder = fixture.root / "runner-samples"

@@ -3887,6 +3887,13 @@ class AdmissionServer:
                 del self.places[key]
         self.persist()
 
+    def _killed_peak(self, run: wire.RunIdentity | wire.NoRun) -> int:
+        """Read the peak of the run's step that a memory stop killed, from the slot the run holds (List 888)."""
+        if not isinstance(run, wire.RunIdentity):
+            return 0
+        return max((held.ended_peak for held in map(gate.between_steps, self.slots.values())
+                    if held.run.pid == run.pid and held.run.start_time == run.start_time), default=0)
+
     def _row(self, request: wire.AdmitRequest | wire.LaunchRequest, place: WaiterPlace | records.NoWaiter) -> records.Waiter:
         profile, identity = request.profile, request.identity
         since = request.since if isinstance(place, records.NoWaiter) else place.since
@@ -3908,6 +3915,7 @@ class AdmissionServer:
             row["move_id"] = place.move_id
         if isinstance(request, wire.AdmitRequest) and request.memory_kill_retry:
             row["memory_kill_retry"] = True
+            row["need"] = max(row["need"], self._killed_peak(request.run))
         if identity.what:
             row["what"] = identity.what
         if isinstance(identity.verify, records.VerifyCall):
@@ -5126,7 +5134,8 @@ class AdmissionServer:
         cloud = isinstance(request.place, wire.CloudPlace)
         queue_waiter = records.stored_waiter(waiting.row)
         _ = queue_waiter.pop("move_id", None)
-        record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else profile.peak.bytes,
+        # The row need is the profile need, raised to the killed peak for a retry after a memory stop.
+        record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else waiting.row["need"],
             profile.repo, profile.step, profile.worktree, store.utc_iso(now), request.sidecar,
             request.test_width, request.call, stem.name, queue_waiter,
             profile.repository.key if isinstance(profile.repository, records.RepositoryIdentity) else "",

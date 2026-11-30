@@ -985,6 +985,9 @@ class BetweenStepsSlot:
     bytes: int
     expires_at: float
     identity: EndedStepFacts | HoldPredatesStepFacts
+    # The sampled peak of the step that ended, in bytes; 0 when no sample exists.
+    # A retry after a memory stop needs at least this much (List 888).
+    ended_peak: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
