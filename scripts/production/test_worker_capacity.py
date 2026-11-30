@@ -514,6 +514,7 @@ class WorkerCapacityTests(StaffTestCase):
             ("report write fails", ((0, "SENT: delivered"),)),
             ("pane closes on retry", ((0, "SENT: delivered"), (0, "SENT: delivered"))),
             ("quota lock fails", ((0, "SENT: delivered"),)),
+            ("saved notice and shorter file notice", ((0, "SENT: delivered"),)),
         ):
             with self.subTest(check=check):
                 if check == "no-worker mode":
@@ -528,7 +529,8 @@ class WorkerCapacityTests(StaffTestCase):
                 self.active.return_value = progress_history.ActiveDispatch("stopped-pass", ("fixture",))
                 target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
                     run=str(self.run_dir), open_pass="stopped-pass", director=self.parent.id, worker_name=self.codex.name)
-                write_fails = check == "report write fails"
+                shorter_notice = check == "saved notice and shorter file notice"
+                write_fails = check == "report write fails" or shorter_notice
                 pane_retry = check == "pane closes on retry"
                 lock_fails = check == "quota lock fails"
                 has_detached_run = write_fails or pane_retry or check == "live detached run"
@@ -585,7 +587,7 @@ class WorkerCapacityTests(StaffTestCase):
                             self.assertEqual(worker_capacity.main(["stop"]), int(pane_retry or lock_fails))
                         if lock_fails:
                             self.assertEqual(worker_capacity.main(["retry-report", digest]), 1)
-                            send.assert_called_once()
+                            send.assert_not_called()
                     finally:
                         if lock_fails:
                             self.cancel.side_effect = None
@@ -593,6 +595,20 @@ class WorkerCapacityTests(StaffTestCase):
                                 quota_lock.rmdir()
                     if write_fails or pane_retry:
                         send.assert_not_called()
+                    if shorter_notice:
+                        with quota_alert.state_file() as state:
+                            saved = state.get("weekly_zero_stop_reports", {})[digest]
+                            key, = saved
+                        text = f"{HEADING}\nStopped: implementer.\nKilled Codex session: {self.codex.current_session}."
+                        worker_capacity.AccountCleanupReport((
+                            worker_capacity.CleanupNotice(str(self.parent.id), text, key),)).save(report_path)
+                        quota_lock.unlink()
+                        quota_lock.mkdir()
+                        try:
+                            self.assertEqual(worker_capacity.main(["retry-report", digest]), 1)
+                            send.assert_not_called()
+                        finally:
+                            quota_lock.rmdir()
                     if pane_retry:
                         with quota_alert.state_file() as state:
                             request = state.get("weekly_zero_stop_cleanups", {})[token]
@@ -612,7 +628,7 @@ class WorkerCapacityTests(StaffTestCase):
                     with mock.patch.object(quota_alert, "_start_detached", side_effect=start_report) as start:
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(start.call_count, int(write_fails or (len(responses) == 2 and not pane_retry)))
+                    self.assertEqual(start.call_count, int(lock_fails or write_fails or (len(responses) == 2 and not pane_retry)))
                     if check == "malformed":
                         saved, = report_path.parent.glob(f"{digest}.invalid-*")
                         self.assertEqual(saved.read_text(), "{broken report")

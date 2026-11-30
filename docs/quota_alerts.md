@@ -235,6 +235,7 @@ After the worker check, cleanup queues a report for the saved director.
 The notice includes canceled passes and the result and log paths for continuing detached runs.
 A kill-only notice uses a separate delivery key.
 Quota state retains notices if the report file write fails.
+Report delivery starts only after the retry restores all saved notices for that report.
 The message service accepts each notice once. A sent or queued notice ends its report retry.
 The quota pass retries failed reports separately from cleanup.
 Only a zero cleanup result records completion.

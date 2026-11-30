@@ -521,9 +521,10 @@ def _restore_account_notices(path: Path) -> bool:
 
 
 def _retry_account_report(path: Path) -> int:
-    restored = _restore_account_notices(path)
+    if not _restore_account_notices(path):
+        return 1
     if not path.is_file():
-        return int(not restored)
+        return 0
     with file_lock.exclusive(path.with_suffix(".delivery.lock"), wait=False) as delivery:
         if delivery is file_lock.LockResult.BUSY:
             return 0
@@ -540,7 +541,7 @@ def _retry_account_report(path: Path) -> int:
                         AccountCleanupReport(remaining).save(path)
                     else:
                         path.unlink(missing_ok=True)
-        return int(not restored or bool(_report_at(path).notices))
+        return int(bool(_report_at(path).notices))
 
 
 def _run_account_cleanup(home: Path, token: str) -> int:
