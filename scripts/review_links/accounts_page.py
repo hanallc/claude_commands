@@ -332,6 +332,19 @@ def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
     return Saved()
 
 
+def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
+    """Remove one ended move from the Moves dialog, or all ended moves for "all"."""
+    if batch != "all" and not re.fullmatch(r"[a-f0-9]{32}", batch):
+        return Refused("Choose one move or all moves.")
+    try:
+        _ = moves.clear_moves(None if batch == "all" else batch)
+    except moves.ActiveMoveNotCleared as error:
+        return Refused(str(error))
+    except (OSError, ValueError):
+        return SaveFailed("The move could not be cleared.")
+    return Saved()
+
+
 @dataclass(frozen=True)
 class AccountsRender:
     content: bytes
@@ -1384,14 +1397,21 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
             result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
                       + failures + holder_notes + "</details>")
         target = move.target if isinstance(move.target, str) else "destination unavailable"
-        rows.append("<tr>" + _cell(_move_time(move.started, zone)) + _cell(html.escape(f"{move.group} → {target}"))
+        started = _move_time(move.started, zone)
+        clear = (f'<button type="button" class="mv-clear" data-clear-move="{html.escape(move.batch_id, quote=True)}"'
+                 f' aria-label="Clear the move of {html.escape(started, quote=True)}">Clear</button>')
+        rows.append(f'<tr data-move-row="{html.escape(move.batch_id, quote=True)}">' + _cell(started)
+                    + _cell(html.escape(f"{move.group} → {target}"))
                     + _cell(_move_cause(move)) + _cell(result)
-                    + _cell(_move_duration(max(ended, default=move.started) - move.started), "right") + "</tr>")
+                    + _cell(_move_duration(max(ended, default=move.started) - move.started), "right")
+                    + _cell(clear, "right") + "</tr>")
     if not rows:
         return '<p class="next-muted">No earlier moves.</p>'
-    return ('<div class="scroll"><table aria-label="Earlier moves"><thead><tr><th class="left">started</th>'
+    return ('<div class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="all">Clear all</button></div>'
+            + '<div class="scroll"><table aria-label="Earlier moves"><thead><tr><th class="left">started</th>'
             + '<th class="left">move</th><th class="left">cause</th><th class="left">result</th>'
-            + '<th class="right">time</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>")
+            + '<th class="right">time</th><th class="right"></th></tr></thead>'
+            + "<tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
@@ -1463,7 +1483,8 @@ def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  retryable: Collection[tuple[str, str]] = ()) -> str:
     """Show the earlier moves in the dialog of the Moves page action."""
     earlier = [move for move in history if not move.active]
-    body = f'<div class="mv-card" data-moves-history>{_move_history(earlier, zone, wait_seconds, retryable)}</div>'
+    body = (page_frame.action_failure("moves-clear-failure")
+            + f'<div class="mv-card" data-moves-history>{_move_history(earlier, zone, wait_seconds, retryable)}</div>')
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
@@ -1606,6 +1627,11 @@ color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-units summary{font-size:.93rem}
 #accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:min(943px,calc(100vw - 32px))}
 #accounts-faults-dialog{width:min(1040px,calc(100vw - 32px))}
+.mv-clear-all{display:flex;justify-content:flex-end;margin:0 0 8px}
+.mv-clear{padding:5px 12px;border-radius:8px;background:var(--card);color:var(--ink);border:1px solid var(--line);
+font:13px/18px system-ui,sans-serif;cursor:pointer}
+.mv-clear:hover{background:var(--hover)}
+#moves-clear-failure{color:var(--error);margin:0 0 8px}
 #accounts-faults-dialog td,#accounts-faults-dialog th{padding:4px 18px 4px 0;white-space:nowrap}
 #accounts-faults-dialog td:first-child{white-space:normal;min-width:24ch}
 #accounts-faults-dialog a{color:var(--accent)}
@@ -2045,6 +2071,30 @@ function keepMoveDetails(fresh,old=view){
  }
 }
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
+// A clear acts at once: the rows leave the dialog before the server answers.
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-clear-move]') : null;
+ if(!button) return;
+ const batch=button.dataset.clearMove, history=document.querySelector('[data-moves-history]');
+ const failure=document.getElementById('moves-clear-failure');
+ failure.hidden=true;failure.textContent='';
+ const rows=[...history.querySelectorAll('[data-move-row]')];
+ const gone=batch==='all' ? rows : rows.filter(row=>row.dataset.moveRow===batch);
+ for(const row of gone) row.remove();
+ if(!history.querySelector('[data-move-row]')) history.innerHTML='<p class="next-muted">No earlier moves.</p>';
+ try{
+  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({clear_moves:batch}).toString()});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(result.reason || 'The move could not be cleared.');
+ }catch(error){
+  failure.textContent=saveTimeoutWords(error) || error.message || 'The move could not be cleared.';
+  failure.hidden=false;
+ }finally{
+  if(!hold()) void updates.refresh(true);
+ }
+});
 function refreshMovesHistory(page){
  const old=document.querySelector('[data-moves-history]'), fresh=page.querySelector('[data-moves-history]');
  if(old && fresh){keepMoveDetails(fresh,old);old.replaceWith(fresh);}

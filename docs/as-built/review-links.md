@@ -1450,7 +1450,11 @@ It estimates the time left after the first result.
 A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.
-**Earlier moves** includes the three newest ended batches and any interrupted batches.
+**Earlier moves** includes every ended batch and any interrupted batch.
+Each row ends with a **Clear** button, and **Clear all** is above the table. A running move has no Clear.
+A clear removes the rows at once, with no confirm question, and posts `clear_moves=<batch id|all>`.
+The server removes the batch files on natedev, so the clear stays after a reload on each machine.
+A failed clear shows its reason above the table, and the next refresh shows the rows again.
 The holder note appears in the progress and the earlier result.
 The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.

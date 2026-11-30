@@ -182,27 +182,41 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
         self.assertNotIn("Earlier moves", board)
 
-    def test_pruning_keeps_unended_batches_and_the_three_newest_end_marks(self) -> None:
+    def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         move = move_progress_fixture()
-        owner = moves.ClaimOwner(21, "gone")
-        unended = moves.TrackedMove(move, owner, AT)
-        moves.write_move_progress(unended)
+        running = moves.TrackedMove(move, moves.ClaimOwner(21, "live"), AT)
+        moves.write_move_progress(running)
         finished = moves.MemberMoved(AT, timedelta(), target="claude2")
+        owner = moves.ClaimOwner(22, "gone")
         for index in range(1, 6):
             at = AT + timedelta(minutes=index)
             earlier = replace(move, batch_id=f"{index:032x}", started=AT - timedelta(days=index),
                               members=(replace(move.members[0], state=finished),))
-            ending = moves.TrackedMove(earlier, owner, at, ended=at)
-            moves.write_move_progress(ending)
-        with patch.object(moves, "_claim_owner_is_live", return_value=False):
-            self.assertEqual(len(moves.read_move_progress()), 6)
+            moves.write_move_progress(moves.TrackedMove(earlier, owner, at, ended=at))
         moves.finish_move_progress(moves.read_tracked_move(f"{5:032x}"))
-        with patch.object(moves, "_claim_owner_is_live", return_value=False):
-            records = moves.read_move_progress()
-        self.assertEqual([item.batch_id for item in records], [move.batch_id, *(f"{index:032x}" for index in (3, 4, 5))])
-        self.assertIsInstance(moves.read_tracked_move(move.batch_id).ended, moves.MoveNotEnded)
+        def live(claim: moves.ClaimOwner) -> bool:
+            return claim.start == "live"
+
+        _ = self.enterContext(patch.object(moves, "_claim_owner_is_live", side_effect=live))
+        self.assertEqual(len(moves.read_move_progress()), 6)
+        self.assertEqual(moves.clear_moves(f"{2:032x}"), 1)
+        self.assertEqual(moves.clear_moves(f"{2:032x}"), 0)
+        with self.assertRaises(moves.ActiveMoveNotCleared):
+            _ = moves.clear_moves(move.batch_id)
+        self.assertEqual(moves.clear_moves(None), 4)
+        self.assertEqual([item.batch_id for item in moves.read_move_progress()], [move.batch_id])
+
+    def test_clear_moves_answers_for_the_page(self) -> None:
+        self.assertEqual(accounts_page.clear_moves("../moves"), accounts_page.Refused("Choose one move or all moves."))
+        with patch.object(moves, "clear_moves", side_effect=moves.ActiveMoveNotCleared("A running move cannot be cleared.")):
+            self.assertEqual(accounts_page.clear_moves("a" * 32), accounts_page.Refused("A running move cannot be cleared."))
+        with patch.object(moves, "clear_moves", side_effect=OSError("fixture")):
+            self.assertEqual(accounts_page.clear_moves("all"), accounts_page.SaveFailed("The move could not be cleared."))
+        with patch.object(moves, "clear_moves", return_value=3) as clear:
+            self.assertEqual(accounts_page.clear_moves("all"), accounts_page.Saved())
+        clear.assert_called_once_with(None)
 
     def test_member_destinations_survive_a_new_target_and_unknown_failures_have_no_retry(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -355,8 +369,14 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn('class="mv-current"', board)
         self.assertNotIn(">Now:", board)
         self.assertNotIn(">Next:", board)
+        self.assertIn('<button type="button" class="mv-clear" data-clear-move="all">Clear all</button>', board)
+        self.assertIn(f'<tr data-move-row="{"b" * 32}">', board)
+        self.assertIn(f'data-clear-move="{"b" * 32}" aria-label="Clear the move of ', board)
+        self.assertIn('id="moves-clear-failure"', board)
         self.assertEqual(accounts_page.moves_board((), AT, zone, 75), "")
-        self.assertIn("No earlier moves.", accounts_page.moves_dialog((), zone, 75))
+        empty = accounts_page.moves_dialog((), zone, 75)
+        self.assertIn("No earlier moves.", empty)
+        self.assertNotIn("Clear all", empty)
 
 
 MENU_SETUP = '''<script>
