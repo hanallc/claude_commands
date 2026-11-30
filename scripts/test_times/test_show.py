@@ -957,7 +957,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
         self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
 
-    def remote_showrunner(self, checkout: Path, *, error: str = "") -> tuple[str, Path]:
+    def remote_showrunner(self, checkout: Path, *, error: str = "", stdout_prefix: str = "") -> tuple[str, Path]:
         _ = write_config_fixture(self.config / "machines.conf")
         machine = remote.other_machine()
         document = checkout.parent / "staff alias" / "docs" / "plans" / "builds-production.md"
@@ -967,7 +967,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         command = shlex.join(["git", "--no-optional-locks", "-C", str(document.parent),
                               "rev-parse", "--show-toplevel"])
         expected = ["-o", "BatchMode=yes", machine, command]
-        output = str(checkout) + "\n" if not error else ""
+        output = f"{stdout_prefix}{checkout}\n" if not error else ""
         ssh = self.root / "ssh"
         _ = ssh.write_text("\n".join((
             f"#!{sys.executable}",
@@ -1019,6 +1019,18 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(output, "")
         self.assertEqual(errors, f"module ranks unavailable: {machine} {document}: "
                                  + "cannot read the Git checkout: ssh: Could not connect\n")
+
+    def test_top_rejects_a_line_before_the_remote_checkout(self) -> None:
+        checkout = self.root / "remote" / "builds"
+        machine, document = self.remote_showrunner(checkout, stdout_prefix="/home/fixture\n")
+        self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
+
+        status, output, errors = run("top", "--host", machine, "--repo", str(self.repo))
+
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertEqual(errors, f"module ranks unavailable: {machine} {document}: "
+                                 + "Git did not report exactly one absolute checkout path\n")
 
     def test_top_reads_the_named_showrunner_and_age_limit_at_each_report(self) -> None:
         other, _ = self.repository("other")

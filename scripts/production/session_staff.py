@@ -311,14 +311,15 @@ def showrunner_folder(document: Path, *, machine: str = "") -> Path:
         )
     except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
         raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
-    folder = result.stdout.rstrip("\n")
     if target:
         if result.returncode:
             detail = result.stderr.strip() or f"SSH exited {result.returncode}"
             raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
-        if not Path(folder).is_absolute():
-            raise Refusal(f"{location}: Git did not report an absolute checkout path")
-        return Path(folder)
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not Path(lines[0]).is_absolute():
+            raise Refusal(f"{location}: Git did not report exactly one absolute checkout path")
+        return Path(lines[0])
+    folder = result.stdout.rstrip("\n")
     if result.returncode or not folder:
         raise Refusal(f"{document}: the production document must be in a Git checkout")
     return Path(folder).resolve()
