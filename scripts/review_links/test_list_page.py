@@ -5182,7 +5182,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         item = self.studio_team_question()
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -5215,7 +5215,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> str:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
@@ -5354,7 +5354,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -12050,7 +12050,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         item = self.add("The item with four questions")
         cases = (("Already answered?", question_outcome()), ("Sent to the owner?", question_outcome()),
                  ("The owner refused?", question_outcome("refused", "The owner is offline.")),
-                 ("What happened?", (send_result.UnconfirmedSendOutcome(), "The response is missing.")))
+                 ("What happened?", question_outcome("retry", "Another sender owns the key.")))
         for words, outcome in cases:
             current = the_list.load(MORTY.id, item.id)
             delivery = list_page.submit(root, urlencode(self.fields(current, "question", words=words)), status)
@@ -14767,8 +14767,7 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
-                 **_options: bool) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> Literal["pending"] | None:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
@@ -16494,9 +16493,7 @@ window.fetch=async(_path,options={})=>{
         self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id)),
                          {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
-        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str,
-                         urgent: bool = False) -> None:
-            self.assertFalse(urgent)
+        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == MORTY.id:
                 raise RuntimeError("fixture offline")
@@ -16581,7 +16578,7 @@ window.fetch=async(_path,options={})=>{
         other = self.add("Mark this item read")
         delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Keep these words.")))
         entered, release = threading.Event(), threading.Event()
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):

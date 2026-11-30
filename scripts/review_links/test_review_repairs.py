@@ -113,7 +113,7 @@ class ReviewRepairsTests(unittest.TestCase):
         targets: list[staff.StaffId] = []
         keys: list[str] = []
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: bool) -> None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> None:
             calls.append(message)
             targets.append(recipient)
             keys.append(key)

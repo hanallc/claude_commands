@@ -8384,8 +8384,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     write(target, content, mode=mode)
 
                 def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "",
-                                    urgent: bool = False) -> None:
-                    self.assertFalse(urgent)
+                                    **_options: str) -> None:
                     nonlocal original_sends
                     if message == original_message:
                         original_sends += 1
@@ -8430,8 +8429,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 seen: list[str] = []
 
                 def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str,
-                          urgent: bool = False) -> None:
-                    self.assertFalse(urgent)
+                          **_options: str) -> None:
                     self.assertTrue(recipient_key)
                     seen.append(key)
                     if key not in sent:
