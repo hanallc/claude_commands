@@ -206,6 +206,27 @@ class EnsureTests(NixFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["impure", ["argument with spaces"], str(self.work)])
 
+        session_root = self.home / "session"
+        session_root.mkdir()
+        self.env["SESSION_TEMP_ROOT"] = str(session_root)
+        claude = self.bin / "claude-code"
+        self.script(claude, 'import json, os\nprint(json.dumps([os.environ["TMPDIR"], os.environ["CLAUDE_SESSION_FOLDER"]]))\n')
+        for options, name in (([str(claude)], self.work.name),
+                              (["--prepared", "--member", "member-id", "worker name", "--", str(claude)], "worker-name")):
+            with self.subTest(options=options):
+                result = self.cli("exec-claude", *options, "--session-id", "conversation-" + name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [str(session_root / name), name])
+
+        override = self.bin / "custom-claude"
+        self.script(override, 'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["TMPDIR"]]))\n')
+        result = self.cli("exec-claude", "--prepared", "--member", "member-id", "worker name", "--", "claude",
+                          "--session-id", "conversation-worker-name", "argument with spaces",
+                          extra={"CLAUDE_BIN": override.name})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         [["--session-id", "conversation-worker-name", "argument with spaces"], str(session_root / "worker-name")])
+
     def test_cli_exec_names_the_resolved_loaded_envrc(self) -> None:
         target = self.envrc(self.home / "rust/source")
         (self.work / ".envrc").symlink_to(target)
