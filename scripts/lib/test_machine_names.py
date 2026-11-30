@@ -34,6 +34,7 @@ ALLOWED_NAMES: Mapping[str, str] = {
     "natedev_record": NAME_WAITS_FOR_NATE,
     "_natedev_hold": NAME_WAITS_FOR_NATE,
     "natedev_and_phone": NAME_WAITS_FOR_NATE,
+    "aws - natedev - console-admin account": "title of a 1Password item",
 }
 # The files that still name a machine in code, with the owner unit that removes each one (List 846).
 # Each fix removes its files; a file with no machine name left must leave this list.
@@ -44,7 +45,6 @@ OPEN_FILES: Mapping[str, str] = {
     "scripts/agents/inventory.py": "linus postmaster",
     "scripts/agents/remote.py": "linus postmaster",
     "scripts/agents/shutdown.py": "linus postmaster",
-    "scripts/aws_target/console_help.py": "aws",
     "scripts/backup/state_backup.py": "resources",
     "scripts/build_hold/build_hold.py": "queue",
     "scripts/build_hold/hold_applies.py": "queue",

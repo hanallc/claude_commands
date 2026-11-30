@@ -5,8 +5,10 @@ import re
 
 CASE_LIST_URL = 'https://support.console.aws.amazon.com/support/home#/case/history'
 
+# The title of a 1Password item: it stays in code (List 846).
+CONSOLE_ADMIN_ITEM = 'aws - natedev - console-admin account'
 QUOTA_CASE_STEPS = (
-    'Open the 1Password item "aws - natedev - console-admin account" and open its website.',
+    f'Open the 1Password item "{CONSOLE_ADMIN_ITEM}" and open its website.',
     'Sign in with the user name and password from that item. This login uses no passkey and no QR code.',
     f'Open the case list: {CASE_LIST_URL}',
 )
