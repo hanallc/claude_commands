@@ -775,28 +775,29 @@ def _join_frontmatter(path: Path, lines: list[str], incoming: list[str]) -> None
         lines[at:at] = [title, "\n"]
 
 
-def _joined_row_history(lines: list[str]) -> Iterable[tuple[str, str]]:
-    """Read old row keys and their current row numbers."""
+def _joined_row_history(lines: list[str]) -> Iterable[tuple[str, str, bool]]:
+    """Read old row keys, current row numbers, and List remap markers."""
     if not lines or lines[0].strip() != FENCE:
         return
     end = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == FENCE), len(lines))
     for entry in issues.header_fields(lines[1:end], frozenset({JOINED_ROWS})).get(JOINED_ROWS, []):
-        if match := re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*/C[1-9]\d*) (C[1-9]\d*)", entry):
-            yield match[1], match[2]
+        if match := re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*/C[1-9]\d*) (C[1-9]\d*)( list-keys-moved)?", entry):
+            yield match[1], match[2], bool(match[3])
 
 
 def _record_joined_rows(source: Path, lines: list[str], incoming: list[str], names: change_routing.ListRowRemap) -> None:
     """Carry the recorded row keys through this join."""
-    history: set[tuple[str, str]] = set()
+    history: dict[tuple[str, str], bool] = {}
     for path, text in ((source, lines), (names.destination, incoming)):
         rows = names.rows[path]
-        latest = ((f"{_owner(path)}/{row}", row) for row in rows)
-        for key, row in (*_joined_row_history(text), *latest):
+        latest = ((f"{_owner(path)}/{row}", row, True) for row in rows)
+        for key, row, remapped in (*_joined_row_history(text), *latest):
             if (moved := rows.get(row)) and key != names.destination_key + moved:
-                history.add((key, moved))
+                history[key, moved] = remapped or history.get((key, moved), False)
     if history:
         end = next(i for i, line in enumerate(lines[1:], 1) if line.strip() == FENCE)
-        entries = [f'  - "{key} {row}"\n' for key, row in sorted(history)]
+        entries = [f'  - "{key} {row}{" list-keys-moved" if remapped else ""}"\n'
+                   for (key, row), remapped in sorted(history.items())]
         _set_key(lines, end, JOINED_ROWS, [f"{JOINED_ROWS}:\n", *entries])
 
 
@@ -2224,13 +2225,17 @@ class _ChangeItems:
                     live[path] = read(path)
         owners = {_owner(path) for path in live}
         moved: dict[str, set[str]] = {}
+        remapped: set[str] = set()
         for path, text in live.items():
-            for old, number in _joined_row_history(text.splitlines()):
+            for old, number, list_keys_moved in _joined_row_history(text.splitlines()):
                 if old in direct:
                     moved.setdefault(old, set()).add(f"{_owner(path)}/{number}")
+                    if list_keys_moved:
+                        remapped.add(old)
         links = {key: items for key, items in direct.items() if not (moved.get(key, set()) - {key})}
         if not self.include_aliases:
-            return links
+            # A join that moved all List links left these old keys free for new links.
+            return links | {key: direct[key] for key in remapped}
         aliases: dict[str, set[str]] = {}
         for old, targets in moved.items():
             if len(targets) == 1 and old.partition("/")[0] not in owners:

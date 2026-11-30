@@ -3163,8 +3163,9 @@ An unregistered unit writes an empty cell and one named note.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
-It uses a direct `ListItem.reviews` key unless `joined_rows` shows that a different row took the key.
-If no link qualifies, publication creates an item with the row's key.
+Publication uses a direct `ListItem.reviews` key when it identifies one item.
+If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
+If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
 A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
 A verdict or withdrawal keeps the cell in Reviewed.
 A list join moves the primary item's review key with the row.

@@ -3296,6 +3296,55 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(change_review.pending(self.path)[-1]["Item"], item.id)
         self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
 
+    def test_add_reuses_a_review_link_created_after_a_join(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--check", "Read", "--see", "Result")
+        self.assertEqual(run_with_image(*args, "--list", str(source), "--change", "Same change"), (0, "C1\n", ""))
+        _ = target.write_text(source.read_text().replace("| C1 |", "| C2 |"))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        item = the_list.add(KEEPER_ID, "New work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        item = the_list.link(KEEPER_ID, item.id, ("linus/C2",), source="test")
+        self.assertEqual(run_with_image(*args, "--list", str(target), "--change", "New change"), (0, "C2\n", ""))
+        row = change_review.pending(target)[-1]
+        self.assertEqual((row["#"], row[change_review.ITEM]), ("C2", item.id))
+        self.assertEqual(the_list.load(KEEPER_ID, item.id), item)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+
+    def test_add_removes_older_links_when_it_creates_an_item_for_a_reused_key(self) -> None:
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C81 C76"\n---\n' + LIST)
+        older = [the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
+                 for title in ("Old work", "Other old work")]
+        for item in older:
+            _ = the_list.link(KEEPER_ID, item.id, ("change-review/C81", f"another/C{item.number}"), source="test")
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "New work", "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        self.assertEqual(row[change_review.ITEM], "L3")
+        for item in older:
+            self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, (f"another/C{item.number}",))
+        key = "change-review/C81"
+        report = the_list.ListReport(the_list.ReportKind.VALIDATION, key, "Check the new work.")
+        destination = the_list.file_report(KEEPER_ID, report, "New work", owner=staff.StaffId(DEMO_ID),
+                                           producer=KEEPER_ID, unit="", source="test")
+        self.assertEqual(destination.number, 3)
+
+    def test_add_restores_a_displaced_link_when_the_new_item_write_fails(self) -> None:
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C81 C76"\n---\n' + LIST)
+        item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("change-review/C81",), source="test")
+        record = the_list.folder(KEEPER_ID) / f"{item.id}.md"
+        before = record.read_bytes()
+        with mock.patch.object(the_list, "_save", side_effect=OSError("The List write failed.")):
+            code, output, warning = run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                                   "--change", "New work", "--check", "Read", "--see", "Result")
+        self.assertEqual((code, output), (0, "C81\n"))
+        self.assertIn("change-review/C81: Item stays empty. The List write failed.", warning)
+        self.assertEqual(change_review.pending(self.path)[-1][change_review.ITEM], "")
+        self.assertEqual(record.read_bytes(), before)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
+
     def test_join_moves_the_primary_item_key_with_its_row(self) -> None:
         item = the_list.add(KEEPER_ID, "Original request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         source = self.path.parent / "change-review - natedev.md"

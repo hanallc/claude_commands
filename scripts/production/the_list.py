@@ -40,7 +40,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
-from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone, zone_label
 from scripts.message import send_result, session_send
@@ -3067,11 +3067,24 @@ def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source
     """Create the item and its change review link in one List write."""
     route = report_route(owner, staff.authority_snapshot())
     store = _store(route.keeper)
-    with _list_allocation(store):
+    with _list_allocation(store), ExitStack() as changes:
         item = _new_item(store.next_number(), title, owner, route.keeper, source,
                          {"producer": route.producer, "unit": route.unit}, reviews=(review_key,))
         _require_active_producers((item.producer,), staff.authority_snapshot())
+        displaced = [row for row in scan_list_records() if review_key in row.item.reviews]
+        for keeper in sorted({row.keeper for row in displaced} - {route.keeper}):
+            _ = changes.enter_context(_store(keeper).locked())
+        _ = changes.enter_context(record_store.keep_file_on_error(store.path(item.id)))
         store.reserve_number(item.number)
+        assigned = {review_key: item.id}
+        for row in displaced:
+            path = _store(row.keeper).path(row.item.id)
+            _ = changes.enter_context(record_store.keep_file_on_error(path))
+            before = path.read_bytes().decode()
+            review_keys = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
+            updated = _replace_list_fields(before, issues.located_numbered_note(before),
+                                           {"reviews": json.dumps(review_keys, ensure_ascii=False)})
+            write_bytes_atomic(path, updated.encode())
         _save(store, item)
         return item.id
 
@@ -5305,6 +5318,23 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
     return entry
 
 
+def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[str, str | None]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
+
+
+def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
+    if "reviews" not in note.fields and (reviews := values.pop("reviews", "")):
+        last = tuple(note.fields.values())[-1]
+        at = text.index("\n", last.start + len(last.encoded)) + 1
+        newline = "\r\n" if text[at - 2:at] == "\r\n" else "\n"
+        text = text[:at] + f"reviews: {json.dumps(reviews, ensure_ascii=False)}{newline}" + text[at:]
+    for field, location in reversed(tuple(note.fields.items())):
+        if field in values:
+            end = location.start + len(location.encoded)
+            text = text[:location.start] + json.dumps(values[field], ensure_ascii=False) + text[end:]
+    return text
+
+
 def remap_change_item_keys(names: change_routing.ListRowRemap,
                            primary: Mapping[str, str], original_keys: Mapping[str, str],
                            locks: ExitStack | None) -> dict[Path, bytes]:
@@ -5327,7 +5357,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
 
     def review_keys(item: ListItem) -> tuple[str, ...]:
         keys = (*map(names.key, item.reviews), *sorted(primary_keys.get(item.id, ())))
-        return tuple(dict.fromkeys(key for key in keys if kept_item_by_key.get(key, item.id) == item.id))
+        return _assigned_review_keys(keys, item.id, kept_item_by_key)
 
     def moves(item: ListItem) -> bool:
         return (item.id in primary_keys or review_keys(item) != item.reviews
@@ -5377,15 +5407,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
                     ending = "\r" if log_lines[index].endswith("\r") else ""
                     log_lines[index] = _stored_log_line(entry) + ending
             updated = before.removesuffix(log) + "\n".join(log_lines)
-        if "reviews" not in note.fields and (reviews := changed.pop("reviews", "")):
-            last = tuple(note.fields.values())[-1]
-            at = before.index("\n", last.start + len(last.encoded)) + 1
-            newline = "\r\n" if before[at - 2:at] == "\r\n" else "\n"
-            updated = updated[:at] + f"reviews: {json.dumps(reviews, ensure_ascii=False)}{newline}" + updated[at:]
-        for field, location in reversed(tuple(note.fields.items())):
-            if field in changed:
-                end = location.start + len(location.encoded)
-                updated = updated[:location.start] + json.dumps(changed[field], ensure_ascii=False) + updated[end:]
+        updated = _replace_list_fields(updated, note, changed)
         if updated != before:
             updates[path] = updated.encode()
     return updates
