@@ -4099,17 +4099,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         def waiting_review(request: console.NewsRequest) -> frozenset[str]:
             return review_page.waiting_items(request, snapshot=server.review_cache.get())
 
+        def read_items() -> console.NewsItemSets:
+            item_pages: list[console.ConsolePage] = []
+            for page in pages:
+                if page.items is review_page.waiting_items:
+                    page = replace(page, items=waiting_review)
+                elif page.items is images.waiting_images:
+                    page = replace(page, items=partial(images.waiting_images, status=server.delivery_status))
+                item_pages.append(page)
+            return console.read_news_items(server.root, tuple(item_pages))
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
             opened = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True).get("open", [])
-            pages: list[console.ConsolePage] = []
             with server.staff_read_scope():
-                for page in console.read_pages():
-                    if page.items is review_page.waiting_items:
-                        page = replace(page, items=waiting_review)
-                    elif page.items is images.waiting_images:
-                        page = replace(page, items=partial(images.waiting_images, status=server.delivery_status))
-                    pages.append(page)
+                pages = console.read_pages()
                 if len(opened) != 1:
                     raise ValueError("name one console page or none")
                 identities = {page.identity for page in pages}
@@ -4119,7 +4123,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 # Rebuilds has no navigation entry, so its request uses an empty name.
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
-                fresh = console.news(server.root, tuple(pages), identity)
+                fresh = server.news_items.report(pages, identity, read_items=read_items)
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
             return
@@ -4398,6 +4402,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.bound_address: str = address[0]
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
+        self.news_items: console.NewsItemCache = console.NewsItemCache(self.root)
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
         self._item_deliveries: dict[str, threading.Event] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()

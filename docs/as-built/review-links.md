@@ -638,7 +638,12 @@ A page without an items function, or an unavailable page, never shows the icon.
 The console posts `open=<id>` for the page it shows to `/console/news`.
 While the Rebuilds page is open, it posts an empty `open=`, which records no page as seen.
 It posts when it loads, at each page choice, and at each `page_refresh_seconds` interval while the browser tab is visible.
+The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
+A change to the configured pages starts a new collection.
+Concurrent news requests wait for the same collection.
 The server records the open page's item keys in the private `console/.review-link-seen.json`.
+The server holds the seen-file lock during the record update only.
+Page requests do not wait for the news collection or its lock.
 It answers `{"new": [<id>, ...]}` with each other page that holds a key absent from its record.
 The server keeps the record, so the phone and the desktop show the same marks.
 A page with no record takes its present keys, so the first visit marks nothing.
@@ -648,8 +653,7 @@ An items function that fails writes one line to the server log, and its page sho
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.
-Each poll reads the change lists once, about 0.1 seconds of server time.
-The Changes and Questions items functions share that read through `NewsRequest.shared`.
+Items functions that use the same source can share its read through `NewsRequest.shared`.
 
 The console vendors SVGs from `lucide-static` **0.468.0** under `scripts/review_links/lucide/`.
 `torus.svg` comes from `lucide-static` **1.77.0**, because 0.468.0 has no torus icon.
