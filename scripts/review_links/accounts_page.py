@@ -1300,6 +1300,19 @@ def _move_members(move: moves.MoveProgress) -> str:
             + "<tbody>" + "".join(rows) + "</tbody></table></div></details>")
 
 
+def _move_holder_notes(move: moves.MoveProgress, wait_seconds: float | Literal["configured"]) -> str:
+    lines: list[str] = []
+    for row in move.members:
+        if isinstance(row.state, moves.MemberMoved) and row.state.recovered_holder:
+            if wait_seconds == "configured":
+                wait_seconds = conf.read("shutdown").number("move.stuck_seconds")
+            name, holder = html.escape(row.member.name), html.escape(row.state.recovered_holder)
+            limit = _move_duration(timedelta(seconds=wait_seconds))
+            lines.append(f'<p class="mv-line"><span class="next-muted">Note:</span> a hung {holder} held {name}. '
+                         + f'The move ended it after {limit} and moved {name}.</p>')
+    return "".join(lines)
+
+
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
@@ -1310,16 +1323,12 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
     total = len(move.members)
     target = html.escape(move.target) if isinstance(move.target, str) else "destination unavailable"
-    if move.active:
-        if ended:
-            rate = (max(ended) - move.started) / len(ended)
-            remaining = max(rate, rate * total - (now - move.started))
-            timing = f"about {_move_duration(remaining)} left"
-        else:
-            timing = "time left unknown"
+    if ended:
+        rate = (max(ended) - move.started) / len(ended)
+        remaining = max(rate, rate * total - (now - move.started))
+        timing = f"about {_move_duration(remaining)} left"
     else:
-        finished = max(ended, default=move.started)
-        timing = f"done {_move_time(finished, zone)} · {_move_duration(finished - move.started)}"
+        timing = "time left unknown"
     cause = _move_cause(move)
     head = (f'<p class="mv-head"><span class="bold">{html.escape(move.group)} → {target}</span>'
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
@@ -1346,18 +1355,10 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
         waiting = f" {len(queued) - 1} more units wait." if len(queued) > 1 else ""
         lines.append(f'<p class="mv-line"><span class="next-muted">Next:</span> {html.escape(queued[0])}.{waiting}</p>')
     lines.extend(_move_failure(move, member, failure, retryable) for member, failure in failed)
-    for row in move.members:
-        if isinstance(row.state, moves.MemberMoved) and row.state.recovered_holder:
-            if wait_seconds == "configured":
-                wait_seconds = conf.read("shutdown").number("move.stuck_seconds")
-            name, holder = html.escape(row.member.name), html.escape(row.state.recovered_holder)
-            limit = _move_duration(timedelta(seconds=wait_seconds))
-            lines.append(f'<p class="mv-line"><span class="next-muted">Note:</span> a hung {holder} held {name}. '
-                         + f'The move ended it after {limit} and moved {name}.</p>')
-    return "".join(lines) + _move_members(move)
+    return "".join(lines) + _move_holder_notes(move, wait_seconds) + _move_members(move)
 
 
-def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
+def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
     for move in history:
@@ -1366,11 +1367,13 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
         failed = [(row.member, row.state) for row in move.members if isinstance(row.state, moves.MemberMoveFailed)]
         result = _move_result(len(moved), len(move.members), len(failed), len(already))
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
+        failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
+        holder_notes = _move_holder_notes(move, wait_seconds)
         if all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
-            result = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
-        elif failed:
+            result = failures
+        elif failures or holder_notes:
             result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
-                      + "".join(_move_failure(move, member, failure, retryable) for member, failure in failed) + "</details>")
+                      + failures + holder_notes + "</details>")
         target = move.target if isinstance(move.target, str) else "destination unavailable"
         rows.append("<tr>" + _cell(_move_time(move.started, zone)) + _cell(html.escape(f"{move.group} → {target}"))
                     + _cell(_move_cause(move)) + _cell(result)
@@ -1384,13 +1387,17 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
                 wait_seconds: float | Literal["configured"] = "configured",
                 retryable: Collection[tuple[str, str]] = ()) -> str:
-    active = [move for move in history if move.active]
-    earlier = [move for move in history if not move.active]
-    if not active and earlier:
-        active.append(earlier.pop(0))
-    current = ("".join(f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>' for move in active)
-               or '<p class="mv-line"><span class="next-muted">No move in progress.</span></p>')
-    return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + current + _move_history(earlier, zone, retryable) + "</section>"
+    if not history:
+        return ""
+    current: list[str] = []
+    earlier: list[moves.MoveProgress] = []
+    for move in history:
+        if move.active:
+            current.append(f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>')
+        else:
+            earlier.append(move)
+    archive = _move_history(earlier, zone, wait_seconds, retryable) if earlier else ""
+    return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + archive + "</section>"
 
 
 def logins_board(reading: accounts.StatusReading) -> str:
@@ -1491,14 +1498,14 @@ h2{margin:16px 0 4px}
 .mv-done{background:var(--room)}
 .mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
 .mv-failed{background:var(--error)}
-.mv-current+.mv-current,.mv-units,.mv-earlier{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.mv-current+.mv-current,.mv-units,.mv-current+.mv-earlier{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mv-fault button{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-fault button:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary,.mv-earlier>summary{font-size:.93rem}
-.mv-earlier .mv-fault{white-space:normal;min-width:16ch}
+.mv-earlier .mv-line{white-space:normal;min-width:16ch}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card{box-sizing:border-box;width:895px;max-width:100%}
 .lg-next{margin:10px 0 0;font-size:.93rem}
@@ -1549,6 +1556,15 @@ th[aria-sort]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 left:calc(100% + var(--sort-arrow-gap));transform:translateY(-50%);width:var(--table-font-size);text-align:center;visibility:hidden}
 th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
+@media(min-width:1124px){
+ .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
+ .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
+ /* Let the empty time, role and credits cells wrap at desktop widths. */
+ .accounts-table td:is(:nth-child(7),:nth-child(8),:nth-last-child(2)){white-space:normal}
+ .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
+ .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
+ .accounts-table th:last-child .sort-arrow{position:static;transform:none}
+}
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}
 .roles-table tbody tr[data-summary] td{border-top:1px solid var(--ink-3)}
