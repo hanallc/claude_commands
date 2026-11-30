@@ -323,7 +323,7 @@ natedev 14:12 EST 11-29 (bob answer 1) and 14:39 EST: the nixos fix, on the norm
 
 ### Phase 26 — test_send gives its daemon routing tests a fake herdr  · status: done (main 8a3d939832)
 
-natedev 14:12 EST 11-29 (bob answer 3) and 14:39 EST: the fake herdr in `AccountDaemonRoutingTests`; the commit says the hang cause is not proved.
+As built (3d47e75721): `AccountDaemonRoutingTests` puts a fake `herdr` on PATH. It answers `--session default session list --json` with one idle default session; any other call exits 91. The hang cause is not proved.
 
 ### Phase 27 — Forked test children for the pilot modules  · status: parked (linus 17:24 EST 11-29; nothing goes to main)
 
@@ -331,11 +331,11 @@ natedev 14:39 EST 11-29: the fork pilot (tip 9ff2188669, about 394 lines) on the
 
 ### Phase 28 — A kernel-hidden thread does not count as folder use  · status: done (main 573c18e378)
 
-List 695 (bug, producer morty): `worktrees.py migrate` moves nothing on natedev; every path reports "in use: unreadable process 2214" because kwin_wayland threads refuse the /proc read. natedev 15:18 EST 11-29: after the phase 25 checkpoint, before phases 26 and 27. It blocks List 690.
+As built: List 695 is closed. A thread whose /proc entry the kernel refuses (such as kwin_wayland threads) no longer counts as a process that uses a folder, so `worktrees.py migrate` moves folders on natedev again.
 
 ### Phase 29 — The account routing tests read the process start on macOS and quote the ps path  · status: done (main 8a3d939832)
 
-natedev 15:48 EST 11-29: fix the 2 old faults the phase 26 review found, before the fork pilot (bug repairs go first). The ps stub at `test_send.py:8763` prints nothing, so `sessions.process_start` fails on macOS. `PROCESS_TABLE_PS` splits a root path with a space.
+As built (18a2cbf14f, bc0fb38025): on macOS the fake `ps` forwards only the two process start forms to `/bin/ps`, so `sessions.process_start` works. `PROCESS_TABLE_PS` is passed through `shlex.quote`, so a root path with a space stays one word.
 
 ### Phase 30 — A question, bug or item nate files from the Review page or a Builds row passes the review hold  · status: in merge run (tip bf50bd9123)
 
