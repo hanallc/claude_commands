@@ -2854,7 +2854,10 @@ def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> Ac
 def question_review_details(outcome: review.QuestionAwaitingFacts | review.QuestionReviewFailed) -> str:
     from scripts.notify import review
     details = outcome.questions if isinstance(outcome, review.QuestionAwaitingFacts) else outcome.details
-    return "; ".join((*details, *(f"{failure.rule}: {failure.quote}" for failure in outcome.failures)))
+    reason = "; ".join((*details, *(f"{failure.rule}: {failure.quote}" for failure in outcome.failures)))
+    if any(failure.rule == "omit-file-path" for failure in outcome.failures):
+        reason += ". Put any path that Nate must type in the backticked command after `Run this command:`."
+    return reason
 
 
 def review_console_reply(record: QuestionRecord, text: str, exchange: str) -> str | None:
