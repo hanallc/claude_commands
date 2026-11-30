@@ -1675,11 +1675,15 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
         flock = fcntl.flock
+        pruned = False
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
 
         def prune_before_lock(descriptor: int | IO[str], operation: int) -> None:
+            nonlocal pruned
             fd = descriptor if isinstance(descriptor, int) else descriptor.fileno()
-            if lock_path.exists() and os.path.samestat(os.fstat(fd), lock_path.stat()):
+            if (not pruned and operation == fcntl.LOCK_EX and lock_path.exists()
+                    and os.path.samestat(os.fstat(fd), lock_path.stat())):
+                pruned = True
                 self.finish_run(target)
                 self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
             flock(descriptor, operation)

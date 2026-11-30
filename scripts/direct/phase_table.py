@@ -58,7 +58,9 @@ def read_production(path: Path, *, resolver: session_staff.RowResolver | None = 
     if not isinstance(doc, session_staff.ProductionDoc):
         raise Refusal(f"cannot read production doc: {path}: {owner.name}: {doc.reason}")
     lines = doc.text.splitlines()
-    _ = production_field(lines, "Merge branch")
+    branch = resolver.merge_branch(owner)
+    if isinstance(branch, session_staff.BranchUnreadable):
+        raise Refusal(f"{doc.path}: {branch.reason}")
     try:
         enrolled = doc.machine == remote.local_machine() and isinstance(resolve_production_paths(doc.path), EnrolledPaths)
     except ProductionPathsError as error:
