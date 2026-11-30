@@ -346,6 +346,8 @@ List 706 (bug, producer bob; linus 16:45 EST 11-29, urgent): nate's question Q73
 - basedpyright reports zero errors, zero warnings and zero notes on each changed Python file.
 - Each tip passes `copies.py run ... gate.py --affected` before its hash goes out.
 
-### Phase 31 — The parallel Bug posts in the new item test check a published version  · status: in merge run (tip 2a1cba3ba7)
+### Phase 31 — The parallel Bug posts in the new item test check a published version  · status: dropped (origin/linus 61a7e8f690 holds the same fix)
 
 linus 19:24 EST 11-29 (first in line): `test_serve.py` `test_new_item_publishes_native_records_before_notices` (kind=bug) fails on main 8a3d939832 in 2 of 6 runs. The repeat Bug post publishes a new snapshot before the first reply is checked.
+
+Dropped 11-29 21:21 EST. origin/linus 61a7e8f690 records each packed snapshot, so the reply check finds a superseded version. The merge of origin/linus into raceitem (6f40e5f5eb) has the tree of origin/linus, so phase 31 adds no change.
