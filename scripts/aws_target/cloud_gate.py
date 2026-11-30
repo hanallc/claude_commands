@@ -1863,7 +1863,7 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
     return sorted(modules, key=lambda name: Path(name).parts)
 
 
-# Working name; the field waits for bob's yes before main.
+# Each box that ended with no gate result: its times, whether AWS ended it, and its kept passes.
 LOST_BOXES = 'lost_boxes'
 
 
