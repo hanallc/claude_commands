@@ -373,9 +373,7 @@ def prove_retirement(fixture: LifecycleFixture, via: str, enabled: bool = True) 
     with ExitStack() as patches:
         if keep_checkout:
             _ = patches.enter_context(mock.patch.object(shutdown, "retirement_remove", return_value=[]))
-        result = fixture.retire(via=via, expected_status=int(keep_checkout))
-    if keep_checkout:
-        assert "checkout removal is not confirmed" in result, result
+        result = fixture.retire(via=via)
     expect_report(result, fixture.tree, 0)
     expect_report(result, extra, 0)
     if enabled:

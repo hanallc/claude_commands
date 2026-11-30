@@ -43,7 +43,7 @@ from scripts.production.production_names import (
     MERGE_CHECKOUT_FIELD, MOVE_RECORD,
 )
 from scripts.usage import agents_log
-from scripts.worktree import worktrees
+from scripts.worktree import purge, worktrees
 from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
@@ -1459,6 +1459,56 @@ esac
                          f"{alpha}\trefs/heads/alpha-branch")
         self.assertNotIn("notifier.sh remove", (self.state / "calls").read_text())
 
+    def test_disabled_wrap_uses_legacy_path(self) -> None:
+        self.running()
+        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        state = self.root / "worktree-state"
+        with mock.patch.dict(self.env, {"WORKTREES_STATE_DIR": str(state)}):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        self.assertFalse((state / "moves/move.lock").exists())
+        self.assertEqual(list((state / "purges").glob("*.json")), [])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("**Status: PRODUCTION — wrapped.**", self.doc.read_text())
+        self.assertFalse(self.alpha.exists())
+        self.assertFalse(self.beta.exists())
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "alpha-branch", "beta-branch"), "")
+        for row in staff.find(kind="unit"):
+            self.assertIsInstance(row.worktree, staff.RemovedWorktree)
+            assert isinstance(row.worktree, staff.RemovedWorktree)
+            self.assertEqual(row.worktree.generation, "")
+            self.assertIsInstance(unit_config.read_parked(row.id, cleanup=False), unit_config.UnitConfig)
+
+    def test_legacy_wrap_continues_after_lifecycle_stop(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        original = self.doc.read_bytes()
+        retire = production_lifecycle.retire_wrap_legacy
+        dirty = self.alpha / "late-edit.txt"
+
+        def edit_before_retirement(production: Production, item: production_lifecycle.PreparedWrapUnit,
+                                   record: staff.StaffSnapshot) -> bool:
+            if item.unit.worktree == self.alpha:
+                self.write(dirty, "late edit\n")
+            return retire(production, item, record)
+
+        with (mock.patch.object(production_lifecycle, "retire_wrap_legacy", edit_before_retirement),
+              mock.patch.object(production_lifecycle, "capture_release") as capture):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("the checkout changed after preparation", result.stdout)
+        self.assertFalse(self.beta.exists(), result.stdout)
+        self.assertEqual(dirty.read_text(), "late edit\n")
+        self.assertEqual(self.doc.read_bytes(), original)
+        capture.assert_not_called()
+        members = {row.name: row.worktree for row in staff.find(kind="unit")}
+        self.assertIsInstance(members["alpha"], staff.PresentWorktree)
+        self.assertIsInstance(members["beta"], staff.RemovedWorktree)
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "alpha-branch", "beta-branch"),
+                         f"{alpha}\trefs/heads/alpha-branch")
+        self.assertNotIn("notifier.sh remove", (self.state / "calls").read_text())
+
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
@@ -2009,4 +2059,4 @@ class PermanentUnitTests(StaffTestCase):
             _ = fixture_member("unit", name=name, parent=owner.id,
                                worktree=staff.PresentWorktree(remote.local_machine(), self.root / name))
         with self.assertRaisesRegex(production_lifecycle.LifecycleStop, "permanent child nightly-review: transfer it before wrapping"):
-            _ = production_lifecycle.units(owner, staff.snapshot())
+            _ = production_lifecycle.units(owner, staff.snapshot(), policy=purge.PurgeMode.REPORT)
